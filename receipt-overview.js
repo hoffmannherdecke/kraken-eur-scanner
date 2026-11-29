@@ -35,7 +35,7 @@ function receiptDetailPanel(v,key,current){
  const finance=key==='entries'||key==='exits'?paperFinanceModel(v):null;
  for(const d of m.rows){
   if(key==='entries'||key==='exits'){
-   p.append(paperTradeReceiptCard(d,finance));
+   p.append(paperTradeReceiptCard(d,finance,current));
   }else p.append(candidate(d));
  }
  return p;
@@ -62,8 +62,12 @@ render=function(current=true){
   if(currentPanel)currentPanel.remove();
   if(manual&&wasOpen)return;
   const p=receiptDetailPanel(data,key,current);metrics.after(p);b.setAttribute('aria-expanded','true');
-  if(manual)p.scrollIntoView({block:'start'});
+  if(manual){p.scrollIntoView({block:'start'});if(current)refreshQuotes();}
  }
  metrics.replaceChildren(...buttons);metrics.before(capitalAvailabilityPanel(data,current));
  if(previous&&buttons.some(b=>b.dataset.receiptKey===previous))open(previous,false);
 };
+// Reuse existing UI refresh cadence; no extra timer or network loop.
+const healthTickBeforeReceiptQuotes=healthTick;
+healthTick=function(){healthTickBeforeReceiptQuotes();paintReceiptQuoteCards();};
+document.querySelectorAll('nav button').forEach(b=>b.addEventListener('click',()=>refreshQuotes()));
