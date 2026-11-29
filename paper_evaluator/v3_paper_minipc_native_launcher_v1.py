@@ -706,6 +706,12 @@ def dispatch_after_native_release_readback(*,
     # Only the already authenticated and exact SHA-bound release packet may
     # carry the separate Owner-approved budget and strategy decision.
     contract=release_packet.get("position_execution_contract")
+    if contract is None and runtime_lease and phase=="FIRST_SCANNER_MODEL_P4":
+        # New authenticated runtime packages cannot silently fall back to
+        # unbounded portfolio exposure. Existing stops and ACKs stay available.
+        return {"status":"FIRST_SCANNER_POSITION_BUDGET_HOLD",
+                "model_http_calls":0,"orders":False,"paper_writer_active":False,
+                "real_money_actions":False}
     if contract is not None:
         if not runtime_lease or release_packet.get("primary_decision_route") != FREE_RULE_ROUTE:
             raise ValueError("position contract requires authenticated free-rule runtime lease")
