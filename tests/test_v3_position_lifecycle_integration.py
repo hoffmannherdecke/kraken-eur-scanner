@@ -254,6 +254,59 @@ class LedgerLifecycle(unittest.TestCase):
         r=self.sweep(execution_contract=future);self.assertEqual(r["open_positions_after"],0)
         self.assertFalse(r["new_intake_allowed_before_recheck"])
 
+    def test_protection_only_rollback_preserves_all_stops_and_residuals(self):
+        # Fixture policy only. Disable all optional policies after durable
+        # Stage2, partial sale and two independently persisted stop updates.
+        self.fill(A,final=True); self.fill(B); self.ack_all()
+        self.when=journal.clock(B[3])+timedelta(minutes=5)
+        self.quotes["NIGHTEUR"]={"bid":B[6]*1.0001,"ask":B[6]*1.0002}
+        stage={B[0]:dict(trigger_basis="FRESH_BID",candidate_id=B[0],max_effective_price_eur=B[6]*1.003,max_position_loss_eur=10)}
+        self.assertEqual(self.sweep(stage2_policies=stage,initial_budget_eur=1000)["new_receipts"],1)
+        self.ack_all();self.when+=timedelta(seconds=5)
+        self.quotes["NIGHTEUR"]={"bid":B[4]*1.15,"ask":B[4]*1.151}
+        partial={B[0]:dict(candidate_id=B[0],partial_fraction=.4,min_net_gain_r=1,min_partial_eur=10)}
+        self.assertEqual(self.sweep(partial_policies=partial)["new_receipts"],1);self.ack_all()
+        self.when=journal.clock("2026-11-29T12:25:00Z")
+        for rec in (A,B):
+            self.witnessed_fixture(rec,[rec[4]*k for k in (1.12,1.13,1.14,1.15)])
+            self.quotes[rec[1].replace("/","")]={"bid":rec[4]*1.151,"ask":rec[4]*1.152}
+        self.assertEqual(self.sweep(exit_policies={r[0]:self.exit_policy(r) for r in (A,B)})["new_receipts"],2)
+        def snapshot():
+            inv=pos.position_inventory(self.j,SERIES,self.ack)
+            self.assertFalse(inv["conflicts"])
+            return {cid:(p["stop"],p["qty"],p["cost"],p["protection_sequence"]) for cid,p in inv["positions"].items()}
+        before=snapshot();self.assertEqual(len(before),2)
+        self.assertTrue(all(v[3]==1 for v in before.values()))
+        immutable={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in self.j.glob("*.json")}
+        self.when+=timedelta(seconds=5)
+        for rec in (A,B):
+            stop=before[rec[0]][0]
+            self.quotes[rec[1].replace("/","")]={"bid":stop*1.001,"ask":stop*1.002}
+        self.assertEqual(self.sweep()["new_receipts"],0);self.assertEqual(snapshot(),before)
+        self.when+=timedelta(seconds=5)
+        for rec in (A,B):
+            stop=before[rec[0]][0];bid=(stop+rec[5])/2
+            self.assertTrue(rec[5]<bid<stop)
+            self.quotes[rec[1].replace("/","")]={"bid":bid,"ask":bid*1.001}
+        r=self.sweep();self.assertEqual(r["new_receipts"],2);self.assertEqual(r["open_positions_after"],0)
+        self.assertIsNone(r["accounting"]["spendable_cash_eur"])
+        self.assertEqual(self.sweep()["new_receipts"],0)
+        inv=pos.position_inventory(self.j,SERIES,self.ack);self.assertFalse(inv["conflicts"])
+        for cid,s in before.items():
+            exits=[r for r in inv["by"][cid] if r["phase"]=="PAPER_EXIT"]
+            self.assertEqual(len(exits),1);self.assertEqual(exits[0]["data"]["paper_exit_reason"],"NET_GAIN_PROTECTION")
+            self.assertAlmostEqual(exits[0]["data"]["position_exit_qty"],s[1]);self.assertEqual(exits[0]["data"]["validated_stop_eur"],s[0])
+        self.assertEqual(immutable,{n:hashlib.sha256((self.j/n).read_bytes()).hexdigest() for n in immutable})
+        post,accepted,sent=self.lossy_post()
+        args=dict(journal=self.j,series_id=SERIES,ack_file=self.ack,token="test-only-not-credential-00000000",post=post,
+                  _released_cloud_sync_capability=sync._RELEASED_CLOUD_SYNC_NATIVE_OWNER)
+        with self.assertRaises(sync.TransientCloudReceiptAckUnavailable):sync.sync_once(**args)
+        self.assertEqual(self.sweep()["new_receipts"],0)
+        sync.sync_once(**args);self.assertEqual(sent[0],sent[1]);self.assertEqual(len(accepted),4)
+        final=pos.financial_snapshot(pos.position_inventory(self.j,SERIES,self.ack))
+        self.assertTrue(final["cloud_trade_ack_complete"]);self.assertEqual(final["open_cost_eur"],0)
+        self.assertIsNone(final["available_cash_eur"])
+
     def cloud(self, sid):
         return dict(series_id=SERIES,status="active",strategy_revision=REV,observed_at_utc=self.clock(),config=dict(
             series_id=SERIES,strategy_revision=REV,release_repo_sha=REPO,runtime_bundle_fingerprint_sha256=BUNDLE,
