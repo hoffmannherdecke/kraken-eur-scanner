@@ -387,6 +387,30 @@ def validate_position_execution_contract(contract, series_id, strategy_sha256):
     return json.loads(raw)
 
 
+def shared_paper_budget(original, series_id, now):
+    """Owner-configured App projection from the already authenticated series read.
+
+    This is adjustable total Paper capital, not a historical opening balance.
+    Missing, stale or foreign data never grants capital; no fallback to a fixed
+    packet amount. The caller must enforce original Cloud/host/lock authority.
+    """
+    try:
+        b=original["paper_budget"]
+        if (not isinstance(b,dict) or set(b)!={"kind","series_id","read_at","currency","amount_eur","source","real_money"}
+                or b["kind"]!="PAPER_APP_BUDGET_V1" or b["series_id"]!=series_id
+                or original["series_id"]!=series_id or original["status"]!="active"
+                or b["currency"]!="EUR" or b["source"]!="OWNER_CONFIGURED_PAPER" or b["real_money"] is not False
+                or b["read_at"]!=original["observed_at_utc"]
+                or not 0<=(clock(now)-clock(b["read_at"])).total_seconds()<=90):
+            return None
+        value=b["amount_eur"]
+        if type(value) not in (int,float) or not 0<value<=1_000_000_000 or not math.isfinite(value) or abs(value*100-round(value*100))>0.00001:
+            return None
+        return dict(b)
+    except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+        return None
+
+
 def scout_budget_status(journal, series_id, ack_file, budget):
     """Existing owner lock required. No fabricated zero or same-cycle credit."""
     account=financial_snapshot(position_inventory(journal,series_id,ack_file),budget)
@@ -738,7 +762,8 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                        authorize_candidate: Callable, _capability=None,
                        max_quote_age_seconds: int = 60, capture_budget_seconds: float = 10.0,
                        stage2_policies: dict | None = None, partial_policies: dict | None = None,
-                       initial_budget_eur=None, exit_policies: dict | None = None, execution_contract: dict | None = None, monotonic=time.monotonic) -> dict:
+                       initial_budget_eur=None, exit_policies: dict | None = None, execution_contract: dict | None = None,
+                       require_shared_paper_budget: bool=False, shared_budget_projection: dict | None=None, monotonic=time.monotonic) -> dict:
     """One call from the existing authenticated/locked FOLLOWUP wrapper.
 
     All positions are attempted before any research capture. No model or Cloud
@@ -751,6 +776,10 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
         raise ValueError("bounded technical quote age required")
     if not 0 <= capture_budget_seconds <= 30:
         raise ValueError("bounded research time required")
+    if type(require_shared_paper_budget) is not bool or (shared_budget_projection is not None and not require_shared_paper_budget):
+        raise ValueError("exact shared Paper budget mode required")
+    if require_shared_paper_budget and initial_budget_eur is not None:
+        raise ValueError("fixed budget forbidden in shared budget mode")
     inv = position_inventory(journal, series_id, ack_file)
     if execution_contract is not None:
         if initial_budget_eur is not None or any(x is not None for x in (exit_policies,stage2_policies,partial_policies)):
@@ -758,6 +787,23 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
         execution_contract=validate_position_execution_contract(execution_contract,series_id,execution_contract.get("strategy_fingerprint_sha256"))
         initial_budget_eur=execution_contract["initial_budget_eur"]
         exit_policies,stage2_policies=execution_policies(inv,execution_contract,clock_now())
+    if require_shared_paper_budget:
+        # Budget projection is independently read under the original lock.
+        # Ignore the historical amount in a separately authorized strategy packet.
+        initial_budget_eur=None
+    def live_budget():
+        if not isinstance(shared_budget_projection,dict): return None
+        return shared_paper_budget({"paper_budget":shared_budget_projection,
+            "series_id":series_id,"status":"active","observed_at_utc":shared_budget_projection.get("read_at")},series_id,clock_now())
+    def account(inventory):
+        b=live_budget() if require_shared_paper_budget else None
+        amount=(None if b is None else b["amount_eur"]) if require_shared_paper_budget else initial_budget_eur
+        a=financial_snapshot(inventory,amount)
+        if require_shared_paper_budget:
+            a["paper_budget"]=b
+            a["configured_paper_budget_eur"]=amount
+            a["initial_budget_eur"]=None  # adjustable budget is not historical opening capital
+        return a
     if inv["acked_without_local"]:
         # A lost local receipt could be a close or a Stage2 fill. Do not
         # infer exposure or repeat a trade from an incomplete journal.
@@ -767,13 +813,13 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                 "open_positions_after": None, "conflicts": {"journal": "ACK_WITHOUT_LOCAL_RECEIPT"},
                 "acked_without_local_count": len(inv["acked_without_local"]),
                 "pending_trade_acks": len(inv["pending_trade_event_ids"]), "new_receipts": 0,
-                "accounting": financial_snapshot(inv, initial_budget_eur),
+                "accounting": account(inv),
                 "research": {"status": "SKIPPED_INCOMPLETE_JOURNAL"},
                 "paper_only": True, "orders": False, "real_money_actions": False}
     results, cache, eligible = [], {}, []
     # Only independently supplied, reconciled starting capital may fund an
     # additional optional buy. Never recycle unacknowledged sale proceeds.
-    spendable = financial_snapshot(inv, initial_budget_eur)["spendable_cash_eur"]
+    spendable = account(inv)["spendable_cash_eur"]
     new_receipts = 0
     strategy_complete = execution_contract is None or clock(clock_now())>=clock(execution_contract["effective_from_utc"])
 
@@ -898,7 +944,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
         if not stage2_allowed or not protection_clear():
             state["stage2_status"] = "PENDING_PROTECTION_OR_ACK_PRIORITY"
             continue
-        if spendable is None or spendable < STAGE2_EUR*(1+FEE):
+        if (require_shared_paper_budget and live_budget() is None) or spendable is None or spendable < STAGE2_EUR*(1+FEE):
             state["stage2_status"] = "PENDING_CAPITAL_NOT_VERIFIED_OR_INSUFFICIENT"
             continue
         try:
@@ -939,11 +985,14 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
     # original ACK mechanism will reconcile it; intake waits for trade ACKs.
     trade_pending = sum(1 for rows in after["by"].values() for r in rows
                         if r["phase"] in TRADE_PHASES and event_id(r) not in after["acked"])
+    accounting=account(after)
+    cash=accounting["spendable_cash_eur"]
+    budget_ready=not require_shared_paper_budget or (cash is not None and cash>=SCOUT_EUR*(1+FEE))
     return {"kind": "V3_NATIVE_POSITION_PROTECTION_CANDIDATE_V1", "series_id": series_id,
             "checked_at_utc": final.isoformat(), "positions": results,
             "position_checks_complete": complete, "strategy_checks_complete": strategy_complete,
-            "new_intake_allowed_before_recheck": complete and strategy_complete and trade_pending == 0,
+            "new_intake_allowed_before_recheck": complete and strategy_complete and trade_pending == 0 and budget_ready,
             "open_positions_after": len(after["positions"]), "conflicts": after["conflicts"],
             "pending_trade_acks": trade_pending, "new_receipts": new_receipts,
-            "research": research, "accounting": financial_snapshot(after, initial_budget_eur),
+            "research": research, "accounting": accounting,
             "paper_only": True, "orders": False, "real_money_actions": False}
