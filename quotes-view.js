@@ -1,6 +1,7 @@
 'use strict';
-function quotePairs(v){
+function quotePairs(v,receiptPairs=[]){
  if(!Array.isArray(v?.series)||v.series.length!==1||v.series[0].status!=="active"||!Array.isArray(v.decisions))return [];
+ if(receiptPairs.length)return [...new Set(receiptPairs.filter(p=>typeof p==='string'&&/^[A-Z0-9]{1,20}\/EUR$/.test(p)))].slice(0,15);
  return [...new Set(["BTC/EUR","ETH/EUR","SOL/EUR",...v.decisions.map(d=>d?.pair).filter(p=>typeof p==="string"&&/^[A-Z0-9]{1,20}\/EUR$/.test(p))])].slice(0,15);
 }
 function pairCatalog(json){
@@ -31,6 +32,37 @@ function candleRows(json,key,now){
  return a;
 }
 let quotesGeneration=0,quotesBusy=false,quotesAttempt=0,quotesCatalog=null,quotesCatalogAt=0,quotesSelection='',quotesLast=null,chartGeneration=0,chartBusy=false;
+// Share the existing bounded public quote cache; never request a second feed.
+const receiptQuoteSources=new WeakMap();
+function receiptQuotePairs(){
+ return [...new Set([...document.querySelectorAll('.paper-entry-mark')].filter(n=>!n.closest('[hidden]')&&receiptQuoteSources.get(n)?.current).map(n=>receiptQuoteSources.get(n).entry.pair))].slice(0,15);
+}
+function activeQuotePairs(){return quotePairs(data,$('market').hidden?receiptQuotePairs():[]);}
+function renderReceiptQuoteCard(node){
+ const s=receiptQuoteSources.get(node),cache=quotesLast;
+ const q=cache?.rows.find(r=>r.pair===s?.entry.pair);
+ const m=s?.current&&healthConnected&&cache&&!cache.stale&&typeof paperEntryMark==='function'?paperEntryMark(s.entry,q,cache.at,Date.now()):null;
+ const key=m?JSON.stringify(m):'unknown';
+ if(node.dataset.markKey===key)return;
+ node.dataset.markKey=key;
+ const money=x=>paperFinanceEur(Math.round(x*100)/100);
+ const signed=x=>(Math.round(x*100)>0?'+':'')+money(x);
+ const tone=x=>Math.round(x*100)>0?'good':Math.round(x*100)<0?'warn':'muted';
+ const title=el('h3','Wertentwicklung seit Kauf');
+ const note=el('small','Nur ursprüngliche Kaufmenge, ohne Teilverkäufe; kein bestätigter Positionswert.','paper-receipt-meta');
+ if(!m){node.replaceChildren(title,el('p','Aktueller Geldkurs / Gegenwert: nicht verfügbar oder veraltet','muted'),note);return;}
+ const pct=new Intl.NumberFormat('de-DE',{minimumFractionDigits:2,maximumFractionDigits:2,signDisplay:'exceptZero'}).format(m.percent);
+ node.replaceChildren(title,el('small','Gegenwert der ursprünglichen Kaufmenge'),el('div',money(m.value),'num'),el('p',signed(m.delta)+' ('+pct+' %) · vor Gebühren',tone(m.delta)),el('p','Aktueller Geldkurs: '+quotePrice(m.bid)),el('p','Nach Kaufgebühr, vor Verkauf: '+signed(m.net),tone(m.net)));
+ if(m.estimatedExitFee!==null)node.append(el('small','Verkaufsgebühr geschätzt (gleicher Satz wie Kauf): '+money(m.estimatedExitFee),'paper-receipt-meta'),el('p','Nach geschätzten Gebühren: '+signed(m.estimatedNet),tone(m.estimatedNet)));
+ node.append(el('small','Kraken-Geldkurs beim Abruf: '+time(m.at),'paper-receipt-meta'),note);
+}
+function makeReceiptQuoteCard(entry,current){
+ const node=el('div',undefined,'paper-entry-mark');receiptQuoteSources.set(node,{entry,current});renderReceiptQuoteCard(node);return node;
+}
+function paintReceiptQuoteCards(){
+ if(document.hidden)return;
+ for(const node of document.querySelectorAll('.paper-entry-mark'))if(!node.closest('[hidden]'))renderReceiptQuoteCard(node);
+}
 const quotePrice=x=>new Intl.NumberFormat('de-DE',{maximumSignificantDigits:9}).format(x)+' €';
 async function krakenPublic(path,params={}){
  const url=new URL('https://api.kraken.com/0/public/'+path);for(const [k,v] of Object.entries(params))url.searchParams.set(k,v);
@@ -41,7 +73,7 @@ function resetQuotes(){
  quotesGeneration++;chartGeneration++;quotesBusy=false;chartBusy=false;quotesAttempt=0;quotesSelection='';quotesLast=null;
  $('quote-note').textContent='Abruf bei sichtbarer Marktansicht.';$('quote-list').replaceChildren();$('quote-chart').replaceChildren();$('quote-pair').replaceChildren();$('quote-chart-btn').disabled=true;
 }
-function quoteVisible(){return !!data&&!document.hidden&&!$('market').hidden;}
+function quoteVisible(){return !!data&&healthConnected&&!document.hidden&&(!$('market').hidden||receiptQuotePairs().length>0);}
 function quoteRender(rows,at,stale=false){
  const items=rows.map(r=>{
  const p=panel(el('h3',r.pair));
@@ -53,10 +85,11 @@ function quoteRender(rows,at,stale=false){
  $('quote-note').textContent=(stale?'Letzter erfolgreicher Abruf – nicht aktuell: ':'Kraken-Abruf: ')+time(at)+' · Zeitpunkt des letzten einzelnen Handels nicht belegt.';
 }
 async function refreshQuotes(force=false){
+ paintReceiptQuoteCards();
  if(!quoteVisible()||quotesBusy)return;
- const pairs=quotePairs(data),selection=pairs.join(',');
+ const pairs=activeQuotePairs(),selection=pairs.join(',');
  if(!pairs.length){resetQuotes();return;}
- if(!force&&selection===quotesSelection&&Date.now()-quotesAttempt<60000)return;
+ if(!force&&(Date.now()-quotesAttempt<10000||selection===quotesSelection&&Date.now()-quotesAttempt<60000))return;
  const g=quotesGeneration;quotesBusy=true;quotesAttempt=Date.now();
  if(selection!==quotesSelection){chartGeneration++;chartBusy=false;quotesLast=null;put('quote-list');put('quote-chart');$('quote-pair').replaceChildren();$('quote-chart-btn').disabled=true;quotesSelection=selection;}
  $('quote-note').textContent='Öffentliche Kraken-Kurse werden abgerufen …';
@@ -66,10 +99,10 @@ async function refreshQuotes(force=false){
  if(!keys.length)throw Error('Keine eindeutigen EUR-Paare');
  const rows=quoteRows(await krakenPublic('Ticker',{pair:keys.join(',')}),pairs,quotesCatalog);
  if(g!==quotesGeneration)return;
- if(quotePairs(data).join(',')!==selection){quotesAttempt=0;return;}
- const at=new Date().toISOString();quotesLast={rows,at};quoteRender(rows,at);
+ if(activeQuotePairs().join(',')!==selection){quotesAttempt=0;return;}
+ const at=new Date().toISOString();quotesLast={rows,at};quoteRender(rows,at);paintReceiptQuoteCards();
  const old=$('quote-pair').value;$('quote-pair').replaceChildren();for(const p of pairs.filter(p=>quotesCatalog.has(p))){const o=el('option',p);o.value=p;$('quote-pair').append(o);}if([...$('quote-pair').options].some(o=>o.value===old))$('quote-pair').value=old;$('quote-chart-btn').disabled=!$('quote-pair').value;
- }catch{if(g!==quotesGeneration)return;if(quotesLast)quoteRender(quotesLast.rows,quotesLast.at,true);else{$('quote-note').textContent='Kraken-Abruf fehlgeschlagen (Netz, Browser oder API). Keine Ersatzkurse.';put('quote-list');}}finally{if(g===quotesGeneration)quotesBusy=false;}
+ }catch{if(g!==quotesGeneration)return;if(quotesLast){quotesLast.stale=true;quoteRender(quotesLast.rows,quotesLast.at,true);}paintReceiptQuoteCards();if(!quotesLast){$('quote-note').textContent='Kraken-Abruf fehlgeschlagen (Netz, Browser oder API). Keine Ersatzkurse.';put('quote-list');}}finally{if(g===quotesGeneration)quotesBusy=false;}
 }
 function showQuoteChart(pair,rows){
  const lo=Math.min(...rows.map(r=>r.p)),hi=Math.max(...rows.map(r=>r.p)),span=hi-lo||lo*0.01,start=rows[0].t,end=rows.at(-1).t;
@@ -90,4 +123,4 @@ async function loadQuoteChart(){
 $('quote-chart-btn').addEventListener('click',loadQuoteChart);
 $('quote-pair').addEventListener('change',()=>{chartGeneration++;chartBusy=false;put('quote-chart');});
 
-function markQuotesStale(){quotesGeneration++;quotesBusy=false;quotesAttempt=0;if(quotesLast)quoteRender(quotesLast.rows,quotesLast.at,true);else $('quote-note').textContent='Kein aktueller Cloud-Abruf – automatische Kursaktualisierung pausiert.';}
+function markQuotesStale(){quotesGeneration++;quotesBusy=false;quotesAttempt=0;if(quotesLast){quotesLast.stale=true;quoteRender(quotesLast.rows,quotesLast.at,true);}paintReceiptQuoteCards();if(!quotesLast)$('quote-note').textContent='Kein aktueller Cloud-Abruf – automatische Kursaktualisierung pausiert.';}
