@@ -366,7 +366,8 @@ def dispatch_one_owned_paper_phase(*, phase: str,
         source_ticker: Callable | None = None,
         cloud_post: Callable | None = None,
         max_scanner_candidates: int | None = None,
-        position_sweep: bool = False) -> dict[str, Any]:
+        position_sweep: bool = False,
+        position_execution_contract: dict | None = None) -> dict[str, Any]:
     """Dispatch exactly ONE phase to its existing locked release-bound worker.
 
     The caller must independently verify actual Windows Task/PID ownership,
@@ -414,6 +415,13 @@ def dispatch_one_owned_paper_phase(*, phase: str,
         if source_capture is not None: params["capture"] = source_capture
         if source_acquire is not None: params["acquire"] = source_acquire
         if existing_context is not None: params["existing_context"] = existing_context
+        if position_execution_contract is not None:
+            if paid:
+                raise ValueError("position contract requires original free-rule intake")
+            from paper_evaluator.v3_paper_position_protection_v1 import validate_position_execution_contract
+            params["position_budget_contract"]=validate_position_execution_contract(
+                position_execution_contract,series_id,strategy_sha256)
+            params["position_ack_file"]=ack_file
         if not paid:
             if max_scanner_candidates is not None:
                 params["max_candidates"] = max_scanner_candidates
@@ -438,9 +446,17 @@ def dispatch_one_owned_paper_phase(*, phase: str,
         if source_fetch is not None: params["fetch"] = source_fetch
         if source_ticker is not None: params["ticker"] = source_ticker
         if position_sweep: params["position_sweep"] = True
+        if position_execution_contract is not None:
+            if not position_sweep:
+                raise ValueError("position contract requires position sweep")
+            from paper_evaluator.v3_paper_position_protection_v1 import validate_position_execution_contract
+            params["execution_contract"]=validate_position_execution_contract(
+                position_execution_contract,series_id,strategy_sha256)
         return released_paper_followup_tick_once(**params)
 
     # The only remaining phase is original locked Cloud ACK.
+    if position_execution_contract is not None:
+        raise ValueError("position contract cannot authorize Cloud ACK")
     if (candidate is not None or preflight is not None
             or approval is not None or model_key is not None
             or not isinstance(relay_token, str) or len(relay_token) < 24
@@ -484,8 +500,8 @@ def dispatch_after_native_release_readback(*,
     # Testing/replay clocks remain available to source-only phase unit tests,
     # but a RELEASED native host boundary may not accept an injected time.
     # Otherwise an old physical host readback could be made to look fresh.
-    if "clock_now" in phase_args:
-        raise ValueError("native originalhost boundary forbids injected clock override")
+    if "clock_now" in phase_args or "position_execution_contract" in phase_args:
+        raise ValueError("native originalhost boundary forbids injected clock or position contract")
     validate_one_owner_contract(
         **{key: phase_args[key] for key in required})
     # Never turn a caller-provided six_proofs=True (or a Cloud config flag)
@@ -687,6 +703,18 @@ def dispatch_after_native_release_readback(*,
                           max_scanner_candidates=release_packet["bounded_research_scope"]["max_candidates"])
         if phase == "CLOUD_RECEIPT_ACK":
             phase_args["cloud_post"] = guarded_post
+    # Only the already authenticated and exact SHA-bound release packet may
+    # carry the separate Owner-approved budget and strategy decision.
+    contract=release_packet.get("position_execution_contract")
+    if contract is not None:
+        if runtime_lease is None or release_packet.get("primary_decision_route") != FREE_RULE_ROUTE:
+            raise ValueError("position contract requires authenticated free-rule runtime lease")
+        from paper_evaluator.v3_paper_position_protection_v1 import validate_position_execution_contract
+        contract=validate_position_execution_contract(
+            contract,phase_args["series_id"],phase_args["strategy_sha256"])
+        if phase=="FIRST_SCANNER_MODEL_P4" or (
+                phase=="FOLLOWUP_6H24H72H" and phase_args.get("position_sweep") is True):
+            phase_args["position_execution_contract"]=contract
     return dispatch_one_owned_paper_phase(**phase_args)
 
 
@@ -712,7 +740,7 @@ def dispatch_after_originalhost_and_cloud_readback(*,
     # to this future production-bound entry. Stubs belong to isolated tests.
     prohibited = ("read_active_series", "cloud_post", "relay_token",
                   "clock_now", "model_client", "source_capture",
-                  "source_acquire", "source_fetch", "source_ticker")
+                  "source_acquire", "source_fetch", "source_ticker", "position_execution_contract")
     if any(name in phase_args for name in prohibited):
         raise ValueError("caller-injected V3 owner, clock or Cloud transport forbidden")
     phase = phase_args.get("phase")
@@ -2152,11 +2180,13 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     inventory = position_inventory(params["journal"], series_id, params["ack_file"])
                     seen, pending = inventory["seen"], inventory["research_pending"]
                     protection_ok = True
+                    intake_ok = True
                     sweep = None
-                    if inventory["positions"] or inventory["conflicts"] or inventory["pending_trade_event_ids"] or inventory["acked_without_local"] or pending:
+                    if (inventory["positions"] or inventory["conflicts"] or inventory["pending_trade_event_ids"]
+                            or inventory["acked_without_local"] or pending or packet.get("position_execution_contract") is not None):
                         sweep = run_phase("FOLLOWUP_6H24H72H", position_sweep=True)
-                        protection_ok = (sweep.get("position_checks_complete") is True and
-                                         sweep.get("new_intake_allowed_before_recheck") is True)
+                        protection_ok = sweep.get("position_checks_complete") is True
+                        intake_ok = protection_ok and sweep.get("new_intake_allowed_before_recheck") is True
                         # Bounded compact originalhost evidence; no per-quote
                         # Cloud event flood and no new service/Task.
                         if len(json.dumps(sweep,allow_nan=False).encode())>1_000_000:
@@ -2172,6 +2202,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             r["remaining_qty"]==0 or (r.get("last_valid_quote_at_utc") is not None and
                                 0<=(moment-utc(r["last_valid_quote_at_utc"])).total_seconds()<=60)
                             for r in sweep["positions"])
+                        intake_ok = intake_ok and protection_ok
                     cycle_status = "WAITING_FOR_FRESH_ELIGIBLE_SCANNER_INPUT"
                     scanner_ready = False
                     try:
@@ -2187,7 +2218,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         pass
 
                     prepared = None
-                    if not protection_ok:
+                    if not intake_ok:
                         cycle_status = "POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD"
                         scanner_ready = False
                     elif not scanner_ready:
@@ -2221,22 +2252,26 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         else:
                             _replace_json(path, candidate)
                         scan = run_phase("FIRST_SCANNER_MODEL_P4", candidate, preflight)
-                        if scan.get("status") != "FIRST_SCANNER_FREE_RULE_P4_DURABLE_WAIT_FOR_FOLLOWUP":
-                            raise ValueError("V3 Paper Scanner phase requires reconciliation")
-                        pending.add(cid)
-                        cycle_status = "SCANNER_FREE_RULE_P4_COMPLETE"
-                        if scan.get("paper_entry_receipt_verified_local") is True:
-                            # Immediately protect the new fill (and recheck existing
-                            # positions) before optional followup or another intake.
-                            sweep = run_phase("FOLLOWUP_6H24H72H", position_sweep=True)
-                            if len(json.dumps(sweep,allow_nan=False).encode())>1_000_000:
-                                raise ValueError("position evidence exceeds bounded report capacity")
-                            _replace_json(state / "v3-paper-position-protection.json", sweep)
-                            protection_ok = sweep.get("position_checks_complete") is True
-                            if not protection_ok:
-                                scanner_ready = False
-                                cycle_status = "NEW_FILL_PROTECTION_INCOMPLETE"
-                            run_phase("CLOUD_RECEIPT_ACK")
+                        if scan.get("status") == "FIRST_SCANNER_POSITION_BUDGET_HOLD":
+                            cycle_status = "POSITION_BUDGET_HOLD"
+                            scanner_ready = False
+                        else:
+                            if scan.get("status") != "FIRST_SCANNER_FREE_RULE_P4_DURABLE_WAIT_FOR_FOLLOWUP":
+                                raise ValueError("V3 Paper Scanner phase requires reconciliation")
+                            pending.add(cid)
+                            cycle_status = "SCANNER_FREE_RULE_P4_COMPLETE"
+                            if scan.get("paper_entry_receipt_verified_local") is True:
+                                # Immediately protect the new fill (and recheck existing
+                                # positions) before optional followup or another intake.
+                                sweep = run_phase("FOLLOWUP_6H24H72H", position_sweep=True)
+                                if len(json.dumps(sweep,allow_nan=False).encode())>1_000_000:
+                                    raise ValueError("position evidence exceeds bounded report capacity")
+                                _replace_json(state / "v3-paper-position-protection.json", sweep)
+                                protection_ok = sweep.get("position_checks_complete") is True
+                                if not protection_ok:
+                                    scanner_ready = False
+                                    cycle_status = "NEW_FILL_PROTECTION_INCOMPLETE"
+                                run_phase("CLOUD_RECEIPT_ACK")
 
                     # Bound work to one follow-up per cycle, rotating even across
                     # WAIT candidates. The captured original survives task restart.
