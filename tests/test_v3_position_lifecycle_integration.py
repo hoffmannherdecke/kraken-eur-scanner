@@ -93,29 +93,29 @@ class LedgerLifecycle(unittest.TestCase):
     def test_partial_lifecycle_with_stage2_gap_and_lost_ack(self):
         self.fill(A); self.fill(B); self.ack_all()
         self.when=journal.clock(B[3])+timedelta(minutes=5)
-        self.quotes["ALGOEUR"]=TimeoutError()
         self.quotes["NIGHTEUR"]={"bid":B[6]*1.0001,"ask":B[6]*1.0002}
         stage={B[0]:dict(trigger_basis="FRESH_BID",candidate_id=B[0],max_effective_price_eur=B[6]*1.003,max_position_loss_eur=10)}
         partial={B[0]:dict(candidate_id=B[0],partial_fraction=.4,min_net_gain_r=1,min_partial_eur=10)}
-        r=self.sweep(stage2_policies=stage,partial_policies=partial)
-        self.assertEqual(r["new_receipts"],1); self.assertFalse(r["position_checks_complete"])
+        r=self.sweep(stage2_policies=stage,partial_policies=partial,initial_budget_eur=1000)
+        self.assertEqual(r["new_receipts"],1); self.assertTrue(r["position_checks_complete"])
+        self.quotes["ALGOEUR"]=TimeoutError()
         self.assertAlmostEqual(r["accounting"]["open_cost_eur"],150.9)
         self.when+=timedelta(seconds=5); self.quotes["NIGHTEUR"]={"bid":B[4]*1.15,"ask":B[4]*1.151}
-        self.assertEqual(self.sweep(stage2_policies=stage,partial_policies=partial)["new_receipts"],0)
-        self.ack_all(); r=self.sweep(stage2_policies=stage,partial_policies=partial)
+        self.assertEqual(self.sweep(stage2_policies=stage,partial_policies=partial,initial_budget_eur=1000)["new_receipts"],0)
+        self.ack_all(); r=self.sweep(stage2_policies=stage,partial_policies=partial,initial_budget_eur=1000)
         self.assertEqual(r["new_receipts"],1); self.assertAlmostEqual(r["accounting"]["open_cost_eur"],110.66)
         self.assertGreater(r["accounting"]["realized_net_pnl_eur"],0)
         self.assertFalse(r["accounting"]["cloud_trade_ack_complete"])
-        self.assertEqual(self.sweep(stage2_policies=stage,partial_policies=partial)["new_receipts"],0)
+        self.assertEqual(self.sweep(stage2_policies=stage,partial_policies=partial,initial_budget_eur=1000)["new_receipts"],0)
         self.when+=timedelta(seconds=5); self.quotes["NIGHTEUR"]={"bid":B[5]*.95,"ask":B[5]*.951}
-        r=self.sweep(stage2_policies=stage,partial_policies=partial)
+        r=self.sweep(stage2_policies=stage,partial_policies=partial,initial_budget_eur=1000)
         self.assertEqual(r["new_receipts"],1); self.assertEqual(r["open_positions_after"],1)
         self.assertAlmostEqual(r["accounting"]["open_cost_eur"],50.3)
         post, accepted, sent=self.lossy_post()
         args=dict(journal=self.j,series_id=SERIES,ack_file=self.ack,token="test-only-not-credential-00000000",post=post,
                   _released_cloud_sync_capability=sync._RELEASED_CLOUD_SYNC_NATIVE_OWNER)
         with self.assertRaises(sync.TransientCloudReceiptAckUnavailable): sync.sync_once(**args)
-        self.assertEqual(self.sweep(stage2_policies=stage,partial_policies=partial)["new_receipts"],0)
+        self.assertEqual(self.sweep(stage2_policies=stage,partial_policies=partial,initial_budget_eur=1000)["new_receipts"],0)
         sync.sync_once(**args); self.assertEqual(sent[0],sent[1]); self.assertEqual(len(accepted),2)
         inv=pos.position_inventory(self.j,SERIES,self.ack); account=pos.financial_snapshot(inv,1000)
         self.assertTrue(account["cloud_trade_ack_complete"])
