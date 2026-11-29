@@ -279,7 +279,7 @@ def parse_args() -> argparse.Namespace:
 
 def read_owner_admission(comment_id: str) -> dict[str, Any]:
     """Existing credential owner: one fresh, fixed public Issue GET, no dispatch."""
-    import re
+    import re, socket, ssl
     if not isinstance(comment_id, str) or re.fullmatch(r"[1-9][0-9]{0,18}", comment_id) is None:
         raise ValueError("owner comment ID invalid")
     root = Path("C:/Users/ADMIN/Trading")
@@ -316,6 +316,25 @@ def read_owner_admission(comment_id: str) -> dict[str, Any]:
                 "reset_epoch": bounded_header(exc.headers, "X-RateLimit-Reset", 4102444800),
                 "retry_after_sec": bounded_header(exc.headers, "Retry-After", 86400),
                 "web_status": "ProtocolError"}}
+    except (urllib.error.URLError, OSError) as exc:
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        # Never retry trust/certificate/TLS failures or untyped errors.
+        if isinstance(reason, ssl.SSLError):
+            raise
+        if isinstance(reason, socket.gaierror):
+            web_status = "NameResolutionFailure"
+        elif isinstance(reason, TimeoutError):
+            web_status = "Timeout"
+        elif isinstance(reason, ConnectionRefusedError):
+            web_status = "ConnectFailure"
+        elif isinstance(reason, (ConnectionResetError, ConnectionAbortedError)):
+            web_status = "ConnectionClosed"
+        elif isinstance(reason, BrokenPipeError):
+            web_status = "SendFailure"
+        else:
+            raise
+        return {"ok": False, "failure": {"status": None, "remaining": None,
+                "reset_epoch": None, "retry_after_sec": None, "web_status": web_status}}
     if (limit is None or limit < 1000 or remaining is None or remaining > limit
             or str(original["id"]) != comment_id
             or original["user"]["login"] != "hoffmannherdecke"
