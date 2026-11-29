@@ -1,0 +1,44 @@
+--- a/tools/check-minipc-v3-physical-writer-readiness.ps1
++++ b/tools/check-minipc-v3-physical-writer-readiness.ps1
+@@ -159,6 +159,32 @@
+ 
+ # Interpret existing native Task records only: pre-cutover baseline, not a stop proof.
+ # This policy MUST remain pure so CI can execute it without Windows/Cloud side effects.
++function Test-V3PaperVenvWorker($Worker, [string]$Execute, [string]$Arguments) {
++ $venv = 'C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe'
++ $python = 'C:\Users\ADMIN\AppData\Local\Programs\Python\Python313\python.exe'
++ if ($null -eq $Worker -or $Execute -ine $venv -or $Worker.ExecutablePath -ine $python -or
++     [string]::IsNullOrWhiteSpace($Arguments) -or $Worker.ParentProcessId -le 0) { return $false }
++ $launcher = Get-CimInstance Win32_Process -Filter ("ProcessId=" + [uint32]$Worker.ParentProcessId) -ErrorAction Stop
++ if ($null -eq $launcher -or $launcher.ExecutablePath -ine $venv -or
++     $null -eq $launcher.CreationDate -or $null -eq $Worker.CreationDate -or
++     $launcher.CreationDate -gt $Worker.CreationDate) { return $false }
++ foreach ($proc in @($launcher,$Worker)) {
++  $line = [string]$proc.CommandLine
++  if ($line -notmatch '^(?:"[^"]+"|[^\s"]+) (.*)$' -or
++      $Matches[1] -cne $Arguments) { return $false }
++ }
++ if ((Get-FileHash -LiteralPath $venv -Algorithm SHA256 -ErrorAction Stop).Hash -ine
++     '72b29481593c5da37c99248c82777fbfb56217ea7809b771bc760d0a9ecb179b' -or
++     (Get-FileHash -LiteralPath $python -Algorithm SHA256 -ErrorAction Stop).Hash -ine
++     '85b71d8c6ec1905935f74be0c9869aae198d00e98f39df699ec66f9c5a84cecd') { return $false }
++ foreach ($proc in @($Worker,$launcher)) {
++  $again = Get-CimInstance Win32_Process -Filter ("ProcessId=" + [uint32]$proc.ProcessId) -ErrorAction Stop
++  if ($null -eq $again -or $again.CreationDate -ne $proc.CreationDate -or
++      $again.ExecutablePath -ine $proc.ExecutablePath -or $again.CommandLine -cne $proc.CommandLine -or
++      $again.ParentProcessId -ne $proc.ParentProcessId) { return $false }
++ }
++ return $true
++}
+ function Test-V3OldIntakeNativeBaseline([object]$Record) {
+   if($null -eq $Record){ return $false }
+   $scripts=@{
+@@ -454,7 +480,7 @@
+        $v3PostCas.native_task_principal_system -eq $true -and
+        [string]$nativeV3.TaskPath -ceq '\' -and
+        [string]$nativeV3.Settings.MultipleInstances -ceq 'IgnoreNew' -and
+-       [string]::Equals($parentExe,$exe,[StringComparison]::OrdinalIgnoreCase) -and
++       (Test-V3PaperVenvWorker $parentProcess $exe $argsText) -and
+        -not [string]::IsNullOrEmpty($argsText) -and
+        $parentArgs.Contains($argsText) -and $stableParent)
+       if($v3PostCas.native_python_parent_matches_task_action_hint){
