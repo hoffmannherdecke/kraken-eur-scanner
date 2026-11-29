@@ -32,16 +32,16 @@ function receiptDetailPanel(v,key,current){
  if(!m.complete)p.append(el('p','Die Schnittstelle liefert nur den letzten Entscheidungsbeleg von höchstens 30 Kandidaten. Weitere Einzelbelege sind noch nicht verfügbar.','sub'));
  if(key==='journal')p.append(el('small','Die sichtbaren Einträge sind jeweils der letzte übermittelte Entscheidungsbeleg, kein vollständiger Journalexport.'));
  if(!m.rows.length)p.append(el('p',m.total===0?'Keine entsprechenden Cloud-Belege im abgefragten Zeitraum.':'Einzelbelege fehlen in der aktuellen Cloud-Liste.','muted'));
+ const finance=key==='entries'||key==='exits'?paperFinanceModel(v):null;
  for(const d of m.rows){
   if(key==='entries'||key==='exits'){
-   p.append(paperTradeReceiptCard(d));
+   p.append(paperTradeReceiptCard(d,finance));
   }else p.append(candidate(d));
  }
  return p;
 }
 function capitalAvailabilityPanel(v,current){
- const p=panel(el('h3','Paper-Kapital & Gesamtperformance'),el('small',(current?'Cloud-Stand: ':'Letzter Cloud-Stand (nicht aktuell): ')+time(v.read_at)),el('p','Gesamtvermögen: nicht verfügbar'),el('p','Frei verfügbares Kapital: nicht verfügbar'),el('p','Investiertes Kapital je Coin: nicht verfügbar'),el('p','Gesamtgewinn / -verlust: nicht bewertbar','warn'),el('small','Die vorhandene Schnittstelle liefert weder einen vollständigen Kapitalbestand noch bestätigte offene Positionen. Keine Schätzung aus Belegzählern.'));
- p.id='capital-availability-panel';return p;
+ const p=paperFinanceSummary(v,current);p.id='capital-availability-panel';return p;
 }
 const renderBeforeReceiptOverview=render;
 render=function(current=true){
