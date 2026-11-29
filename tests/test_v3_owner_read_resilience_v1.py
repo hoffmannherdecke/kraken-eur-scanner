@@ -479,9 +479,21 @@ class NativeGuardReadRecoveryCandidate(unittest.TestCase):
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),
                          "69638dd6fc0f07823f5dda4a280b88d756f2b53b7476241feb02fc8c720d4462")
         source = path.read_text(encoding="utf-8")
+        baseline = (ROOT / "tools/v3-paper-postcas-installed-venv-baseline-20261129.patch").read_text(
+            encoding="utf-8")
+        for hunk in self.hunks(baseline):
+            source = self.apply_hunk(source,hunk)
+        self.assertEqual(hashlib.sha256(source.encode("utf-8")).hexdigest(),
+                         "bacc25ec08b4d743f9920cd646e34362959d067c03095e5c8c281763870ab32e")
         for hunk in self.hunks(patch):
             source = self.apply_hunk(source,hunk)
+        self.assertEqual(hashlib.sha256(source.encode("utf-8")).hexdigest(),
+                         "596306defa076402aaad1a9e52c0af5b9420185ce3a0bcecdfc9e038229c9260")
+        # Six process identity queries (three outer, three Venv including
+        # the two iterations of the worker/launcher reread).
+        self.assertEqual(source.count("Get-CimInstance Win32_Process"),2)
         helper = re.search(r"(?ms)^function Read-V3PostCasCimProcess\([^\n]*\n.*?^\}",source).group(0)
+        helper += "\n" + re.search(r"(?ms)^function Test-V3PaperVenvWorker\([^\n]*\n.*?^\}",source).group(0)
         script = r'''
 param([string]$Reader,[string]$Helper)
 $ErrorActionPreference='Stop'
@@ -517,6 +529,50 @@ $script:mode='ok'
 $v3PostCas=[ordered]@{native_process_read_failure=$null}
 $r=Read-V3PostCasCimProcess 7 $true
 if($r.ProcessId -ne 7 -or $null -ne $v3PostCas.native_process_read_failure){throw 'NATIVE_READ_SUCCESS_HOLD'}
+# Execute the actual Venv helper, with no native CIM access or real files.
+$venv='C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe'
+$python='C:\Users\ADMIN\AppData\Local\Programs\Python\Python313\python.exe'
+$argsText='--synthetic-offline-test'
+$born=[datetime]'2026-11-29T10:00:00Z'
+$worker=[pscustomobject]@{ProcessId=7;ParentProcessId=6;ExecutablePath=$python;CreationDate=$born;CommandLine=('"'+$python+'" '+$argsText)}
+$launcher=[pscustomobject]@{ProcessId=6;ParentProcessId=5;ExecutablePath=$venv;CreationDate=$born.AddSeconds(-1);CommandLine=('"'+$venv+'" '+$argsText)}
+function Get-FileHash {
+ [CmdletBinding()]param([string]$LiteralPath,[string]$Algorithm)
+ $h=if($script:badHash){'0'*64}elseif($LiteralPath -ceq $venv){
+ '72b29481593c5da37c99248c82777fbfb56217ea7809b771bc760d0a9ecb179b'
+ }else{'85b71d8c6ec1905935f74be0c9869aae198d00e98f39df699ec66f9c5a84cecd'}
+ [pscustomobject]@{Hash=$h}
+}
+function Get-CimInstance {
+ [CmdletBinding()]param([string]$ClassName,[string]$Filter)
+ $script:reads++
+ if($script:reads -eq $script:failRead){throw [System.TimeoutException]::new('synthetic')}
+ $id=[int]($Filter.Split('=')[1])
+ if($script:reads -eq $script:negativeRead){return}
+ if($id -eq 6){$launcher}else{$worker}
+}
+$script:badHash=$false
+foreach($failAt in @(1,2,3)){
+ foreach($eligible in @($true,$false)){
+  $script:reads=0;$script:failRead=$failAt;$script:negativeRead=0
+  $v3PostCas=[ordered]@{native_process_read_failure=$null}
+  $thrown=$false
+  try{Test-V3PaperVenvWorker $worker $venv $argsText $eligible|Out-Null}catch{$thrown=$true}
+  $expected=if($eligible){'CIM_TIMEOUT'}else{'CIM_OTHER'}
+  if(-not $thrown -or $v3PostCas.native_process_read_failure -cne $expected -or $script:reads -ne $failAt){throw 'VENV_TYPED_READ_HOLD'}
+ }
+}
+foreach($negativeAt in @(1,2,3)){
+ $script:reads=0;$script:failRead=0;$script:negativeRead=$negativeAt
+ $v3PostCas=[ordered]@{native_process_read_failure=$null}
+ if((Test-V3PaperVenvWorker $worker $venv $argsText $true) -or $null -ne $v3PostCas.native_process_read_failure){throw 'VENV_NEGATIVE_MUST_HOLD'}
+}
+$script:reads=0;$script:failRead=1;$script:negativeRead=0;$script:badHash=$true
+$v3PostCas=[ordered]@{native_process_read_failure=$null}
+if((Test-V3PaperVenvWorker $worker $venv $argsText $true) -or $script:reads -ne 0 -or $null -ne $v3PostCas.native_process_read_failure){throw 'VENV_HASH_MISMATCH_MUST_HOLD'}
+$script:reads=0;$script:failRead=0;$script:negativeRead=0;$script:badHash=$false
+$v3PostCas=[ordered]@{native_process_read_failure=$null}
+if(-not (Test-V3PaperVenvWorker $worker $venv $argsText $true) -or $script:reads -ne 3 -or $null -ne $v3PostCas.native_process_read_failure){throw 'VENV_SUCCESS_HOLD'}
 Write-Output 'NATIVE_GUARD_CIM_SYNTHETIC_PASS'
 '''
         with tempfile.TemporaryDirectory() as d:
