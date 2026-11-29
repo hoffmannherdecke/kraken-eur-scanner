@@ -29,15 +29,31 @@ function calculatePaperFinance(input) {
 // Existing read-only Cloud snapshot seam. The supplied adapters must validate the
 // future authoritative contract, including all identities and completeness.
 // No new query, persistence, position model, or speculative Supabase field names.
+// Shared validation of the existing centrally configured Paper budget.
+function readPaperBudgetCents(snapshot) {
+ const s=snapshot?.series,b=snapshot?.paper_budget,at=snapshot?.read_at;
+ if(!Array.isArray(s)||s.length!==1||s[0]?.status!=='active'||typeof s[0].series_id!=='string'||!/^PAPER-V3-\d{8}T\d{6}Z$/.test(s[0].series_id)||typeof at!=='string'||!Number.isFinite(Date.parse(at)))return null;
+ if(b?.kind!=='PAPER_APP_BUDGET_V1'||b.series_id!==s[0].series_id||b.read_at!==at||b.currency!=='EUR'||b.source!=='OWNER_CONFIGURED_PAPER'||b.real_money!==false||typeof b.amount_eur!=='number'||!Number.isFinite(b.amount_eur)||b.amount_eur<=0||b.amount_eur>1000000000||Math.abs(b.amount_eur*100-Math.round(b.amount_eur*100))>0.00001)return null;
+ const n=Math.round(b.amount_eur*100);
+ return Number.isSafeInteger(n)&&n>0?n:null;
+}
+// Illustrative remainder only; this deliberately excludes all sale proceeds.
+function paperPurchaseBudgetRemainder(budgetCents,purchaseEur){
+ if(!Number.isSafeInteger(budgetCents)||budgetCents<=0||typeof purchaseEur!=='number'||!Number.isFinite(purchaseEur)||purchaseEur<0)return null;
+ const purchaseCents=Math.round(purchaseEur*100);
+ if(!Number.isSafeInteger(purchaseCents))return null;
+ const rest=budgetCents-purchaseCents;
+ return Number.isSafeInteger(rest)?rest:null;
+}
 function evaluatePaperFinanceSnapshot(snapshot, adapters, policy) {
- const s=snapshot?.series, b=snapshot?.paper_budget, at=snapshot?.read_at;
+ const s=snapshot?.series, at=snapshot?.read_at;
  if(!Array.isArray(s)||s.length!==1||s[0]?.status!=='active'||typeof s[0].series_id!=='string'||typeof at!=='string')return calculatePaperFinance(null);
  const seriesId=s[0].series_id,readAtMs=Date.parse(at);
  if(!/^PAPER-V3-\d{8}T\d{6}Z$/.test(seriesId)||!Number.isFinite(readAtMs))return calculatePaperFinance(null);
- const budgetValid=b?.kind==='PAPER_APP_BUDGET_V1'&&b.series_id===seriesId&&b.read_at===at&&b.currency==='EUR'&&b.source==='OWNER_CONFIGURED_PAPER'&&b.real_money===false&&typeof b.amount_eur==='number'&&Number.isFinite(b.amount_eur)&&b.amount_eur>0&&b.amount_eur<=1000000000&&Math.abs(b.amount_eur*100-Math.round(b.amount_eur*100))<=0.00001;
+ const budget=readPaperBudgetCents(snapshot);
  let ledger=null,valuation=null;
  try{if(typeof adapters?.ledger==='function')ledger=adapters.ledger(snapshot);}catch{}
  try{if(typeof adapters?.valuation==='function')valuation=adapters.valuation(snapshot,ledger);}catch{}
- return calculatePaperFinance({seriesId,readAtMs,budget:budgetValid?Math.round(b.amount_eur*100):null,ledger,valuation,maxLedgerAgeMs:policy?.maxLedgerAgeMs,maxQuoteAgeMs:policy?.maxQuoteAgeMs});
+ return calculatePaperFinance({seriesId,readAtMs,budget,ledger,valuation,maxLedgerAgeMs:policy?.maxLedgerAgeMs,maxQuoteAgeMs:policy?.maxQuoteAgeMs});
 }
-if(typeof module!=='undefined'&&module.exports)module.exports={calculatePaperFinance,evaluatePaperFinanceSnapshot};
+if(typeof module!=='undefined'&&module.exports)module.exports={calculatePaperFinance,evaluatePaperFinanceSnapshot,readPaperBudgetCents,paperPurchaseBudgetRemainder};
