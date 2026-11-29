@@ -69,5 +69,5 @@ render=function(current=true){
 };
 // Reuse existing UI refresh cadence; no extra timer or network loop.
 const healthTickBeforeReceiptQuotes=healthTick;
-healthTick=function(){healthTickBeforeReceiptQuotes();paintReceiptQuoteCards();};
+healthTick=function(){healthTickBeforeReceiptQuotes();paintReceiptQuoteCards();paintMessageCenterStatus();};
 document.querySelectorAll('nav button').forEach(b=>b.addEventListener('click',()=>refreshQuotes()));
