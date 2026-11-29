@@ -23,7 +23,7 @@ KIND="V3_EXPERIMENTAL_PAPER_CANDIDATE_EVENT_V1"
 PHASES=frozenset({
     "SCANNER_CAPTURE","P1_CHILD_ENROLLMENT","SOURCE_CATALYST","SOURCE_INPUT","FULL_REVIEW_ELIGIBILITY","MODEL_REQUEST",
     "MODEL_RESPONSE","MODEL_ERROR","P4_VALIDATION","WAIT_WATCH","WAIT_EXPIRY",
-    "WAIT_RECHECK","FRESH_SECOND_LEG","PAPER_FILL","PAPER_EXIT",
+    "WAIT_RECHECK","FRESH_SECOND_LEG","PAPER_FILL","PAPER_STAGE2","PAPER_EXIT",
     "FOLLOWUP_6H","FOLLOWUP_24H","FOLLOWUP_72H","SERIES_ROTATION",
 })
 OUTCOME_PHASES={"FOLLOWUP_6H":6,"FOLLOWUP_24H":24,"FOLLOWUP_72H":72}
@@ -57,6 +57,7 @@ DATA_FIELDS=frozenset({
     "total_cost_pct","estimated_slippage_pct_each_side",
     "paper_entry_ask_eur","paper_entry_qty","paper_entry_fee_eur",
     "paper_stage2_triggered","paper_stage2_fill_eur","paper_stage2_fee_eur",
+    "paper_stage2_qty","position_exit_qty","position_remaining_qty","position_cost_eur",
     "paper_exit_bid_eur","paper_exit_fee_eur","paper_exit_reason",
     "position_net_pnl_eur","position_net_return_pct",
     "mfe_pct","mae_pct","close_return_pct","first_stop_hit_at_utc",
@@ -135,6 +136,16 @@ def make_receipt(*,series_id:str,revision:str,candidate_id:str,pair:str,
     if not isinstance(data,dict) or not set(data).issubset(DATA_FIELDS):
         raise ValueError("only canonical non-secret telemetry fields allowed")
     _validate_tree(data)
+    if phase=="PAPER_STAGE2":
+        if result!="PAPER_FILLED" or event_key!="STAGE2" or data.get("paper_stage2_triggered") is not True:
+            raise ValueError("canonical Stage2 transition required")
+        for field in ("paper_stage2_qty","paper_stage2_fill_eur","position_remaining_qty","position_cost_eur"):
+            if type(data.get(field)) not in (int,float) or data[field]<=0:
+                raise ValueError("invalid Stage2 quantity/cost")
+    if phase=="PAPER_EXIT" and "position_exit_qty" in data:
+        if (result!="CLOSED" or event_key!="TERMINAL" or data.get("position_remaining_qty")!=0
+                or type(data["position_exit_qty"]) not in (int,float) or data["position_exit_qty"]<=0):
+            raise ValueError("canonical full terminal Paper transition required")
     if result=="CENSORED" and not data.get("censor_reason"):
         raise ValueError("censored observation must state why it is missing")
     if phase in OUTCOME_PHASES and result=="MATURE_COMPLETE":
