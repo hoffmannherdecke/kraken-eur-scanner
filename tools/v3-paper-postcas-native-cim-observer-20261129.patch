@@ -13,7 +13,7 @@
 +   if($e -is [System.TimeoutException]){
 +    $v3PostCas.native_process_read_failure='CIM_TIMEOUT'
 +   }elseif(($e -is [Runtime.InteropServices.COMException] -or
-+             $e -is [Microsoft.Management.Infrastructure.CimException]) -and
++             $e.GetType().FullName -ceq 'Microsoft.Management.Infrastructure.CimException') -and
 +            $e.HResult -in @(-2147023174,-2147023173,-2147417846)){
 +    # RPC server unavailable/busy or RPC_E_SERVERCALL_RETRYLATER only.
 +    $v3PostCas.native_process_read_failure='CIM_RPC_BUSY'
