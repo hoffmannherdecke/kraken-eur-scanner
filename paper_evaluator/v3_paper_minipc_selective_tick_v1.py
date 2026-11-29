@@ -21,7 +21,7 @@ from paper_evaluator.v3_paper_minipc_one_candidate_v1 import (
 )
 from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence
 from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import (
-    capture_public_1m,assemble,early_path_coverage,
+    capture_public_1m,assemble,early_path_coverage,PublicOHLCDeferred,
 )
 from paper_evaluator.v3_paper_minipc_followup_v1 import record_horizon
 from paper_evaluator.v3_paper_missed_opportunity_followup_v1 import followup_no_buy
@@ -1262,11 +1262,18 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
         if capture is capture_public_1m:
             def effective_capture(**kw):
                 return reuse_or_capture(**kw,capture=capture,clock_now=clock_now)
-        return tick_once(
-            candidate=candidate,series_id=series_id,journal=journal,
-            capture_dir=capture_dir,clock_now=clock_now,capture=effective_capture,
-            fetch=fetch,ticker=ticker,
-            _released_tick_capability=_RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK)
+        try:
+            return tick_once(
+                candidate=candidate,series_id=series_id,journal=journal,
+                capture_dir=capture_dir,clock_now=clock_now,capture=effective_capture,
+                fetch=fetch,ticker=ticker,
+                _released_tick_capability=_RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK)
+        except PublicOHLCDeferred:
+            # Only the typed public-source exception is deferred. Disk,
+            # journal, authorization and malformed-data failures still HOLD.
+            return {"status":"FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE",
+                    "candidate_id":candidate["candidate_id"],"paper_only":True,
+                    "orders":False,"real_money_actions":False,"model_http_calls":0}
 
 
 
