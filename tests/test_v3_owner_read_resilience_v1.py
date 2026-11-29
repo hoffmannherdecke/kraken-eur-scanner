@@ -6,6 +6,7 @@ All transport, dispatch, clocks, journal inventory and local writes are simulate
 import ast
 import contextlib
 import hashlib
+import json
 import os
 import re
 import tempfile
@@ -132,6 +133,10 @@ class WriterControlFlow(unittest.TestCase):
             def dispatch(*, originalhost_release_readback, phase, **kwargs):
                 originalhost_release_readback()
                 actions.append((elapsed[0], phase))
+                if kwargs.get("position_sweep") is True:
+                    self.assertEqual(phase, "FOLLOWUP_6H24H72H")
+                    return {"position_checks_complete": True, "new_intake_allowed_before_recheck": True,
+                            "positions": []}
                 if phase == "FOLLOWUP_6H24H72H":
                     self.assertIn("existing-paper-candidate", pending)
                     pending.remove("existing-paper-candidate")
@@ -152,7 +157,7 @@ class WriterControlFlow(unittest.TestCase):
             def check_deadline(deadline):
                 self.assertIsNone(deadline)
 
-            env = load(LAUNCHER, ["_owner_http_retry_at", "_run_repeated_paper"],
+            env = load(LAUNCHER, ["_owner_http_retry_at", "_native_guard_retry_at", "_run_repeated_paper"],
                 _OriginalhostReadbackHold=ReadbackHold,
                 TransientCloudReadUnavailable=type("CloudRead", (Exception,), {}),
                 TransientCloudReceiptAckUnavailable=type("CloudAck", (Exception,), {}),
@@ -165,14 +170,15 @@ class WriterControlFlow(unittest.TestCase):
                 authenticated_originalhost_release_provider=auth,
                 _one_canary_owner=lambda state: contextlib.nullcontext(),
                 dispatch_from_original_windows_one_shot=dispatch,
-                _scanner_journal_progress=lambda *a: ({"existing-paper-candidate"}, set(pending)),
+                position_inventory=lambda *a: {"seen": {"existing-paper-candidate"}, "research_pending": set(pending),
+                    "positions": {}, "conflicts": {}, "pending_trade_event_ids": [], "acked_without_local": []},
                 _scanner_candidate_capture=lambda *a: capture / "candidate.json",
                 _bounded_release_json=read_json, _replace_json=write_json,
                 prepare_next_scanner_input=lambda **kw: None,
                 utc=datetime.fromisoformat)
             with self.assertRaises(ReadbackHold):
                 env["_run_repeated_paper"](args=None, spec=spec,
-                    params=dict(journal=journal, capture_dir=capture, series_id=series,
+                    params=dict(journal=journal, capture_dir=capture, ack_file=root/"ack.json", series_id=series,
                                 repo_sha=spec["repo_sha"], bundle_sha256=spec["bundle_sha256"],
                                 strategy_sha256=spec["strategy_sha256"], phase="CLOUD_RECEIPT_ACK"),
                     packet=dict(primary_decision_route="FREE",
@@ -180,7 +186,7 @@ class WriterControlFlow(unittest.TestCase):
                     token="offline-test")
             self.assertEqual(attempts[:8], [0,30,90,210,450,750,1050,1350])
             self.assertEqual([p for _,p in actions],
-                ["CLOUD_RECEIPT_ACK","FOLLOWUP_6H24H72H","CLOUD_RECEIPT_ACK","CLOUD_RECEIPT_ACK"])
+                ["FOLLOWUP_6H24H72H","CLOUD_RECEIPT_ACK","FOLLOWUP_6H24H72H","CLOUD_RECEIPT_ACK"])
             self.assertTrue(all(t >= 1350 for t,_ in actions))
             waiting = [(t,h) for t,h in heartbeats if t < 1350 and h["status"] != "STARTING"]
             self.assertTrue(waiting)
@@ -432,13 +438,26 @@ class NativeGuardReadRecoveryCandidate(unittest.TestCase):
         hunks = self.hunks(patch)
         self.assertEqual(len(hunks), 6)
         source = LAUNCHER.read_text(encoding="utf-8")
-        for hunk in hunks[:2]:
-            source = self.apply_hunk(source, hunk)
-        # Actual parser candidate and actual added helper, not a second retry implementation.
+        integrated = "def _native_guard_retry_at(" in source
+        if integrated:
+            # R7 has the exact guard delta in its actual source. Verify the
+            # complete two resulting parser hunks, not a broad marker match.
+            for hunk in hunks[:2]:
+                exact_new = "\n".join(l[1:] for l in hunk.splitlines() if l[0] in " +") + "\n"
+                self.assertEqual(source.count(exact_new), 1)
+        else:
+            for hunk in hunks[:2]:
+                source = self.apply_hunk(source, hunk)
+        # Actual parser and exact helper, not a second retry implementation.
         tree = ast.parse(source)
         helper_lines = [l[1:] for l in hunks[2].splitlines() if l.startswith("+")]
         helper = ast.parse("\n".join(helper_lines)).body
         self.assertEqual([x.name for x in helper], ["_native_guard_retry_at"])
+        if integrated:
+            actual = [n for n in tree.body if getattr(n, "name", "") == "_native_guard_retry_at"]
+            self.assertEqual(len(actual), 1)
+            self.assertEqual(ast.dump(actual[0]), ast.dump(helper[0]))
+            helper = actual
         names = {"_originalhost_native_diagnostics", "_OriginalhostReadbackHold"}
         selected = [n for n in tree.body if getattr(n, "name", "") in names or
                     (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and
@@ -475,20 +494,23 @@ class NativeGuardReadRecoveryCandidate(unittest.TestCase):
         patch = (ROOT / "tools/v3-paper-postcas-native-cim-observer-20261129.patch").read_text(
             encoding="utf-8")
         path = ROOT / "tools/check-minipc-v3-physical-writer-readiness.ps1"
-        # This is the repository/R7 reference, NOT a claim of the originalhost bytes.
-        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),
-                         "69638dd6fc0f07823f5dda4a280b88d756f2b53b7476241feb02fc8c720d4462")
+        # Accept only the two exact documented source representations.
+        # The R7 integrated source must already equal the PR793 target bytes.
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
         source = path.read_text(encoding="utf-8")
-        baseline = (ROOT / "tools/v3-paper-postcas-installed-venv-baseline-20261129.patch").read_text(
-            encoding="utf-8")
-        for hunk in self.hunks(baseline):
-            source = self.apply_hunk(source,hunk)
-        self.assertEqual(hashlib.sha256(source.encode("utf-8")).hexdigest(),
-                         "bacc25ec08b4d743f9920cd646e34362959d067c03095e5c8c281763870ab32e")
-        for hunk in self.hunks(patch):
-            source = self.apply_hunk(source,hunk)
-        self.assertEqual(hashlib.sha256(source.encode("utf-8")).hexdigest(),
-                         "596306defa076402aaad1a9e52c0af5b9420185ce3a0bcecdfc9e038229c9260")
+        target = "596306defa076402aaad1a9e52c0af5b9420185ce3a0bcecdfc9e038229c9260"
+        if digest != target:
+            self.assertEqual(digest,
+                             "69638dd6fc0f07823f5dda4a280b88d756f2b53b7476241feb02fc8c720d4462")
+            baseline = (ROOT / "tools/v3-paper-postcas-installed-venv-baseline-20261129.patch").read_text(
+                encoding="utf-8")
+            for hunk in self.hunks(baseline):
+                source = self.apply_hunk(source,hunk)
+            self.assertEqual(hashlib.sha256(source.encode("utf-8")).hexdigest(),
+                             "bacc25ec08b4d743f9920cd646e34362959d067c03095e5c8c281763870ab32e")
+            for hunk in self.hunks(patch):
+                source = self.apply_hunk(source,hunk)
+        self.assertEqual(hashlib.sha256(source.encode("utf-8")).hexdigest(), target)
         # Six process identity queries (three outer, three Venv including
         # the two iterations of the worker/launcher reread).
         self.assertEqual(source.count("Get-CimInstance Win32_Process"),2)
