@@ -27,6 +27,23 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
+      - name: Bounded PR784 follow-up context readback (draft diagnostic)
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          from tools.context_before_action import build
+          from tools.project_context_change_guard import classify, git_paths
+          root = Path.cwd()
+          paths = git_paths(root, "HEAD^1", "HEAD")
+          for scope in sorted(classify(paths)):
+              packet = build(root, scope, work_domain="operations", strategy_version="V3")
+              print("::notice title=PR784_POSTCAS_CONTEXT::" + json.dumps({
+                  "scope": scope, "fingerprint": packet["fingerprint"],
+                  "source_count": len(packet["source_index"]),
+                  "diagnostic_workflow_routed": any(x["path"] == ".github/workflows/architecture-cleanup-validation.yml" for x in packet["source_index"])
+              }, separators=(",", ":")))
+          PY
       - name: V3 CAS preinvoke ledger inert source and separate transaction tests
         run: python -m unittest tests.test_v3_cas_preinvoke_ledger_inactive tests.test_v3_cas_preinvoke_signed_candidate_inactive tests.test_v3_prepared_fence_abort_source tests.test_v3_one_time_release_contract -v
       - name: V3 one-time release CMS admission and negative scope tests
