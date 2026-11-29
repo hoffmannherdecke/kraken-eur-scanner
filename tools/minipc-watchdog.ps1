@@ -319,6 +319,7 @@ try {
 # intake, not historical aftercare. Never start or change a task here.
 $paperSuccessorObservation=$null
 $v3CommittedFence=$false
+$localV3WriterFault=$null
 try {
   $fencePath=Join-Path $stateDir "v3-experimental-paper-old-intake-fence.json"
   if(Test-Path -LiteralPath $fencePath){
@@ -336,6 +337,9 @@ try {
       ((@($fence.task_names | Sort-Object) -join '|') -ceq 'CryptoMiniPC-V2R4PaperCandidates|CryptoMiniPC-V2R4PaperWait')
     )
     if($v3CommittedFence){
+      # Missing or unbound evidence under the committed fence is actionable
+      # only after the existing local monitor's persistence grace.
+      $localV3WriterFault=$true
       $v3Task=Get-ScheduledTask -TaskName "CryptoMiniPC-V3PaperSingleWriter" -ErrorAction SilentlyContinue
       Add-NativeTaskReadback -Key "v3_paper_single_writer" -Task $v3Task
       $hbPath=Join-Path $stateDir "v3-paper-single-writer-heartbeat.json"
@@ -388,6 +392,19 @@ try {
       if($unbounded){$paperSuccessorObservation.runtime_scope="V3_PAPER_RUNTIME_UNTIL_REVOKED"}
       $writerDetail="local task/process/heartbeat match="+$ok+" age_sec="+[math]::Round($age,1)
       if($null -ne $level){$writerDetail+=" operating_level="+$level}
+      if($ok){$localV3WriterFault=$false}
+      elseif($writerBound -and $level -eq 3){
+        if($h.status -ceq "DEGRADED_AUTHORITY_READ"){
+          $writerDetail+=" writer_status=DEGRADED_AUTHORITY_READ"
+          $localV3WriterFault=$true
+        }elseif($h.status -ceq "DEGRADED_SCANNER_INPUT"){
+          # The authorized cycle completed; scanner availability is separate.
+          $localV3WriterFault=$false
+        }else{
+          # Other degraded states do not prove authority recovery.
+          $localV3WriterFault=$null
+        }
+      }
       Add-Check "v3_paper_single_writer" $ok $writerDetail "WARNING"
       if ($h.kind -ceq "V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1" -and $h.status -ceq "HOLD" -and
           $h.series_id -ceq $fence.proposed_successor_series_id -and
@@ -1369,6 +1386,7 @@ function Invoke-LocalInfrastructureMonitor {
     $inputJson = [ordered]@{
       system=$true
       status_sync=$sync
+      writer_authority_fault=$localV3WriterFault
       archive=$archive
       tunnel=$tunnel
       drives=@{
