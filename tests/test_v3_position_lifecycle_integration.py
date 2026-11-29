@@ -223,6 +223,37 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertFalse(self.sweep(exit_policies=altered)["strategy_checks_complete"])
         self.assertEqual(pos.position_inventory(self.j,SERIES,self.ack)["positions"][A[0]]["stop"],original)
 
+    def test_explicit_contract_budget_and_cutover_existing_positions(self):
+        self.fill(A); self.ack_all()
+        cutover=self.when.isoformat()
+        policy=self.exit_policy(A); del policy["candidate_id"]
+        contract=dict(kind="V3_POSITION_EXECUTION_CONTRACT_V1",series_id=SERIES,strategy_fingerprint_sha256=STRATEGY,
+            explicit_owner_strategy_decision="APPROVED_PAPER_EXIT_PARAMETERS_AND_BUDGET",owner_strategy_decision_sha256="d"*64,
+            economic_evidence_sha256="e"*64,budget_source_sha256="f"*64,initial_budget_eur=100.6,effective_from_utc=cutover,
+            existing_positions_policy="ORIGINAL_STOP_ONLY",exit_policy=policy,stage2_policy=dict(max_price_over_trigger_pct=.5,max_position_loss_eur=10))
+        c=pos.validate_position_execution_contract(contract,SERIES,STRATEGY)
+        self.assertTrue(pos.scout_budget_status(self.j,SERIES,self.ack,100.6))
+        self.assertFalse(pos.scout_budget_status(self.j,SERIES,self.ack,100.5))
+        with self.assertRaises(ValueError): pos.validate_position_execution_contract(contract,SERIES,"0"*64)
+        with self.assertRaises(ValueError): pos.validate_position_execution_contract({**contract,"initial_budget_eur":None},SERIES,STRATEGY)
+        self.assertEqual(pos.execution_policies(pos.position_inventory(self.j,SERIES,self.ack),c,self.clock()),({},{ }))
+        # Explicit cutover choice may enable gain protection on old scouts,
+        # but cannot reactivate any of their old Stage2 authorizations.
+        self.witnessed_fixture(A,[A[4]*k for k in (1.12,1.13,1.14,1.15)])
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.151,"ask":A[4]*1.152}
+        self.when+=timedelta(seconds=60)
+        self.assertEqual(self.sweep(execution_contract=c)["new_receipts"],0)
+        c={**c,"existing_positions_policy":"APPROVED_EXIT_RULES_FROM_CUTOVER"}
+        self.assertEqual(self.sweep(execution_contract=c)["new_receipts"],1)
+        self.assertFalse(pos.scout_budget_status(self.j,SERIES,self.ack,100.6))
+        self.ack_all();self.assertTrue(pos.scout_budget_status(self.j,SERIES,self.ack,100.6))
+        # Future contract does not disable previously durable protection.
+        stop=pos.position_inventory(self.j,SERIES,self.ack)["positions"][A[0]]["stop"]
+        self.when+=timedelta(seconds=5);self.quotes["ALGOEUR"]={"bid":stop*.98,"ask":stop*.981}
+        future={**c,"effective_from_utc":(self.when+timedelta(hours=1)).isoformat()}
+        r=self.sweep(execution_contract=future);self.assertEqual(r["open_positions_after"],0)
+        self.assertFalse(r["new_intake_allowed_before_recheck"])
+
     def cloud(self, sid):
         return dict(series_id=SERIES,status="active",strategy_revision=REV,observed_at_utc=self.clock(),config=dict(
             series_id=SERIES,strategy_revision=REV,release_repo_sha=REPO,runtime_bundle_fingerprint_sha256=BUNDLE,
