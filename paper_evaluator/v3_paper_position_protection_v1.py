@@ -558,12 +558,33 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                 "accounting": financial_snapshot(inv, initial_budget_eur),
                 "research": {"status": "SKIPPED_INCOMPLETE_JOURNAL"},
                 "paper_only": True, "orders": False, "real_money_actions": False}
-    results, cache = [], {}
+    results, cache, eligible = [], {}, []
     # Only independently supplied, reconciled starting capital may fund an
     # additional optional buy. Never recycle unacknowledged sale proceeds.
     spendable = financial_snapshot(inv, initial_budget_eur)["spendable_cash_eur"]
     new_receipts = 0
-    for cid, p in sorted(inv["positions"].items(), key=lambda kv: kv[1]["fill"]["known_at_utc"]):
+
+    def commit_trade(p, state, receipt):
+        nonlocal new_receipts, spendable
+        status, _ = store_receipt_explicitly(journal, receipt)
+        new_receipts += status == "IMMUTABLE_NEW_RECEIPT"
+        phase = receipt["phase"]
+        state.update(status={"PAPER_EXIT": "CLOSED_LOCAL_ACK_PENDING", "PAPER_STAGE2": "STAGE2_LOCAL_ACK_PENDING",
+                             "PAPER_PARTIAL_EXIT": "PARTIAL_LOCAL_ACK_PENDING"}[phase],
+                     remaining_qty=receipt["data"]["position_remaining_qty"], pending_trade_ack=state["pending_trade_ack"] + 1)
+        if phase == "PAPER_STAGE2":
+            spendable -= STAGE2_EUR*(1+FEE)
+            state["stage2_status"] = "FILLED"
+        elif phase == "PAPER_PARTIAL_EXIT" and p["stage2"] is None:
+            state["stage2_status"] = "CANCELLED_AFTER_PARTIAL"
+
+    def fresh(q, at):
+        return 0 <= (clock(at) - q["observed_at"]).total_seconds() <= max_quote_age_seconds
+
+    # First pass: ALL hard stops before any optional new exposure, even if a
+    # later coin has a stale quote or a breached stop. Each valid stop may
+    # execute independently of another position's failed price check.
+    for cid, p in sorted(inv["positions"].items(), key=lambda kv: (kv[1]["fill"]["known_at_utc"], kv[0])):
         f = p["fill"]
         state = {"candidate_id": cid, "pair": f["pair"], "remaining_qty": p["qty"],
                  "stop_eur": p["stop"], "stage2_status": _stage2_state(p, clock(clock_now())),
@@ -576,41 +597,76 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                 raise ValueError("original entry lineage not authorized for protection")
             key = (f["pair"], candidate["altname"])
             q = cache.get(key)
-            if q is None or (clock(clock_now()) - q["observed_at"]).total_seconds() > max_quote_age_seconds:
+            if q is None or not fresh(q, clock_now()):
                 start = clock_now(); raw = ticker(candidate["altname"]); finish = clock_now()
                 q = _quote(raw, start, finish, f["pair"], max_quote_age_seconds)
                 cache[key] = q
             decision_at = clock_now()
-            if not 0 <= (clock(decision_at) - q["observed_at"]).total_seconds() <= max_quote_age_seconds:
+            if not fresh(q, decision_at):
                 raise ValueError("quote stale at decision")
-            requested_stage2 = (stage2_policies or {}).get(cid)
-            funded_stage2 = requested_stage2 if spendable is not None and spendable >= STAGE2_EUR*(1+FEE) else None
-            r = _trade_receipt(p, q, decision_at, stage2_policy=funded_stage2,
-                               partial_policy=(partial_policies or {}).get(cid))
+            r = _trade_receipt(p, q, decision_at)
             state.update(checked_at_utc=decision_at, last_valid_quote_at_utc=q["observed_at"].isoformat(),
                          bid_eur=q["bid"], stage2_status=_stage2_state(p, clock(decision_at)), status="HOLD_VALID")
             if r is not None:
-                status, _ = store_receipt_explicitly(journal, r)
-                new_receipts += status == "IMMUTABLE_NEW_RECEIPT"
-                state.update(status={"PAPER_EXIT": "CLOSED_LOCAL_ACK_PENDING", "PAPER_STAGE2": "STAGE2_LOCAL_ACK_PENDING",
-                                     "PAPER_PARTIAL_EXIT": "PARTIAL_LOCAL_ACK_PENDING"}[r["phase"]],
-                             remaining_qty=r["data"]["position_remaining_qty"], pending_trade_ack=state["pending_trade_ack"] + 1)
-                if r["phase"] == "PAPER_STAGE2":
-                    spendable -= STAGE2_EUR*(1+FEE)
-                    state["stage2_status"] = "FILLED"
-                elif r["phase"] == "PAPER_PARTIAL_EXIT" and p["stage2"] is None:
-                    state["stage2_status"] = "CANCELLED_AFTER_PARTIAL"
-            elif state["stage2_status"] == "PENDING":
-                if requested_stage2 is None:
-                    state["stage2_status"] = "PENDING_EXECUTION_POLICY_NOT_RELEASED"
-                elif funded_stage2 is None:
-                    state["stage2_status"] = "PENDING_CAPITAL_NOT_VERIFIED_OR_INSUFFICIENT"
+                commit_trade(p, state, r)
+            else:
+                eligible.append((cid, p, q, state))
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError) as exc:
-            # A failed durable write or unknown position must not permit more
-            # exposure in the same sweep. Protective exits remain eligible.
             spendable = None
             state.update(status="POSITION_CHECK_UNKNOWN", failure_class=type(exc).__name__)
         results.append(state)
+
+    # Second pass: optional risk-reducing partial sales, after all hard stop
+    # attempts. Existing policy and individual ACK requirements still apply.
+    for cid, p, q, state in eligible:
+        policy = (partial_policies or {}).get(cid)
+        if policy is None:
+            continue
+        try:
+            decision_at = clock_now()
+            if not fresh(q, decision_at):
+                raise ValueError("quote stale before optional partial")
+            r = _trade_receipt(p, q, decision_at, partial_policy=policy)
+            if r is not None:
+                commit_trade(p, state, r)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError) as exc:
+            spendable = None
+            state.update(status="POSITION_CHECK_UNKNOWN", failure_class=type(exc).__name__)
+
+    # Third pass: Stage2 only when all protections are known and fresh, no
+    # exit/partial was committed this sweep, and no existing trade ACK is due.
+    # Reserve the exact additional cost immediately; no same-cycle sale credit.
+    def protection_clear():
+        moment = clock_now()
+        return (not inv["conflicts"] and all(
+            state["status"] in {"HOLD_VALID", "STAGE2_LOCAL_ACK_PENDING"} and fresh(q, moment)
+            for _, _, q, state in eligible) and len(eligible) == len(results))
+
+    stage2_allowed = new_receipts == 0 and not inv["pending_trade_event_ids"] and protection_clear()
+    for cid, p, q, state in eligible:
+        if state["status"] != "HOLD_VALID" or state["stage2_status"] != "PENDING":
+            continue
+        requested = (stage2_policies or {}).get(cid)
+        if requested is None:
+            state["stage2_status"] = "PENDING_EXECUTION_POLICY_NOT_RELEASED"
+            continue
+        if not stage2_allowed or not protection_clear():
+            state["stage2_status"] = "PENDING_PROTECTION_OR_ACK_PRIORITY"
+            continue
+        if spendable is None or spendable < STAGE2_EUR*(1+FEE):
+            state["stage2_status"] = "PENDING_CAPITAL_NOT_VERIFIED_OR_INSUFFICIENT"
+            continue
+        try:
+            decision_at = clock_now()
+            if not fresh(q, decision_at):
+                raise ValueError("quote stale before optional Stage2")
+            r = _trade_receipt(p, q, decision_at, stage2_policy=requested)
+            if r is not None:
+                commit_trade(p, state, r)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError) as exc:
+            spendable = None
+            stage2_allowed = False
+            state.update(status="POSITION_CHECK_UNKNOWN", failure_class=type(exc).__name__)
     # Reconstruct after any durable write to detect interrupted/contradictory
     # trade state rather than treating an exception as an acknowledged fill.
     after = position_inventory(journal, series_id, ack_file)
