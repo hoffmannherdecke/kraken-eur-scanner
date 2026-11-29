@@ -1,0 +1,26 @@
+--- a/tools/v3_experimental_paper_technical_gate.py
++++ b/tools/v3_experimental_paper_technical_gate.py
+@@ -1137,6 +1137,23 @@
+                 "831f4f2db83e99e42f268cb1d310b22030b66539a240029a442abbc777080fc5",
+                 "03729fbe7b431ee45fa2598cee8578f6ef3ff0be954579054146153388953c40"),
+         }
++        # PR793: exact three-file native guard successor of the accepted
++        # PR784-787 installation. Only full post-CAS lineage may normalize.
++        native_guard_delta = {
++            "tools/check-minipc-v3-physical-writer-readiness.ps1": (
++                "bacc25ec08b4d743f9920cd646e34362959d067c03095e5c8c281763870ab32e",
++                "596306defa076402aaad1a9e52c0af5b9420185ce3a0bcecdfc9e038229c9260"),
++            "tools/v3-one-time-paper-release.ps1": (
++                "afb4b5e9abec2eeb8f3567a9a7f7abe6058b34900ef601996b99e2cbd8802452",
++                "1f52c33454fa7b2ae484be2993a54adc6423f2070dad15a8c78cf9e5dc5dda4c"),
++            "paper_evaluator/v3_paper_minipc_native_launcher_v1.py": (
++                "253a4f6a3f493be5d0a8d711cc99cc656217d44aad41c9ed37300538674457aa",
++                "048b1e048f113dfac4016f8c6b0895b58e28dfd0a160f7b755fdc260920364ca"),
++        }
++        if postcas_reuse and all(inventory.get(path) == new
++                for path, (_, new) in native_guard_delta.items()):
++            for path, (old, _) in native_guard_delta.items():
++                inventory[path] = old
+         if postcas_reuse and all(inventory.get(path) == new
+                 for path, (_, new) in owner_read_resilience_delta.items()):
+             for path, (old, _) in owner_read_resilience_delta.items():

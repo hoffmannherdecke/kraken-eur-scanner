@@ -1,0 +1,108 @@
+--- a/tools/check-minipc-v3-physical-writer-readiness.ps1
++++ b/tools/check-minipc-v3-physical-writer-readiness.ps1
+@@ -159,12 +159,39 @@
+ 
+ # Interpret existing native Task records only: pre-cutover baseline, not a stop proof.
+ # This policy MUST remain pure so CI can execute it without Windows/Cloud side effects.
+-function Test-V3PaperVenvWorker($Worker, [string]$Execute, [string]$Arguments) {
++# Typed failures only from this exact read-only CIM call. Do not retry a
++# negative process result or an unclassified exception.
++function Read-V3PostCasCimProcess([uint32]$ProcessId,[bool]$RetryEligible){
++ try{
++  Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction Stop
++ }catch{
++  $v3PostCas.native_process_read_failure='CIM_OTHER'
++  if($RetryEligible){
++   $e=$_.Exception
++   if($e -is [System.TimeoutException]){
++    $v3PostCas.native_process_read_failure='CIM_TIMEOUT'
++   }elseif(($e -is [Runtime.InteropServices.COMException] -or
++             $e.GetType().FullName -ceq 'Microsoft.Management.Infrastructure.CimException') -and
++            $e.HResult -in @(-2147023174,-2147023173,-2147417846)){
++    $v3PostCas.native_process_read_failure='CIM_RPC_BUSY'
++   }
++  }
++  throw
++ }
++}
++function Test-V3PaperVenvWorker($Worker, [string]$Execute, [string]$Arguments, [bool]$RetryEligible) {
+  $venv = 'C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe'
+  $python = 'C:\Users\ADMIN\AppData\Local\Programs\Python\Python313\python.exe'
+  if ($null -eq $Worker -or $Execute -ine $venv -or $Worker.ExecutablePath -ine $python -or
+      [string]::IsNullOrWhiteSpace($Arguments) -or $Worker.ParentProcessId -le 0) { return $false }
+- $launcher = Get-CimInstance Win32_Process -Filter ("ProcessId=" + [uint32]$Worker.ParentProcessId) -ErrorAction Stop
++  if ($null -eq $Worker.CreationDate -or
++      [string]$Worker.CommandLine -notmatch '^(?:"[^"]+"|[^\s"]+) (.*)$' -or
++      $Matches[1] -cne $Arguments) { return $false }
++  if ((Get-FileHash -LiteralPath $venv -Algorithm SHA256 -ErrorAction Stop).Hash -ine
++      '72b29481593c5da37c99248c82777fbfb56217ea7809b771bc760d0a9ecb179b' -or
++      (Get-FileHash -LiteralPath $python -Algorithm SHA256 -ErrorAction Stop).Hash -ine
++      '85b71d8c6ec1905935f74be0c9869aae198d00e98f39df699ec66f9c5a84cecd') { return $false }
++  $launcher = Read-V3PostCasCimProcess ([uint32]$Worker.ParentProcessId) $RetryEligible
+  if ($null -eq $launcher -or $launcher.ExecutablePath -ine $venv -or
+      $null -eq $launcher.CreationDate -or $null -eq $Worker.CreationDate -or
+      $launcher.CreationDate -gt $Worker.CreationDate) { return $false }
+@@ -178,7 +205,7 @@
+      (Get-FileHash -LiteralPath $python -Algorithm SHA256 -ErrorAction Stop).Hash -ine
+      '85b71d8c6ec1905935f74be0c9869aae198d00e98f39df699ec66f9c5a84cecd') { return $false }
+  foreach ($proc in @($Worker,$launcher)) {
+-  $again = Get-CimInstance Win32_Process -Filter ("ProcessId=" + [uint32]$proc.ProcessId) -ErrorAction Stop
++  $again = Read-V3PostCasCimProcess ([uint32]$proc.ProcessId) $RetryEligible
+   if ($null -eq $again -or $again.CreationDate -ne $proc.CreationDate -or
+       $again.ExecutablePath -ine $proc.ExecutablePath -or $again.CommandLine -cne $proc.CommandLine -or
+       $again.ParentProcessId -ne $proc.ParentProcessId) { return $false }
+@@ -398,6 +425,7 @@
+  native_task_python_executable_hint=$false
+  native_task_stage_path_shape_match=$false
+  native_task_loaded_module_independently_verified=$false
++ native_process_read_failure=$null
+  native_python_parent_process_observed=$false
+  native_python_parent_matches_task_action_hint=$false
+  native_python_parent_pid=$null
+@@ -448,10 +476,16 @@
+    try {
+     $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+     $v3PostCas.native_powershell_process_token_is_system=($sid -ceq 'S-1-5-18')
+-    $thisProcess=Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop
++    $readEligible=($v3PostCas.native_powershell_process_token_is_system -eq $true -and
++       [string]$nativeV3.State -ceq 'Running' -and
++       $v3PostCas.native_task_principal_system -eq $true -and
++       $v3PostCas.native_task_has_one_action -eq $true -and
++       [string]$nativeV3.TaskPath -ceq '\' -and
++       [string]$nativeV3.Settings.MultipleInstances -ceq 'IgnoreNew')
++    $thisProcess=Read-V3PostCasCimProcess $PID $readEligible
+     if($null -ne $thisProcess -and [int]$thisProcess.ParentProcessId -gt 0) {
+      $parentId=[int]$thisProcess.ParentProcessId
+-     $parentProcess=Get-CimInstance Win32_Process -Filter "ProcessId=$parentId" -ErrorAction Stop
++     $parentProcess=Read-V3PostCasCimProcess $parentId $readEligible
+      if($null -ne $parentProcess -and [string]$parentProcess.Name -match '(?i)^pythonw?\.exe$') {
+       $v3PostCas.native_python_parent_process_observed=$true
+       $parentExe=[string]$parentProcess.ExecutablePath
+@@ -460,12 +494,17 @@
+       # Re-read the SAME CIM process before issuing even a diagnostic hint
+       # so a PID reused between two snapshots fails closed.
+       $stableParent=$false
++      $venvMatch=$false
+       $parentBorn=$null
+       if($null -ne $parentProcess.CreationDate -and
+          $null -ne $thisProcess.CreationDate){
+        $parentBorn=([datetime]$parentProcess.CreationDate).ToUniversalTime()
+        $childBorn=([datetime]$thisProcess.CreationDate).ToUniversalTime()
+-       $freshParent=@(Get-CimInstance Win32_Process -Filter "ProcessId=$parentId" -ErrorAction Stop)
++       $priorParentMatch=($readEligible -and $parentBorn -le $childBorn -and
++        $parentBorn -le (Get-Date).ToUniversalTime() -and
++        -not [string]::IsNullOrEmpty($argsText) -and $parentArgs.Contains($argsText))
++       $venvMatch=Test-V3PaperVenvWorker $parentProcess $exe $argsText $priorParentMatch
++       $freshParent=@(Read-V3PostCasCimProcess $parentId ($priorParentMatch -and $venvMatch))
+        $stableParent=(
+         $freshParent.Count -eq 1 -and $parentId -gt 0 -and
+         $parentBorn -le $childBorn -and
+@@ -480,7 +519,7 @@
+        $v3PostCas.native_task_principal_system -eq $true -and
+        [string]$nativeV3.TaskPath -ceq '\' -and
+        [string]$nativeV3.Settings.MultipleInstances -ceq 'IgnoreNew' -and
+-       (Test-V3PaperVenvWorker $parentProcess $exe $argsText) -and
++       $venvMatch -and
+        -not [string]::IsNullOrEmpty($argsText) -and
+        $parentArgs.Contains($argsText) -and $stableParent)
+       if($v3PostCas.native_python_parent_matches_task_action_hint){
