@@ -10,7 +10,11 @@ from datetime import datetime,timezone,timedelta
 from pathlib import Path
 from typing import Any
 from market_data.kraken_public_budget import reserve_public_request, report_public_rate_limit
-import urllib.error
+import urllib.error,socket
+
+class PublicOHLCDeferred(RuntimeError):
+    """Only a transient public source outage or unavailable recent bars, never disk/identity."""
+
 
 def timestamp(x:str)->datetime:
     d=datetime.fromisoformat(x.replace("Z","+00:00"))
@@ -39,8 +43,29 @@ def capture_public_1m(*,pair:str,altname:str,outdir:Path,
             report_public_rate_limit(request.full_url,payload)
             return payload
     started=clock()
-    resp=loader(altname)
+    try:
+        resp=loader(altname)
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (408, 429, 500, 502, 503, 504):
+            raise
+        raise PublicOHLCDeferred("PUBLIC_OHLC_TEMPORARY_HTTP") from exc
+    except urllib.error.URLError as exc:
+        reason=exc.reason
+        if not (isinstance(reason,(TimeoutError,ConnectionError)) or
+                isinstance(reason,socket.gaierror) and reason.errno==socket.EAI_AGAIN):
+            raise
+        raise PublicOHLCDeferred("PUBLIC_OHLC_TEMPORARY_TRANSPORT") from exc
+    except (TimeoutError,ConnectionError) as exc:
+        raise PublicOHLCDeferred("PUBLIC_OHLC_TEMPORARY_TRANSPORT") from exc
     received=clock()
+    # A recognized temporary API response is not a valid price source. Do
+    # not accept partial data or silently convert arbitrary API errors.
+    transient_api_errors={"EService:Unavailable", "EService:Busy",
+                          "EAPI:Rate limit exceeded"}
+    errors=resp.get("error") if isinstance(resp,dict) else None
+    if (isinstance(errors,list) and errors
+            and all(isinstance(e,str) and e in transient_api_errors for e in errors)):
+        raise PublicOHLCDeferred("PUBLIC_OHLC_TEMPORARY_API")
     result=resp.get("result") if isinstance(resp,dict) and not resp.get("error") else None
     if not isinstance(result,dict):
         raise ValueError("Kraken Spot EUR 1m source unavailable")
@@ -58,7 +83,7 @@ def capture_public_1m(*,pair:str,altname:str,outdir:Path,
         rows.append({"start_at_utc":at.isoformat(),"open":op,"high":hi,
                      "low":lo,"close":close})
     if not rows:
-        raise ValueError("no genuinely closed Kraken Spot EUR minute data")
+        raise PublicOHLCDeferred("PUBLIC_OHLC_NO_CLOSED_MINUTE")
     rows.sort(key=lambda x:x["start_at_utc"])
     if len({x["start_at_utc"] for x in rows})!=len(rows):
         raise ValueError("duplicate 1m source times")
@@ -73,7 +98,7 @@ def capture_public_1m(*,pair:str,altname:str,outdir:Path,
           if received-(timestamp(bar["start_at_utc"])+timedelta(minutes=1))
           <=timedelta(minutes=60)]
     if not rows:
-        raise ValueError("no recently witnessed closed Kraken Spot EUR 1m bars")
+        raise PublicOHLCDeferred("PUBLIC_OHLC_NO_RECENT_CLOSED_MINUTE")
     report={"kind":"KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1",
             "source":"KRAKEN_SPOT_EUR_PUBLIC","pair":pair,"altname":altname,
             "observed_at_utc":started.isoformat(),
