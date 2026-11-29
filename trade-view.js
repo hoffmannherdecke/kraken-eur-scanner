@@ -32,10 +32,11 @@ function paperFinanceModel(v){
  return {entry_count:f.entry_count,entry_notional_eur:f.entry_notional_eur,entry_fees_eur:f.entry_fees_eur,entry_cash_out_eur:f.entry_cash_out_eur,byId};
 }
 function paperFinanceEur(x,digits=2){return typeof x==='number'&&Number.isFinite(x)?new Intl.NumberFormat('de-DE',{style:'currency',currency:'EUR',maximumFractionDigits:digits}).format(x):'Nicht belegt';}
-function paperFinanceBudgetModel(v){
- const b=v?.paper_budget,s=v?.series;
- if(!b||b.kind!=='PAPER_APP_BUDGET_V1'||b.currency!=='EUR'||b.real_money!==false||b.source!=='OWNER_CONFIGURED_PAPER'||!Array.isArray(s)||s.length!==1||s[0]?.status!=='active'||typeof s[0].series_id!=='string'||!s[0].series_id.startsWith('PAPER-V3-')||b.series_id!==s[0].series_id||b.read_at!==v.read_at||!Number.isFinite(Date.parse(v.read_at))||typeof b.amount_eur!=='number'||!Number.isFinite(b.amount_eur)||b.amount_eur<=0||b.amount_eur>1000000000||Math.abs(b.amount_eur*100-Math.round(b.amount_eur*100))>0.00001)return null;
- return b;
+// Integration seam: only the canonical strategy contract may supply adapters.
+// Until it is agreed, do not read speculative fields or execute test adapters.
+function paperFinancePositionView(v,current){
+ if(typeof evaluatePaperFinanceSnapshot!=='function'||!current)return null;
+ return evaluatePaperFinanceSnapshot(v,{},{}); 
 }
 function paperFinanceSummary(v,current,finance=paperFinanceModel(v)){
  const head=el('div',undefined,'paper-finance-head');
@@ -43,10 +44,10 @@ function paperFinanceSummary(v,current,finance=paperFinanceModel(v)){
  heading.append(el('small','PAPER · AKTIVE SERIE','paper-finance-eyebrow'),el('h3','Finanzübersicht'));
  head.append(heading,el('span',current?(finance?'Kaufdaten belegt':'Finanzdaten fehlen'):'Letzter Abruf · nicht aktuell',current&&finance?'paper-finance-state good':'paper-finance-state warn'));
  const p=panel(head);p.className+=' paper-finance';
- const budget=paperFinanceBudgetModel(v);
- const balance=budget&&finance?Math.round((budget.amount_eur-finance.entry_cash_out_eur)*100)/100:null;
+ const budget=typeof readPaperBudgetCents==='function'?readPaperBudgetCents(v):null;
+ const balance=typeof paperPurchaseBudgetRemainder==='function'?paperPurchaseBudgetRemainder(budget,finance?.entry_cash_out_eur):null;
  const capital=el('div',undefined,'paper-finance-kpis paper-finance-budget');
- for(const [label,value,note] of [['Paper-Startbudget',budget?paperFinanceEur(budget.amount_eur):null,'Fiktiv · zentral änderbar'],['Rechnerischer Budgetrest',balance!==null?paperFinanceEur(balance):null,'Budget minus Kaufkosten · ohne Verkäufe']]){
+ for(const [label,value,note] of [['Paper-Startbudget',budget!==null?paperFinanceEur(budget/100):null,budget!==null?'Fiktiv · zentral änderbar':'Budgetkonfiguration fehlt oder ist ungültig'],['Rechnerischer Budgetrest',balance!==null?paperFinanceEur(balance/100):null,'Budget minus Kaufkosten · ohne Verkäufe']]){
   const tile=el('div',undefined,'paper-finance-kpi');
   tile.append(el('small',label),el('strong',value??'Nicht belegt','paper-finance-number'+(value===null?' paper-finance-missing':'')),el('small',note));capital.append(tile);
  }
@@ -64,11 +65,26 @@ function paperFinanceSummary(v,current,finance=paperFinanceModel(v)){
  info.append(el('small',(current?'Cloud-Stand: ':'Letzter Cloud-Stand (nicht aktuell): ')+time(v.read_at)),el('small','Serie: '+(h?h.series_id:'nicht eindeutig belegt')),el('small',h?'Abschlussbelege seit Serienbeginn: '+h.exit_total:'Abschlussbelege: nicht belegt'));
  p.append(info);
  const secondary=el('div',undefined,'paper-finance-secondary');
- secondary.append(el('h4','Noch nicht belegbar'));
+ secondary.append(el('h4','Positions- und Ergebnisdaten'),el('small','Positionsvertrag und Kursbewertung noch nicht angebunden.','paper-finance-note'));
  const grid=el('div',undefined,'paper-finance-unknown');
- for(const label of ['Frei verfügbares Kapital','Aktuell gebundenes Kapital','Aktueller Positionswert','Verkaufserlöse','Offene Positionen und Restmengen','Abgeschlossene Positionen','Realisierter Nettogewinn / -verlust','Unrealisierter Nettogewinn / -verlust','Gesamtrendite','Trefferquote']){
+ const calculated=paperFinancePositionView(v,current);
+ const eurCents=x=>Number.isSafeInteger(x)?paperFinanceEur(x/100):'Nicht belegt';
+ const percent=x=>typeof x==='number'&&Number.isFinite(x)?new Intl.NumberFormat('de-DE',{maximumFractionDigits:2}).format(x)+' %':'Nicht belegt';
+ const positionRows=[
+  ['Frei verfügbares Kapital',eurCents(calculated?.available)],
+  ['Aktuell gebundenes Kapital',eurCents(calculated?.bound)],
+  ['Aktueller Positionswert',eurCents(calculated?.value)],
+  ['Verkaufserlöse','Nicht belegt'],
+  ['Offene Positionen und Restmengen','Nicht belegt'],
+  ['Abgeschlossene Positionen','Nicht belegt'],
+  ['Realisierter Nettogewinn / -verlust',eurCents(calculated?.realized)],
+  ['Unrealisierter Nettogewinn / -verlust',eurCents(calculated?.unrealized)],
+  ['Gesamtrendite',percent(calculated?.returnPct)],
+  ['Trefferquote',percent(calculated?.hitRate)]
+ ];
+ for(const [label,value] of positionRows){
   const cell=el('div',undefined,'paper-finance-unknown-item');
-  cell.append(el('span',label),el('small','Nicht belegt'));grid.append(cell);
+  cell.append(el('span',label),el('small',value));grid.append(cell);
  }
  secondary.append(grid);p.append(secondary);
  p.append(el('small','Der rechnerische Budgetrest ist kein belegtes verfügbares Kapital. Restmengen, Positionswerte und Nettoergebnisse benötigen einen bestätigten Positionsbestand.','paper-finance-note'));
