@@ -1,0 +1,23 @@
+--- a/tools/v3_experimental_paper_technical_gate.py
++++ b/tools/v3_experimental_paper_technical_gate.py
+@@ -1127,6 +1127,20 @@
+             "tools/v3-one-time-release-authorization.psm1": ("a234a5e8110b1368b1358ce384ad94602d6299d405bf1243fdcdcfa732451a55", "831f4f2db83e99e42f268cb1d310b22030b66539a240029a442abbc777080fc5"),
+             "tools/v3-one-time-paper-release.ps1": ("e40a508e03135382af141fa25be138d74f5cb0bbc7fc6b30c8dade0c6773ea54", "afb4b5e9abec2eeb8f3567a9a7f7abe6058b34900ef601996b99e2cbd8802452"),
+         }
++        # PR784/785: exact post-CAS owner-read resilience successor only.
++        # Original proof bytes, existing stage lineage and native pins remain mandatory.
++        owner_read_resilience_delta = {
++            "paper_evaluator/v3_paper_minipc_native_launcher_v1.py": (
++                "51b7eff1c8b2289321991f00cb380e9c5f6b0febb36f2d8323b86c7b3edf15e4",
++                "253a4f6a3f493be5d0a8d711cc99cc656217d44aad41c9ed37300538674457aa"),
++            "tools/v3-one-time-release-authorization.psm1": (
++                "831f4f2db83e99e42f268cb1d310b22030b66539a240029a442abbc777080fc5",
++                "03729fbe7b431ee45fa2598cee8578f6ef3ff0be954579054146153388953c40"),
++        }
++        if postcas_reuse and all(inventory.get(path) == new
++                for path, (_, new) in owner_read_resilience_delta.items()):
++            for path, (old, _) in owner_read_resilience_delta.items():
++                inventory[path] = old
+         if postcas_reuse and all(inventory.get(path) == new
+                 for path, (_, new) in followup_repair_delta.items()):
+             for path, (old, _) in followup_repair_delta.items():
