@@ -1,0 +1,24 @@
+--- a/tools/v3-one-time-paper-release.ps1
++++ b/tools/v3-one-time-paper-release.ps1
+@@ -1338 +1338 @@
+-   if($b.plan_sha256 -cne '40b3c6614f6d0a291ea86832d0b2b324537a9927da768ce7cc861175535a8c52' -or $auth.claims.release_id -cne 'V3-ONETIME-2a435ddba448511b9d8488c262d09e25' -or
++   if($b.plan_sha256 -cne 'bcce89e5501d8446386e701eab5c7b2dc02ccb5c8210974a889a8e312f8c62ed' -or $auth.claims.release_id -cne 'V3-ONETIME-a28de016825449228016aa24819b8f84' -or
+@@ -1361 +1361 @@
+-      'b32b031988727fdd31934b0de95779e5e5001a546b920c67b749db9cb49c5456'){
++      '609258d3f97386b462560e2cfe5eb06d66f20794884e2fa76f1133fc8e7b17b3'){
+@@ -1407 +1407 @@
+-   $previousBase=Get-V3PaperStateBase 'V3-ONETIME-21e1a2e2b23744778e02678f54573cc1'
++   $previousBase=Get-V3PaperStateBase 'V3-ONETIME-2a435ddba448511b9d8488c262d09e25'
+@@ -1409,0 +1410 @@
++      (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Join-Path $state 'V3-PR793-20261129-ebbdcca51a02-RECOVERY1.install.attempted.json'))) -cne 'c2f2ed257122c51d0a37fe0207522e58e83524b84b87ab8d54df62e1cf04c543' -or
+@@ -1412,2 +1413,2 @@
+-      (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes ($previousBase+'.activate.attempted.json'))) -cne 'a9abe440416e735273667f4e3f865859849e4e43c6f99605f8de8bbfabcc2e07' -or
+-      (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $previousHeartbeat)) -cne '4e2a14976f8c23b27035d2e03998dc6a0e8863e080c0333ecdd29b9c41804768'){throw 'AP06A_PREVIOUS_HOLD_BINDING_REQUIRED'}
++      (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes ($previousBase+'.activate.attempted.json'))) -cne '307f6d2922345f4a9ec2e09c1af57828234c162ab2617f431518c0be68d64a4d' -or
++      (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $previousHeartbeat)) -cne '5b3d201e5e673b7ca90b41d830b1e51f9dde2a392beda31447400e2437525b10'){throw 'AP06A_PREVIOUS_HOLD_BINDING_REQUIRED'}
+@@ -1420 +1421 @@
+-   if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $archive)) -cne '4e2a14976f8c23b27035d2e03998dc6a0e8863e080c0333ecdd29b9c41804768'){throw 'AP06A_HEARTBEAT_ARCHIVE_HOLD'}
++   if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $archive)) -cne '5b3d201e5e673b7ca90b41d830b1e51f9dde2a392beda31447400e2437525b10'){throw 'AP06A_HEARTBEAT_ARCHIVE_HOLD'}
+@@ -1425 +1426 @@
+-   $attempt.previous_activation_sha256='a9abe440416e735273667f4e3f865859849e4e43c6f99605f8de8bbfabcc2e07'
++   $attempt.previous_activation_sha256='307f6d2922345f4a9ec2e09c1af57828234c162ab2617f431518c0be68d64a4d'
