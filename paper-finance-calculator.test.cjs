@@ -29,3 +29,28 @@ test('missing authoritative adapter fails closed',()=>assert.ok(Object.values(ev
 test('quote adapter failure does not invalidate ledger',()=>{const r=evalSnapshot(snapshot(),{...adapters,valuation:()=>{throw Error('fixture');}},policy);assert.equal(r.value,null);assert.equal(r.available,75880);});
 test('malformed or live budget never becomes paper cash',()=>{const s=snapshot();s.paper_budget.real_money=true;const r=evalSnapshot(s,adapters,policy);assert.equal(r.available,null);assert.equal(r.realized,910);});
 test('inactive or multiple series fail closed',()=>{const s=snapshot();s.series.push(s.series[0]);assert.ok(Object.values(evalSnapshot(s,adapters,policy)).every(v=>v===null));});
+
+// UI integration tests: use ONLY isolated synthetic snapshot and injected purchase
+// aggregate; the production adapter is deliberately empty and never reads these fixtures.
+const {readPaperBudgetCents,paperPurchaseBudgetRemainder}=require('./paper-finance-calculator.js');
+const fs=require('node:fs'),path=require('node:path');
+const tradeSource=fs.readFileSync(path.join(__dirname,'trade-view.js'),'utf8');
+const calcSource=fs.readFileSync(path.join(__dirname,'paper-finance-calculator.js'),'utf8');
+const htmlSource=fs.readFileSync(path.join(__dirname,'index.html'),'utf8');
+function el(tag,txt,cls){return {tag,txt,className:cls||'',children:[],append(...x){this.children.push(...x);}};}
+function panel(...c){const x=el('div',undefined,'panel');x.append(...c);return x;}
+const ui=new Function('el','panel','time','detail',calcSource+'\n'+tradeSource+'\nreturn {paperFinanceSummary,paperFinancePositionView};')(el,panel,x=>x,(l,t)=>el(l,t));
+const flatten=x=>[x,...x.children.flatMap(flatten)];
+const texts=x=>flatten(x).map(n=>n.txt).filter(Boolean);
+const purchases={entry_cash_out_eur:251.50,entry_notional_eur:250,entry_fees_eur:1.50,entry_count:5};
+const unknownText='Nicht belegt';
+const uiText=(s,current=true,f=purchases)=>texts(ui.paperFinanceSummary(s,current,f));
+test('central budget parser and exact cent remainder',()=>{assert.equal(readPaperBudgetCents(snapshot()),80000);assert.equal(paperPurchaseBudgetRemainder(80000,251.5),54850);assert.equal(paperPurchaseBudgetRemainder(20000,251.5),-5150);});
+test('invalid or unknown budget never falls back to 800',()=>{for(const bad of [null,0,-1,800.001,'800',Infinity]){const s=snapshot();s.paper_budget.amount_eur=bad;assert.equal(readPaperBudgetCents(s),null);assert.ok(!uiText(s).some(t=>t.includes('800,00')||t.includes('548,50')));}});
+test('budget wrong series, invalid series syntax or time rejected',()=>{for(const f of [s=>s.paper_budget.series_id='PAPER-V3-other',s=>{s.series[0].series_id='PAPER-V3-invalid';s.paper_budget.series_id='PAPER-V3-invalid';},s=>s.paper_budget.read_at='old',s=>s.paper_budget.real_money=true]){const s=snapshot();f(s);assert.equal(readPaperBudgetCents(s),null);}});
+test('UI uses dynamic configured budget and current purchases',()=>{const s=snapshot();assert.ok(uiText(s).some(t=>t.includes('548,50')));s.paper_budget.amount_eur=1000;assert.ok(uiText(s).some(t=>t.includes('748,50')));assert.ok(uiText(s,true,{...purchases,entry_cash_out_eur:301.50}).some(t=>t.includes('698,50')));});
+test('invalid purchase remainder stays unknown',()=>{for(const x of [null,undefined,-1,Infinity,Number.MAX_SAFE_INTEGER])assert.equal(paperPurchaseBudgetRemainder(80000,x),null);assert.ok(!uiText(snapshot(),true,null).some(t=>t.includes('548,50')));});
+test('no canonical adapter means all position results remain unknown',()=>{const s=snapshot();s.ledger=base().ledger;s.valuation=base().valuation;s.paper_positions={verified:true};assert.ok(Object.values(ui.paperFinancePositionView(s,true)).every(x=>x===null));const view=ui.paperFinanceSummary(s,true,purchases);const cells=flatten(view).filter(x=>x.className==='paper-finance-unknown-item');assert.equal(cells.length,10);assert.ok(cells.every(x=>x.children[1].txt===unknownText));});
+test('stale Cloud snapshot cannot produce current positions',()=>{assert.equal(ui.paperFinancePositionView(snapshot(),false),null);assert.ok(uiText(snapshot(),false).some(t=>t.includes('nicht aktuell')));});
+test('existing purchase display survives missing budget',()=>{const s=snapshot();delete s.paper_budget;const t=uiText(s);assert.ok(t.some(v=>v.includes('251,50')));assert.ok(t.includes('Budgetkonfiguration fehlt oder ist ungültig'));});
+test('production loads calculator before trade view and never test file',()=>{const a=htmlSource.indexOf('src="./paper-finance-calculator.js?v=0.18.21"'),b=htmlSource.indexOf('src="./trade-view.js?v=0.18.21"');assert.ok(a>=0&&b>a);assert.ok(htmlSource.includes('Version 0.18.21'));assert.ok(!/<script[^>]+(?:test\.cjs|fixture)/i.test(htmlSource));});
