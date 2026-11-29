@@ -152,6 +152,77 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertEqual(r["new_receipts"],0)
         self.assertAlmostEqual(r["accounting"]["spendable_cash_eur"],151+r["accounting"]["realized_net_pnl_eur"])
 
+    def exit_policy(self, rec):
+        # Explicit TEST ONLY policy; never an economic selection or release.
+        return dict(candidate_id=rec[0],break_even_r=1,atr_period=3,momentum_period=3,momentum_band_atr=.5,
+                    atr_multiples={"RISING":3,"RANGE":2,"FALLING":1},time_review_minutes=20,
+                    partial_r=1,partial_fraction=.4,min_partial_eur=10)
+
+    def witnessed_fixture(self, rec, closes):
+        self.when=self.when.replace(second=0,microsecond=0)
+        rows=[]
+        for i,c in enumerate(closes):
+            at=self.when-timedelta(minutes=len(closes)-i)
+            rows.append(dict(start_at_utc=at.isoformat(),open=c,close=c,high=c*1.001,low=c*.999))
+        report=dict(kind="KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1",source="KRAKEN_SPOT_EUR_PUBLIC",pair=rec[1],altname=rec[1].replace("/",""),
+                    observed_at_utc=self.clock(),captured_at_utc=self.clock(),closed_bars=rows,orders=False,real_money_actions=False)
+        raw=(json.dumps(report,sort_keys=True,separators=(",",":"))+"\n").encode()
+        (self.c/(hashlib.sha256(raw).hexdigest()+".json")).write_bytes(raw)
+
+    def test_persistent_profit_stop_restart_and_gap(self):
+        self.fill(A,final=True); self.fill(B); self.ack_all()
+        p={A[0]:self.exit_policy(A)}; self.witnessed_fixture(A,[A[4]*k for k in (1.12,1.13,1.14,1.15)])
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.151,"ask":A[4]*1.152}; self.quotes["NIGHTEUR"]=TimeoutError()
+        r=self.sweep(exit_policies=p); self.assertEqual(r["new_receipts"],1); self.assertFalse(r["new_intake_allowed_before_recheck"])
+        inv=pos.position_inventory(self.j,SERIES,self.ack); st=inv["positions"][A[0]]["stop"]
+        self.assertGreater(st,A[4]); self.assertEqual(inv["positions"][A[0]]["protection_sequence"],1)
+        self.when+=timedelta(seconds=5); self.quotes["ALGOEUR"]={"bid":st*.98,"ask":st*.981}
+        r=self.sweep(); self.assertEqual(r["new_receipts"],1); self.assertEqual(r["open_positions_after"],1)
+        self.assertEqual(self.sweep()["new_receipts"],0)
+        inv=pos.position_inventory(self.j,SERIES,self.ack); e=next(r for r in inv["by"][A[0]] if r["phase"]=="PAPER_EXIT")
+        self.assertEqual(e["data"]["paper_exit_reason"],"NET_GAIN_PROTECTION"); self.assertLess(e["data"]["paper_exit_bid_eur"],st)
+        self.assertEqual(inv["accounting"][A[0]]["remaining_qty"],0); self.assertEqual(len(inv["pending_trade_event_ids"]),2)
+        post,accepted,sent=self.lossy_post()
+        args=dict(journal=self.j,series_id=SERIES,ack_file=self.ack,token="test-only-not-credential-00000000",post=post,
+                  _released_cloud_sync_capability=sync._RELEASED_CLOUD_SYNC_NATIVE_OWNER)
+        with self.assertRaises(sync.TransientCloudReceiptAckUnavailable): sync.sync_once(**args)
+        self.assertEqual(self.sweep()["new_receipts"],0)
+        sync.sync_once(**args); self.assertEqual(sent[0],sent[1]); self.assertEqual(len(accepted),2)
+        self.assertTrue(pos.financial_snapshot(pos.position_inventory(self.j,SERIES,self.ack),800)["cloud_trade_ack_complete"])
+
+    def test_missing_strategy_bars_do_not_disable_stop_or_capture(self):
+        self.fill(A); self.ack_all(); p={A[0]:self.exit_policy(A)}; calls=[]
+        def capture(**kw): calls.append(kw["pair"]); raise RuntimeError("fixture no network")
+        r=pos.run_position_sweep(series_id=SERIES,journal=self.j,capture_dir=self.c,ack_file=self.ack,clock_now=self.clock,
+            ticker=self.ticker,capture=capture,authorize_candidate=lambda c:{"can_tick":True},_capability=pos._LOCKED_SWEEP_CAPABILITY,exit_policies=p)
+        self.assertTrue(r["position_checks_complete"]); self.assertFalse(r["strategy_checks_complete"])
+        self.assertFalse(r["new_intake_allowed_before_recheck"]); self.assertEqual(calls,["ALGO/EUR"])
+        self.quotes["ALGOEUR"]={"bid":A[5]*.99,"ask":A[5]}; self.assertEqual(self.sweep(exit_policies=p)["open_positions_after"],0)
+
+    def test_duration_is_not_a_standalone_exit(self):
+        self.fill(A); self.ack_all(); p={A[0]:self.exit_policy(A)}
+        self.witnessed_fixture(A,[A[4]*k for k in (1.008,1.007,1.006,1.005)])
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.005,"ask":A[4]*1.006}
+        self.assertEqual(self.sweep(exit_policies=p)["new_receipts"],0)
+        self.when+=timedelta(seconds=5); self.quotes["ALGOEUR"]={"bid":A[4]*1.003,"ask":A[4]*1.004}
+        self.assertEqual(self.sweep(exit_policies=p)["open_positions_after"],0)
+        e=next(r for r in pos.position_inventory(self.j,SERIES,self.ack)["by"][A[0]] if r["phase"]=="PAPER_EXIT")
+        self.assertEqual(e["data"]["paper_exit_reason"],"MOMENTUM_STRUCTURE_TIME_EXIT")
+        self.assertEqual(e["data"]["market_phase_evidence"]["regime"],"FALLING")
+
+    def test_tightening_cancels_unused_stage2_and_policy_cannot_drift(self):
+        self.fill(A); self.ack_all(); self.when=journal.clock(A[3])+timedelta(minutes=10)
+        p={A[0]:self.exit_policy(A)}; self.witnessed_fixture(A,[A[4]*k for k in (1.12,1.13,1.14,1.15)])
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.151,"ask":A[4]*1.152}
+        r=self.sweep(exit_policies=p); self.assertEqual(r["positions"][0]["stage2_status"],"CANCELLED_AFTER_PROTECTION")
+        self.ack_all(); self.when+=timedelta(seconds=5)
+        r=self.sweep(exit_policies=p,stage2_policies={A[0]:dict(trigger_basis="FRESH_BID",candidate_id=A[0],max_effective_price_eur=1,max_position_loss_eur=100)})
+        self.assertEqual(r["new_receipts"],0); self.assertEqual(r["positions"][0]["stage2_status"],"CANCELLED_AFTER_PROTECTION")
+        original=pos.position_inventory(self.j,SERIES,self.ack)["positions"][A[0]]["stop"]
+        altered={A[0]:{**p[A[0]],"break_even_r":2}}
+        self.assertFalse(self.sweep(exit_policies=altered)["strategy_checks_complete"])
+        self.assertEqual(pos.position_inventory(self.j,SERIES,self.ack)["positions"][A[0]]["stop"],original)
+
     def cloud(self, sid):
         return dict(series_id=SERIES,status="active",strategy_revision=REV,observed_at_utc=self.clock(),config=dict(
             series_id=SERIES,strategy_revision=REV,release_repo_sha=REPO,runtime_bundle_fingerprint_sha256=BUNDLE,
