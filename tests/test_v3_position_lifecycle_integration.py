@@ -292,4 +292,45 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertEqual(before,set(self.j.glob("*.json"))); self.assertEqual(self.calls,[])
 
 
+    def test_native_dispatch_contract_cash_hold_and_protection(self):
+        # The real native dispatcher and original owner lock; fixture transport
+        # and clock only. This is not a physical Windows/Cloud release proof.
+        from paper_evaluator.v3_paper_minipc_native_launcher_v1 import dispatch_one_owned_paper_phase
+        self.fill(A); self.ack_all()
+        policy=self.exit_policy(A); del policy["candidate_id"]
+        contract=dict(kind="V3_POSITION_EXECUTION_CONTRACT_V1",series_id=SERIES,strategy_fingerprint_sha256=STRATEGY,
+            explicit_owner_strategy_decision="APPROVED_PAPER_EXIT_PARAMETERS_AND_BUDGET",owner_strategy_decision_sha256="d"*64,
+            economic_evidence_sha256="e"*64,budget_source_sha256="f"*64,initial_budget_eur=50.3,effective_from_utc=self.clock(),
+            existing_positions_policy="ORIGINAL_STOP_ONLY",exit_policy=policy,stage2_policy=None)
+        common=dict(series_id=SERIES,repo_sha=REPO,bundle_sha256=BUNDLE,strategy_sha256=STRATEGY,
+            journal=self.j,capture_dir=self.c,model_reservations=self.m,ack_file=self.ack,
+            read_active_series=self.cloud,clock_now=self.clock)
+        def protect(c):
+            return dispatch_one_owned_paper_phase(phase="FOLLOWUP_6H24H72H",position_sweep=True,
+                source_capture=self.no_capture,source_ticker=self.ticker,position_execution_contract=c,**common)
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.05,"ask":A[4]*1.051}
+        r=protect(contract)
+        self.assertAlmostEqual(r["accounting"]["spendable_cash_eur"],0)
+        candidate={"candidate_id":"budget-next","entry_origin":"SCANNER",
+                   "kind":"CANONICAL_CANDIDATE_HANDOFF_V1","action":"REVIEW_ONLY_NOT_ORDER"}
+        preflight=dict(series_id=SERIES,selected_candidates=[candidate],ingress={"capacity_deferred_originals":[]},
+            prospective_first_1m_capture_enrollment=[{}],review_preflights=[{"candidate_id":"budget-next","eligible_for_full_model_review":True}],
+            paper_writer_active=False,model_http_authorized=False)
+        before=set(self.j.glob("*.json"))
+        r=dispatch_one_owned_paper_phase(phase="FIRST_SCANNER_MODEL_P4",candidate=candidate,preflight=preflight,
+            source_capture=self.no_capture,position_execution_contract=contract,**common)
+        self.assertEqual(r["status"],"FIRST_SCANNER_POSITION_BUDGET_HOLD")
+        self.assertEqual(set(self.j.glob("*.json")),before)
+        self.calls.clear()
+        with self.assertRaises(ValueError): protect({**contract,"strategy_fingerprint_sha256":"0"*64})
+        self.assertEqual(self.calls,[])
+        # Exhausted capital cannot suppress a pre-existing protective sale.
+        self.when+=timedelta(seconds=5)
+        self.quotes["ALGOEUR"]={"bid":A[5]*.98,"ask":A[5]*.981}
+        self.assertEqual(protect(contract)["open_positions_after"],0)
+        self.assertIsNone(pos.financial_snapshot(pos.position_inventory(self.j,SERIES,self.ack),50.3)["spendable_cash_eur"])
+        self.ack_all()
+        self.assertGreater(pos.financial_snapshot(pos.position_inventory(self.j,SERIES,self.ack),50.3)["spendable_cash_eur"],0)
+
+
 if __name__ == "__main__": unittest.main()
