@@ -32,12 +32,25 @@ function paperFinanceModel(v){
  return {entry_count:f.entry_count,entry_notional_eur:f.entry_notional_eur,entry_fees_eur:f.entry_fees_eur,entry_cash_out_eur:f.entry_cash_out_eur,byId};
 }
 function paperFinanceEur(x,digits=2){return typeof x==='number'&&Number.isFinite(x)?new Intl.NumberFormat('de-DE',{style:'currency',currency:'EUR',maximumFractionDigits:digits}).format(x):'Nicht belegt';}
+function paperFinanceBudgetModel(v){
+ const b=v?.paper_budget,s=v?.series;
+ if(!b||b.kind!=='PAPER_APP_BUDGET_V1'||b.currency!=='EUR'||b.real_money!==false||b.source!=='OWNER_CONFIGURED_PAPER'||!Array.isArray(s)||s.length!==1||s[0]?.status!=='active'||typeof s[0].series_id!=='string'||!s[0].series_id.startsWith('PAPER-V3-')||b.series_id!==s[0].series_id||b.read_at!==v.read_at||!Number.isFinite(Date.parse(v.read_at))||typeof b.amount_eur!=='number'||!Number.isFinite(b.amount_eur)||b.amount_eur<=0||b.amount_eur>1000000000||Math.abs(b.amount_eur*100-Math.round(b.amount_eur*100))>0.00001)return null;
+ return b;
+}
 function paperFinanceSummary(v,current,finance=paperFinanceModel(v)){
  const head=el('div',undefined,'paper-finance-head');
  const heading=el('div');
  heading.append(el('small','PAPER · AKTIVE SERIE','paper-finance-eyebrow'),el('h3','Finanzübersicht'));
  head.append(heading,el('span',current?(finance?'Kaufdaten belegt':'Finanzdaten fehlen'):'Letzter Abruf · nicht aktuell',current&&finance?'paper-finance-state good':'paper-finance-state warn'));
  const p=panel(head);p.className+=' paper-finance';
+ const budget=paperFinanceBudgetModel(v);
+ const balance=budget&&finance?Math.round((budget.amount_eur-finance.entry_cash_out_eur)*100)/100:null;
+ const capital=el('div',undefined,'paper-finance-kpis paper-finance-budget');
+ for(const [label,value,note] of [['Paper-Startbudget',budget?paperFinanceEur(budget.amount_eur):null,'Fiktiv · zentral änderbar'],['Rechnerischer Budgetrest',balance!==null?paperFinanceEur(balance):null,'Budget minus Kaufkosten · ohne Verkäufe']]){
+  const tile=el('div',undefined,'paper-finance-kpi');
+  tile.append(el('small',label),el('strong',value??'Nicht belegt','paper-finance-number'+(value===null?' paper-finance-missing':'')),el('small',note));capital.append(tile);
+ }
+ p.append(capital);
  const stats=el('div',undefined,'paper-finance-kpis');
  const items=[['Kaufkosten gesamt',finance?paperFinanceEur(finance.entry_cash_out_eur):null,'Inkl. Kaufgebühren'],['Kaufvolumen',finance?paperFinanceEur(finance.entry_notional_eur):null,'Ohne Gebühren'],['Kaufgebühren',finance?paperFinanceEur(finance.entry_fees_eur):null,'Seit Serienbeginn'],['Einstiegsbelege',finance?String(finance.entry_count):null,'Gesamte aktive Serie']];
  for(const [i,[label,value,note]] of items.entries()){
@@ -53,12 +66,12 @@ function paperFinanceSummary(v,current,finance=paperFinanceModel(v)){
  const secondary=el('div',undefined,'paper-finance-secondary');
  secondary.append(el('h4','Noch nicht belegbar'));
  const grid=el('div',undefined,'paper-finance-unknown');
- for(const label of ['Gesamtbudget','Frei verfügbares Kapital','Aktuell gebundenes Kapital','Aktueller Positionswert','Verkaufserlöse','Offene Positionen und Restmengen','Abgeschlossene Positionen','Realisierter Nettogewinn / -verlust','Unrealisierter Nettogewinn / -verlust','Gesamtrendite','Trefferquote']){
+ for(const label of ['Frei verfügbares Kapital','Aktuell gebundenes Kapital','Aktueller Positionswert','Verkaufserlöse','Offene Positionen und Restmengen','Abgeschlossene Positionen','Realisierter Nettogewinn / -verlust','Unrealisierter Nettogewinn / -verlust','Gesamtrendite','Trefferquote']){
   const cell=el('div',undefined,'paper-finance-unknown-item');
   cell.append(el('span',label),el('small','Nicht belegt'));grid.append(cell);
  }
  secondary.append(grid);p.append(secondary);
- p.append(el('small','Kaufkosten sind kein aktueller Kapitalbestand. Restmengen, Positionswerte und Nettoergebnisse werden nicht aus fehlenden Abschlussbelegen abgeleitet.','paper-finance-note'));
+ p.append(el('small','Der rechnerische Budgetrest ist kein belegtes verfügbares Kapital. Restmengen, Positionswerte und Nettoergebnisse benötigen einen bestätigten Positionsbestand.','paper-finance-note'));
  return p;
 }
 function paperTradeReceiptCard(d,finance=null){
