@@ -386,4 +386,81 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertGreater(pos.financial_snapshot(pos.position_inventory(self.j,SERIES,self.ack),50.3)["spendable_cash_eur"],0)
 
 
+    def budget_projection(self, amount):
+        return dict(kind="PAPER_APP_BUDGET_V1",series_id=SERIES,read_at=self.clock(),
+                    currency="EUR",amount_eur=amount,source="OWNER_CONFIGURED_PAPER",real_money=False)
+
+    def test_shared_budget_changes_preserve_positions_and_ack(self):
+        self.fill(A);self.fill(B);self.ack_all()
+        def sweep(amount):
+            return self.sweep(require_shared_paper_budget=True,
+                shared_budget_projection=None if amount is None else self.budget_projection(amount))
+        r=sweep(800);self.assertAlmostEqual(r["accounting"]["open_cost_eur"],100.6)
+        self.assertAlmostEqual(r["accounting"]["spendable_cash_eur"],699.4)
+        self.assertIsNone(r["accounting"]["initial_budget_eur"])
+        self.assertEqual(r["accounting"]["configured_paper_budget_eur"],800)
+        self.assertTrue(r["new_intake_allowed_before_recheck"])
+        r=sweep(100);self.assertAlmostEqual(r["accounting"]["available_cash_eur"],-.6)
+        self.assertEqual(r["accounting"]["spendable_cash_eur"],0)
+        self.assertFalse(r["new_intake_allowed_before_recheck"])
+        self.assertTrue(r["position_checks_complete"]);self.assertEqual(r["new_receipts"],0)
+        self.assertAlmostEqual(sweep(900)["accounting"]["spendable_cash_eur"],799.4)
+        stale=self.budget_projection(800);self.when+=timedelta(seconds=91)
+        r=self.sweep(require_shared_paper_budget=True,shared_budget_projection=stale)
+        self.assertIsNone(r["accounting"]["spendable_cash_eur"]);self.assertFalse(r["new_intake_allowed_before_recheck"])
+        self.quotes["ALGOEUR"]={"bid":A[5]*.98,"ask":A[5]*.981}
+        r=sweep(None);self.assertEqual(r["open_positions_after"],1)
+        self.assertTrue(r["position_checks_complete"]);self.assertEqual(r["new_receipts"],1)
+        self.assertEqual(sweep(800)["new_receipts"],0)
+        self.assertIsNone(sweep(800)["accounting"]["spendable_cash_eur"])
+        self.ack_all();self.assertGreater(sweep(800)["accounting"]["spendable_cash_eur"],699.4)
+
+    def test_shared_budget_projection_validation_and_transport(self):
+        b=self.budget_projection(800);v=dict(ok=True,kind="V3_PAPER_ACTIVE_SERIES_READONLY_V1",
+            series_id=SERIES,status="active",strategy_revision=REV,read_only=True,orders=False,
+            real_money_actions=False,cloud_cas_performed=False,physical_release_proofs_credited=0,
+            observed_at_utc=self.clock(),config={},paper_budget=b)
+        read=lambda:sync.read_active_paper_series(series_id=SERIES,token="test-only-not-credential-00000000",post=lambda *a:v)
+        self.assertEqual(pos.shared_paper_budget(read(),SERIES,self.clock()),b)
+        for key,value in (("amount_eur",True),("amount_eur",800.001),("amount_eur",float("nan")),
+                          ("series_id","OTHER"),("real_money",True),("currency","USD"),("read_at","2026-01-01T00:00:00Z")):
+            v["paper_budget"]={**b,key:value}
+            self.assertIsNone(pos.shared_paper_budget(read(),SERIES,self.clock()))
+        del v["paper_budget"];self.assertIsNone(pos.shared_paper_budget(read(),SERIES,self.clock()))
+
+    def test_native_shared_budget_hold_without_strategic_contract(self):
+        # Actual source dispatcher, original lock and live-read seam. Fixture
+        # transport only: no production release authority or price requests.
+        from paper_evaluator.v3_paper_minipc_native_launcher_v1 import dispatch_one_owned_paper_phase
+        self.fill(A);self.ack_all();amount=[800]
+        def cloud(sid):
+            v=self.cloud(sid)
+            if amount[0] is not None:v["paper_budget"]=self.budget_projection(amount[0])
+            return v
+        common=dict(series_id=SERIES,repo_sha=REPO,bundle_sha256=BUNDLE,strategy_sha256=STRATEGY,
+            journal=self.j,capture_dir=self.c,model_reservations=self.m,ack_file=self.ack,
+            read_active_series=cloud,clock_now=self.clock,require_shared_paper_budget=True)
+        def protect():
+            return dispatch_one_owned_paper_phase(phase="FOLLOWUP_6H24H72H",position_sweep=True,
+                source_capture=self.no_capture,source_ticker=self.ticker,**common)
+        self.assertAlmostEqual(protect()["accounting"]["spendable_cash_eur"],749.7)
+        amount[0]=50.3;r=protect();self.assertFalse(r["new_intake_allowed_before_recheck"])
+        self.assertTrue(r["position_checks_complete"]);self.assertEqual(r["new_receipts"],0)
+        candidate={"candidate_id":"budget-next","entry_origin":"SCANNER",
+                   "kind":"CANONICAL_CANDIDATE_HANDOFF_V1","action":"REVIEW_ONLY_NOT_ORDER"}
+        preflight=dict(series_id=SERIES,selected_candidates=[candidate],ingress={"capacity_deferred_originals":[]},
+            prospective_first_1m_capture_enrollment=[{}],review_preflights=[{"candidate_id":"budget-next","eligible_for_full_model_review":True}],
+            paper_writer_active=False,model_http_authorized=False)
+        before=set(self.j.glob("*.json"))
+        r=dispatch_one_owned_paper_phase(phase="FIRST_SCANNER_MODEL_P4",candidate=candidate,preflight=preflight,
+            source_capture=self.no_capture,**common)
+        self.assertEqual(r["status"],"FIRST_SCANNER_POSITION_BUDGET_HOLD")
+        self.assertEqual(set(self.j.glob("*.json")),before)
+        amount[0]=None;self.quotes["ALGOEUR"]={"bid":A[5]*.98,"ask":A[5]*.981}
+        self.assertEqual(protect()["open_positions_after"],0)
+        self.assertEqual(protect()["new_receipts"],0)
+        amount[0]=800;self.assertIsNone(protect()["accounting"]["spendable_cash_eur"])
+        self.ack_all();self.assertGreater(protect()["accounting"]["spendable_cash_eur"],749.7)
+
+
 if __name__ == "__main__": unittest.main()
