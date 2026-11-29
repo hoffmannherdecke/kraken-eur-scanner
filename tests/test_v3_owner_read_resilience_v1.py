@@ -690,5 +690,198 @@ class ExactPR793RecoveryStartBinding(unittest.TestCase):
             self.assertIn(record[key],"\n".join(changes))
         self.assertFalse(any(re.search(r"\b(?:Start-ScheduledTask|Enable-ScheduledTask|Remove-Item|Invoke-V3ReleasePg)\b",s) for s in changes))
 
+
+class R7OriginalProofBinding(unittest.TestCase):
+    """Actual integrated adapter and lease predicate; offline fixtures only."""
+
+    def test_exact_native_guard_delta_is_in_integrated_adapter(self):
+        gate = ROOT / "tools/v3_experimental_paper_technical_gate.py"
+        fn = next(n for n in ast.parse(gate.read_bytes()).body
+                  if getattr(n, "name", "") == "_pr692_original_proof_pins")
+        for patch_name, variable in (
+            ("v3-paper-postcas-proof-binding-20261129.patch", "owner_read_resilience_delta"),
+            ("v3-paper-postcas-native-guard-proof-binding-20261129.patch", "native_guard_delta"),
+        ):
+            import textwrap
+            patch = (ROOT / "tools" / patch_name).read_text(encoding="utf-8")
+            code = textwrap.dedent("\n".join(line[1:] for line in patch.splitlines()
+                       if line.startswith("+") and not line.startswith("+++")))
+            expected = ast.parse(code).body
+            actual = next(n for n in ast.walk(fn) if isinstance(n, ast.Assign)
+                          and any(isinstance(t, ast.Name) and t.id == variable for t in n.targets))
+            self.assertEqual(ast.dump(actual), ast.dump(expected[0]))
+            parent = next(n for n in ast.walk(fn) if isinstance(n, ast.If)
+                          and ast.dump(n) == ast.dump(expected[1]))
+            self.assertIsNotNone(parent)
+
+    def test_exact_original_manifest_and_r7_fail_closed(self):
+        gate = ROOT / "tools/v3_experimental_paper_technical_gate.py"
+        original = gate.read_bytes()
+        inventory = dict(line.split(" ", 1) for line in """\
+market_data/__init__.py 3b3a659c19761fbf52d3fc7c4f55e6424c6f2254f88997b362e891abc87441ba
+market_data/kraken_public_budget.py 26e075e6de5f50f67b68fc6ebad6247ec340f20e6589051cfb929203f0c517ad
+market_data/microstructure.py 922946bd4443a44e8b6ffc76abba0c6cae891c8db7a27d4a56b50d4d5a2d3957
+market_data/parity.py d3236e3fc90a739605a8859eec124c8c731a02f2d423c260a1001cbe3e4bc08c
+market_data/rest.py a77b90678ab9df5a1318a1abc7c81a3dcf2ce14348c20dd87f277708e3336b39
+market_data/runtime.py 37a6af3616952515f9411713f97e9cc119df50ed2419d28a1bbd48a6cc7a7d80
+market_data/stream.py 7c7952e524f958f033bdb568ac32e7330ee7673c21509789f738c84625f501b5
+market_data/test_parity.py c92adb2a8f24f77646ac0f497cf97e35655547cdf6d138fe670268aa939d4514
+market_data/universe.py 54a749e588fc391ac1ba8c24632c78fee3a095bd3ce0f3f517c1f16cdc664dde
+paper_context.py 6d97798ea4fc376111eb3578eed003059db3a97af659bef81cb384135179d7e3
+paper_evaluator/evaluate.py 6663023eb5883724f6c61ecd4737e41f75f7919cd6653f5c787e865e02eb4f06
+paper_evaluator/revalidate.py 64f6893a7f867b1c0596570ffdc2ff1faa296db7428d43d5ef42d33c1fbda1c2
+paper_evaluator/rule_based_paper_decision_v1.py 2f200158d2ee3a2abb87fc63aeb8935626ef59ee28f1341e9c82de0e86573d5b
+paper_evaluator/slack_action_push.py 8e80f5cb1abf424933d4e20f2c11c8e2397454b450e62d12c66dd478cf8e99e4
+paper_evaluator/successor_coin_entry_evidence_v1.py 892d92b57a3d4abeb34cdcacb1bf02f706342e1f14be036fe77e7e9f83e0323f
+paper_evaluator/v2r4_local_recheck.py c621b996e43fd93894bf5e009958f10ca9b185be22e95b1c43cd98a42821ca22
+paper_evaluator/v2r4_precandidate_discovery.py 8b44ab27911eb75b87cb0c9bf3f06986f501eca0c4482923a836538c8e1d2d61
+paper_evaluator/v2r4_precandidate_watcher.py a471dbbbd121b436dfcbadc6fd27e98971e4b1f30ea4c115720fd57514dbfe2d
+paper_evaluator/v2r4_trigger_contract.py f86a87d56e0ab38410ac4c9bbd4b061af995f8f5f8b271aefff973a9aaf73cff
+paper_evaluator/v2r4_trigger_plan.py 2cd1cd28d09af1f166ebbfd49edcd900dc208855281ca5af8e471560d7bab62c
+paper_evaluator/v2r4_wait_runtime.py fc8f303a964aacdddbc72d8e1de69b83e4e362ef338b06114bfaf0cde7280426
+paper_evaluator/v2r4_wait_watcher.py a636fb9b937d9ebcdad3956a66c69f8b9b3fe4a1c4affa79a0e530aac16e28c3
+paper_evaluator/v2r4_ws_shadow_watcher.py 62f728312652f69f0f8ad195a2d5f06fb8a2ecfe75e8c2950887c192a3d3d5c6
+paper_evaluator/v3_a_historical_learning_closure_v1.py bab376d3243258fe1aae763f12d96ba787435edc6e49b07a5e4b16df24bc22e5
+paper_evaluator/v3_b_bounded_shadow_five.py 2b6f97e2ea90a734f729af3a72d29b6af716fdfe669edf74402658e3a9e6f8b9
+paper_evaluator/v3_bounded_four_candidate_compare.py c33aac7cd71563079768c8f1187aec4c2ceb6d9fa875ca71660331dc49bd64de
+paper_evaluator/v3_continuity_fresh_review_candidate_v1.py 0f56f607ab0f6fe7654973b60fcdf48b6a132069d6a053fb71f032517c8f9b79
+paper_evaluator/v3_entry_handoff_probe.py 6b6a3c82d4d23c9f1a6143acf8bae3798075ac6fc39a8d561578ddea1b7419d2
+paper_evaluator/v3_experimental_continuity_volume_review_v1.py a90d027637d13091a0e65ee066deacc50c6de513cc304f0bfcabf8e9e49d4060
+paper_evaluator/v3_experimental_paper_family_router_v1.py a1a3ba570e33731cb7cbca16687dc9005a2e00ddb9b33df14d25b2f43b0e871f
+paper_evaluator/v3_experimental_paper_initial_review_v1.py 47a275936fcf5cafc9151de103a41078b1cfa9a3ee1a36e8d2245c4cb9224754
+paper_evaluator/v3_experimental_paper_journal_v1.py accdd2b59f54fa00ec1a0aacd46bfd91b444c9d6d56d2bbda4707b653f347b00
+paper_evaluator/v3_experimental_paper_model_prompt_v1.py a9e5b876ff846af6addfc785edc96319740ef30ba32bf4101c28708c5487f3b6
+paper_evaluator/v3_experimental_paper_pathwise_economics_v1.py bdcff9ae40d3849cc91a4387ee70091ee5eb976e415541464cfd6ba46b73fe20
+paper_evaluator/v3_extended_reentry_review_v1.py 0e40e34686f73d76f65ee532441a567b2b0f6c5956a1e0579ee77a35709dc53b
+paper_evaluator/v3_first_pit_presignal_15m_v1.py 6ebe4d92f6193b0cdc6e317d47880fed0d4f09aa79a84cd09c56608c42116200
+paper_evaluator/v3_full_entry_decision_candidate_v1.py 238abadf0eed9a2e582f4fcbe5d5322804042c372e264f2bfeb4b1f3ddf6c50a
+paper_evaluator/v3_one_shot_model_compare.py 2e75d15517afcce5036bda22b5c1f8048027aeb982ac55b493e538dcb6980051
+paper_evaluator/v3_p3_ab_five_bounded_research.py 05b6bfd821e6fe901a8af4d12341b04ed028a26c747d9ec9c60b81515c21c685
+paper_evaluator/v3_p3_early_5m_continuity_research_v1.py dc626dfb778a5862e34fa88a0069ef48087a011c530b904d0f85f5ce3259176b
+paper_evaluator/v3_p3_future_diagnostics_offline_v1.py 50a86146db38537d518c97a7f42196622b78f547549b5145c56b754282087d65
+paper_evaluator/v3_paper_cloud_receipt_sync_v1.py 416ad4667f92d2d519f093b82fd4652caf6ca78fd0471ebc4e8cdfb4610fcac3
+paper_evaluator/v3_paper_context_bridge_v1.py 489ea71f8920fa37645e2e6970675bb08590fd70b7d675b8418141be60aa204a
+paper_evaluator/v3_paper_existing_owner_source_bridge_v1.py ae9b1154e2918f1364c079aa4f4f9ca028844f6f42d3b9fd73d5aacad983092c
+paper_evaluator/v3_paper_h10_context_read_v1.py 0c5fc25b9fe673f4f5cbaa5dbe15706b87293cee40779699ebfc8c19cce90e80
+paper_evaluator/v3_paper_intake_receipt_stage_v1.py 78c77605a00b8eb0605fc1ceefafbfbdfe155a6876d90fb7927013bca7228595
+paper_evaluator/v3_paper_minipc_closed_1m_capture_v1.py a395ab04e3295c3f04354bb4afabf94f3017f4ee172e7bf7d40c2d899d32cc55
+paper_evaluator/v3_paper_minipc_followup_v1.py b35fc84a7ec10fd6fe2237e3e0e137125e2a5229822e5c7d7eed6dd0de2212f0
+paper_evaluator/v3_paper_minipc_learning_health_v1.py 3f06769374b783994994cb597a4f8c1f38595b44aca48374980c28529be3b651
+paper_evaluator/v3_paper_minipc_native_launcher_v1.py 048b1e048f113dfac4016f8c6b0895b58e28dfd0a160f7b755fdc260920364ca
+paper_evaluator/v3_paper_minipc_one_candidate_v1.py b3fc8f7ac79ca53f85154f23e40d1de747ad20104f2f886ba6ee20c7a7be4e22
+paper_evaluator/v3_paper_minipc_selective_tick_v1.py 9d5d277d0cfa5b5b6c7a3d11e7e3a08cb9100ba493e52eefd049728863ba75a0
+paper_evaluator/v3_paper_minipc_single_writer_smoke_v1.py 73aa6e93148b85e0af4ce73e8536ae736d559d168c9bf0e8608d966450560539
+paper_evaluator/v3_paper_missed_opportunity_followup_v1.py eede5332c0d8166f4f0cc9d7296d962ee9972d8f57bade2e4c00ceb31a8acf35
+paper_evaluator/v3_paper_native_scanner_input_v1.py 79c1526e70c4e600c7056e7c79d46106acdeae340a610c299fe7365016f0a685
+paper_evaluator/v3_paper_positive_source_entry_v1.py 80a12caef1a93856f4c61c1b3acb538098ded463786eb0a450292012f8d60599
+paper_evaluator/v3_paper_post_canary_evidence_verdict_v1.py 4e5b5f1406730c4794defa83f587b3f3a84559d9d6ad02fbdcbb36264f8858b4
+paper_evaluator/v3_paper_precas_wait_witness_v1.py d38564872dbdd27bfda889e82323f34a08a0853495d384be01bac4fc6003f0e3
+paper_evaluator/v3_paper_shared_candidate_intake_plan_v1.py 93660ef3cfc24c915cb2889ecb060011b0c08e3dadeca609b282ac285bc3de13
+paper_evaluator/v3_paper_signed_source_journal_stage_v1.py c223dc34fa5e7abff442a4c345c06259e188e346151b216c075636655521a6d1
+paper_evaluator/v3_paper_single_writer_preflight_v1.py ad370cb79b9e5e03bd3a1d00c9caba709e045f6c658edefc049a96d7b3bfbeb7
+paper_evaluator/v3_paper_source_owner_hmac_v1.py cc51f3af44179281846c42ea90970aa0ca0cd3557f177fdf9ea439e81cef8f83
+paper_evaluator/v3_paper_wait_observer_v1.py 8c22b429542899b6d2b6b0b6f5a6cdf8cfa3aa375e5dec2b721bf362f93a4106
+paper_evaluator/v3_second_leg_policy_candidate_v1.py fc389a533cbad06df2b4a1eeac059e243c30bb2b5753ebfae4751d1a2bd14ef6
+paper_evaluator/v3_wait_fresh_review_candidate_v1.py de84a451a872108db0fbb44f0a66a824d6afe8aafc2dc0b4c4dd6e381e98bf03
+research/v3/v3-experimental-paper-all-lessons-bundle-20261011.json d156bf9c6e21e75cf32059df8d1ad4ec621545325e18967dd59801d59f52249a
+supabase/functions/v3-paper-evidence-relay/index.ts 305c742242e586839d9a1e4880b79b4e4ebf8dd4f4ab39e70be7ddf53a38aa8b
+supabase/v3-cas-audit-stage4-followup-release.sql 848a3f1086c9ed214cf1e28cfdb9a5a72082b5676fd7117b43f97c1a0327350e
+supabase/v3-cas-audit-stage5-original-epoch-seal-INACTIVE.sql 1ae8282be2542fa75fb9f86f99f42a99d9886756ceefe7911e2220b229bc26fa
+supabase/v3-cas-prepared-fence-abort-INACTIVE.sql 86dfebe688eda78ba14000a63f534e3295af63dcf19c48e07aab26d75e76fbd6
+supabase/v3-cas-prepared-fence-abort-release.sql 7e238d1c469563176d1fe40ccbfd17dc9fccfd6bdac1e3f2127735d2fbf339fe
+supabase/v3-cas-prepared-fence-abort-release-readback.sql 8b29462ea37ce69072e415fa3d0afecfdf4d24486d7fbc8033ed7118a08e6950
+supabase/v3-experimental-paper-atomic-cas-INACTIVE-20261013.sql 8b27c2392c2c8165660a40e15f5ab896c99da39befcd2201e43220acaa2e1251
+tools/check-minipc-v3-physical-writer-readiness.ps1 596306defa076402aaad1a9e52c0af5b9420185ce3a0bcecdfc9e038229c9260
+tools/minipc-runtime-supervisor.ps1 25d318f8b5f9fefd91fc28921719e3549e4e19fca1e1bc898e9561d158b49c96
+tools/minipc-v3-paper-cutover-operator-INACTIVE.ps1 3f1649306ef6ae6da13ee521849e36e47a8842de3f40f1f5af849f640ef892e7
+tools/paper_series_transition_guard.py c6bf0d531ea1986159343fa73b3372285aac1af244c86f20d89ec373b8b9438d
+tools/v3_experimental_paper_technical_gate.py 85cd005c053f457156ae2dacb37dfa0a66ab1b91ada815536cb0f0f1083eea4c
+tools/v3-notebook-cas-audit-original-readonly-witness-INACTIVE.ps1 76ce704d5a44e757de85bdcb890bcf2f2e90f7824a60e1af6e5e4f10c377dae7
+tools/v3-one-time-originalhost-release.psm1 011480507001212cf9e3e2ee4405886b72f9150a7cf3eedf20d6d93a1dc3c7f0
+tools/v3-one-time-paper-release.ps1 1f52c33454fa7b2ae484be2993a54adc6423f2070dad15a8c78cf9e5dc5dda4c
+tools/v3-one-time-release.ps1 55fd1e9a47fb91c9b30e564b43c82c48055471e03a00bf3ca99f3784b4f5dd11
+tools/v3-one-time-release-authorization.psm1 03729fbe7b431ee45fa2598cee8578f6ef3ff0be954579054146153388953c40
+tools/v3-paper-positive-source-candidate.py fe4ec43f5105bd5e1967d20cc71358704db895b4fc8863e03606f94acb962090
+""".splitlines())
+        self.assertEqual(len(inventory), 84)
+        rel = "tools/v3_experimental_paper_technical_gate.py"
+        old_commit = "46c5abbd6af16266c1229943db973dc9d6b2fb4f"
+        r7_commit = "da386ecc15ea1d2df207628d3f5016126961518f"
+        def check(inv, commit=old_commit, post=True, altered_gate=False,
+                  wrong_python=False, duplicate=False):
+            with tempfile.TemporaryDirectory() as t:
+                stage = Path(t) / "Staging" / ("V3Paper-INACTIVE-" + commit[:12])
+                p = stage / rel
+                p.parent.mkdir(parents=True)
+                raw = original + (b"\n# modified core\n" if altered_gate else b"")
+                p.write_bytes(raw)
+                inv = dict(inv, **{rel:hashlib.sha256(raw).hexdigest()})
+                rows = [{"relative_path":k,"sha256":v} for k,v in inv.items()]
+                if duplicate:
+                    rows.append(rows[0])
+                (stage/"v3-paper-inactive-source-manifest.json").write_text(
+                    json.dumps({"source_git_sha":commit,"source_manifest":rows}))
+                fake = Path(t)/"offline-interpreter-fixture"
+                fake.write_bytes(b"OFFLINE_INTERPRETER_FIXTURE")
+                def digest(data=b""):
+                    if data==b"OFFLINE_INTERPRETER_FIXTURE" and not wrong_python:
+                        return SimpleNamespace(hexdigest=lambda:
+                            "72b29481593c5da37c99248c82777fbfb56217ea7809b771bc760d0a9ecb179b")
+                    return hashlib.sha256(data)
+                env = load(p, ["_pr692_original_proof_pins"],
+                           hashlib=SimpleNamespace(sha256=digest),
+                           sys=SimpleNamespace(flags=SimpleNamespace(optimize=0),executable=str(fake)),
+                           __file__=str(p))
+                return env["_pr692_original_proof_pins"](pr699=True,postcas_reuse=post)
+        self.assertEqual(check(inventory), (
+            "edf23b4553d3a6a7221dc64d55e9bffc64215a554b5de0d3978b68e4782e7d37",
+            "891658b679e20b9fc17a2f7c949f65ee73ebb808b352b8e8a134ca9189166721"))
+        self.assertIsNone(check(inventory,commit=r7_commit))
+        for kw in (dict(post=False),dict(altered_gate=True),dict(wrong_python=True),dict(duplicate=True)):
+            self.assertIsNone(check(inventory,**kw))
+        # Added/changed R7 positions, journals, relay and capital logic must
+        # never be normalized by the old post-CAS compatibility rule.
+        for key in ("paper_evaluator/v3_paper_position_protection_v1.py",
+                    "paper_evaluator/v3_paper_exit_replay_v1.py",
+                    "paper_evaluator/v3_experimental_paper_journal_v1.py",
+                    "paper_evaluator/v3_paper_cloud_receipt_sync_v1.py",
+                    "supabase/functions/v3-paper-evidence-relay/index.ts"):
+            self.assertIsNone(check(dict(inventory,**{key:"a"*64})))
+
+    def test_current_unbounded_lease_exact_binding(self):
+        tree = ast.parse(LAUNCHER.read_bytes())
+        fn = next(n for n in tree.body if getattr(n,"name","") ==
+                  "dispatch_after_native_release_readback")
+        node = next(n for n in fn.body if isinstance(n,ast.If)
+                    and ast.unparse(n.test)=="postcas_reuse or unbounded_packet")
+        compiled = compile(ast.Module(body=[node],type_ignores=[]),"actual native lease","exec")
+        scope = "V3_PAPER_RUNTIME_UNTIL_REVOKED"
+        kind = "V3_NATIVE_UNBOUNDED_PAPER_RUNTIME_SPEC_V1"
+        spec = dict(kind=kind,phase="REPEATED_PAPER",candidate=None,preflight=None,release_root="root")
+        for field in ("series_id","repo_sha","bundle_sha256","strategy_sha256",
+                      "journal","capture_dir","model_reservations","ack_file"):
+            spec[field] = field
+        lease = dict(scope=scope,runtime_spec=spec,approval_sha256="a"*64,
+                     not_before_utc=(NOW-timedelta(seconds=1)).isoformat(),expires_at_utc=None)
+        def check(current):
+            exec(compiled,dict(globals(),postcas_reuse=True,unbounded_packet=True,
+                report={"runtime_lease":current},phase_args=dict(spec),release_root="root",
+                UNBOUNDED_SCOPE=scope,UNBOUNDED_SPEC=kind,
+                REPEATED_SPEC="V3_NATIVE_REPEATED_PAPER_RUNTIME_SPEC_V1",
+                FILE_SHA=re.compile("[a-f0-9]{64}"),_originalhost_wall_clock_utc=lambda:NOW,
+                release_packet={"bounded_research_scope":{"max_observation_days":None}}))
+        check(lease)
+        for kw in (dict(scope="V3_PAPER_RUNTIME_REPEATED"),dict(approval_sha256="bad"),
+                   dict(not_before_utc=(NOW+timedelta(seconds=1)).isoformat()),
+                   dict(expires_at_utc=""),dict(runtime_spec=None)):
+            with self.assertRaises(ValueError):
+                check(dict(lease,**kw))
+        for k in spec:
+            with self.assertRaises(ValueError):
+                check(dict(lease,runtime_spec=dict(spec,**{k:"wrong"})))
+        with self.assertRaises(ValueError):
+            check(None)
+
+
 if __name__ == "__main__":
     unittest.main()

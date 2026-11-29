@@ -529,8 +529,18 @@ def dispatch_after_native_release_readback(*,
             and any(phase_args.get(key) is not None
                     for key in ("approval","model_key","model_client"))):
         raise ValueError("free-rule release forbids paid-model inputs")
-    proof_errors = validate_experimental_paper_packet(
-        release_root, REVISION, release_packet)
+    # Historical pre-CAS evidence remains evidence of its original run.
+    # Only the exact already committed successor may reuse it, and only
+    # the authenticated current repeated-runtime authority below can run it.
+    postcas_reuse = (release_packet.get("historical_proof_reuse") ==
+                     "PR699_PR700_EXACT_POSTCAS_REUSE_20261124_V1")
+    if postcas_reuse:
+        proof_errors = validate_experimental_paper_packet(
+            release_root, REVISION, release_packet,
+            postcas_runtime_series=phase_args["series_id"])
+    else:
+        proof_errors = validate_experimental_paper_packet(
+            release_root, REVISION, release_packet)
     if proof_errors:
         raise ValueError("six independent release proof envelopes incomplete: "
                          + proof_errors[0])
@@ -685,6 +695,43 @@ def dispatch_after_native_release_readback(*,
             raise ValueError("native originalhost release readback stale or future")
     except (KeyError, AttributeError, TypeError, OverflowError) as exc:
         raise ValueError("native originalhost readback timestamp invalid") from exc
+    if postcas_reuse or unbounded_packet:
+        # The signed originalhost provider has already checked the live
+        # committed CAS receipt, activation binding and exact runtime spec.
+        # A historical proof must never authorize a one-shot/pre-CAS path.
+        lease = report.get("runtime_lease")
+        spec = lease.get("runtime_spec") if isinstance(lease, dict) else None
+        if (not isinstance(lease, dict)
+                or lease.get("scope") != (UNBOUNDED_SCOPE if unbounded_packet else "V3_PAPER_RUNTIME_REPEATED")
+                or not isinstance(lease.get("approval_sha256"), str)
+                or FILE_SHA.fullmatch(lease["approval_sha256"]) is None
+                or not isinstance(spec, dict)
+                or spec.get("kind") != (UNBOUNDED_SPEC if unbounded_packet else REPEATED_SPEC)
+                or spec.get("phase") != "REPEATED_PAPER"
+                or spec.get("candidate") is not None or spec.get("preflight") is not None
+                or any(spec.get(k) != phase_args[k] for k in
+                       ("series_id", "repo_sha", "bundle_sha256", "strategy_sha256"))
+                or any(spec.get(k) != str(phase_args[k]) for k in
+                       ("journal", "capture_dir", "model_reservations", "ack_file"))
+                or spec.get("release_root") != str(release_root)):
+            raise ValueError("historical post-CAS proof reuse requires exact current repeated runtime authority")
+        try:
+            lease_start = datetime.fromisoformat(lease["not_before_utc"])
+            current = _originalhost_wall_clock_utc()
+            if lease_start.utcoffset() is None or lease_start > current:
+                raise ValueError("outside current signed operating scope")
+            expiry = lease["expires_at_utc"]
+            if unbounded_packet:
+                if expiry is not None:
+                    raise ValueError("unbounded Paper authorization must have null expiry")
+            else:
+                lease_end = datetime.fromisoformat(expiry)
+                if (lease_end.utcoffset() is None or current >= lease_end
+                        or not 0 < (lease_end-lease_start).total_seconds() <=
+                               release_packet["bounded_research_scope"]["max_observation_days"] * 86400):
+                    raise ValueError("outside current signed operating scope")
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("historical post-CAS proof reuse requires current runtime lease") from exc
     # No additional run loop, schedule, model call, Paper authority or Cloud
     # writer is introduced here; the existing worker locks and guards own it.
     if "runtime_lease" in report:
