@@ -312,5 +312,54 @@ Write-Output 'PR784_POSTCAS_POWERSHELL_SCHEMA_PASS'
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.strip(), "PR784_POSTCAS_POWERSHELL_SCHEMA_PASS")
 
+
+class ExactPostcasProofLineage(unittest.TestCase):
+    def test_exact_delta_only_and_original_followup_normalization(self):
+        # Exercise the actual added AST, not an alternate implementation.
+        # Full manifest lineage was separately exercised against the original
+        # installed gate in the isolated differential test. No native key,
+        # proof or runtime permission is simulated as production evidence.
+        import textwrap
+        patch = (ROOT / "tools/v3-paper-postcas-proof-binding-20261129.patch").read_text(
+            encoding="utf-8").splitlines()
+        added = textwrap.dedent("\n".join(line[1:] for line in patch
+                              if line.startswith("+") and not line.startswith("+++")))
+        tree = ast.parse(added)
+        self.assertEqual(len(tree.body), 2)
+        mapping = ast.literal_eval(tree.body[0].value)
+        expected = {
+            "paper_evaluator/v3_paper_minipc_native_launcher_v1.py": (
+                "51b7eff1c8b2289321991f00cb380e9c5f6b0febb36f2d8323b86c7b3edf15e4",
+                "253a4f6a3f493be5d0a8d711cc99cc656217d44aad41c9ed37300538674457aa"),
+            "tools/v3-one-time-release-authorization.psm1": (
+                "831f4f2db83e99e42f268cb1d310b22030b66539a240029a442abbc777080fc5",
+                "03729fbe7b431ee45fa2598cee8578f6ef3ff0be954579054146153388953c40"),
+        }
+        self.assertEqual(mapping, expected)
+        self.assertFalse(any(isinstance(n, (ast.Return, ast.Import, ast.ImportFrom))
+                             for n in ast.walk(tree)))
+        compiled = compile(tree, "exact-postcas-delta", "exec")
+        def normalize(inv, post):
+            env = {"inventory": dict(inv), "postcas_reuse": post}
+            exec(compiled, env)
+            return env["inventory"]
+        old = {k: v[0] for k, v in expected.items()}
+        new = {k: v[1] for k, v in expected.items()}
+        for k in ("unchanged-followup", "unchanged-guard"):
+            old[k] = new[k] = "f"*64
+        self.assertEqual(normalize(new, True), old)
+        self.assertEqual(normalize(new, False), new)
+        self.assertEqual(normalize(old, True), old)
+        for k in expected:
+            for v in (old[k], "0"*64):
+                mixed = dict(new, **{k: v})
+                self.assertEqual(normalize(mixed, True), mixed)
+            missing = dict(new)
+            del missing[k]
+            self.assertEqual(normalize(missing, True), missing)
+        # Exact subsequent historical map is retained as unchanged context.
+        self.assertIn("         if postcas_reuse and all(inventory.get(path) == new", patch)
+        self.assertIn("                 for path, (_, new) in followup_repair_delta.items()):", patch)
+
 if __name__ == "__main__":
     unittest.main()
