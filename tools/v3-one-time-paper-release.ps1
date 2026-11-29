@@ -926,7 +926,7 @@ function Invoke-V3OneTimePaperRelease {
  $leases=Open-V3ReleasePackageReadLease $PackageRoot $inventory
  $mutex=$null;$held=$false;$intakePair=$null
  try{
-  $pin=Assert-V3ReleaseAuthorityAdmission (Read-V3ReleaseLocalBytes $AuthorityAdmissionJson) $ExpectedAuthorityAdmissionSha256 $ExpectedReleaseCommit
+  $pin=Assert-V3ReleaseAuthorityAdmission (Read-V3ReleaseLocalBytes $AuthorityAdmissionJson) $ExpectedAuthorityAdmissionSha256 $ExpectedReleaseCommit -UseExistingCadenceRead:($Mode -in @('PaperHostReadback','PaperRuntimeBootstrap'))
   $repeated=$false
   if($Mode -in @('PaperHostReadback','PaperRuntimeBootstrap')){
    # This untrusted discriminator selects the signature scope only.
