@@ -1,0 +1,59 @@
+--- a/tools/check-minipc-v3-physical-writer-readiness.ps1
++++ b/tools/check-minipc-v3-physical-writer-readiness.ps1
+@@ -360,3 +360,24 @@
++# Only an exception from this exact read-only CIM call can mark incomplete
++# process evidence. No retry marker for a negative identity or unknown error.
++function Read-V3PostCasCimProcess([int]$ProcessId,[bool]$RetryEligible){
++ try{
++  Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction Stop
++ }catch{
++  $v3PostCas.native_process_read_failure='CIM_OTHER'
++  if($RetryEligible){
++   $e=$_.Exception
++   if($e -is [System.TimeoutException]){
++    $v3PostCas.native_process_read_failure='CIM_TIMEOUT'
++   }elseif(($e -is [Runtime.InteropServices.COMException] -or
++             $e -is [Microsoft.Management.Infrastructure.CimException]) -and
++            $e.HResult -in @(-2147023174,-2147023173,-2147417846)){
++    # RPC server unavailable/busy or RPC_E_SERVERCALL_RETRYLATER only.
++    $v3PostCas.native_process_read_failure='CIM_RPC_BUSY'
++   }
++  }
++  throw
++ }
++}
+ # Reuse the existing Supervisor's POST-CAS local observer; do not create a
+ # second Windows supervisor, new task, or self-asserted Cloud release receipt.
+ # This read-only inventory is deliberately insufficient to activate V3.
+@@ -373,4 +394,5 @@
+  native_task_stage_path_shape_match=$false
+  native_task_loaded_module_independently_verified=$false
++ native_process_read_failure=$null
+  native_python_parent_process_observed=$false
+  native_python_parent_matches_task_action_hint=$false
+@@ -423,7 +445,13 @@
+     $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+     $v3PostCas.native_powershell_process_token_is_system=($sid -ceq 'S-1-5-18')
+-    $thisProcess=Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop
++    $readEligible=($v3PostCas.native_powershell_process_token_is_system -eq $true -and
++       [string]$nativeV3.State -ceq 'Running' -and
++       $v3PostCas.native_task_principal_system -eq $true -and
++       $v3PostCas.native_task_has_one_action -eq $true -and
++       [string]$nativeV3.TaskPath -ceq '\' -and
++       [string]$nativeV3.Settings.MultipleInstances -ceq 'IgnoreNew')
++    $thisProcess=Read-V3PostCasCimProcess $PID $readEligible
+     if($null -ne $thisProcess -and [int]$thisProcess.ParentProcessId -gt 0) {
+      $parentId=[int]$thisProcess.ParentProcessId
+-     $parentProcess=Get-CimInstance Win32_Process -Filter "ProcessId=$parentId" -ErrorAction Stop
++     $parentProcess=Read-V3PostCasCimProcess $parentId $readEligible
+      if($null -ne $parentProcess -and [string]$parentProcess.Name -match '(?i)^pythonw?\.exe$') {
+@@ -440,4 +468,8 @@
+        $parentBorn=([datetime]$parentProcess.CreationDate).ToUniversalTime()
+        $childBorn=([datetime]$thisProcess.CreationDate).ToUniversalTime()
+-       $freshParent=@(Get-CimInstance Win32_Process -Filter "ProcessId=$parentId" -ErrorAction Stop)
++       $priorParentMatch=($readEligible -and $parentBorn -le $childBorn -and
++        $parentBorn -le (Get-Date).ToUniversalTime() -and
++        [string]::Equals($parentExe,$exe,[StringComparison]::OrdinalIgnoreCase) -and
++        -not [string]::IsNullOrEmpty($argsText) -and $parentArgs.Contains($argsText))
++       $freshParent=@(Read-V3PostCasCimProcess $parentId $priorParentMatch)
+        $stableParent=(
