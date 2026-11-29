@@ -37,35 +37,74 @@ function messageCenterHistory(v,observed){
 function messageCenterPermission(n){
  return n==='unbounded'?['Unbefristete Paper-Freigabe belegt','good']:n==='expired'||n==='review_due'?['Prüfhinweis zur Betriebsfrist oberhalb der Übersicht beachten','warn']:n==='not_due'?['Zuletzt belegte Frist noch nicht fällig','muted']:['Betriebsberechtigung nicht eindeutig belegt','muted'];
 }
+// Optional original-data projection, not a new monitoring or Slack source.
+function messageCenterOps(v,now,current){
+ const at=Date.parse(v?.read_at),o=v?.ops_notices,valid=o?.kind==='APP_OPS_NOTICES_V1'&&o.read_at===v.read_at&&Number.isFinite(at);
+ const validTime=x=>typeof x==='string'&&Number.isFinite(Date.parse(x))&&Date.parse(x)<=at;
+ const events=[],missing=[];let disk=null;
+ for(const [key,label] of [['mini','Mini-PC-Erreichbarkeit'],['process','Prozessüberwachung']]){
+  const r=valid?o[key]:null;
+  if(!r||!validTime(r.updated_at)||['last_alert_at','last_recovery_at'].some(k=>r[k]!==null&&(!validTime(r[k])||Date.parse(r[k])>Date.parse(r.updated_at)))){missing.push(label);continue;}
+  for(const [k,kind] of [['last_alert_at','Warnung'],['last_recovery_at','Entwarnung']])if(r[k]&&Date.parse(r[k])>=at-7*86400000)events.push({source:label,kind,at:r[k]});
+ }
+ events.sort((a,b)=>Date.parse(b.at)-Date.parse(a.at));
+ const d=valid?o.disk:null;
+ if(d&&typeof d.ok==='boolean'&&validTime(d.observed_at)){
+  const numeric=typeof d.free_gb==='number'&&typeof d.total_gb==='number'&&Number.isFinite(d.free_gb)&&Number.isFinite(d.total_gb)&&d.free_gb>=0&&d.total_gb>0&&d.free_gb<=d.total_gb;
+  disk={at:d.observed_at,ok:d.ok,free:numeric?d.free_gb:null,total:numeric?d.total_gb:null,current:!!current&&Number.isFinite(now)&&now>=Date.parse(d.observed_at)&&now-Date.parse(d.observed_at)<=300000};
+ }
+ return {events,missing,disk,current:!!current};
+}
 let appEventState=null,messageSeen=new Set(),messageSeries=null;
 function resetAppEvents(){appEventState=null;messageSeen=new Set();messageSeries=null;put('app-events');}
 function paintMessageCenterStatus(){
  const target=$('message-center-status');if(!target||!data||document.hidden)return;
- const elapsed=healthReceiptMs===null?NaN:(Date.now()-healthReceiptMs)/1000,h=healthModel(data,elapsed,healthConnected),age=Date.now()-noticeChecked;
- const n=noticeModel(data,noticeRecord,!!noticeRecord&&age>=0&&age<=NOTICE_MAX_AGE,healthConnected&&noticeCloudCurrent);
- const permission=messageCenterPermission(n.state),key=JSON.stringify([h.label,h.tone,h.hostAt,permission]);
+ const elapsed=healthReceiptMs===null?NaN:(Date.now()-healthReceiptMs)/1000,age=Date.now()-noticeChecked;
+ const current=healthConnected&&Number.isFinite(elapsed)&&elapsed>=0&&elapsed<=CLOUD_RESPONSE_STALE_SEC;
+ const n=noticeModel(data,noticeRecord,!!noticeRecord&&age>=0&&age<=NOTICE_MAX_AGE,current&&noticeCloudCurrent);
+ const permission=messageCenterPermission(n.state),ops=messageCenterOps(data,Date.parse(data.read_at)+elapsed*1000,current),key=JSON.stringify([permission,n.source,ops]);
  if(target.dataset.key===key)return;target.dataset.key=key;
- const system=el('div',undefined,'message-center-row'),button=el('button','Systemdetails');button.type='button';button.addEventListener('click',()=>document.querySelector('nav button[data-page="system"]')?.click());
- const text=el('div');text.append(el('strong','Systembetrieb'),el('p',h.label,h.tone==='good'?'good':h.tone==='bad'||h.tone==='warn'?'warn':'muted'),el('small','Originalhost / Supabase · '+time(h.hostAt)));system.append(text,button);
- const p=el('div',undefined,'message-center-row');p.append(el('div'));p.firstChild.append(el('strong','Betriebsberechtigung'),el('p',permission[0],permission[1]),el('small','Quelle: bestehender GitHub-Originalnachweis'));
- target.replaceChildren(system,p);
+ const p=el('div',undefined,'message-center-row'),d0=el('div');d0.append(el('strong','Betriebsberechtigung'),el('p',permission[0],permission[1]));p.append(d0);
+ if(n.source)d0.append(noticeLink(n.source));
+ target.replaceChildren(p);
+ const warnings=$('message-center-warnings'),storage=$('message-center-storage');
+ if(warnings){
+  warnings.querySelector('summary').replaceChildren(el('strong','Warnungen und Entwarnungen'),el('small',(ops.events.length?ops.events.length+' gespeicherte Übergänge':'Keine jüngeren Übergänge belegt')+' · Teilabdeckung'+(!ops.current?' · nicht aktuell':'')));
+  const body=warnings.querySelector('.message-center-body');body.replaceChildren();
+  for(const e of ops.events){body.append(el('p',e.source+' · '+e.kind,e.kind==='Warnung'?'warn':'muted'),el('small',time(e.at)));}
+  if(ops.missing.length)body.append(el('small','Daten fehlen: '+ops.missing.join(', ')));
+  body.append(el('small','Letzte gespeicherte Alarm- und Recovery-Zeitpunkte je Cloud-Meldeweg, maximal 7 Tage. Keine vollständige Slack-Historie; separater Watchdog nicht angebunden. Aktueller Systemzustand: Statusbalken oben.'));
+ }
+ if(storage){
+  const d=ops.disk,fmt=x=>new Intl.NumberFormat('de-DE',{maximumFractionDigits:1}).format(x)+' GB';
+  const label=!d?'C: nicht belegt':(d.free===null?'C: Kapazität nicht belegt':'C: '+fmt(d.free)+' frei von '+fmt(d.total))+(d.ok?'':' · Warnung')+(d.current?'':' · nicht aktuell');
+  storage.querySelector('summary').replaceChildren(el('strong','Speicherkapazität'),el('small',label,d&&!d.ok?'warn':d?.current?'good':'muted'));
+  const body=storage.querySelector('.message-center-body');body.replaceChildren();
+  if(d)body.append(el('p',d.ok?'Letzte Originalprüfung positiv':'Originalprüfung meldet eine Abweichung',d.ok&&d.current?'good':!d.ok?'warn':'muted'),el('small','Mini-PC · '+time(d.at)));
+  body.append(el('small','Weitere Laufwerke, GitHub- und Supabase-Kapazitäten noch nicht über die App belegt. Keine neue Kapazitätsüberwachung.'));
+ }
+}
+function messageCenterSection(id,open){
+ const d=el('details',undefined,'message-center-section');d.id=id;d.open=open;d.append(el('summary'),el('div',undefined,'message-center-body'));return d;
 }
 function renderAppEvents(v,current=true){
  appEventState=observeAppEvents(appEventState,v,current);
  const sid=appEventState.series;if(sid!==messageSeries){messageSeries=sid;messageSeen=new Set();}
  const root=$('app-events'),wasOpen=root.querySelector('details[data-message-history]')?.open??false;
+ const open=id=>root.querySelector('#'+id)?.open??false;
  const m=messageCenterHistory(v,appEventState),fresh=new Set(appEventState.items.map(x=>x.id)),unread=m.items.filter(x=>fresh.has(x.id)&&!messageSeen.has(x.id));
- const p=panel(el('h3','Status & Meldungen'),el('small','Originaldaten haben Vorrang. Keine zusätzliche Slack-Abfrage.'));
+ const p=panel();p.classList.add('message-center-compact');
  const status=el('div');status.id='message-center-status';p.append(status);
- if(!current)p.append(el('p','Keine aktuelle Cloud-Verbindung – zuletzt belegte Ereignisse.','warn'));
- const list=el('details');list.dataset.messageHistory='1';list.open=wasOpen||unread.length>0;
- list.append(el('summary','Paper-Meldungen · '+m.items.length+' sichtbar'+(unread.length?' · '+unread.length+' neu':'')),el('small','Letzte 7 Tage, höchstens 20 Ereignisse. Keine vollständige Meldungs- oder Positionshistorie.'));
- if(!m.complete)list.append(el('p','Handelsbeleg-Historie nicht vollständig verfügbar.','warn'));
+ if(!current)p.append(el('p','Letzter Cloud-Stand · nicht aktuell','warn'));
+ const list=el('details',undefined,'message-center-section');list.dataset.messageHistory='1';list.open=wasOpen||unread.length>0;
+ const summary=el('summary');summary.append(el('strong','Paper-Handelsmeldungen'),el('small',m.items.length+' sichtbar'+(unread.length?' · '+unread.length+' neu':'')+(m.complete?'':' · Daten unvollständig'),unread.length?'blue':'muted'));list.append(summary);
  if(!m.items.length)list.append(el('p','Keine entsprechenden Meldungen im vorliegenden Abruf.','muted'));
  if(m.truncated)list.append(el('small','Weitere Ereignisse nicht angezeigt.'));
- for(const e of m.items){const row=el('div',undefined,'message-center-row'),d=el('div');d.append(el('strong',e.pair),el('p',e.label+(fresh.has(e.id)&&!messageSeen.has(e.id)?' · Neu':'')),el('small','Belegt: '+time(e.known)+' · Quelle: '+(e.kind==='decision'?'Entscheidungsbeleg':'Paper-Originalbeleg')));row.append(d);list.append(row);}
+ for(const e of m.items){const row=el('div',undefined,'message-center-row'),d=el('div');d.append(el('strong',e.pair),el('p',e.label+(fresh.has(e.id)&&!messageSeen.has(e.id)?' · Neu':'')),el('small',time(e.known)));row.append(d);list.append(row);}
  if(unread.length){const b=el('button','Gelesen markieren (diese Sitzung)');b.type='button';b.addEventListener('click',()=>{for(const e of unread)messageSeen.add(e.id);renderAppEvents(v,current);});list.append(b);}
- p.append(list,el('small','Speicher-, separate Watchdog- und ergänzende Slack-Meldungen: noch nicht vollständig angebunden. Fehlende Meldungen sind keine Entwarnung.','message-center-gap'),el('small','Dringende Push-Meldungen bleiben in Slack. Keine Reparatur oder Freigabe durch die App.'));
+ p.append(list,messageCenterSection('message-center-warnings',open('message-center-warnings')),messageCenterSection('message-center-storage',open('message-center-storage')));
+ const notes=detail('Quellen und Anzeigegrenzen','Originaldaten haben Vorrang. Paper-Meldungen: 7 Tage, höchstens 20 Ereignisse, keine vollständige Positionshistorie. Slack-Push bleibt unverändert. Fehlende Meldungen sind keine Entwarnung. Keine Reparatur oder Freigabe durch die App.');
+ notes.id='message-center-notes';notes.open=open(notes.id);p.append(notes);
  put('app-events',p);paintMessageCenterStatus();
 }
 const renderNoticesBeforeMessageCenter=renderNotices;
