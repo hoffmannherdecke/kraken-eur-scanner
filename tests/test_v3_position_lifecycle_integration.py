@@ -124,6 +124,34 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertIsNone(pos.financial_snapshot(inv)["available_cash_eur"])
         self.assertEqual(account["positions"][B[0]]["remaining_qty"],0)
 
+    def test_all_stops_precede_stage2_and_no_double_spending(self):
+        # Two test-only simultaneous scouts; later position failure must block
+        # the earlier optional buy, but not a subsequent valid stop.
+        late=("test-night-late", "NIGHT/EUR", B[2], B[3], *B[4:])
+        early=("test-algo-early", "ALGO/EUR", B[2], B[3], *A[4:])
+        self.fill(early); self.fill(late); self.ack_all()
+        self.when=journal.clock(B[3])+timedelta(minutes=5)
+        policies={r[0]:dict(trigger_basis="FRESH_BID",candidate_id=r[0],max_effective_price_eur=r[6]*1.003,max_position_loss_eur=10) for r in (early,late)}
+        self.quotes["ALGOEUR"]={"bid":early[6]*1.0001,"ask":early[6]*1.0002}
+        self.quotes["NIGHTEUR"]=TimeoutError()
+        r=self.sweep(stage2_policies=policies,initial_budget_eur=151)
+        self.assertEqual(r["new_receipts"],0); self.assertFalse(r["position_checks_complete"])
+        self.quotes["NIGHTEUR"]={"bid":late[6]*1.0001,"ask":late[6]*1.0002}
+        self.assertEqual(self.sweep(stage2_policies=policies,initial_budget_eur=None)["new_receipts"],0)
+        r=self.sweep(stage2_policies=policies,initial_budget_eur=151)
+        self.assertEqual(r["new_receipts"],1); self.assertAlmostEqual(r["accounting"]["open_cost_eur"],150.9)
+        self.assertIsNone(r["accounting"]["spendable_cash_eur"])
+        self.ack_all(); self.assertEqual(self.sweep(stage2_policies=policies,initial_budget_eur=151)["new_receipts"],0)
+        self.quotes["ALGOEUR"]={"bid":early[5]*.9,"ask":early[5]*.901}
+        self.quotes["NIGHTEUR"]={"bid":late[5]*.9,"ask":late[5]*.901}
+        self.when+=timedelta(seconds=5)
+        r=self.sweep(stage2_policies=policies,initial_budget_eur=151)
+        self.assertEqual(r["new_receipts"],2); self.assertEqual(r["open_positions_after"],0)
+        self.assertIsNone(r["accounting"]["spendable_cash_eur"])
+        self.ack_all(); r=self.sweep(stage2_policies=policies,initial_budget_eur=151)
+        self.assertEqual(r["new_receipts"],0)
+        self.assertAlmostEqual(r["accounting"]["spendable_cash_eur"],151+r["accounting"]["realized_net_pnl_eur"])
+
     def cloud(self, sid):
         return dict(series_id=SERIES,status="active",strategy_revision=REV,observed_at_utc=self.clock(),config=dict(
             series_id=SERIES,strategy_revision=REV,release_repo_sha=REPO,runtime_bundle_fingerprint_sha256=BUNDLE,
