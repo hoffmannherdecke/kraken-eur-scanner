@@ -2346,14 +2346,17 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         # Rotate past an unfinished candidate without replaying its
                         # model or changing its immutable journal.
                         checked[cid] = time.monotonic()
-                        if deferred:
+                        if status == "FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE":
+                            cycle_status = status
+                        elif deferred:
                             cycle_status = "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL"
                         elif prepared is None and scanner_ready:
                             cycle_status = "FOLLOWUP_CYCLE_COMPLETE"
                     if prepared is not None or pending:
                         run_phase("CLOUD_RECEIPT_ACK")
                     _check_runtime_deadline(deadline)
-                    publish("HEALTHY" if scanner_ready else "DEGRADED_SCANNER_INPUT", cycle_status)
+                    publish("DEGRADED_FOLLOWUP_SOURCE" if cycle_status == "FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE" else
+                            "HEALTHY" if scanner_ready else "DEGRADED_SCANNER_INPUT", cycle_status)
                     # Only a successfully completed, freshly authorized cycle
                     # resets the consecutive temporary-failure backoff.
                     owner_retry_attempt = 0
