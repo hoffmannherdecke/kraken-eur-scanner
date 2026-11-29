@@ -64,6 +64,6 @@ render=function(current=true){
   const p=receiptDetailPanel(data,key,current);metrics.after(p);b.setAttribute('aria-expanded','true');
   if(manual)p.scrollIntoView({block:'start'});
  }
- metrics.replaceChildren(...buttons);metrics.after(capitalAvailabilityPanel(data,current));
+ metrics.replaceChildren(...buttons);metrics.before(capitalAvailabilityPanel(data,current));
  if(previous&&buttons.some(b=>b.dataset.receiptKey===previous))open(previous,false);
 };

@@ -33,20 +33,40 @@ function paperFinanceModel(v){
 }
 function paperFinanceEur(x,digits=2){return typeof x==='number'&&Number.isFinite(x)?new Intl.NumberFormat('de-DE',{style:'currency',currency:'EUR',maximumFractionDigits:digits}).format(x):'Nicht belegt';}
 function paperFinanceSummary(v,current,finance=paperFinanceModel(v)){
- const p=panel(el('h3','Paper-Kapital & Nettoergebnisse'),el('small',(current?'Letzter erfolgreicher Cloud-Abruf: ':'Letzter Cloud-Abruf (nicht aktuell): ')+time(v.read_at)));
- p.append(el('p','Gesamtbudget: nicht belegt'),el('p','Frei verfügbares Kapital: nicht belegt'),el('p','Aktuell gebundenes Kapital: nicht belegt'),el('p','Aktueller Positionswert: nicht belegt'));
- if(finance){p.append(el('h3','Belegte Einstiege seit Serienbeginn'),el('p','Kaufvolumen: '+paperFinanceEur(finance.entry_notional_eur)),el('p','Kaufgebühren: '+paperFinanceEur(finance.entry_fees_eur)),el('p','Kumulierte Kaufkosten inkl. Gebühren: '+paperFinanceEur(finance.entry_cash_out_eur)),el('small',finance.entry_count+' Einstiegsbelege. Kein aktueller Kapitalbestand und keine Ableitung offener Restmengen.'));}
- else p.append(el('p','Serienweite Kaufkosten: nicht vollständig belegt','warn'));
- for(const label of ['Verkaufserlöse','Offene Positionen und Restmengen','Abgeschlossene Positionen','Realisierter Nettogewinn / -verlust','Unrealisierter Nettogewinn / -verlust','Gesamtrendite','Trefferquote'])p.append(el('p',label+': nicht belegt'));
- p.append(el('small','Teilverkauf, Restmenge, Positionswert und Nettoergebnis werden nicht aus fehlenden Abschlussbelegen abgeleitet.'));
+ const head=el('div',undefined,'paper-finance-head');
+ const heading=el('div');
+ heading.append(el('small','PAPER · AKTIVE SERIE','paper-finance-eyebrow'),el('h3','Finanzübersicht'));
+ head.append(heading,el('span',current?(finance?'Kaufdaten belegt':'Finanzdaten fehlen'):'Letzter Abruf · nicht aktuell',current&&finance?'paper-finance-state good':'paper-finance-state warn'));
+ const p=panel(head);p.className+=' paper-finance';
+ const stats=el('div',undefined,'paper-finance-kpis');
+ const items=[['Kaufkosten gesamt',finance?paperFinanceEur(finance.entry_cash_out_eur):null,'Inkl. Kaufgebühren'],['Kaufvolumen',finance?paperFinanceEur(finance.entry_notional_eur):null,'Ohne Gebühren'],['Kaufgebühren',finance?paperFinanceEur(finance.entry_fees_eur):null,'Seit Serienbeginn'],['Einstiegsbelege',finance?String(finance.entry_count):null,'Gesamte aktive Serie']];
+ for(const [i,[label,value,note]] of items.entries()){
+  const tile=el('div',undefined,'paper-finance-kpi'+(i===0?' paper-finance-primary':''));
+  tile.append(el('small',label),el('strong',value??'Nicht belegt','paper-finance-number'+(value===null?' paper-finance-missing':'')),el('small',note));
+  stats.append(tile);
+ }
+ p.append(stats);
+ const info=el('div',undefined,'paper-finance-info');
+ const h=paperTradeHistory(v);
+ info.append(el('small',(current?'Cloud-Stand: ':'Letzter Cloud-Stand (nicht aktuell): ')+time(v.read_at)),el('small','Serie: '+(h?h.series_id:'nicht eindeutig belegt')),el('small',h?'Abschlussbelege seit Serienbeginn: '+h.exit_total:'Abschlussbelege: nicht belegt'));
+ p.append(info);
+ const secondary=el('div',undefined,'paper-finance-secondary');
+ secondary.append(el('h4','Noch nicht belegbar'));
+ const grid=el('div',undefined,'paper-finance-unknown');
+ for(const label of ['Gesamtbudget','Frei verfügbares Kapital','Aktuell gebundenes Kapital','Aktueller Positionswert','Verkaufserlöse','Offene Positionen und Restmengen','Abgeschlossene Positionen','Realisierter Nettogewinn / -verlust','Unrealisierter Nettogewinn / -verlust','Gesamtrendite','Trefferquote']){
+  const cell=el('div',undefined,'paper-finance-unknown-item');
+  cell.append(el('span',label),el('small','Nicht belegt'));grid.append(cell);
+ }
+ secondary.append(grid);p.append(secondary);
+ p.append(el('small','Kaufkosten sind kein aktueller Kapitalbestand. Restmengen, Positionswerte und Nettoergebnisse werden nicht aus fehlenden Abschlussbelegen abgeleitet.','paper-finance-note'));
  return p;
 }
 function paperTradeReceiptCard(d,finance=null){
  const buy=d.phase==="PAPER_FILL",e=buy?finance?.byId.get(d.event_id):null;
  const p=panel(el('h3',d.pair),el('p',buy?'Paper-Kauf belegt':'Paper-Verkauf belegt',buy?'good':'muted'));
- if(e){p.append(el('p','Kaufbetrag: '+paperFinanceEur(e.qty*e.ask_eur)),el('p','Kaufkurs: '+paperFinanceEur(e.ask_eur,12)),el('p','Kaufmenge: '+new Intl.NumberFormat('de-DE',{maximumFractionDigits:12}).format(e.qty)),el('p','Kaufgebühr: '+paperFinanceEur(e.fee_eur,6)),el('p','Kaufkosten inkl. Gebühr: '+paperFinanceEur(e.qty*e.ask_eur+e.fee_eur)),el('small','Aktuelle Restmenge: nicht belegt'));}
- else p.append(el('p',buy?'Kaufbetrag: nicht belegt':'Verkaufserlös: nicht belegt'),el('small',buy?'Kaufkurs, Menge und Gebühr: nicht belegt':'Verkaufskurs, Gebühr und Restmenge: nicht belegt'));
- p.append(el('small','Belegt: '+time(d.source_known_at)),detail('Originalbeleg',d.phase+' · '+d.result+' · '+d.candidate_id+' · '+d.event_id));
+ if(e){p.append(el('p','Kaufbetrag: '+paperFinanceEur(e.qty*e.ask_eur)),el('p','Kaufkurs: '+paperFinanceEur(e.ask_eur,12)),el('p','Kaufmenge: '+new Intl.NumberFormat('de-DE',{maximumFractionDigits:12}).format(e.qty)),el('p','Kaufgebühr: '+paperFinanceEur(e.fee_eur,6)),el('p','Kaufkosten inkl. Gebühr: '+paperFinanceEur(e.qty*e.ask_eur+e.fee_eur)),el('small','Aktuelle Restmenge: nicht belegt','paper-receipt-meta'));}
+ else p.append(el('p',buy?'Kaufbetrag: nicht belegt':'Verkaufserlös: nicht belegt'),el('small',buy?'Kaufkurs, Menge und Gebühr: nicht belegt':'Verkaufskurs, Gebühr und Restmenge: nicht belegt','paper-receipt-meta'));
+ p.append(el('small','Belegt: '+time(d.source_known_at),'paper-receipt-meta'),detail('Originalbeleg',d.phase+' · '+d.result+' · '+d.candidate_id+' · '+d.event_id));
  return p;
 }
 function renderTrade(v,current=true){
