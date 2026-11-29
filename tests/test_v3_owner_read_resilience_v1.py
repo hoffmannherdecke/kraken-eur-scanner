@@ -586,5 +586,51 @@ Write-Output 'NATIVE_GUARD_CIM_SYNTHETIC_PASS'
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertEqual(result.stdout.strip(),"NATIVE_GUARD_CIM_SYNTHETIC_PASS")
 
+
+class ExactNativeGuardProofLineage(unittest.TestCase):
+    def test_exact_three_file_mapping_preserves_prior_proof_path(self):
+        import textwrap
+        p = ROOT / "tools/v3-paper-postcas-native-guard-proof-binding-20261129.patch"
+        patch = p.read_text(encoding="utf-8").splitlines()
+        code = textwrap.dedent("\n".join(line[1:] for line in patch
+                              if line.startswith("+") and not line.startswith("+++")))
+        tree = ast.parse(code)
+        self.assertEqual(len(tree.body), 2)
+        mapping = ast.literal_eval(tree.body[0].value)
+        expected = {
+            "tools/check-minipc-v3-physical-writer-readiness.ps1": (
+                "bacc25ec08b4d743f9920cd646e34362959d067c03095e5c8c281763870ab32e",
+                "596306defa076402aaad1a9e52c0af5b9420185ce3a0bcecdfc9e038229c9260"),
+            "tools/v3-one-time-paper-release.ps1": (
+                "afb4b5e9abec2eeb8f3567a9a7f7abe6058b34900ef601996b99e2cbd8802452",
+                "1f52c33454fa7b2ae484be2993a54adc6423f2070dad15a8c78cf9e5dc5dda4c"),
+            "paper_evaluator/v3_paper_minipc_native_launcher_v1.py": (
+                "253a4f6a3f493be5d0a8d711cc99cc656217d44aad41c9ed37300538674457aa",
+                "048b1e048f113dfac4016f8c6b0895b58e28dfd0a160f7b755fdc260920364ca"),
+        }
+        self.assertEqual(mapping, expected)
+        self.assertFalse(any(isinstance(n,(ast.Return,ast.Import,ast.ImportFrom))
+                             for n in ast.walk(tree)))
+        fn=compile(tree,"exact-native-guard-delta","exec")
+        def normalize(inv,post):
+            env={"inventory":dict(inv),"postcas_reuse":post}
+            exec(fn,env)
+            return env["inventory"]
+        old={k:v[0] for k,v in mapping.items()}
+        new={k:v[1] for k,v in mapping.items()}
+        old["untouched"]=new["untouched"]="a"*64
+        self.assertEqual(normalize(new,True),old)
+        self.assertEqual(normalize(new,False),new)
+        self.assertEqual(normalize(old,True),old)
+        for k in mapping:
+            for replacement in (old[k],"0"*64):
+                mixed=dict(new,**{k:replacement})
+                self.assertEqual(normalize(mixed,True),mixed)
+            missing=dict(new)
+            del missing[k]
+            self.assertEqual(normalize(missing,True),missing)
+        self.assertIn("         if postcas_reuse and all(inventory.get(path) == new",patch)
+        self.assertIn("                 for path, (_, new) in owner_read_resilience_delta.items()):",patch)
+
 if __name__ == "__main__":
     unittest.main()
