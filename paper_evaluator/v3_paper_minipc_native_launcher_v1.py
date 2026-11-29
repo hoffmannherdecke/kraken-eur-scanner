@@ -707,7 +707,7 @@ def dispatch_after_native_release_readback(*,
     # carry the separate Owner-approved budget and strategy decision.
     contract=release_packet.get("position_execution_contract")
     if contract is not None:
-        if runtime_lease is None or release_packet.get("primary_decision_route") != FREE_RULE_ROUTE:
+        if not runtime_lease or release_packet.get("primary_decision_route") != FREE_RULE_ROUTE:
             raise ValueError("position contract requires authenticated free-rule runtime lease")
         from paper_evaluator.v3_paper_position_protection_v1 import validate_position_execution_contract
         contract=validate_position_execution_contract(
