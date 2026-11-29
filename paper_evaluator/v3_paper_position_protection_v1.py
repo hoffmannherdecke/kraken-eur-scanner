@@ -347,6 +347,71 @@ def financial_snapshot(inv: dict, initial_budget_eur=None) -> dict:
     return result
 
 
+# No new authority: this object can be populated in production ONLY from the
+# exact packet already authenticated by the existing originalhost release gate.
+# Fixture callers exercise the source seam; they cannot authorize a release.
+def validate_position_execution_contract(contract, series_id, strategy_sha256):
+    if contract is None:
+        return None
+    keys={"kind","series_id","strategy_fingerprint_sha256","explicit_owner_strategy_decision",
+          "owner_strategy_decision_sha256","economic_evidence_sha256","budget_source_sha256",
+          "initial_budget_eur","effective_from_utc","existing_positions_policy","exit_policy","stage2_policy"}
+    if (not isinstance(contract,dict) or set(contract)!=keys or contract["kind"]!="V3_POSITION_EXECUTION_CONTRACT_V1"
+            or contract["series_id"]!=series_id or contract["strategy_fingerprint_sha256"]!=strategy_sha256
+            or contract["explicit_owner_strategy_decision"]!="APPROVED_PAPER_EXIT_PARAMETERS_AND_BUDGET"
+            or not all(HEX.fullmatch(str(contract[k])) for k in ("strategy_fingerprint_sha256","owner_strategy_decision_sha256","economic_evidence_sha256","budget_source_sha256"))
+            or contract["existing_positions_policy"] not in ("ORIGINAL_STOP_ONLY","APPROVED_EXIT_RULES_FROM_CUTOVER")):
+        raise ValueError("exact separately approved position execution contract required")
+    budget=_number(contract["initial_budget_eur"])
+    clock(contract["effective_from_utc"])
+    policy=contract["exit_policy"]
+    pkeys={"break_even_r","atr_period","momentum_period","momentum_band_atr","atr_multiples","time_review_minutes","partial_r","partial_fraction","min_partial_eur"}
+    if not isinstance(policy,dict) or set(policy)!=pkeys:
+        raise ValueError("complete explicit exit parameters required")
+    if not all(type(policy[k]) is int and 1<=policy[k]<=4320 for k in ("atr_period","momentum_period","time_review_minutes")):
+        raise ValueError("bounded policy windows required")
+    for key in ("break_even_r","momentum_band_atr","partial_r","partial_fraction","min_partial_eur"):
+        _number(policy[key])
+    m=policy["atr_multiples"]
+    if policy["partial_fraction"]>=1 or not isinstance(m,dict) or set(m)!={"RISING","RANGE","FALLING"}:
+        raise ValueError("explicit regime and partial parameters required")
+    for v in m.values(): _number(v)
+    stage2=contract["stage2_policy"]
+    if stage2 is not None:
+        if not isinstance(stage2,dict) or set(stage2)!={"max_price_over_trigger_pct","max_position_loss_eur"}:
+            raise ValueError("separate Stage2 price and risk parameters required")
+        _number(stage2["max_price_over_trigger_pct"],zero=True); _number(stage2["max_position_loss_eur"])
+    # Strict portable copy; never mutate the authenticated packet object.
+    raw=json.dumps(contract,sort_keys=True,separators=(",",":"),allow_nan=False)
+    if len(raw.encode())>16000: raise ValueError("bounded strategy contract required")
+    return json.loads(raw)
+
+
+def scout_budget_status(journal, series_id, ack_file, budget):
+    """Existing owner lock required. No fabricated zero or same-cycle credit."""
+    account=financial_snapshot(position_inventory(journal,series_id,ack_file),budget)
+    cash=account["spendable_cash_eur"]
+    return cash is not None and cash>=SCOUT_EUR*(1+FEE)
+
+
+def execution_policies(inv,contract,now):
+    if contract is None: return {},{}
+    at=clock(now); cutover=clock(contract["effective_from_utc"])
+    if at<cutover: return {},{}
+    exits, stages={},{}
+    for cid,p in inv["positions"].items():
+        existing=clock(p["fill"]["known_at_utc"])<cutover
+        if not existing or contract["existing_positions_policy"]=="APPROVED_EXIT_RULES_FROM_CUTOVER":
+            exits[cid]={**contract["exit_policy"],"candidate_id":cid}
+        # Never backdate or re-arm Stage2 for pre-cutover positions.
+        if not existing and contract["stage2_policy"] is not None:
+            s=contract["stage2_policy"]
+            stages[cid]={"candidate_id":cid,"trigger_basis":"FRESH_BID",
+                         "max_effective_price_eur":p["trigger"]*(1+s["max_price_over_trigger_pct"]/100),
+                         "max_position_loss_eur":s["max_position_loss_eur"]}
+    return exits,stages
+
+
 def candidate_capture(capture_dir: Path, series_id: str, cid: str, expected_pair: str, expected_event_time: str) -> dict:
     identity = hashlib.sha256((series_id + "|" + cid).encode()).hexdigest()
     c = _json(capture_dir / (identity + ".scanner"), 65536)
@@ -673,7 +738,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                        authorize_candidate: Callable, _capability=None,
                        max_quote_age_seconds: int = 60, capture_budget_seconds: float = 10.0,
                        stage2_policies: dict | None = None, partial_policies: dict | None = None,
-                       initial_budget_eur=None, exit_policies: dict | None = None, monotonic=time.monotonic) -> dict:
+                       initial_budget_eur=None, exit_policies: dict | None = None, execution_contract: dict | None = None, monotonic=time.monotonic) -> dict:
     """One call from the existing authenticated/locked FOLLOWUP wrapper.
 
     All positions are attempted before any research capture. No model or Cloud
@@ -687,6 +752,12 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
     if not 0 <= capture_budget_seconds <= 30:
         raise ValueError("bounded research time required")
     inv = position_inventory(journal, series_id, ack_file)
+    if execution_contract is not None:
+        if initial_budget_eur is not None or any(x is not None for x in (exit_policies,stage2_policies,partial_policies)):
+            raise ValueError("cannot combine approved contract and injected policy")
+        execution_contract=validate_position_execution_contract(execution_contract,series_id,execution_contract.get("strategy_fingerprint_sha256"))
+        initial_budget_eur=execution_contract["initial_budget_eur"]
+        exit_policies,stage2_policies=execution_policies(inv,execution_contract,clock_now())
     if inv["acked_without_local"]:
         # A lost local receipt could be a close or a Stage2 fill. Do not
         # infer exposure or repeat a trade from an incomplete journal.
@@ -704,7 +775,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
     # additional optional buy. Never recycle unacknowledged sale proceeds.
     spendable = financial_snapshot(inv, initial_budget_eur)["spendable_cash_eur"]
     new_receipts = 0
-    strategy_complete = True
+    strategy_complete = execution_contract is None or clock(clock_now())>=clock(execution_contract["effective_from_utc"])
 
     def commit_trade(p, state, receipt):
         nonlocal new_receipts, spendable
