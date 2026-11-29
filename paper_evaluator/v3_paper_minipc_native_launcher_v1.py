@@ -507,8 +507,10 @@ def dispatch_after_native_release_readback(*,
     # Testing/replay clocks remain available to source-only phase unit tests,
     # but a RELEASED native host boundary may not accept an injected time.
     # Otherwise an old physical host readback could be made to look fresh.
-    if any(k in phase_args for k in ("clock_now","position_execution_contract","require_shared_paper_budget")):
-        raise ValueError("native originalhost boundary forbids injected clock or position contract")
+    if "clock_now" in phase_args:
+        raise ValueError("native originalhost boundary forbids injected clock override")
+    if any(k in phase_args for k in ("position_execution_contract","require_shared_paper_budget")):
+        raise ValueError("native originalhost boundary forbids injected position contract or budget mode")
     validate_one_owner_contract(
         **{key: phase_args[key] for key in required})
     # Never turn a caller-provided six_proofs=True (or a Cloud config flag)
