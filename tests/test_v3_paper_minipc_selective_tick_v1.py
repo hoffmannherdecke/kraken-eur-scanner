@@ -5,7 +5,7 @@ from pathlib import Path
 from paper_evaluator.v3_paper_minipc_selective_tick_v1 import tick_once
 from paper_evaluator.v3_paper_wait_observer_v1 import finish_wait
 from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import (
-    capture_public_1m,assemble,early_path_coverage,
+    capture_public_1m,assemble,early_path_coverage,PublicOHLCDeferred,
 )
 from tests.test_v3_paper_wait_observer_v1 import seed,SID,CID,START,DECISION,t
 from paper_evaluator.v3_experimental_paper_journal_v1 import make_receipt,store_receipt_explicitly
@@ -136,7 +136,7 @@ class HostTickTests(unittest.TestCase):
                 return {"error":[],"result":{"ZROEUR":[
                     [int(old.timestamp()),"2.09","2.12","2.08",
                      "2.10","2.10","10",2]],"last":1}}
-            with self.assertRaisesRegex(ValueError,"no recently witnessed"):
+            with self.assertRaisesRegex(PublicOHLCDeferred,"^PUBLIC_OHLC_NO_RECENT_CLOSED_MINUTE$"):
                 capture_public_1m(pair="ZRO/EUR",altname="ZROEUR",
                                   outdir=Path(tmp),loader=loader,clock=lambda:at)
             self.assertEqual(list(Path(tmp).glob("*.json")),[])
