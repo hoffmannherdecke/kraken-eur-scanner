@@ -1,0 +1,165 @@
+"""Repository integration tests; all prices/clock/Cloud callbacks are fixtures.
+No physical release authority, credential access, live network or orders.
+"""
+from datetime import timedelta
+from pathlib import Path
+import hashlib
+import json
+import tempfile
+import unittest
+
+from paper_evaluator import v3_experimental_paper_journal_v1 as journal
+from paper_evaluator import v3_paper_cloud_receipt_sync_v1 as sync
+from paper_evaluator import v3_paper_position_protection_v1 as pos
+
+SERIES = "PAPER-V3-20261124T140152Z"
+REV = sync.REVISION
+REPO, BUNDLE, STRATEGY = "a"*40, "b"*64, "c"*64
+# Actual entry prices and risk marks; the paths and clocks below are test fixtures.
+A = ("test-algo", "ALGO/EUR", "2026-11-25T15:53:50Z", "2026-11-25T16:03:03Z", .06867, .06827, .06963957, 1.447413)
+B = ("test-night", "NIGHT/EUR", "2026-11-28T13:59:49Z", "2026-11-28T14:02:00Z", .04957, .04928, .04971871, 1.521518)
+
+
+class LedgerLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.j, self.c, self.m, self.a = (root/name for name in ("journal", "capture", "reservations", "ack"))
+        for path in (self.j, self.c, self.m, self.a): path.mkdir()
+        self.ack = self.a/"ack.json"
+        self.when = journal.clock("2026-11-29T12:25:54Z")
+        self.quotes, self.calls = {}, []
+
+    def clock(self): return self.when.isoformat()
+
+    def emit(self, record, phase, result, key, data, at=None):
+        cid, pair, signal, entry, *_ = record
+        row = journal.make_receipt(series_id=SERIES, revision=REV, candidate_id=cid, pair=pair,
+            event_time_utc=signal, known_at_utc=at or entry, phase=phase, result=result, event_key=key, data=data)
+        journal.store_receipt_explicitly(self.j, row)
+        return row
+
+    def fill(self, record, final=False):
+        cid, pair, signal, entry, ask, stop, trigger, cost = record
+        self.emit(record, "SCANNER_CAPTURE", "SEEN", "FIRST", {"candidate_origin":"SCANNER"}, signal)
+        for key in ("FIRST", "FRESHRECHECK"):
+            self.emit(record, "FULL_REVIEW_ELIGIBILITY", "PASS", key, {})
+        self.emit(record, "MODEL_REQUEST", "SKIP", "FRESHRECHECK", {"source_status":"FREE_RULE_V3_P4_NO_MODEL", "model_http_attempts_reserved":0})
+        self.emit(record, "P4_VALIDATION", "BUY_SCOUT", "FRESHRECHECK", {
+            "p4_decision":"BUY_SCOUT", "p4_status":"FULL_BUY_SCOUT_CONTRACT_VALIDATED_OFFLINE_NOT_RELEASE_EVIDENCE",
+            "rule_based_primary":True, "model_http_requests":0, "ask_eur":ask,
+            "validated_stop_eur":stop, "validated_stage2_eur":trigger, "total_cost_pct":cost})
+        self.emit(record, "PAPER_FILL", "PAPER_FILLED", "FRESHRECHECK", {
+            "paper_entry_ask_eur":ask, "paper_entry_qty":50/ask, "paper_entry_fee_eur":.3,
+            "validated_stop_eur":stop, "validated_stage2_eur":trigger, "stage2_ttl_minutes":30,
+            "total_cost_pct":cost, "source_status":"ASSUMED_VIRTUAL_PAPER_ASK_NOT_REAL_EXCHANGE_FILL"})
+        for h in (6,24,72):
+            self.emit(record, f"FOLLOWUP_{h}H", "PENDING", "FRESHRECHECK", {})
+            if final:
+                self.emit(record, f"FOLLOWUP_{h}H", "CENSORED", f"FINAL{h}H", {"censor_reason":"TEST_FIXTURE"}, self.clock())
+        pos.preserve_candidate_capture(self.c, SERIES, {"candidate_id":cid, "pair":pair, "event_time_utc":signal,
+            "altname":pair.replace("/", ""), "entry_origin":"SCANNER"})
+        self.quotes[pair.replace("/", "")] = {"bid":ask*1.02, "ask":ask*1.021}
+
+    def ack_all(self):
+        sync._replace_json(self.ack, {"schema":1, "series_id":SERIES, "revision":REV,
+            "acked":sorted(p.stem for p in self.j.glob("*.json"))})
+
+    def ticker(self, alias):
+        self.calls.append(alias); value = self.quotes[alias]
+        if isinstance(value, Exception): raise value
+        return value
+
+    def no_capture(self, **kw):
+        raise RuntimeError("no market network in fixture")
+
+    def sweep(self, **kw):
+        return pos.run_position_sweep(series_id=SERIES, journal=self.j, capture_dir=self.c, ack_file=self.ack,
+            clock_now=self.clock, ticker=self.ticker, capture=self.no_capture,
+            authorize_candidate=lambda c: {"can_tick":True}, _capability=pos._LOCKED_SWEEP_CAPABILITY,
+            capture_budget_seconds=0, **kw)
+
+    def lossy_post(self):
+        accepted, sent = {}, []
+        def post(url, token, payload):
+            sent.append([r["event_id"] for r in payload["receipts"]])
+            for row in payload["receipts"]:
+                self.assertEqual(hashlib.sha256(row["canonical_json"].encode()).hexdigest(),row["sha256"])
+                self.assertEqual(accepted.setdefault(row["event_id"],row["sha256"]),row["sha256"])
+            if len(sent)==1: raise TimeoutError("lost ACK after simulated remote commit")
+            return {"ok":True,"series_id":SERIES,"accepted_receipts":len(payload["receipts"])}
+        return post, accepted, sent
+
+    def test_partial_lifecycle_with_stage2_gap_and_lost_ack(self):
+        self.fill(A); self.fill(B); self.ack_all()
+        self.when=journal.clock(B[3])+timedelta(minutes=5)
+        self.quotes["ALGOEUR"]=TimeoutError()
+        self.quotes["NIGHTEUR"]={"bid":B[6]*1.0001,"ask":B[6]*1.0002}
+        stage={B[0]:dict(trigger_basis="FRESH_BID",candidate_id=B[0],max_effective_price_eur=B[6]*1.003,max_position_loss_eur=10)}
+        partial={B[0]:dict(candidate_id=B[0],partial_fraction=.4,min_net_gain_r=1,min_partial_eur=10)}
+        r=self.sweep(stage2_policies=stage,partial_policies=partial)
+        self.assertEqual(r["new_receipts"],1); self.assertFalse(r["position_checks_complete"])
+        self.assertAlmostEqual(r["accounting"]["open_cost_eur"],150.9)
+        self.when+=timedelta(seconds=5); self.quotes["NIGHTEUR"]={"bid":B[4]*1.15,"ask":B[4]*1.151}
+        self.assertEqual(self.sweep(stage2_policies=stage,partial_policies=partial)["new_receipts"],0)
+        self.ack_all(); r=self.sweep(stage2_policies=stage,partial_policies=partial)
+        self.assertEqual(r["new_receipts"],1); self.assertAlmostEqual(r["accounting"]["open_cost_eur"],110.66)
+        self.assertGreater(r["accounting"]["realized_net_pnl_eur"],0)
+        self.assertFalse(r["accounting"]["cloud_trade_ack_complete"])
+        self.assertEqual(self.sweep(stage2_policies=stage,partial_policies=partial)["new_receipts"],0)
+        self.when+=timedelta(seconds=5); self.quotes["NIGHTEUR"]={"bid":B[5]*.95,"ask":B[5]*.951}
+        r=self.sweep(stage2_policies=stage,partial_policies=partial)
+        self.assertEqual(r["new_receipts"],1); self.assertEqual(r["open_positions_after"],1)
+        self.assertAlmostEqual(r["accounting"]["open_cost_eur"],50.3)
+        post, accepted, sent=self.lossy_post()
+        args=dict(journal=self.j,series_id=SERIES,ack_file=self.ack,token="test-only-not-credential-00000000",post=post,
+                  _released_cloud_sync_capability=sync._RELEASED_CLOUD_SYNC_NATIVE_OWNER)
+        with self.assertRaises(sync.TransientCloudReceiptAckUnavailable): sync.sync_once(**args)
+        self.assertEqual(self.sweep(stage2_policies=stage,partial_policies=partial)["new_receipts"],0)
+        sync.sync_once(**args); self.assertEqual(sent[0],sent[1]); self.assertEqual(len(accepted),2)
+        inv=pos.position_inventory(self.j,SERIES,self.ack); account=pos.financial_snapshot(inv,1000)
+        self.assertTrue(account["cloud_trade_ack_complete"])
+        self.assertAlmostEqual(account["available_cash_eur"],1000-account["total_buy_cost_eur"]+account["cash_released_eur"])
+        self.assertAlmostEqual(account["total_buy_cost_eur"],account["open_cost_eur"]+account["cash_released_eur"]-account["realized_net_pnl_eur"])
+        self.assertIsNone(pos.financial_snapshot(inv)["available_cash_eur"])
+        self.assertEqual(account["positions"][B[0]]["remaining_qty"],0)
+
+    def cloud(self, sid):
+        return dict(series_id=SERIES,status="active",strategy_revision=REV,observed_at_utc=self.clock(),config=dict(
+            series_id=SERIES,strategy_revision=REV,release_repo_sha=REPO,runtime_bundle_fingerprint_sha256=BUNDLE,
+            strategy_fingerprint_sha256=STRATEGY,paper_only=True,real_money_actions_enabled=False,
+            automatic_activation_allowed=False,physical_v2r4_writer_fence_verified=True,
+            supervisor_old_intake_rearm_blocked=True,old_followup_owner_preserved=True,independent_six_e2e_proofs_verified=True))
+
+    def test_actual_native_dispatch_after_research_final_and_lost_ack(self):
+        # Import real source dispatcher, not a stand-in. Only transport/clock fixtures.
+        from paper_evaluator.v3_paper_minipc_native_launcher_v1 import dispatch_one_owned_paper_phase
+        self.fill(A,final=True); self.fill(B); self.ack_all()
+        self.quotes["ALGOEUR"]={"bid":A[5]*.95,"ask":A[5]*.951}; self.quotes["NIGHTEUR"]=TimeoutError()
+        common=dict(series_id=SERIES,repo_sha=REPO,bundle_sha256=BUNDLE,strategy_sha256=STRATEGY,
+            journal=self.j,capture_dir=self.c,model_reservations=self.m,ack_file=self.ack,
+            read_active_series=self.cloud,clock_now=self.clock)
+        def protect():
+            return dispatch_one_owned_paper_phase(phase="FOLLOWUP_6H24H72H",position_sweep=True,
+                source_capture=self.no_capture,source_ticker=self.ticker,**common)
+        r=protect(); self.assertEqual(r["new_receipts"],1); self.assertEqual(r["open_positions_after"],1)
+        self.assertFalse(r["new_intake_allowed_before_recheck"])
+        post,accepted,sent=self.lossy_post()
+        def ack():
+            return dispatch_one_owned_paper_phase(phase="CLOUD_RECEIPT_ACK",relay_token="test-only-not-credential-00000000",cloud_post=post,**common)
+        with self.assertRaises(sync.TransientCloudReceiptAckUnavailable): ack()
+        self.calls.clear(); self.assertEqual(protect()["new_receipts"],0); self.assertNotIn("ALGOEUR",self.calls)
+        ack(); self.assertEqual(sent[0],sent[1]); self.assertEqual(len(accepted),1)
+        self.quotes["NIGHTEUR"]={"bid":B[4]*1.05,"ask":B[4]*1.051}
+        r=protect(); self.assertTrue(r["position_checks_complete"]); self.assertTrue(r["new_intake_allowed_before_recheck"])
+        self.assertEqual(r["positions"][0]["stage2_status"],"EXPIRED")
+        self.assertTrue(r["accounting"]["cloud_trade_ack_complete"])
+        # A mismatched Cloud pin must fail before any ticker or journal mutation.
+        bad={**common,"read_active_series":lambda sid:{**self.cloud(sid),"status":"closed"}}
+        self.calls.clear(); before=set(self.j.glob("*.json"))
+        with self.assertRaises(ValueError):
+            dispatch_one_owned_paper_phase(phase="FOLLOWUP_6H24H72H",position_sweep=True,source_capture=self.no_capture,source_ticker=self.ticker,**bad)
+        self.assertEqual(before,set(self.j.glob("*.json"))); self.assertEqual(self.calls,[])
+
+
+if __name__ == "__main__": unittest.main()
