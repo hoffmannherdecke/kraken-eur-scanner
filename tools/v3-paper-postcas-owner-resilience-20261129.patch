@@ -1,0 +1,126 @@
+--- a/paper_evaluator/v3_paper_minipc_native_launcher_v1.py
++++ b/paper_evaluator/v3_paper_minipc_native_launcher_v1.py
+@@ -1909,7 +1909,7 @@
+     return result
+ 
+ 
+-def _owner_http_retry_at(exc, now):
++def _owner_http_retry_at(exc, now, attempt=0):
+     """Pause only a typed temporary failure at the exact owner GET boundary.
+ 
+     No cached authority and no phase dispatch during this wait. Unknown errors,
+@@ -1925,13 +1925,21 @@
+     status = http["status"]
+     # 403 alone is NOT rate limiting. Require the exact primary-quota evidence.
+     rate_limited = status == 429 or (status == 403 and http["remaining"] == 0)
+-    if not rate_limited or http["web_status"] != "ProtocolError":
++    if rate_limited and http["web_status"] == "ProtocolError":
++        retry_at = now + timedelta(seconds=max(60, (http["retry_after_sec"] or 0) + 1))
++        if http["reset_epoch"] is not None:
++            retry_at = max(retry_at, datetime.fromtimestamp(http["reset_epoch"], timezone.utc)
++                           + timedelta(seconds=1))
++        return retry_at
++    temporary_server = http["web_status"] == "ProtocolError" and status in (500, 502, 503, 504)
++    temporary_network = status is None and http["web_status"] in (
++        "NameResolutionFailure", "ConnectFailure", "ReceiveFailure", "SendFailure",
++        "ConnectionClosed", "KeepAliveFailure", "Timeout", "ProxyNameResolutionFailure",
++    )
++    if not (temporary_server or temporary_network):
+         return None
+-    retry_at = now + timedelta(seconds=max(60, (http["retry_after_sec"] or 0) + 1))
+-    if http["reset_epoch"] is not None:
+-        retry_at = max(retry_at, datetime.fromtimestamp(http["reset_epoch"], timezone.utc)
+-                       + timedelta(seconds=1))
+-    return retry_at
++    delay = min(300, 30 * 2 ** min(max(attempt, 0), 4))
++    return now + timedelta(seconds=max(delay, (http["retry_after_sec"] or 0) + 1))
+ 
+ 
+ def authenticated_originalhost_release_provider(*, args, repeated=False, bootstrap=False) -> dict[str, Any]:
+@@ -2101,6 +2109,9 @@
+     approval_sha = None
+     current_phase = "BOOTSTRAP"
+     owner_retry_at = None
++    owner_retry_attempt = 0
++    owner_wait_cycle = "WAITING_FOR_OWNER_RATE_LIMIT_RESET"
++    owner_wait_detail = None
+ 
+     def authorize(*, bootstrap=False):
+         nonlocal deadline, approval_sha
+@@ -2207,12 +2218,13 @@
+             while True:
+                 _check_runtime_deadline(deadline)
+                 moment = _originalhost_wall_clock_utc()
+-                if owner_retry_at is not None and moment < owner_retry_at:
+-                    # Keep the existing single process observable. No phase,
+-                    # Cloud write, model call or authority request until due.
+-                    publish("DEGRADED_AUTHORITY_READ", "WAITING_FOR_OWNER_RATE_LIMIT_RESET")
+-                    pause(owner_retry_at)
+-                    continue
++                if owner_retry_at is not None:
++                    # No phase, Cloud write, model call or authority request until due.
++                    publish("DEGRADED_AUTHORITY_READ", owner_wait_cycle,
++                            failure_detail=owner_wait_detail)
++                    if moment < owner_retry_at:
++                        pause(owner_retry_at)
++                        continue
+                 owner_retry_at = None
+                 busy = False
+                 followup_deferred = False
+@@ -2333,18 +2345,25 @@
+                     _check_runtime_deadline(deadline)
+                     publish("DEGRADED_FOLLOWUP_SOURCE" if followup_deferred else
+                             "HEALTHY" if scanner_ready else "DEGRADED_SCANNER_INPUT", cycle_status)
++                    owner_retry_attempt = 0
++                    owner_wait_detail = None
+                 except TransientCloudReadUnavailable:
+                     busy = False
+                     _check_runtime_deadline(deadline)
+                     publish("DEGRADED_CLOUD_READ", "WAITING_FOR_FRESH_ACTIVE_PAPER_SERIES")
+                 except _OriginalhostReadbackHold as exc:
+                     _check_runtime_deadline(deadline)
+-                    owner_retry_at = _owner_http_retry_at(exc, _originalhost_wall_clock_utc())
++                    owner_retry_at = _owner_http_retry_at(exc, _originalhost_wall_clock_utc(), owner_retry_attempt)
+                     if owner_retry_at is None:
+                         raise
++                    owner_retry_attempt = min(4, owner_retry_attempt + 1)
++                    http = exc.native_diagnostics["owner_http_failure"]
++                    owner_wait_cycle = ("WAITING_FOR_OWNER_RATE_LIMIT_RESET" if http["status"] in (403, 429)
++                                        else "WAITING_FOR_OWNER_READ_RECOVERY")
++                    owner_wait_detail = exc.detail
+                     persist_readback_failure(exc, owner_retry_at)
+-                    publish("DEGRADED_AUTHORITY_READ", "WAITING_FOR_OWNER_RATE_LIMIT_RESET",
+-                            failure_detail=exc.detail)
++                    publish("DEGRADED_AUTHORITY_READ", owner_wait_cycle,
++                            failure_detail=owner_wait_detail)
+                 pause(busy=busy and not followup_deferred and owner_retry_at is None)
+         except PaperRuntimeLeaseExpired:
+             publish("EXPIRED")
+--- a/tools/v3-one-time-release-authorization.psm1
++++ b/tools/v3-one-time-release-authorization.psm1
+@@ -153,7 +153,7 @@
+    $guardSha=([BitConverter]::ToString($h.ComputeHash($guardLease))).Replace('-','').ToLowerInvariant()
+    $pythonSha=([BitConverter]::ToString($h.ComputeHash($pythonLease))).Replace('-','').ToLowerInvariant()
+   }finally{$h.Dispose()}
+-  if($guardSha -cnotin @('82cf42210f8014a5eefd38458974d3592dd82df4cb3dedd7e9ebe12e8ff13630','3a34ac752d26084b901de5fa0400f8b321a9fd9f1f2729f7ccfecf329e81e41e') -or
++  if($guardSha -cnotin @('1944e9cc3af3550383803acbe748bd9a59860106a5bca712793ce0373c0e0ae5','c52ea05f6102d90e83c187c4a2d7f8c4fd83fdcfbafa45d20a2516e5afc25814') -or
+      $pythonSha -cne '72b29481593c5da37c99248c82777fbfb56217ea7809b771bc760d0a9ecb179b'){throw 'V3_RELEASE_CADENCE_SOURCE_PIN_HOLD'}
+   $psi=[Diagnostics.ProcessStartInfo]::new()
+   $psi.FileName=$python
+@@ -177,7 +177,15 @@
+   if(-not $r.ok){
+    if('failure' -cin @($r.PSObject.Properties.Name)){
+     $f=$r.failure
+-    if(@($f.PSObject.Properties.Name).Count -ne 5 -or $f.web_status -cne 'ProtocolError'){throw 'V3_RELEASE_CADENCE_FAILURE_SCHEMA_HOLD'}
++    $expectedFailureFields=@('status','remaining','reset_epoch','retry_after_sec','web_status')
++    $actualFailureFields=@($f.PSObject.Properties.Name)
++    if($actualFailureFields.Count -ne 5 -or
++       @($expectedFailureFields|Where-Object {$_ -cnotin $actualFailureFields}).Count -ne 0){throw 'V3_RELEASE_CADENCE_FAILURE_SCHEMA_HOLD'}
++    if($f.web_status -ceq 'ProtocolError'){
++     if($null -eq $f.status){throw 'V3_RELEASE_CADENCE_FAILURE_SCHEMA_HOLD'}
++    }elseif($f.web_status -cin @('NameResolutionFailure','ConnectFailure','ConnectionClosed','SendFailure','Timeout')){
++     if($null -ne $f.status -or $null -ne $f.remaining -or $null -ne $f.reset_epoch -or $null -ne $f.retry_after_sec){throw 'V3_RELEASE_CADENCE_FAILURE_SCHEMA_HOLD'}
++    }else{throw 'V3_RELEASE_CADENCE_FAILURE_SCHEMA_HOLD'}
+     # The existing Python classifier independently validates all five fields.
+     [Console]::Error.WriteLine('V3_OWNER_HTTP_FAILURE_V1 '+($f|ConvertTo-Json -Compress))
+     throw 'Authenticated GitHub owner HTTP read failed.'

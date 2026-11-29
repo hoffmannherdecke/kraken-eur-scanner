@@ -217,5 +217,100 @@ class LocalAlert(unittest.TestCase):
         self.assertEqual(route(report(CODE,False),sent,later+timedelta(seconds=60))["action"],"RECOVERY")
 
 
+
+class InstalledCadenceAdapter(unittest.TestCase):
+    """Review the real PR776 overlay seam, without invoking host or credentials."""
+
+    def test_exact_guard_hash_and_adapter_pin(self):
+        guard = (ROOT / "tools/minipc-github-cadence-guard.py").read_bytes()
+        self.assertEqual(hashlib.sha256(guard).hexdigest(),
+                         "1944e9cc3af3550383803acbe748bd9a59860106a5bca712793ce0373c0e0ae5")
+        self.assertEqual(hashlib.sha256(guard.replace(b"\n", b"\r\n")).hexdigest(),
+                         "c52ea05f6102d90e83c187c4a2d7f8c4fd83fdcfbafa45d20a2516e5afc25814")
+
+    def test_original_adapter_patch_and_typed_powershell_failure_boundary(self):
+        import subprocess
+        previous = (ROOT / "tools/v3-paper-postcas-followup-repair-20261127.patch").read_text(
+            encoding="utf-8").splitlines()
+        first = next(i for i, line in enumerate(previous)
+                     if line.startswith("+function Read-V3ExistingCadenceOwnerComment("))
+        last = next(i for i, line in enumerate(previous[first+1:], first+1)
+                    if line.startswith("+function Assert-V3ReleaseAuthorityAdmission("))
+        self.assertTrue(all(line.startswith("+") for line in previous[first:last]))
+        adapter = "\n".join(line[1:] for line in previous[first:last])
+        self.assertEqual(hashlib.sha256(adapter.encode("utf-8")).hexdigest(),
+                         "d1eeb16f3886c5536e540cb4671cd0facc3185169b9aa750f04e37724f6ee7ad")
+        delta = (ROOT / "tools/v3-paper-postcas-owner-resilience-20261129.patch").read_text(
+            encoding="utf-8").split("--- a/tools/v3-one-time-release-authorization.psm1\n")
+        self.assertEqual(len(delta), 2)
+        hunks = re.split(r"^@@[^\n]*@@\n", delta[1], flags=re.M)[1:]
+        self.assertEqual(len(hunks), 2)
+        for hunk in hunks:
+            lines = hunk.splitlines()
+            self.assertTrue(all(line and line[0] in " +-" for line in lines))
+            before = "\n".join(line[1:] for line in lines if line[0] in " -") + "\n"
+            after = "\n".join(line[1:] for line in lines if line[0] in " +") + "\n"
+            self.assertEqual(adapter.count(before), 1)
+            adapter = adapter.replace(before, after)
+        self.assertEqual(hashlib.sha256(adapter.encode("utf-8")).hexdigest(),
+                         "a34039efeaefe5481d84daa679c634b62d9e376bdd7ff00031d9ab466e8e2b4d")
+        # Parse the complete exact candidate adapter. Execute ONLY its pure
+        # error-schema block with synthetic JSON, never the function or host.
+        ps = r'''
+param([string]$AdapterFile)
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$tokens=$null;$errors=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($AdapterFile,[ref]$tokens,[ref]$errors)
+if(@($errors).Count){throw 'ADAPTER_PARSE_HOLD'}
+$matches=@($ast.FindAll({param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Extent.Text.StartsWith('if(-not $r.ok){')},$true))
+if($matches.Count -ne 1){throw 'ADAPTER_SCHEMA_AST_HOLD'}
+$check=[scriptblock]::Create($matches[0].Extent.Text)
+function Probe([string]$Json,[bool]$Typed) {
+ $r=$Json|ConvertFrom-Json
+ $saved=[Console]::Error
+ $buf=[IO.StringWriter]::new()
+ $message=''
+ try{
+  [Console]::SetError($buf)
+  try{& $check;throw 'UNEXPECTED_NO_HOLD'}catch{$message=$_.Exception.Message}
+ }finally{[Console]::SetError($saved)}
+ $wire=$buf.ToString().Trim();$buf.Dispose()
+ if($Typed){
+  if($message -cne 'Authenticated GitHub owner HTTP read failed.' -or
+      -not $wire.StartsWith('V3_OWNER_HTTP_FAILURE_V1 ')){throw 'TYPED_ERROR_FORWARD_HOLD'}
+  $out=$wire.Substring('V3_OWNER_HTTP_FAILURE_V1 '.Length)|ConvertFrom-Json
+  if(($out|ConvertTo-Json -Compress) -cne ($r.failure|ConvertTo-Json -Compress)){throw 'ERROR_CHANGED_HOLD'}
+ }else{
+  if($message -cne 'V3_RELEASE_CADENCE_FAILURE_SCHEMA_HOLD' -or $wire.Length){throw 'UNKNOWN_SCHEMA_RETRY_HOLD'}
+ }
+}
+foreach($status in @(500,502,503,504,401,403,429)){
+ Probe ('{"ok":false,"failure":{"status":'+$status+',"remaining":4890,"reset_epoch":null,"retry_after_sec":null,"web_status":"ProtocolError"}}') $true
+}
+foreach($kind in @('NameResolutionFailure','ConnectFailure','ConnectionClosed','SendFailure','Timeout')){
+ Probe ('{"ok":false,"failure":{"status":null,"remaining":null,"reset_epoch":null,"retry_after_sec":null,"web_status":"'+$kind+'"}}') $true
+}
+foreach($kind in @('TrustFailure','SecureChannelFailure','Other','RequestCanceled')){
+ Probe ('{"ok":false,"failure":{"status":null,"remaining":null,"reset_epoch":null,"retry_after_sec":null,"web_status":"'+$kind+'"}}') $false
+}
+Probe '{"ok":false,"failure":{"status":null,"remaining":null,"reset_epoch":null,"retry_after_sec":null,"web_status":"ProtocolError"}}' $false
+Probe '{"ok":false,"failure":{"status":500,"remaining":null,"reset_epoch":null,"retry_after_sec":null,"web_status":"Timeout"}}' $false
+Probe '{"ok":false,"failure":{"status":null,"remaining":0,"reset_epoch":null,"retry_after_sec":null,"web_status":"Timeout"}}' $false
+Probe '{"ok":false,"failure":{"status":null,"remaining":null,"reset_epoch":null,"foreign":null,"web_status":"Timeout"}}' $false
+Probe '{"ok":false,"failure":{"Status":null,"remaining":null,"reset_epoch":null,"retry_after_sec":null,"web_status":"Timeout"}}' $false
+Write-Output 'PR784_POSTCAS_POWERSHELL_SCHEMA_PASS'
+'''
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            script, candidate = root / "probe.ps1", root / "adapter.ps1"
+            script.write_text(ps, encoding="utf-8")
+            candidate.write_text(adapter, encoding="utf-8")
+            result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File",
+                                     str(script), str(candidate)], text=True,
+                                    capture_output=True, timeout=60, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "PR784_POSTCAS_POWERSHELL_SCHEMA_PASS")
+
 if __name__ == "__main__":
     unittest.main()
