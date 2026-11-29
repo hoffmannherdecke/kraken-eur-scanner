@@ -367,7 +367,8 @@ def dispatch_one_owned_paper_phase(*, phase: str,
         cloud_post: Callable | None = None,
         max_scanner_candidates: int | None = None,
         position_sweep: bool = False,
-        position_execution_contract: dict | None = None) -> dict[str, Any]:
+        position_execution_contract: dict | None = None,
+        require_shared_paper_budget: bool = False) -> dict[str, Any]:
     """Dispatch exactly ONE phase to its existing locked release-bound worker.
 
     The caller must independently verify actual Windows Task/PID ownership,
@@ -393,8 +394,9 @@ def dispatch_one_owned_paper_phase(*, phase: str,
             raise ValueError("invalid single owner clock")
         common["clock_now"] = clock_now
 
-    if (type(position_sweep) is not bool or
-            (position_sweep and (phase!="FOLLOWUP_6H24H72H" or candidate is not None))):
+    if (type(position_sweep) is not bool or type(require_shared_paper_budget) is not bool or
+            (position_sweep and (phase!="FOLLOWUP_6H24H72H" or candidate is not None)) or
+            (require_shared_paper_budget and phase!="FIRST_SCANNER_MODEL_P4" and not position_sweep)):
         raise ValueError("position-sweep is restricted to the existing native followup owner")
     if phase == "FIRST_SCANNER_MODEL_P4":
         # Preserve the original release-pinned three-phase packet identity.
@@ -422,6 +424,10 @@ def dispatch_one_owned_paper_phase(*, phase: str,
             params["position_budget_contract"]=validate_position_execution_contract(
                 position_execution_contract,series_id,strategy_sha256)
             params["position_ack_file"]=ack_file
+        if require_shared_paper_budget:
+            if paid:
+                raise ValueError("shared Paper budget requires original free-rule intake")
+            params.update(position_ack_file=ack_file,require_shared_paper_budget=True)
         if not paid:
             if max_scanner_candidates is not None:
                 params["max_candidates"] = max_scanner_candidates
@@ -446,6 +452,7 @@ def dispatch_one_owned_paper_phase(*, phase: str,
         if source_fetch is not None: params["fetch"] = source_fetch
         if source_ticker is not None: params["ticker"] = source_ticker
         if position_sweep: params["position_sweep"] = True
+        if require_shared_paper_budget: params["require_shared_paper_budget"] = True
         if position_execution_contract is not None:
             if not position_sweep:
                 raise ValueError("position contract requires position sweep")
@@ -500,7 +507,7 @@ def dispatch_after_native_release_readback(*,
     # Testing/replay clocks remain available to source-only phase unit tests,
     # but a RELEASED native host boundary may not accept an injected time.
     # Otherwise an old physical host readback could be made to look fresh.
-    if "clock_now" in phase_args or "position_execution_contract" in phase_args:
+    if any(k in phase_args for k in ("clock_now","position_execution_contract","require_shared_paper_budget")):
         raise ValueError("native originalhost boundary forbids injected clock or position contract")
     validate_one_owner_contract(
         **{key: phase_args[key] for key in required})
@@ -706,9 +713,14 @@ def dispatch_after_native_release_readback(*,
     # Only the already authenticated and exact SHA-bound release packet may
     # carry the separate Owner-approved budget and strategy decision.
     contract=release_packet.get("position_execution_contract")
-    if contract is None and runtime_lease and phase=="FIRST_SCANNER_MODEL_P4":
-        # New authenticated runtime packages cannot silently fall back to
-        # unbounded portfolio exposure. Existing stops and ACKs stay available.
+    if runtime_lease and release_packet.get("primary_decision_route")==FREE_RULE_ROUTE:
+        # The authenticated, exact SHA-bound release uses the same adjustable
+        # owner-configured Paper budget as the App, read within the native lock.
+        # This does NOT activate new exit/Stage2 parameters or grant real money.
+        if phase=="FIRST_SCANNER_MODEL_P4" or (
+                phase=="FOLLOWUP_6H24H72H" and phase_args.get("position_sweep") is True):
+            phase_args["require_shared_paper_budget"]=True
+    elif contract is None and runtime_lease and phase=="FIRST_SCANNER_MODEL_P4":
         return {"status":"FIRST_SCANNER_POSITION_BUDGET_HOLD",
                 "model_http_calls":0,"orders":False,"paper_writer_active":False,
                 "real_money_actions":False}
@@ -746,7 +758,8 @@ def dispatch_after_originalhost_and_cloud_readback(*,
     # to this future production-bound entry. Stubs belong to isolated tests.
     prohibited = ("read_active_series", "cloud_post", "relay_token",
                   "clock_now", "model_client", "source_capture",
-                  "source_acquire", "source_fetch", "source_ticker", "position_execution_contract")
+                  "source_acquire", "source_fetch", "source_ticker", "position_execution_contract",
+                  "require_shared_paper_budget")
     if any(name in phase_args for name in prohibited):
         raise ValueError("caller-injected V3 owner, clock or Cloud transport forbidden")
     phase = phase_args.get("phase")
@@ -2189,7 +2202,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     intake_ok = True
                     sweep = None
                     if (inventory["positions"] or inventory["conflicts"] or inventory["pending_trade_event_ids"]
-                            or inventory["acked_without_local"] or pending or packet.get("position_execution_contract") is not None):
+                            or inventory["acked_without_local"] or pending or packet.get("position_execution_contract") is not None
+                            or packet.get("primary_decision_route")==FREE_RULE_ROUTE):
                         sweep = run_phase("FOLLOWUP_6H24H72H", position_sweep=True)
                         protection_ok = sweep.get("position_checks_complete") is True
                         intake_ok = protection_ok and sweep.get("new_intake_allowed_before_recheck") is True
@@ -2225,7 +2239,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
 
                     prepared = None
                     if not intake_ok:
-                        cycle_status = "POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD"
+                        cycle_status = ("POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD" if not protection_ok
+                                        else "POSITION_INTAKE_HELD_BUDGET_STRATEGY_OR_ACK")
                         scanner_ready = False
                     elif not scanner_ready:
                         cycle_status = "HOLD_ORIGINAL_SCANNER_HEARTBEAT"
