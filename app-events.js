@@ -57,6 +57,20 @@ function messageCenterOps(v,now,current){
 }
 let appEventState=null,messageSeen=new Set(),messageSeries=null;
 function resetAppEvents(){appEventState=null;messageSeen=new Set();messageSeries=null;put('app-events');}
+// Presentation only: decorative SVGs, native details/summary keyboard behavior.
+function messageCenterIcon(kind){
+ const paths={shield:'M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11z M9 12l2 2 4-4',trade:'M3 7h17 M16 3l4 4-4 4 M21 17H4 M8 13l-4 4 4 4',warning:'M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3z M12 9v4 M12 17h.01',disk:'M3 6c0-4 18-4 18 0s-18 4-18 0z M3 6v12c0 4 18 4 18 0V6 M3 12c0 4 18 4 18 0',chevron:'m9 6 6 6-6 6',entry:'M12 4v16 M5 13l7 7 7-7',exit:'M12 20V4 M5 11l7-7 7 7',decision:'M12 3v18 M3 12h18'};
+ const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+ for(const [k,v] of Object.entries({viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','stroke-width':'1.7','stroke-linecap':'round','stroke-linejoin':'round','aria-hidden':'true',focusable:'false'}))svg.setAttribute(k,v);
+ const path=document.createElementNS(svg.namespaceURI,'path');path.setAttribute('d',paths[kind]||paths.decision);svg.append(path);return svg;
+}
+function messageCenterHeading(kind,title,subtitle,tone='muted',expandable=true){
+ const icon=el('span',undefined,'mc-icon mc-'+kind);icon.append(messageCenterIcon(kind));
+ const text=el('span',undefined,'mc-text');text.append(el('strong',title),el('small',subtitle,tone));
+ const children=[icon,text];
+ if(expandable){const arrow=el('span',undefined,'mc-chevron');arrow.append(messageCenterIcon('chevron'));children.push(arrow);}
+ return children;
+}
 function paintMessageCenterStatus(){
  const target=$('message-center-status');if(!target||!data||document.hidden)return;
  const elapsed=healthReceiptMs===null?NaN:(Date.now()-healthReceiptMs)/1000,age=Date.now()-noticeChecked;
@@ -64,12 +78,12 @@ function paintMessageCenterStatus(){
  const n=noticeModel(data,noticeRecord,!!noticeRecord&&age>=0&&age<=NOTICE_MAX_AGE,current&&noticeCloudCurrent);
  const permission=messageCenterPermission(n.state),ops=messageCenterOps(data,Date.parse(data.read_at)+elapsed*1000,current),key=JSON.stringify([permission,n.source,ops]);
  if(target.dataset.key===key)return;target.dataset.key=key;
- const p=el('div',undefined,'message-center-row'),d0=el('div');d0.append(el('strong','Betriebsberechtigung'),el('p',permission[0],permission[1]));p.append(d0);
- if(n.source)d0.append(noticeLink(n.source));
+ const p=el('div',undefined,'mc-permission');p.append(...messageCenterHeading('shield','Betriebsberechtigung',permission[0],permission[1],false));
+ if(n.source){const link=noticeLink(n.source);link.classList.add('mc-proof');p.append(link);}
  target.replaceChildren(p);
  const warnings=$('message-center-warnings'),storage=$('message-center-storage');
  if(warnings){
-  warnings.querySelector('summary').replaceChildren(el('strong','Warnungen und Entwarnungen'),el('small',(ops.events.length?ops.events.length+' gespeicherte Übergänge':'Keine jüngeren Übergänge belegt')+' · Teilabdeckung'+(!ops.current?' · nicht aktuell':'')));
+  warnings.querySelector('summary').replaceChildren(...messageCenterHeading('warning','Warnungen und Entwarnungen',(ops.events.length?ops.events.length+' gespeicherte Übergänge':'Keine jüngeren Übergänge belegt')+' · Teilabdeckung'+(!ops.current?' · nicht aktuell':'')));
   const body=warnings.querySelector('.message-center-body');body.replaceChildren();
   for(const e of ops.events){body.append(el('p',e.source+' · '+e.kind,e.kind==='Warnung'?'warn':'muted'),el('small',time(e.at)));}
   if(ops.missing.length)body.append(el('small','Daten fehlen: '+ops.missing.join(', ')));
@@ -78,7 +92,7 @@ function paintMessageCenterStatus(){
  if(storage){
   const d=ops.disk,fmt=x=>new Intl.NumberFormat('de-DE',{maximumFractionDigits:1}).format(x)+' GB';
   const label=!d?'C: nicht belegt':(d.free===null?'C: Kapazität nicht belegt':'C: '+fmt(d.free)+' frei von '+fmt(d.total))+(d.ok?'':' · Warnung')+(d.current?'':' · nicht aktuell');
-  storage.querySelector('summary').replaceChildren(el('strong','Speicherkapazität'),el('small',label,d&&!d.ok?'warn':d?.current?'good':'muted'));
+  storage.querySelector('summary').replaceChildren(...messageCenterHeading('disk','Speicherkapazität',label,d&&!d.ok?'warn':d?.current?'good':'muted'));
   const body=storage.querySelector('.message-center-body');body.replaceChildren();
   if(d)body.append(el('p',d.ok?'Letzte Originalprüfung positiv':'Originalprüfung meldet eine Abweichung',d.ok&&d.current?'good':!d.ok?'warn':'muted'),el('small','Mini-PC · '+time(d.at)));
   body.append(el('small','Weitere Laufwerke, GitHub- und Supabase-Kapazitäten noch nicht über die App belegt. Keine neue Kapazitätsüberwachung.'));
@@ -97,10 +111,10 @@ function renderAppEvents(v,current=true){
  const status=el('div');status.id='message-center-status';p.append(status);
  if(!current)p.append(el('p','Letzter Cloud-Stand · nicht aktuell','warn'));
  const list=el('details',undefined,'message-center-section');list.dataset.messageHistory='1';list.open=wasOpen||unread.length>0;
- const summary=el('summary');summary.append(el('strong','Paper-Handelsmeldungen'),el('small',m.items.length+' sichtbar'+(unread.length?' · '+unread.length+' neu':'')+(m.complete?'':' · Daten unvollständig'),unread.length?'blue':'muted'));list.append(summary);
+ const summary=el('summary');summary.append(...messageCenterHeading('trade','Paper-Handelsmeldungen',m.items.length+' sichtbar'+(unread.length?' · '+unread.length+' neu':'')+(m.complete?'':' · Daten unvollständig'),unread.length?'blue':'muted'));list.append(summary);
  if(!m.items.length)list.append(el('p','Keine entsprechenden Meldungen im vorliegenden Abruf.','muted'));
  if(m.truncated)list.append(el('small','Weitere Ereignisse nicht angezeigt.'));
- for(const e of m.items){const row=el('div',undefined,'message-center-row'),d=el('div');d.append(el('strong',e.pair),el('p',e.label+(fresh.has(e.id)&&!messageSeen.has(e.id)?' · Neu':'')),el('small',time(e.known)));row.append(d);list.append(row);}
+ for(const e of m.items){const row=el('div',undefined,'mc-event');row.append(...messageCenterHeading(e.kind==='entry'?'entry':e.kind==='exit'?'exit':'decision',e.pair,e.label+(fresh.has(e.id)&&!messageSeen.has(e.id)?' · Neu':''),fresh.has(e.id)&&!messageSeen.has(e.id)?'blue':'muted',false),el('small',time(e.known),'mc-date muted'));list.append(row);}
  if(unread.length){const b=el('button','Gelesen markieren (diese Sitzung)');b.type='button';b.addEventListener('click',()=>{for(const e of unread)messageSeen.add(e.id);renderAppEvents(v,current);});list.append(b);}
  p.append(list,messageCenterSection('message-center-warnings',open('message-center-warnings')),messageCenterSection('message-center-storage',open('message-center-storage')));
  const notes=detail('Quellen und Anzeigegrenzen','Originaldaten haben Vorrang. Paper-Meldungen: 7 Tage, höchstens 20 Ereignisse, keine vollständige Positionshistorie. Slack-Push bleibt unverändert. Fehlende Meldungen sind keine Entwarnung. Keine Reparatur oder Freigabe durch die App.');
