@@ -1090,7 +1090,8 @@ def _evidence_content_error(
 
 
 # BEGIN PR692 ORIGINAL PROOF REUSE
-def _pr692_original_proof_pins(*, pr699: bool = False) -> tuple[str, str] | None:
+def _pr692_original_proof_pins(*, pr699: bool = False,
+                               postcas_reuse: bool = False) -> tuple[str, str] | None:
     """Keep historical proof bytes only on the observed equivalent stage.
 
     This is a bounded provenance mapping, not a cutover or signer approval.
@@ -1113,6 +1114,124 @@ def _pr692_original_proof_pins(*, pr699: bool = False) -> tuple[str, str] | None
         raw_gate = gate.read_bytes()
         if inventory.pop("tools/v3_experimental_paper_technical_gate.py") != hashlib.sha256(raw_gate).hexdigest():
             return None
+        # 24/25 Nov: exact PackageRoot + venv reader repair and this narrow
+        # proof adapter. Both deltas must match; all other source hashes still
+        # have to normalize to the original approved PR693 inventory.
+        # This branch never applies to a pre-CAS packet or another series.
+        # Proposed post-CAS repair lineage: exact all-or-nothing source delta.
+        # Prior proof files retain their original scope; new CMS and active
+        # runtime identity remain mandatory. No pre-CAS or mixed-stage reuse.
+        followup_repair_delta = {
+            "paper_evaluator/v3_paper_minipc_native_launcher_v1.py": ("021097daa7b2f159c61d86b914a6acd7af85179f96ea95a0402795ac597cd306", "51b7eff1c8b2289321991f00cb380e9c5f6b0febb36f2d8323b86c7b3edf15e4"),
+            "paper_evaluator/v3_paper_minipc_followup_v1.py": ("9116a9db0f69106a69d99bb5378b74b923c5c0d9518843e2ce6ecb19a285216e", "b35fc84a7ec10fd6fe2237e3e0e137125e2a5229822e5c7d7eed6dd0de2212f0"),
+            "tools/v3-one-time-release-authorization.psm1": ("a234a5e8110b1368b1358ce384ad94602d6299d405bf1243fdcdcfa732451a55", "831f4f2db83e99e42f268cb1d310b22030b66539a240029a442abbc777080fc5"),
+            "tools/v3-one-time-paper-release.ps1": ("e40a508e03135382af141fa25be138d74f5cb0bbc7fc6b30c8dade0c6773ea54", "afb4b5e9abec2eeb8f3567a9a7f7abe6058b34900ef601996b99e2cbd8802452"),
+        }
+        # PR784/785: exact post-CAS owner-read resilience successor only.
+        # Original proof bytes, existing stage lineage and native pins remain mandatory.
+        owner_read_resilience_delta = {
+            "paper_evaluator/v3_paper_minipc_native_launcher_v1.py": (
+                "51b7eff1c8b2289321991f00cb380e9c5f6b0febb36f2d8323b86c7b3edf15e4",
+                "253a4f6a3f493be5d0a8d711cc99cc656217d44aad41c9ed37300538674457aa"),
+            "tools/v3-one-time-release-authorization.psm1": (
+                "831f4f2db83e99e42f268cb1d310b22030b66539a240029a442abbc777080fc5",
+                "03729fbe7b431ee45fa2598cee8578f6ef3ff0be954579054146153388953c40"),
+        }
+        # PR793: exact three-file native guard successor of the accepted
+        # PR784-787 installation. Only full post-CAS lineage may normalize.
+        native_guard_delta = {
+            "tools/check-minipc-v3-physical-writer-readiness.ps1": (
+                "bacc25ec08b4d743f9920cd646e34362959d067c03095e5c8c281763870ab32e",
+                "596306defa076402aaad1a9e52c0af5b9420185ce3a0bcecdfc9e038229c9260"),
+            "tools/v3-one-time-paper-release.ps1": (
+                "afb4b5e9abec2eeb8f3567a9a7f7abe6058b34900ef601996b99e2cbd8802452",
+                "1f52c33454fa7b2ae484be2993a54adc6423f2070dad15a8c78cf9e5dc5dda4c"),
+            "paper_evaluator/v3_paper_minipc_native_launcher_v1.py": (
+                "253a4f6a3f493be5d0a8d711cc99cc656217d44aad41c9ed37300538674457aa",
+                "048b1e048f113dfac4016f8c6b0895b58e28dfd0a160f7b755fdc260920364ca"),
+        }
+        if postcas_reuse and all(inventory.get(path) == new
+                for path, (_, new) in native_guard_delta.items()):
+            for path, (old, _) in native_guard_delta.items():
+                inventory[path] = old
+        if postcas_reuse and all(inventory.get(path) == new
+                for path, (_, new) in owner_read_resilience_delta.items()):
+            for path, (old, _) in owner_read_resilience_delta.items():
+                inventory[path] = old
+        if postcas_reuse and all(inventory.get(path) == new
+                for path, (_, new) in followup_repair_delta.items()):
+            for path, (old, _) in followup_repair_delta.items():
+                inventory[path] = old
+        unbounded_delta = {
+                "paper_evaluator/v3_paper_minipc_native_launcher_v1.py": ("0e1e558ea8c18a8eda7ef52bdd91e44ee4606644c90f3b5a80713dac25b34366", "021097daa7b2f159c61d86b914a6acd7af85179f96ea95a0402795ac597cd306"),
+                "tools/v3-one-time-paper-release.ps1": ("d53be76e6b687e47670091ecbf931383f827b6c6de7f890d3a67f84de5f24200", "e40a508e03135382af141fa25be138d74f5cb0bbc7fc6b30c8dade0c6773ea54"),
+                "tools/v3-one-time-release-authorization.psm1": ("9e4fa94f44548f7625dae442d82a7cea04181f66640b9e9f03f57f5cdc0c6a2c", "a234a5e8110b1368b1358ce384ad94602d6299d405bf1243fdcdcfa732451a55"),
+        }
+        unbounded_stage = postcas_reuse and all(
+            inventory.get(path) == new for path, (_, new) in unbounded_delta.items())
+        if unbounded_stage:
+            for path, (old, _) in unbounded_delta.items():
+                inventory[path] = old
+        if postcas_reuse:
+            # 27 Nov: exact reviewed spread-only SKIP successor of the
+            # installed unbounded stage. Preserve original proof lineage only;
+            # all existing inventory, interpreter and CMS checks remain required.
+            spread_tick = "paper_evaluator/v3_paper_minipc_selective_tick_v1.py"
+            if unbounded_stage and inventory.get(spread_tick) == "9d5d277d0cfa5b5b6c7a3d11e7e3a08cb9100ba493e52eefd049728863ba75a0":
+                inventory[spread_tick] = "acb4bdda629dc7617d7f54750c107d665f840c70e36674df05fa427ded25b9ea"
+            # 26 Nov: exact installed resilience/readback delta. Normalize only
+            # the full reviewed four-file successor to the prior approved inventory.
+            # Original proof files, scope, interpreter, CMS and live identity remain required.
+            readback_resilience_delta = {
+                "paper_evaluator/v3_paper_cloud_receipt_sync_v1.py": (
+                    "178939f69cd3682d3d6400308e4f0970dc72f1c3d16f1183c675ab3e4e56463f",
+                    "416ad4667f92d2d519f093b82fd4652caf6ca78fd0471ebc4e8cdfb4610fcac3"),
+                "paper_evaluator/v3_paper_minipc_native_launcher_v1.py": (
+                    "fcfd6080cce997e39894b74f24e45450487f452285a178fcca3ba4fcbccf60f6",
+                    "0e1e558ea8c18a8eda7ef52bdd91e44ee4606644c90f3b5a80713dac25b34366"),
+                "tools/v3-one-time-release.ps1": (
+                    "f806d51c7c16fb55390cf03b27659d93ca33ad7431c97e4c7caa75f010dc0d35",
+                    "55fd1e9a47fb91c9b30e564b43c82c48055471e03a00bf3ca99f3784b4f5dd11"),
+                "tools/v3-one-time-release-authorization.psm1": (
+                    "02ad00ab3880246f5aeea5d9d23165051f77a891e72b18c34b6042ab419096c2",
+                    "9e4fa94f44548f7625dae442d82a7cea04181f66640b9e9f03f57f5cdc0c6a2c"),
+            }
+            if all(inventory.get(path) == new
+                   for path, (_, new) in readback_resilience_delta.items()):
+                for path, (old, _) in readback_resilience_delta.items():
+                    inventory[path] = old
+            # 25 Nov: isolated/native-tested public OHLC resilience delta.
+            # This is a narrowly pinned historical provenance mapping only.
+            # It does not grant runtime authorization, or alter evidence.
+            resilience_delta = {
+                "paper_evaluator/v3_paper_intake_receipt_stage_v1.py": (
+                    "197c9c800f0c6149cd3e8b8e37e37d67ef53d335d85c1567831fa13f13c62ce2",
+                    "78c77605a00b8eb0605fc1ceefafbfbdfe155a6876d90fb7927013bca7228595"),
+                "paper_evaluator/v3_paper_minipc_closed_1m_capture_v1.py": (
+                    "ad89e1714e9026ba75cd991986deec07ac2134c1a01831f63f8302bf29217010",
+                    "a395ab04e3295c3f04354bb4afabf94f3017f4ee172e7bf7d40c2d899d32cc55"),
+                "paper_evaluator/v3_paper_minipc_selective_tick_v1.py": (
+                    "3feb4d049241eba5cc4f12e311b56e5a63aa11973a87a6aec9ae2a463838871f",
+                    "acb4bdda629dc7617d7f54750c107d665f840c70e36674df05fa427ded25b9ea"),
+                "paper_evaluator/v3_paper_minipc_native_launcher_v1.py": (
+                    "da396b3628996dd986da505311536d4bcd9bb64131f2314b2172fab3a751b53b",
+                    "fcfd6080cce997e39894b74f24e45450487f452285a178fcca3ba4fcbccf60f6"),
+            }
+            if not all(inventory.get(path) == new
+                   for path, (_, new) in resilience_delta.items()):
+                return None
+            for path, (old, _) in resilience_delta.items():
+                inventory[path] = old
+            if (not pr699 or commit != "46c5abbd6af16266c1229943db973dc9d6b2fb4f"
+                    or inventory.get("paper_evaluator/v3_paper_minipc_native_launcher_v1.py") !=
+                       "da396b3628996dd986da505311536d4bcd9bb64131f2314b2172fab3a751b53b"
+                    or inventory.get("tools/check-minipc-v3-physical-writer-readiness.ps1") !=
+                       "bacc25ec08b4d743f9920cd646e34362959d067c03095e5c8c281763870ab32e"):
+                return None
+            inventory["paper_evaluator/v3_paper_minipc_native_launcher_v1.py"] = (
+                "8be20e3d64495046906f78a86fccdb473ea87f28cc404f114aaf31e1eb35e24c")
+            inventory["tools/check-minipc-v3-physical-writer-readiness.ps1"] = (
+                "69638dd6fc0f07823f5dda4a280b88d756f2b53b7476241feb02fc8c720d4462")
         # The PR693 original-host inventory covers every other staged file,
         # including the CAS SQL in its exact installed CRLF representation.
         # The bounded runtime repair changes scheduling, signatures and the
@@ -1248,6 +1367,10 @@ def _pr692_original_proof_pins(*, pr699: bool = False) -> tuple[str, str] | None
         # recovery-only successor also accepts the already enabled writer
         # for Resume or safe Hold. Other operator changes cannot inherit.
         prepare_operator = "tools/v3-one-time-paper-release.ps1"
+        # Exact reviewed post-CAS completion-delay isolation (PR766).
+        # Never normalize an arbitrary changed operator or a pre-CAS packet.
+        if postcas_reuse and inventory.get(prepare_operator) == "d53be76e6b687e47670091ecbf931383f827b6c6de7f890d3a67f84de5f24200":
+            inventory[prepare_operator] = "f3c118b273fa0d1e070c1bc268092ce9e4471df975e0b4895ee48b3f527c73fe"
         prepare_delta = inventory.get(prepare_operator) in (
             "731cde2166d0e3e26b99808129492a28e6aa6910b12def9558d9f55b3e23adb1",
             "f3c118b273fa0d1e070c1bc268092ce9e4471df975e0b4895ee48b3f527c73fe",
@@ -1287,7 +1410,23 @@ def _pr692_original_proof_pins(*, pr699: bool = False) -> tuple[str, str] | None
             if first >= last:
                 return None
             del lines[first:last+1]
-        if hashlib.sha256(b"".join(lines)).hexdigest() != "ff8426778f4dacc22de77c0bbed41c54a44b082a6e5eac2ea65eb2c7463de8f9":
+        stripped = b"".join(lines)
+        # Only the new optional keyword is allowed outside the existing
+        # marked proof adapter. Normalize its exact signature, not arbitrary code.
+        revised_signature = (b"def validate_experimental_paper_packet(root: Path, revision: str,\n"
+                             b"                                       packet: dict[str, Any], *,\n"
+                             b"                                       postcas_runtime_series: str | None = None) -> list[str]:")
+        original_signature = (b"def validate_experimental_paper_packet(root: Path, revision: str,\n"
+                              b"                                       packet: dict[str, Any]) -> list[str]:")
+        if stripped.count(revised_signature) != 1:
+            return None
+        stripped = stripped.replace(revised_signature, original_signature, 1)
+        if unbounded_stage:
+            scope_delta = b'        elif (free_rule and k in ("max_candidates", "max_observation_days")\n              and all(field in scope and scope[field] is None\n                      for field in ("max_candidates", "max_observation_days"))):\n            continue\n'
+            if stripped.count(scope_delta) != 1:
+                return None
+            stripped = stripped.replace(scope_delta, b"", 1)
+        if hashlib.sha256(stripped).hexdigest() != "ff8426778f4dacc22de77c0bbed41c54a44b082a6e5eac2ea65eb2c7463de8f9":
             return None
         if (sys.flags.optimize != 0 or hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
                 != "72b29481593c5da37c99248c82777fbfb56217ea7809b771bc760d0a9ecb179b"):
@@ -1303,7 +1442,8 @@ def _pr692_original_proof_pins(*, pr699: bool = False) -> tuple[str, str] | None
 
 # END PR692 ORIGINAL PROOF REUSE
 def validate_experimental_paper_packet(root: Path, revision: str,
-                                       packet: dict[str, Any]) -> list[str]:
+                                       packet: dict[str, Any], *,
+                                       postcas_runtime_series: str | None = None) -> list[str]:
     """Return blockers. No approval from a CI fixture or old V3 model budget."""
     errors: list[str]=[]
     def block(why: str)->None:
@@ -1380,6 +1520,7 @@ def validate_experimental_paper_packet(root: Path, revision: str,
     # BEGIN PR692 ORIGINAL PROOF REUSE
     retained_pins = None
     pr699_pins = None
+    postcas_pins = None
     retained = {
         "V3_REAL_MODEL_COIN_PIT_P4_INPUT_E2E": "81562fc742be9d3d348a4d3d7de652c67657976ed0afebf2936df751c40a4922",
         "V3_JOURNAL_REASONS_ERRORS_6H24H_FOLLOWUP_CENSURE": "97df702b53314a03a671e878c36f2fb3bc0eed735db27d5048825097c20fa56c",
@@ -1392,7 +1533,17 @@ def validate_experimental_paper_packet(root: Path, revision: str,
         if free_rule and packet["historical_proof_reuse"] == "PR692_ORIGINALS_EXACT_STAGE_EQUIVALENCE_V1":
             retained_pins = _pr692_original_proof_pins()
             pr699_pins = _pr692_original_proof_pins(pr699=True)
-        if retained_pins is None:
+        elif (free_rule and packet["historical_proof_reuse"] ==
+              "PR699_PR700_EXACT_POSTCAS_REUSE_20261124_V1"
+              and postcas_runtime_series == "PAPER-V3-20261124T140152Z"):
+            pr699_pins = _pr692_original_proof_pins(pr699=True, postcas_reuse=True)
+            if pr699_pins is not None:
+                # Historical dry-run envelope stays bound to 23 Nov and its
+                # original runtime. It is NOT a current CAS receipt.
+                postcas_pins = (
+                    "f85ed0274b476523760d873425b001563c356f5093b175c68a3b28c332a5d317",
+                    "79847897c37276f3c572d1bc509a367ae96a956dc30d91b880c167ad489b49c2")
+        if retained_pins is None and postcas_pins is None:
             block("historical proof reuse stage or scope not verified")
     # END PR692 ORIGINAL PROOF REUSE
     for name in PROOFS:
@@ -1433,6 +1584,12 @@ def validate_experimental_paper_packet(root: Path, revision: str,
             content_error = _evidence_content_error(
                 name,data,expected_code_sha=pr699_pins[0],
                 expected_strategy_sha=pr699_pins[1],free_rule=True)
+        elif (content_error and postcas_pins
+                and name == "V3_SINGLE_WRITER_FENCE_CLOUD_CAS_DRYRUN"
+                and digest == "191e08058ca1ac2f2075618fb93c8ab6ba1fdc00bce132ea671cb90d859bfc20"):
+            content_error = _evidence_content_error(
+                name,data,expected_code_sha=postcas_pins[0],
+                expected_strategy_sha=postcas_pins[1],free_rule=True)
         # END PR692 ORIGINAL PROOF REUSE
         if content_error:
             block(content_error)
