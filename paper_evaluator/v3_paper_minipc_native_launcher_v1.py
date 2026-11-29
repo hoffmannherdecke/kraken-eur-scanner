@@ -1880,6 +1880,7 @@ def _originalhost_native_diagnostics(stderr):
     schemas = {
         "V3_NATIVE_ERROR_V2 ": "native_error",
         "V3_OWNER_HTTP_FAILURE_V1 ": "owner_http_failure",
+        "V3_NATIVE_GUARD_FAILURE_V1 ": "native_guard_failure",
     }
     for prefix, key in schemas.items():
         lines = [line[len(prefix):] for line in stderr.splitlines() if line.startswith(prefix)]
@@ -1899,6 +1900,19 @@ def _originalhost_native_diagnostics(stderr):
                     or not isinstance(obj["script"], str) or obj["script"] not in _NATIVE_ERROR_FILES | {"OTHER"}
                     or not int_between(obj["line"], 0, 100000)
                     or not isinstance(obj["command"], str) or obj["command"] not in _NATIVE_ERROR_COMMANDS):
+                continue
+        elif key == "native_guard_failure":
+            allowed = {"TASK_RUNNING", "TASK_ACTION_COUNT", "TASK_SYSTEM", "PARENT_PROCESS",
+                       "SYSTEM_TOKEN", "OLD_INTAKE_DISABLED", "AFTERCARE_READY",
+                       "TASK_ACTION_PIN", "LAUNCHER_PIN"}
+            if set(obj) != {"failed_checks", "read_failure", "inventory_status"}:
+                continue
+            failed = obj["failed_checks"]
+            if (not isinstance(failed, list) or not 1 <= len(failed) <= len(allowed)
+                    or not all(isinstance(x, str) and x in allowed for x in failed)
+                    or len(set(failed)) != len(failed)
+                    or obj["read_failure"] not in (None, "CIM_TIMEOUT", "CIM_RPC_BUSY", "CIM_OTHER")
+                    or obj["inventory_status"] not in ("COMPLETE", "UNREADABLE")):
                 continue
         else:
             if (set(obj) != {"status", "remaining", "reset_epoch", "retry_after_sec", "web_status"}
@@ -1938,6 +1952,24 @@ def _owner_http_retry_at(exc, now, attempt=0):
         return None
     delay = min(300, 30 * (2 ** min(max(attempt, 0), 4)))
     return now + timedelta(seconds=max(delay, (http["retry_after_sec"] or 0) + 1))
+
+
+def _native_guard_retry_at(exc, now, attempt):
+    """Retry only an evidenced incomplete CIM read, never a negative guard."""
+    if (type(exc) is not _OriginalhostReadbackHold
+            or exc.detail.get("category") != "POWERSHELL_REPORTED_FIXED_CODE"
+            or exc.detail.get("reported_code") != "V3_PAPER_ACTUAL_NATIVE_TASK_PROCESS_SOURCE_HOLD"
+            or exc.detail.get("returncode") != 1 or type(attempt) is not int
+            or not 0 <= attempt < 3):
+        return None
+    native = getattr(exc, "native_diagnostics", {})
+    diag = native.get("native_guard_failure")
+    if ("owner_http_failure" in native or not isinstance(diag, dict)
+            or diag.get("inventory_status") != "COMPLETE"
+            or diag.get("failed_checks") != ["PARENT_PROCESS", "SYSTEM_TOKEN"]
+            or diag.get("read_failure") not in ("CIM_TIMEOUT", "CIM_RPC_BUSY")):
+        return None
+    return now + timedelta(seconds=(5, 10, 20)[attempt])
 
 
 def authenticated_originalhost_release_provider(*, args, repeated=False, bootstrap=False) -> dict[str, Any]:
@@ -2074,6 +2106,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     current_phase = "BOOTSTRAP"
     owner_retry_at = None
     owner_retry_attempt = 0
+    native_guard_retry_attempt = 0
     owner_wait_cycle = "WAITING_FOR_OWNER_RATE_LIMIT_RESET"
     owner_wait_detail = None
 
@@ -2324,6 +2357,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # Only a successfully completed, freshly authorized cycle
                     # resets the consecutive temporary-failure backoff.
                     owner_retry_attempt = 0
+                    native_guard_retry_attempt = 0
                     owner_wait_detail = None
                 except TransientCloudReadUnavailable:
                     _check_runtime_deadline(deadline)
@@ -2333,6 +2367,19 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     publish("DEGRADED_CLOUD_ACK", "WAITING_TO_RECONCILE_PAPER_RECEIPTS")
                 except _OriginalhostReadbackHold as exc:
                     _check_runtime_deadline(deadline)
+                    native_retry_at = _native_guard_retry_at(
+                        exc, _originalhost_wall_clock_utc(), native_guard_retry_attempt)
+                    if native_retry_at is not None:
+                        native_guard_retry_attempt += 1
+                        owner_retry_at = native_retry_at
+                        owner_wait_cycle = "WAITING_FOR_NATIVE_GUARD_READ_RECOVERY"
+                        owner_wait_detail = exc.detail
+                        persist_readback_failure(exc, owner_retry_at)
+                        publish("DEGRADED_AUTHORITY_READ", owner_wait_cycle,
+                                failure_detail=owner_wait_detail)
+                        # Re-enter the existing full authenticated phase path only
+                        # after backoff; no cached authority or phase dispatch here.
+                        continue
                     if exc.detail["category"] == "POWERSHELL_TIMEOUT":
                         # A timed-out readback child is terminated by subprocess.run.
                         # Spend one attempt for this signed lease before retrying.
