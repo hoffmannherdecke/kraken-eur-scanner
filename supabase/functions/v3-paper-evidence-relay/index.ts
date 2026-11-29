@@ -41,6 +41,15 @@ function valid(payload:any,series:string,revision:string):boolean{
   }
   return true;
 }
+function paperAppBudget(seriesId:string,at:string,raw:string|undefined){
+ if(!seriesId.startsWith('PAPER-V3-')||!Number.isFinite(Date.parse(at))||typeof raw!=='string'||raw.length>512)return null;
+ try{
+  const c=JSON.parse(raw);
+  if(!c||typeof c!=='object'||Array.isArray(c)||Object.keys(c).sort().join(',')!=='amount_eur,series_id'||c.series_id!==seriesId||typeof c.amount_eur!=='number'||!Number.isFinite(c.amount_eur)||c.amount_eur<=0||c.amount_eur>1000000000||Math.abs(c.amount_eur*100-Math.round(c.amount_eur*100))>0.00001)return null;
+  return {kind:'PAPER_APP_BUDGET_V1',series_id:seriesId,read_at:at,currency:'EUR',amount_eur:c.amount_eur,source:'OWNER_CONFIGURED_PAPER',real_money:false};
+ }catch{return null;}
+}
+
 Deno.serve(async(req:Request)=>{
   if(req.method!=="POST")return respond(405,{ok:false,error:"method_not_allowed"});
   const url=Deno.env.get("SUPABASE_URL")??"";
@@ -89,11 +98,13 @@ Deno.serve(async(req:Request)=>{
        config.real_money_actions_enabled!==false||
        config.automatic_activation_allowed!==false)
       return respond(409,{ok:false,error:"active_paper_release_flags_inconsistent"});
+    const at=new Date().toISOString();
     return respond(200,{
       ok:true,kind:"V3_PAPER_ACTIVE_SERIES_READONLY_V1",
       series_id:sid,status:"active",
       strategy_revision:series.strategy_revision,
-      observed_at_utc:new Date().toISOString(),
+      observed_at_utc:at,
+      paper_budget:paperAppBudget(sid,at,Deno.env.get("KRYPTO_APP_PAPER_BUDGET")),
       config,read_only:true,orders:false,real_money_actions:false,
       cloud_cas_performed:false,physical_release_proofs_credited:0
     });
