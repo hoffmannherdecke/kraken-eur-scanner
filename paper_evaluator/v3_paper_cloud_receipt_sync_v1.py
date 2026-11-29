@@ -122,8 +122,12 @@ def read_active_paper_series(*,series_id:str,token:str,
     # Only the original native owner validates observed clock freshness,
     # exact repo/bundle/strategy SHA pins and old V2R4 no-rearm/aftercare
     # with physical task/Cloud evidence. Never synthesize missing flags here.
-    return {key:reply[key] for key in (
+    original={key:reply[key] for key in (
         "series_id","status","strategy_revision","observed_at_utc","config")}
+    # Optional additive projection. Its amount is validated under the native
+    # lock; absent/malformed budget must not break the original release read.
+    if "paper_budget" in reply: original["paper_budget"]=reply["paper_budget"]
+    return original
 
 
 def _replace_json(path: Path, value: dict[str, Any]) -> None:
