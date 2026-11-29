@@ -836,7 +836,8 @@ def released_paper_first_scanner_rule_once(*,preflight:dict[str,Any],
         capture:Callable=capture_public_1m,
         acquire:Callable|None=None,
         existing_context:dict[str,Any]|None=None,
-        max_candidates:int|None=None)->dict[str,Any]:
+        max_candidates:int|None=None,
+        position_budget_contract:dict|None=None,position_ack_file:Path|None=None)->dict[str,Any]:
     """Single released Scanner -> free rule P4 via existing locked OS owner.
 
     No budget, OpenAI key, model client, alternate Task or extra writer.
@@ -874,6 +875,17 @@ def released_paper_first_scanner_rule_once(*,preflight:dict[str,Any],
             expected_bundle_sha256=expected_bundle_sha256,
             expected_strategy_sha256=expected_strategy_sha256,
             read_active_series=read_active_series,clock_now=clock_now)
+        if position_budget_contract is not None:
+            from paper_evaluator.v3_paper_position_protection_v1 import (
+                validate_position_execution_contract,scout_budget_status)
+            contract=validate_position_execution_contract(
+                position_budget_contract,series_id,expected_strategy_sha256)
+            if (not isinstance(position_ack_file,Path)
+                    or clock(clock_now())<clock(contract["effective_from_utc"])
+                    or not scout_budget_status(journal,series_id,position_ack_file,contract["initial_budget_eur"])):
+                return {"status":"FIRST_SCANNER_POSITION_BUDGET_HOLD",
+                        "model_http_calls":0,"orders":False,"paper_writer_active":False,
+                        "real_money_actions":False}
         if candidate_receipts(journal,series_id,candidate["candidate_id"]):
             return {"status":"FIRST_SCANNER_ALREADY_JOURNALED_NO_RULE_REPLAY",
                     "model_http_calls":0,"orders":False,"paper_writer_active":False}
@@ -1183,7 +1195,8 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
         clock_now:Callable[[],str]=utc_now,
         capture:Callable=capture_public_1m,
         fetch:Callable=fetch_public_entry_evidence,
-        ticker:Callable=evaluate.kraken_ticker,position_sweep:bool=False)->dict[str,Any]:
+        ticker:Callable=evaluate.kraken_ticker,position_sweep:bool=False,
+        execution_contract:dict|None=None)->dict[str,Any]:
     """One *post-CAS* non-CANARY Paper followup using the SAME OS owner lock.
 
     The deploy-time owner must inject a trusted, fresh Supabase Cloud readback
@@ -1196,7 +1209,8 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
     model-free rule P4 lineage with no reservation. Missing/ambiguous results
     stay on HOLD before any public Kraken request or journal mutation.
     """
-    if type(position_sweep) is not bool or (position_sweep and candidate is not None):
+    if (type(position_sweep) is not bool or (position_sweep and candidate is not None)
+            or (execution_contract is not None and not position_sweep)):
         raise ValueError("exact position-sweep mode required")
     # Never permit a non-CANARY tick from the unguarded standalone CLI.
     with _one_canary_owner(journal):
@@ -1206,6 +1220,8 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
             expected_strategy_sha256=expected_strategy_sha256,
             read_active_series=read_active_series,clock_now=clock_now)
         if position_sweep:
+            from paper_evaluator.v3_paper_position_protection_v1 import validate_position_execution_contract
+            contract=validate_position_execution_contract(execution_contract,series_id,expected_strategy_sha256)
             # Same original OS lock, fresh exact Cloud pins and native release
             # authority. Only the research-final gate is separated from open
             # position protection. No extra native phase or independent owner.
@@ -1217,7 +1233,8 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
                     model_reservations=model_reservations,ack_file=ack_file,
                     _released_planner_capability=_RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK,
                     _position_protection_only=True),
-                _capability=_LOCKED_SWEEP_CAPABILITY)
+                _capability=_LOCKED_SWEEP_CAPABILITY,
+                **({"execution_contract":contract} if contract is not None else {}))
         # Reuse the ORIGINAL strict restart/HTTP reservation + P4 + immutable
         # Cloud-ACK identity planner. No P4 after crash => NO source GET and
         # never classify a pending model as a final NO_BUY at 6h/24h/72h.
