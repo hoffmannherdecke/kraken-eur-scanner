@@ -26,7 +26,7 @@ from paper_evaluator.v3_experimental_paper_journal_v1 import (
 from paper_evaluator.v3_paper_cloud_receipt_sync_v1 import REVISION
 
 _LOCKED_SWEEP_CAPABILITY = object()
-TRADE_PHASES = {"PAPER_FILL", "PAPER_STAGE2", "PAPER_EXIT"}
+TRADE_PHASES = {"PAPER_FILL", "PAPER_STAGE2", "PAPER_PARTIAL_EXIT", "PAPER_EXIT"}
 FINAL_HORIZONS = {"FOLLOWUP_6H", "FOLLOWUP_24H", "FOLLOWUP_72H"}
 ORIGINS = {"SCANNER_CAPTURE", "P1_CHILD_ENROLLMENT", "SOURCE_CATALYST"}
 FEE = 0.006                  # existing V3 policy, each side
@@ -144,13 +144,14 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path) -> dict:
         if phase in FINAL_HORIZONS and row["result"] in ("MATURE_COMPLETE", "CENSORED"):
             completed[cid].add(phase)
     research = {cid for cid in pending if len(completed[cid]) < 3}
-    positions, conflicts, closed = {}, {}, set()
+    positions, conflicts, closed, accounting = {}, {}, set(), {}
     for cid, rows in by.items():
         if not any(r["phase"] in TRADE_PHASES for r in rows):
             continue
         try:
             fill = _one(rows, "PAPER_FILL")
             stage2 = _one(rows, "PAPER_STAGE2")
+            partial = _one(rows, "PAPER_PARTIAL_EXIT")
             exit_row = _one(rows, "PAPER_EXIT")
             if fill is None or fill["result"] != "PAPER_FILLED":
                 raise ValueError("trade without unique original fill")
@@ -190,9 +191,33 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path) -> dict:
                     raise ValueError("Stage2 quantity, cost or protection conflict")
                 qty, cost = next_qty, next_cost
                 trade_ids.append(event_id(stage2))
+            buy_cost = cost
+            realized, cash_back = 0.0, 0.0
+            last = clock(stage2["known_at_utc"]) if stage2 else at
+            if partial is not None:
+                e = partial["data"]
+                sold = _number(e["position_exit_qty"])
+                remaining = _number(e["position_remaining_qty"])
+                px = _number(e["paper_exit_bid_eur"])
+                fee_out = _number(e["paper_exit_fee_eur"], zero=True)
+                allocated = cost * sold / qty
+                if (partial["result"] != "PARTIALLY_CLOSED" or partial["event_key"] != "PARTIAL"
+                        or not _same_position(fill, partial) or clock(partial["known_at_utc"]) < last
+                        or not 0 < sold < qty or not _same(remaining, qty - sold)
+                        or not _same(_number(e["position_cost_eur"]), cost)
+                        or not _same(_number(e["position_released_cost_eur"]), allocated)
+                        or not _same(_number(e["position_remaining_cost_eur"]), cost - allocated)
+                        or not _same(fee_out, sold * px * FEE)
+                        or not _same(float(e["position_net_pnl_eur"]), sold * px - fee_out - allocated)
+                        or float(e["position_net_pnl_eur"]) <= 0):
+                    raise ValueError("unreconciled partial exit receipt")
+                realized = sold * px - fee_out - allocated
+                cash_back = sold * px - fee_out
+                qty, cost = remaining, cost - allocated
+                last = clock(partial["known_at_utc"])
+                trade_ids.append(event_id(partial))
             if exit_row is not None:
                 e = exit_row["data"]
-                last = clock(stage2["known_at_utc"]) if stage2 else at
                 if (exit_row["result"] != "CLOSED" or exit_row["event_key"] != "TERMINAL" or not _same_position(fill, exit_row)
                         or clock(exit_row["known_at_utc"]) < last
                         or not _same(_number(e["position_exit_qty"]), qty)
@@ -202,9 +227,19 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path) -> dict:
                         or not _same(float(e["position_net_pnl_eur"]), qty * _number(e["paper_exit_bid_eur"]) * (1-FEE) - cost)):
 
                     raise ValueError("unreconciled terminal receipt")
+                trade_ids.append(event_id(exit_row))
+                realized += float(e["position_net_pnl_eur"])
+                cash_back += qty * _number(e["paper_exit_bid_eur"]) - _number(e["paper_exit_fee_eur"], zero=True)
                 closed.add(cid)
+                accounting[cid] = {"pair": fill["pair"], "buy_cost_eur": buy_cost, "remaining_cost_eur": 0.0,
+                                   "remaining_qty": 0.0, "realized_net_pnl_eur": realized, "cash_released_eur": cash_back,
+                                   "trade_cloud_acked": all(eid in acked for eid in trade_ids)}
                 continue
-            positions[cid] = {"fill": fill, "stage2": stage2, "qty": qty, "cost": cost,
+            accounting[cid] = {"pair": fill["pair"], "buy_cost_eur": buy_cost, "remaining_cost_eur": cost,
+                               "remaining_qty": qty, "realized_net_pnl_eur": realized, "cash_released_eur": cash_back,
+                               "trade_cloud_acked": all(eid in acked for eid in trade_ids)}
+            positions[cid] = {"fill": fill, "stage2": stage2, "partial": partial, "qty": qty, "cost": cost,
+                              "buy_cost": buy_cost, "realized": realized, "cash_back": cash_back,
                               "stop": stop, "trigger": trigger, "expires_at": expiry,
                               "original_cost_pct": original_cost, "trade_ids": trade_ids,
                               "pending_trade_ack": [eid for eid in trade_ids if eid not in acked]}
@@ -213,11 +248,45 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path) -> dict:
         except (ValueError, KeyError, TypeError, OverflowError) as exc:
             # Never include raw payload or credential-bearing exceptions.
             conflicts[cid] = type(exc).__name__
-    return {"positions": positions, "conflicts": conflicts, "closed": closed,
+    return {"positions": positions, "conflicts": conflicts, "closed": closed, "accounting": accounting,
             "research_pending": research, "seen": seen, "by": by, "acked": acked,
             "pending_event_ids": ids - acked, "acked_without_local": acked - ids,
             "pending_trade_event_ids": {event_id(r) for rows in by.values() for r in rows
                                         if r["phase"] in TRADE_PHASES and event_id(r) not in acked}}
+
+
+def financial_snapshot(inv: dict, initial_budget_eur=None) -> dict:
+    """Derived local journal accounting; no second position authority.
+
+    An external verified opening budget is required for cash balance; the
+    current native release has none. Local and Cloud-confirmed values differ
+    while trade ACKs are pending. Never use research outcomes as realized PnL.
+    """
+    complete = not inv["conflicts"] and not inv["acked_without_local"]
+    result = {"kind": "V3_PAPER_POSITION_ACCOUNTING_V1", "complete": complete,
+              "paper_only": True, "real_money_actions": False,
+              "ledger_scope": "LOCAL_ORIGINAL_JOURNAL", "cloud_inventory_verified": False,
+              "cloud_trade_ack_complete": complete and not inv["pending_trade_event_ids"],
+              "initial_budget_eur": None, "available_cash_eur": None,
+              "open_cost_eur": None, "realized_net_pnl_eur": None,
+              "cash_released_eur": None, "total_buy_cost_eur": None, "positions": None}
+    if not complete:
+        return result
+    items = inv["accounting"]
+    for key in ("remaining_cost_eur", "realized_net_pnl_eur", "cash_released_eur", "buy_cost_eur"):
+        if any(not math.isfinite(r[key]) for r in items.values()):
+            raise ValueError("invalid accounting total")
+    invested = math.fsum(r["remaining_cost_eur"] for r in items.values())
+    realized = math.fsum(r["realized_net_pnl_eur"] for r in items.values())
+    released = math.fsum(r["cash_released_eur"] for r in items.values())
+    spent = math.fsum(r["buy_cost_eur"] for r in items.values())
+    if not _same(spent, invested + released - realized):
+        raise ValueError("Paper capital conservation conflict")
+    budget = None if initial_budget_eur is None else _number(initial_budget_eur, zero=True)
+    result.update(initial_budget_eur=budget, available_cash_eur=None if budget is None else budget-spent+released,
+                  open_cost_eur=invested, realized_net_pnl_eur=realized, cash_released_eur=released,
+                  total_buy_cost_eur=spent, positions=items)
+    return result
 
 
 def candidate_capture(capture_dir: Path, series_id: str, cid: str, expected_pair: str, expected_event_time: str) -> dict:
@@ -276,10 +345,12 @@ def _quote(raw: dict, started: str, finished: str, pair: str, max_age_seconds: i
 def _stage2_state(p: dict, when) -> str:
     if p["stage2"] is not None:
         return "FILLED"
+    if p.get("partial") is not None:
+        return "CANCELLED_AFTER_PARTIAL"
     return "EXPIRED" if when >= p["expires_at"] else "PENDING"
 
 
-def _trade_receipt(p: dict, quote: dict, now: str, *, stage2_policy: dict | None = None):
+def _trade_receipt(p: dict, quote: dict, now: str, *, stage2_policy: dict | None = None, partial_policy: dict | None = None):
     """One deterministic decision. No arbitrary new take-profit thresholds.
 
     Stage2 candidate is separately gated: the existing nominal, trigger and TTL
@@ -307,6 +378,32 @@ def _trade_receipt(p: dict, quote: dict, now: str, *, stage2_policy: dict | None
                                   "position_exit_qty": p["qty"], "position_remaining_qty": 0,
                                   "position_cost_eur": p["cost"], "position_net_pnl_eur": pnl,
                                   "position_net_return_pct": 100 * pnl / p["cost"]})
+    # A partial sale is a distinct immutable trade, not a terminal close. No
+    # parameter defaults or automatic selection. The native wrapper currently
+    # supplies no partial_policy; this execution path stays inactive until an
+    # exact strategy-release binding and economic approval are implemented.
+    if partial_policy is not None and p.get("partial") is None and not p["pending_trade_ack"]:
+        if set(partial_policy) != {"candidate_id", "partial_fraction", "min_net_gain_r", "min_partial_eur"} or partial_policy["candidate_id"] != f["candidate_id"]:
+            raise ValueError("exact explicit partial policy required")
+        fraction = _number(partial_policy["partial_fraction"])
+        minimum = _number(partial_policy["min_partial_eur"])
+        gain_r = _number(partial_policy["min_net_gain_r"])
+        if fraction >= 1:
+            raise ValueError("partial fraction must be strictly below one")
+        px = quote["bid"] * (1-SLIPPAGE)
+        risk = p["cost"] - p["qty"] * p["stop"] * (1-SLIPPAGE) * (1-FEE)
+        net = p["qty"] * px * (1-FEE) - p["cost"]
+        sold = p["qty"] * fraction
+        allocated = p["cost"] * fraction
+        fee_out = sold * px * FEE
+        pnl = sold * px - fee_out - allocated
+        if risk > 0 and net >= gain_r*risk and pnl > 0 and sold*px*(1-FEE) >= minimum and (p["qty"]-sold)*px*(1-FEE) >= minimum:
+            return make_receipt(**common, phase="PAPER_PARTIAL_EXIT", result="PARTIALLY_CLOSED", event_key="PARTIAL",
+                                data={**base, "paper_exit_bid_eur": px, "paper_exit_fee_eur": fee_out,
+                                      "paper_exit_reason": "NET_PROFIT_PARTIAL", "position_exit_qty": sold,
+                                      "position_remaining_qty": p["qty"]-sold, "position_cost_eur": p["cost"],
+                                      "position_released_cost_eur": allocated, "position_remaining_cost_eur": p["cost"]-allocated,
+                                      "position_net_pnl_eur": pnl, "position_net_return_pct": 100*pnl/allocated})
     if (_stage2_state(p, moment) != "PENDING" or stage2_policy is None
             or p["pending_trade_ack"] or quote["bid"] < p["trigger"]):
         return None
@@ -432,7 +529,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                        clock_now: Callable, ticker: Callable, capture: Callable,
                        authorize_candidate: Callable, _capability=None,
                        max_quote_age_seconds: int = 60, capture_budget_seconds: float = 10.0,
-                       stage2_policies: dict | None = None, monotonic=time.monotonic) -> dict:
+                       stage2_policies: dict | None = None, partial_policies: dict | None = None, monotonic=time.monotonic) -> dict:
     """One call from the existing authenticated/locked FOLLOWUP wrapper.
 
     All positions are attempted before any research capture. No model or Cloud
@@ -455,6 +552,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                 "open_positions_after": None, "conflicts": {"journal": "ACK_WITHOUT_LOCAL_RECEIPT"},
                 "acked_without_local_count": len(inv["acked_without_local"]),
                 "pending_trade_acks": len(inv["pending_trade_event_ids"]), "new_receipts": 0,
+                "accounting": financial_snapshot(inv),
                 "research": {"status": "SKIPPED_INCOMPLETE_JOURNAL"},
                 "paper_only": True, "orders": False, "real_money_actions": False}
     results, cache = [], {}
@@ -479,16 +577,20 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             decision_at = clock_now()
             if not 0 <= (clock(decision_at) - q["observed_at"]).total_seconds() <= max_quote_age_seconds:
                 raise ValueError("quote stale at decision")
-            r = _trade_receipt(p, q, decision_at, stage2_policy=(stage2_policies or {}).get(cid))
+            r = _trade_receipt(p, q, decision_at, stage2_policy=(stage2_policies or {}).get(cid),
+                               partial_policy=(partial_policies or {}).get(cid))
             state.update(checked_at_utc=decision_at, last_valid_quote_at_utc=q["observed_at"].isoformat(),
                          bid_eur=q["bid"], stage2_status=_stage2_state(p, clock(decision_at)), status="HOLD_VALID")
             if r is not None:
                 status, _ = store_receipt_explicitly(journal, r)
                 new_receipts += status == "IMMUTABLE_NEW_RECEIPT"
-                state.update(status="CLOSED_LOCAL_ACK_PENDING" if r["phase"] == "PAPER_EXIT" else "STAGE2_LOCAL_ACK_PENDING",
+                state.update(status={"PAPER_EXIT": "CLOSED_LOCAL_ACK_PENDING", "PAPER_STAGE2": "STAGE2_LOCAL_ACK_PENDING",
+                                     "PAPER_PARTIAL_EXIT": "PARTIAL_LOCAL_ACK_PENDING"}[r["phase"]],
                              remaining_qty=r["data"]["position_remaining_qty"], pending_trade_ack=state["pending_trade_ack"] + 1)
                 if r["phase"] == "PAPER_STAGE2":
                     state["stage2_status"] = "FILLED"
+                elif r["phase"] == "PAPER_PARTIAL_EXIT" and p["stage2"] is None:
+                    state["stage2_status"] = "CANCELLED_AFTER_PARTIAL"
             elif state["stage2_status"] == "PENDING" and not (stage2_policies or {}).get(cid):
                 state["stage2_status"] = "PENDING_EXECUTION_POLICY_NOT_RELEASED"
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError) as exc:
@@ -498,7 +600,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
     # trade state rather than treating an exception as an acknowledged fill.
     after = position_inventory(journal, series_id, ack_file)
     complete = not inv["conflicts"] and not after["conflicts"] and all(
-        r["status"] in {"HOLD_VALID", "CLOSED_LOCAL_ACK_PENDING", "STAGE2_LOCAL_ACK_PENDING"} for r in results)
+        r["status"] in {"HOLD_VALID", "CLOSED_LOCAL_ACK_PENDING", "STAGE2_LOCAL_ACK_PENDING", "PARTIAL_LOCAL_ACK_PENDING"} for r in results)
     moment = clock(clock_now())
     # A slow sweep must not call every old quote current. No fabricated freshness.
     complete = complete and all(r["last_valid_quote_at_utc"] is not None and
@@ -526,4 +628,5 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             "position_checks_complete": complete, "new_intake_allowed_before_recheck": complete and trade_pending == 0,
             "open_positions_after": len(after["positions"]), "conflicts": after["conflicts"],
             "pending_trade_acks": trade_pending, "new_receipts": new_receipts,
-            "research": research, "paper_only": True, "orders": False, "real_money_actions": False}
+            "research": research, "accounting": financial_snapshot(after),
+            "paper_only": True, "orders": False, "real_money_actions": False}
