@@ -9,6 +9,8 @@ import hashlib,json,os,urllib.parse,urllib.request
 from datetime import datetime,timezone,timedelta
 from pathlib import Path
 from typing import Any
+from market_data.kraken_public_budget import reserve_public_request, report_public_rate_limit
+import urllib.error
 
 def timestamp(x:str)->datetime:
     d=datetime.fromisoformat(x.replace("Z","+00:00"))
@@ -26,8 +28,16 @@ def capture_public_1m(*,pair:str,altname:str,outdir:Path,
             query=urllib.parse.urlencode({"pair":symbol,"interval":1})
             request=urllib.request.Request("https://api.kraken.com/0/public/OHLC?"+query,
                         headers={"User-Agent":"v3-mini-pc-followup-spot-readonly/1"})
-            with urllib.request.urlopen(request,timeout=9) as response:
-                return json.loads(response.read(1_000_000).decode("utf-8"))
+            reserve_public_request(request.full_url,max_wait_seconds=1.5)
+            try:
+                with urllib.request.urlopen(request,timeout=9) as response:
+                    payload=json.loads(response.read(1_000_000).decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                if exc.code==429:
+                    report_public_rate_limit(request.full_url,http_status=429)
+                raise
+            report_public_rate_limit(request.full_url,payload)
+            return payload
     started=clock()
     resp=loader(altname)
     received=clock()
