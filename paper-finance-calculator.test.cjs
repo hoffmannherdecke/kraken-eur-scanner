@@ -1,0 +1,56 @@
+'use strict';
+// Synthetic fixtures only. No original position data, no network or writes.
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const {calculatePaperFinance:calc,evaluatePaperFinanceSnapshot:evalSnapshot}=require('./paper-finance-calculator.js');
+const sid='PAPER-V3-20000101T000000Z';
+const base=()=>({seriesId:sid,readAtMs:10000,maxLedgerAgeMs:1000,maxQuoteAgeMs:500,budget:80000,ledger:{verified:true,seriesId:sid,observedAtMs:9500,purchaseCost:10060,saleGross:6000,saleFees:60,remainingCost:5030,openCount:1,closedCount:0,profitableClosedCount:0},valuation:{verified:true,seriesId:sid,ledgerObservedAtMs:9500,coveredOpenCount:1,oldestQuoteAtMs:9800,newestQuoteAtMs:9900,grossValue:6000,estimatedExitFees:36}});
+const change=(f)=>{const x=base();f(x);return calc(x);};
+test('partial sale, fees, no double count',()=>{const r=calc(base());assert.deepEqual(r,{available:75880,bound:5030,value:6000,realized:910,unrealized:934,returnPct:2.305,hitRate:null});assert.equal(r.available+r.value-36-80000,r.realized+r.unrealized);});
+test('stale quote only blocks market values',()=>{const r=change(x=>x.valuation.oldestQuoteAtMs=9000);assert.equal(r.available,75880);assert.equal(r.realized,910);assert.equal(r.value,null);assert.equal(r.unrealized,null);assert.equal(r.returnPct,null);});
+test('stale inventory blocks all',()=>assert.ok(Object.values(change(x=>x.ledger.observedAtMs=8000)).every(v=>v===null)));
+test('unverified inventory blocks all',()=>assert.ok(Object.values(change(x=>x.ledger.verified=false)).every(v=>v===null)));
+test('wrong series or live mode blocks all',()=>{for(const s of ['PAPER-V3-20000102T000000Z','LIVE'])assert.ok(Object.values(change(x=>x.seriesId=s)).every(v=>v===null));});
+test('missing or incomplete valuation preserves cost basis',()=>{for(const f of [x=>delete x.valuation,x=>x.valuation.coveredOpenCount=0,x=>x.valuation.ledgerObservedAtMs=9499,x=>x.valuation.newestQuoteAtMs=10001,x=>x.valuation.verified=false]){const r=change(f);assert.equal(r.value,null);assert.equal(r.bound,5030);}});
+test('unknown exit fee does not hide gross market value',()=>{const r=change(x=>delete x.valuation.estimatedExitFees);assert.equal(r.value,6000);assert.equal(r.unrealized,null);});
+test('budget update does not modify results',()=>{const r=change(x=>x.budget=90000);assert.equal(r.available,85880);assert.equal(r.realized,910);assert.equal(r.unrealized,934);});
+test('missing budget leaves independent values intact',()=>{const r=change(x=>delete x.budget);assert.equal(r.available,null);assert.equal(r.returnPct,null);assert.equal(r.realized,910);});
+test('negative cash not clamped',()=>assert.equal(change(x=>x.budget=100).available,-4020));
+test('verified empty inventory and loss',()=>{const r=change(x=>{Object.assign(x.ledger,{remainingCost:0,openCount:0,saleGross:9900,saleFees:0,closedCount:1,profitableClosedCount:0});delete x.valuation;});assert.equal(r.value,0);assert.equal(r.unrealized,0);assert.equal(r.realized,-160);assert.equal(r.hitRate,0);});
+test('zero cost does not prove empty positions',()=>{const r=change(x=>{x.ledger.remainingCost=0;delete x.valuation;});assert.equal(r.value,null);});
+test('invalid costs rejected',()=>{for(const f of [x=>x.ledger.remainingCost=10061,x=>x.ledger.saleFees=-1,x=>x.ledger.purchaseCost=1.2,x=>x.ledger.saleGross=Infinity])assert.ok(Object.values(change(f)).every(v=>v===null));});
+test('hit rate only counts verified closed outcomes',()=>{assert.equal(change(x=>{x.ledger.closedCount=4;x.ledger.profitableClosedCount=3;}).hitRate,75);assert.equal(change(x=>{x.ledger.closedCount=1;x.ledger.profitableClosedCount=2;}).hitRate,null);});
+test('unknown freshness policy fails closed',()=>{assert.equal(change(x=>delete x.maxQuoteAgeMs).value,null);assert.equal(change(x=>delete x.maxLedgerAgeMs).bound,null);});
+test('contradictory empty inventory rejected',()=>assert.ok(Object.values(change(x=>x.ledger.openCount=0)).every(v=>v===null)));
+const snapshot=()=>({read_at:new Date(10000).toISOString(),series:[{series_id:sid,status:'active'}],paper_budget:{kind:'PAPER_APP_BUDGET_V1',series_id:sid,read_at:new Date(10000).toISOString(),currency:'EUR',source:'OWNER_CONFIGURED_PAPER',real_money:false,amount_eur:800}});
+const policy={maxLedgerAgeMs:1000,maxQuoteAgeMs:500}, adapters={ledger:()=>base().ledger,valuation:()=>base().valuation};
+test('existing snapshot budget feeds isolated adapter',()=>assert.deepEqual(evalSnapshot(snapshot(),adapters,policy),calc(base())));
+test('missing authoritative adapter fails closed',()=>assert.ok(Object.values(evalSnapshot(snapshot(),{},policy)).every(v=>v===null)));
+test('quote adapter failure does not invalidate ledger',()=>{const r=evalSnapshot(snapshot(),{...adapters,valuation:()=>{throw Error('fixture');}},policy);assert.equal(r.value,null);assert.equal(r.available,75880);});
+test('malformed or live budget never becomes paper cash',()=>{const s=snapshot();s.paper_budget.real_money=true;const r=evalSnapshot(s,adapters,policy);assert.equal(r.available,null);assert.equal(r.realized,910);});
+test('inactive or multiple series fail closed',()=>{const s=snapshot();s.series.push(s.series[0]);assert.ok(Object.values(evalSnapshot(s,adapters,policy)).every(v=>v===null));});
+
+// UI integration tests: use ONLY isolated synthetic snapshot and injected purchase
+// aggregate; the production adapter is deliberately empty and never reads these fixtures.
+const {readPaperBudgetCents,paperPurchaseBudgetRemainder}=require('./paper-finance-calculator.js');
+const fs=require('node:fs'),path=require('node:path');
+const tradeSource=fs.readFileSync(path.join(__dirname,'trade-view.js'),'utf8');
+const calcSource=fs.readFileSync(path.join(__dirname,'paper-finance-calculator.js'),'utf8');
+const htmlSource=fs.readFileSync(path.join(__dirname,'index.html'),'utf8');
+function el(tag,txt,cls){return {tag,txt,className:cls||'',children:[],append(...x){this.children.push(...x);}};}
+function panel(...c){const x=el('div',undefined,'panel');x.append(...c);return x;}
+const ui=new Function('el','panel','time','detail',calcSource+'\n'+tradeSource+'\nreturn {paperFinanceSummary,paperFinancePositionView};')(el,panel,x=>x,(l,t)=>el(l,t));
+const flatten=x=>[x,...x.children.flatMap(flatten)];
+const texts=x=>flatten(x).map(n=>n.txt).filter(Boolean);
+const purchases={entry_cash_out_eur:251.50,entry_notional_eur:250,entry_fees_eur:1.50,entry_count:5};
+const unknownText='Nicht belegt';
+const uiText=(s,current=true,f=purchases)=>texts(ui.paperFinanceSummary(s,current,f));
+test('central budget parser and exact cent remainder',()=>{assert.equal(readPaperBudgetCents(snapshot()),80000);assert.equal(paperPurchaseBudgetRemainder(80000,251.5),54850);assert.equal(paperPurchaseBudgetRemainder(20000,251.5),-5150);});
+test('invalid or unknown budget never falls back to 800',()=>{for(const bad of [null,0,-1,800.001,'800',Infinity]){const s=snapshot();s.paper_budget.amount_eur=bad;assert.equal(readPaperBudgetCents(s),null);assert.ok(!uiText(s).some(t=>t.includes('800,00')||t.includes('548,50')));}});
+test('budget wrong series, invalid series syntax or time rejected',()=>{for(const f of [s=>s.paper_budget.series_id='PAPER-V3-other',s=>{s.series[0].series_id='PAPER-V3-invalid';s.paper_budget.series_id='PAPER-V3-invalid';},s=>s.paper_budget.read_at='old',s=>s.paper_budget.real_money=true]){const s=snapshot();f(s);assert.equal(readPaperBudgetCents(s),null);}});
+test('UI uses dynamic configured budget and current purchases',()=>{const s=snapshot();assert.ok(uiText(s).some(t=>t.includes('548,50')));s.paper_budget.amount_eur=1000;assert.ok(uiText(s).some(t=>t.includes('748,50')));assert.ok(uiText(s,true,{...purchases,entry_cash_out_eur:301.50}).some(t=>t.includes('698,50')));});
+test('invalid purchase remainder stays unknown',()=>{for(const x of [null,undefined,-1,Infinity,Number.MAX_SAFE_INTEGER])assert.equal(paperPurchaseBudgetRemainder(80000,x),null);assert.ok(!uiText(snapshot(),true,null).some(t=>t.includes('548,50')));});
+test('no canonical adapter means all position results remain unknown',()=>{const s=snapshot();s.ledger=base().ledger;s.valuation=base().valuation;s.paper_positions={verified:true};assert.ok(Object.values(ui.paperFinancePositionView(s,true)).every(x=>x===null));const view=ui.paperFinanceSummary(s,true,purchases);const cells=flatten(view).filter(x=>x.className==='paper-finance-unknown-item');assert.equal(cells.length,10);assert.ok(cells.every(x=>x.children[1].txt===unknownText));});
+test('stale Cloud snapshot cannot produce current positions',()=>{assert.equal(ui.paperFinancePositionView(snapshot(),false),null);assert.ok(uiText(snapshot(),false).some(t=>t.includes('nicht aktuell')));});
+test('existing purchase display survives missing budget',()=>{const s=snapshot();delete s.paper_budget;const t=uiText(s);assert.ok(t.some(v=>v.includes('251,50')));assert.ok(t.includes('Budgetkonfiguration fehlt oder ist ungültig'));});
+test('production loads calculator before trade view and never test file',()=>{const a=htmlSource.indexOf('src="./paper-finance-calculator.js?v=0.18.21"'),b=htmlSource.indexOf('src="./trade-view.js?v=0.18.21"');assert.ok(a>=0&&b>a);assert.ok(htmlSource.includes('Version 0.18.21'));assert.ok(!/<script[^>]+(?:test\.cjs|fixture)/i.test(htmlSource));});
