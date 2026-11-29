@@ -361,5 +361,52 @@ class ExactPostcasProofLineage(unittest.TestCase):
         self.assertIn("         if postcas_reuse and all(inventory.get(path) == new", patch)
         self.assertIn("                 for path, (_, new) in followup_repair_delta.items()):", patch)
 
+
+class ExactRecoveryStartBinding(unittest.TestCase):
+    def test_exact_package_and_retained_operator_pins(self):
+        import json
+        record = json.loads((ROOT / "tools/v3-paper-postcas-start-binding-20261129.json").read_text(
+            encoding="utf-8"))
+        self.assertEqual(record["protected_runtime_merge"],
+                         "17d4ab240ccecedb365da521730862e8d4fe2a7c")
+        self.assertEqual(record["package_sha256"],
+                         "c2c9d394072408199176a781ac7e697848721c6dfa144b7543ed35028122dd17")
+        self.assertEqual(record["series_id"], "PAPER-V3-20261124T140152Z")
+        self.assertEqual(record["runtime_scope"], "V3_PAPER_RUNTIME_UNTIL_REVOKED")
+        self.assertIsNone(record["expires_at_utc"])
+        self.assertNotEqual(record["new_start_id"], record["previous_start_id"])
+        self.assertEqual(record["native_ps51_execution"], "PENDING_ON_ORIGINAL_HOSTS")
+        self.assertEqual(record["runtime_bundle_sha256"],
+                         "6ad238055407019412b0751a2538cbc2293a5e8181765c4ce6d4cd2fe9a63bb9")
+        self.assertEqual(record["strategy_fingerprint_sha256"],
+                         "902ac2cfe68fcd34e21639954569a3b16a63101da48e13b07a0b2811667bb9ea")
+        pins = {row["name"]: row for row in record["files"]}
+        self.assertEqual(len(record["files"]), 18)
+        self.assertEqual(len(pins), 18)
+        for row in pins.values():
+            for field in ("before", "after"):
+                self.assertRegex(row[field], r"^[a-f0-9]{64}$")
+        for name in ("Notebook-Cms-Verifier.psm1", "Test-Aftercare.ps1",
+                     "v3-notebook-cas-audit-original-readonly-witness-INACTIVE.ps1"):
+            self.assertEqual(pins[name]["before"], pins[name]["after"])
+        self.assertEqual(pins["Retained-v3-one-time-paper-release.ps1"]["before"],
+                         "3fcafba19a64c2c6730873a820896db6841fb55c4ca5e20a784d0f24e01485c6")
+        self.assertEqual(pins["Retained-v3-one-time-paper-release.ps1"]["after"],
+                         "5857aaebc5a71bf8e24e52e2aff0df8c2b1a599d40ae77f72cd30e8ce12bb1f5")
+        patch = (ROOT / "tools/v3-paper-postcas-start-binding-20261129.patch").read_bytes()
+        self.assertEqual(hashlib.sha256(patch).hexdigest(),
+                         record["retained_operator_patch_sha256"])
+        text = patch.decode("utf-8")
+        self.assertEqual(len(re.findall(r"^@@ ", text, flags=re.M)), 7)
+        changes = [s[1:] for s in text.splitlines()
+                   if s.startswith("+") and not s.startswith("+++")]
+        self.assertEqual(len(changes), 10)
+        for key in ("new_start_id", "previous_start_id", "current_install_attempt_sha256",
+                    "previous_failed_install_attempt_sha256", "previous_start_attempt_sha256",
+                    "stopped_heartbeat_sha256", "source_manifest_sha256"):
+            self.assertIn(record[key], "\n".join(changes))
+        self.assertFalse(any(re.search(r"\b(?:Start-ScheduledTask|Enable-ScheduledTask|Remove-Item|Invoke-V3ReleasePg)\b", s)
+                             for s in changes))
+
 if __name__ == "__main__":
     unittest.main()

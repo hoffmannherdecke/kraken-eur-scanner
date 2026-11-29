@@ -1,0 +1,28 @@
+--- a/tools/v3-one-time-paper-release.ps1
++++ b/tools/v3-one-time-paper-release.ps1
+@@ -1338 +1338 @@
+-   if($b.plan_sha256 -cne '75503a56f53e9d6d1dac40ab0197645f62e25949c4d3b0782d0e05f0c39e951e' -or $auth.claims.release_id -cne 'V3-ONETIME-21e1a2e2b23744778e02678f54573cc1' -or
++   if($b.plan_sha256 -cne '40b3c6614f6d0a291ea86832d0b2b324537a9927da768ce7cc861175535a8c52' -or $auth.claims.release_id -cne 'V3-ONETIME-2a435ddba448511b9d8488c262d09e25' -or
+@@ -1361 +1361 @@
+-      'a7933c531f38d3a513ca4eee6a93a50364a4cdc689fd7153b8bb154c5e572ee1'){
++      'b32b031988727fdd31934b0de95779e5e5001a546b920c67b749db9cb49c5456'){
+@@ -1376 +1376 @@
+-   if($bootstrapInventory['tools/v3-one-time-release-authorization.psm1'] -cne '831f4f2db83e99e42f268cb1d310b22030b66539a240029a442abbc777080fc5'){throw 'V3_PAPER_STAGE_AUTHORIZATION_PIN_HOLD'}
++   if($bootstrapInventory['tools/v3-one-time-release-authorization.psm1'] -cne '03729fbe7b431ee45fa2598cee8578f6ef3ff0be954579054146153388953c40'){throw 'V3_PAPER_STAGE_AUTHORIZATION_PIN_HOLD'}
+@@ -1407 +1407 @@
+-   $previousBase=Get-V3PaperStateBase 'V3-ONETIME-0c3c7f778ca44bcc8f689d5528c92ec1'
++   $previousBase=Get-V3PaperStateBase 'V3-ONETIME-21e1a2e2b23744778e02678f54573cc1'
+@@ -1410,3 +1410,4 @@
+-      (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Join-Path $state 'V3-FOLLOWUP-20261127-c5eee62a4993.install.attempted.json'))) -cne '5bb018d3595b04c854707b2d96c0ece4229e2c774cd1e20037875d4e706b45d4' -or
+-      (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes ($previousBase+'.activate.attempted.json'))) -cne '8e3772b17bf91a9a7509234d31762a808ef24ccf55a831c7b95004208db91132' -or
+-      (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $previousHeartbeat)) -cne 'aff66d3f69f11c92a6762483206f4708d0e10538e74247ae994a5ddf93af0497'){throw 'AP06A_PREVIOUS_HOLD_BINDING_REQUIRED'}
++      (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Join-Path $state 'V3-PR784-20261129-17d4ab240cce-RECOVERY1.install.attempted.json'))) -cne 'd46d7dd6d35fbb486945a4f17703ec7337d70c9d5f7f24f3146bf7a0e4d2e351' -or
++      (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Join-Path $state 'V3-PR784-20261129-6a3f4388b86c.install.attempted.json'))) -cne 'c9d986e5f88e7c81fe0c40f45de4e18b664273eca61b65fdc393608f4fae430e' -or
++      (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes ($previousBase+'.activate.attempted.json'))) -cne 'a9abe440416e735273667f4e3f865859849e4e43c6f99605f8de8bbfabcc2e07' -or
++      (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $previousHeartbeat)) -cne '4e2a14976f8c23b27035d2e03998dc6a0e8863e080c0333ecdd29b9c41804768'){throw 'AP06A_PREVIOUS_HOLD_BINDING_REQUIRED'}
+@@ -1419 +1420 @@
+-   if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $archive)) -cne 'aff66d3f69f11c92a6762483206f4708d0e10538e74247ae994a5ddf93af0497'){throw 'AP06A_HEARTBEAT_ARCHIVE_HOLD'}
++   if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $archive)) -cne '4e2a14976f8c23b27035d2e03998dc6a0e8863e080c0333ecdd29b9c41804768'){throw 'AP06A_HEARTBEAT_ARCHIVE_HOLD'}
+@@ -1424 +1425 @@
+-   $attempt.previous_activation_sha256='8e3772b17bf91a9a7509234d31762a808ef24ccf55a831c7b95004208db91132'
++   $attempt.previous_activation_sha256='a9abe440416e735273667f4e3f865859849e4e43c6f99605f8de8bbfabcc2e07'
