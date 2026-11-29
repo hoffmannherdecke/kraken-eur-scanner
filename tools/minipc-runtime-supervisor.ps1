@@ -241,7 +241,6 @@ function Get-V3PaperSuccessorReadOnlyObservation(
       try{$stamp=([datetimeoffset]::Parse([string]$Heartbeat.checked_at_utc)).UtcDateTime}catch{}
       $age=if($stamp){($ObservedUtc.ToUniversalTime()-$stamp).TotalSeconds}else{[double]::PositiveInfinity}
       if($Heartbeat.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
-         $Heartbeat.status -cne 'HEALTHY' -or
          $Heartbeat.series_id -cne [string]$Marker.proposed_successor_series_id -or
          $Heartbeat.release_repo_sha -cne [string]$Marker.proposed_v3_repo_sha -or
          $Heartbeat.runtime_bundle_sha256 -cne [string]$Marker.proposed_v3_bundle_sha256 -or
@@ -249,7 +248,13 @@ function Get-V3PaperSuccessorReadOnlyObservation(
          $Heartbeat.paper_only -ne $true -or $Heartbeat.orders -ne $false -or
          $Heartbeat.real_money_actions -ne $false -or $age -lt -30 -or $age -gt 180){
         $status='HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN'
-      }else{$status='LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'}
+      }elseif($Heartbeat.status -ceq 'DEGRADED_AUTHORITY_READ' -and
+          ($Heartbeat.operating_level -is [int] -or $Heartbeat.operating_level -is [long]) -and
+          $Heartbeat.operating_level -eq 3){
+        $status='LOCAL_TASK_AND_DEGRADED_AUTHORITY_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'
+      }elseif($Heartbeat.status -ceq 'HEALTHY'){
+        $status='LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'
+      }else{$status='HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN'}
     }
   } elseif($FenceMode -ne 'NONE'){$status='HOLD_UNKNOWN_FENCE_MODE'}
   return [pscustomobject]@{
