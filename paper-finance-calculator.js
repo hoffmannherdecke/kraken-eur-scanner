@@ -56,4 +56,14 @@ function evaluatePaperFinanceSnapshot(snapshot, adapters, policy) {
  try{if(typeof adapters?.valuation==='function')valuation=adapters.valuation(snapshot,ledger);}catch{}
  return calculatePaperFinance({seriesId,readAtMs,budget,ledger,valuation,maxLedgerAgeMs:policy?.maxLedgerAgeMs,maxQuoteAgeMs:policy?.maxQuoteAgeMs});
 }
-if(typeof module!=='undefined'&&module.exports)module.exports={calculatePaperFinance,evaluatePaperFinanceSnapshot,readPaperBudgetCents,paperPurchaseBudgetRemainder};
+// Original purchase quantity only; not a current position or realized profit.
+function paperEntryMark(e,q,at,now){
+ const positive=x=>typeof x==='number'&&Number.isFinite(x)&&x>0;
+ const t=Date.parse(at);
+ if(!e||!q||q.available!==true||e.pair!==q.pair||!positive(e.qty)||!positive(e.ask_eur)||typeof e.fee_eur!=='number'||!Number.isFinite(e.fee_eur)||e.fee_eur<0||!positive(q.bid)||!Number.isFinite(now)||!Number.isFinite(t)||t>now||now-t>90000)return null;
+ const cost=e.qty*e.ask_eur,value=e.qty*q.bid,delta=value-cost,percent=delta/cost*100,net=delta-e.fee_eur;
+ const estimatedExitFee=e.fee_eur<cost?value*(e.fee_eur/cost):null;
+ if(![cost,value,delta,percent,net].every(Number.isFinite)||cost<=0||value<=0||estimatedExitFee!==null&&!Number.isFinite(estimatedExitFee))return null;
+ return {bid:q.bid,value,delta,percent,net,estimatedExitFee,estimatedNet:estimatedExitFee===null?null:net-estimatedExitFee,at};
+}
+if(typeof module!=='undefined'&&module.exports)module.exports={calculatePaperFinance,evaluatePaperFinanceSnapshot,readPaperBudgetCents,paperPurchaseBudgetRemainder,paperEntryMark};
