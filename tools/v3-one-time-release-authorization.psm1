@@ -180,6 +180,27 @@ function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha2
      }
      break
     }
+    # Only the existing read-only GET catch can emit this marker. A typed
+    # TLS/certificate failure is never a temporary network retry signal.
+    if($e -is [System.Security.Authentication.AuthenticationException] -or
+       $e -is [System.Security.Cryptography.CryptographicException]){break}
+    if($null -eq $e.InnerException){
+     if($e -is [System.TimeoutException]){$row.web_status='Timeout';break}
+     if($e -is [System.Net.Sockets.SocketException]){
+      switch -CaseSensitive ([string]$e.SocketErrorCode){
+       'HostNotFound'{$row.web_status='NameResolutionFailure'}
+       'TryAgain'{$row.web_status='NameResolutionFailure'}
+       'ConnectionRefused'{$row.web_status='ConnectFailure'}
+       'NetworkDown'{$row.web_status='ConnectFailure'}
+       'NetworkUnreachable'{$row.web_status='ConnectFailure'}
+       'HostUnreachable'{$row.web_status='ConnectFailure'}
+       'ConnectionReset'{$row.web_status='ConnectionClosed'}
+       'ConnectionAborted'{$row.web_status='ConnectionClosed'}
+       'TimedOut'{$row.web_status='Timeout'}
+      }
+      break
+     }
+    }
     $e=$e.InnerException
    }
    [Console]::Error.WriteLine('V3_OWNER_HTTP_FAILURE_V1 '+($row|ConvertTo-Json -Compress))
