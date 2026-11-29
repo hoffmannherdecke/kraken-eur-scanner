@@ -136,7 +136,68 @@ function Get-V3OneTimeReleaseArtifactInventory([string]$PackageRoot) {
  return $out
 }
 
-function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha256,[string]$ReleaseCommit) {
+function Read-V3ExistingCadenceOwnerComment([string]$CommentId) {
+ if($env:COMPUTERNAME -ine 'MINI-PC' -or
+    [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne 'S-1-5-18' -or
+    $CommentId -cnotmatch '^[1-9][0-9]{0,18}$'){throw 'V3_RELEASE_CADENCE_OWNER_SCOPE_HOLD'}
+ $guard='C:\Users\ADMIN\Trading\Repos\kraken-eur-scanner\tools\minipc-github-cadence-guard.py'
+ $python='C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe'
+ $null=Read-V3ReleaseLocalBytes $guard 1048576
+ $null=Read-V3ReleaseLocalBytes $python 16777216
+ $guardLease=[IO.File]::Open($guard,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+ $pythonLease=$null
+ try{
+  $pythonLease=[IO.File]::Open($python,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+  $h=[Security.Cryptography.SHA256]::Create()
+  try{
+   $guardSha=([BitConverter]::ToString($h.ComputeHash($guardLease))).Replace('-','').ToLowerInvariant()
+   $pythonSha=([BitConverter]::ToString($h.ComputeHash($pythonLease))).Replace('-','').ToLowerInvariant()
+  }finally{$h.Dispose()}
+  if($guardSha -cnotin @('1944e9cc3af3550383803acbe748bd9a59860106a5bca712793ce0373c0e0ae5','c52ea05f6102d90e83c187c4a2d7f8c4fd83fdcfbafa45d20a2516e5afc25814') -or
+     $pythonSha -cne '72b29481593c5da37c99248c82777fbfb56217ea7809b771bc760d0a9ecb179b'){throw 'V3_RELEASE_CADENCE_SOURCE_PIN_HOLD'}
+  $psi=[Diagnostics.ProcessStartInfo]::new()
+  $psi.FileName=$python
+  $psi.Arguments='-I -B "'+$guard+'" --read-owner-admission '+$CommentId
+  $psi.WorkingDirectory=[IO.Path]::GetDirectoryName($guard)
+  $psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
+  $psi.RedirectStandardOutput=$true;$psi.RedirectStandardError=$true
+  foreach($key in @($psi.EnvironmentVariables.Keys)){
+   if([string]$key -match '(?i)SECRET|TOKEN|PASSWORD|API_KEY|PRIVATE_KEY|^PG'){$psi.EnvironmentVariables.Remove([string]$key)}
+  }
+  $p=[Diagnostics.Process]::new();$p.StartInfo=$psi
+  try{
+   if(-not $p.Start()){throw 'V3_RELEASE_CADENCE_READ_START_HOLD'}
+   $stdout=$p.StandardOutput.ReadToEndAsync();$stderr=$p.StandardError.ReadToEndAsync()
+   if(-not $p.WaitForExit(15000)){$p.Kill();[void]$p.WaitForExit(3000);throw 'V3_RELEASE_CADENCE_READ_TIMEOUT_HOLD'}
+   $p.WaitForExit();$wire=$stdout.GetAwaiter().GetResult();$err=$stderr.GetAwaiter().GetResult()
+   if($p.ExitCode -ne 0 -or $wire.Length -gt 65536 -or $err.Length -ne 0){throw 'V3_RELEASE_CADENCE_READ_OUTPUT_HOLD'}
+   $r=$wire|ConvertFrom-Json -ErrorAction Stop
+  }finally{$p.Dispose()}
+  if($r.ok -isnot [bool]){throw 'V3_RELEASE_CADENCE_READ_SCHEMA_HOLD'}
+  if(-not $r.ok){
+   if('failure' -cin @($r.PSObject.Properties.Name)){
+    $f=$r.failure
+    $expectedFailureFields=@('status','remaining','reset_epoch','retry_after_sec','web_status')
+    $actualFailureFields=@($f.PSObject.Properties.Name)
+    if($actualFailureFields.Count -ne 5 -or
+       @($expectedFailureFields|Where-Object {$_ -cnotin $actualFailureFields}).Count -ne 0){throw 'V3_RELEASE_CADENCE_FAILURE_SCHEMA_HOLD'}
+    if($f.web_status -ceq 'ProtocolError'){
+     if($null -eq $f.status){throw 'V3_RELEASE_CADENCE_FAILURE_SCHEMA_HOLD'}
+    }elseif($f.web_status -cin @('NameResolutionFailure','ConnectFailure','ConnectionClosed','SendFailure','Timeout')){
+     if($null -ne $f.status -or $null -ne $f.remaining -or $null -ne $f.reset_epoch -or $null -ne $f.retry_after_sec){throw 'V3_RELEASE_CADENCE_FAILURE_SCHEMA_HOLD'}
+    }else{throw 'V3_RELEASE_CADENCE_FAILURE_SCHEMA_HOLD'}
+    # The existing Python classifier independently validates all five fields.
+    [Console]::Error.WriteLine('V3_OWNER_HTTP_FAILURE_V1 '+($f|ConvertTo-Json -Compress))
+    throw 'Authenticated GitHub owner HTTP read failed.'
+   }
+   throw 'V3_RELEASE_CADENCE_OWNER_READ_HOLD'
+  }
+  if([long]$r.limit -lt 1000 -or [long]$r.remaining -lt 0 -or [long]$r.remaining -gt [long]$r.limit){throw 'V3_RELEASE_CADENCE_QUOTA_HOLD'}
+  return $r.original
+ }finally{if($null -ne $pythonLease){$pythonLease.Dispose()};$guardLease.Dispose()}
+}
+
+function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha256,[string]$ReleaseCommit,[switch]$UseExistingCadenceRead) {
  if($ExpectedSha256 -cnotmatch '^[a-f0-9]{64}$' -or
     (Get-V3ReleaseSha256 $Bytes) -cne $ExpectedSha256){throw 'V3_RELEASE_INDEPENDENT_ADMISSION_HASH_HOLD'}
  $a=Read-V3ReleaseJson $Bytes
@@ -155,6 +216,11 @@ function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha2
  # HTTPS. No redirects, arbitrary URL, token, secondary owner or new service.
  $id=([regex]::Match([string]$a.original_approval_url,'issuecomment-([0-9]+)$')).Groups[1].Value
  $url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+$id
+ if($UseExistingCadenceRead){
+  # Only the existing credential owner's fixed GET mode. No fallback to
+  # anonymous or a cached admission, and no secret in V3's process or output.
+  $original=Read-V3ExistingCadenceOwnerComment $id
+ }else{
  try{
  $original=Invoke-RestMethod -Uri $url -Method Get -TimeoutSec 10 -MaximumRedirection 0 `
   -Headers @{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
@@ -206,6 +272,7 @@ function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha2
    [Console]::Error.WriteLine('V3_OWNER_HTTP_FAILURE_V1 '+($row|ConvertTo-Json -Compress))
   }catch{}
   throw
+ }
  }
  if([string]$original.id -cne $id -or [string]$original.user.login -cne 'hoffmannherdecke' -or
     [string]$original.user.id -cne '331995561' -or

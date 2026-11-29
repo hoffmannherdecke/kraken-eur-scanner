@@ -21,7 +21,7 @@ from paper_evaluator.v3_paper_minipc_one_candidate_v1 import (
 )
 from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence
 from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import (
-    capture_public_1m,assemble,early_path_coverage,
+    capture_public_1m,assemble,early_path_coverage,PublicOHLCDeferred,
 )
 from paper_evaluator.v3_paper_minipc_followup_v1 import record_horizon
 from paper_evaluator.v3_paper_missed_opportunity_followup_v1 import followup_no_buy
@@ -41,6 +41,11 @@ from paper_evaluator.v3_second_leg_policy_candidate_v1 import (
 from paper_evaluator.v3_paper_cloud_receipt_sync_v1 import (
     sync_once, _RELEASED_CLOUD_SYNC_NATIVE_OWNER,
 )
+
+from paper_evaluator.v3_paper_position_protection_v1 import (
+    run_position_sweep, reuse_or_capture, preserve_candidate_capture, _LOCKED_SWEEP_CAPABILITY,
+)
+
 
 def utc_now()->str:
     return datetime.now(timezone.utc).isoformat()
@@ -440,26 +445,34 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
     # Never mature a child position 6h after the original scanner clock.
     fills=[r for r in rows if r["phase"]=="PAPER_FILL" and
            r["result"]=="PAPER_FILLED"]
-    horizon_start=clock(fills[0]["known_at_utc"]) if len(fills)==1 else source_time
+    if len(fills)>1:
+        raise ValueError("multiple independent Paper fills on one child episode")
+    buys=len(fills)==1
+    horizon_start=clock(fills[0]["known_at_utc"]) if buys else source_time
+    # The candidate archive may begin before its actual fill. Keep the
+    # original research path unchanged; derive the economic view from the
+    # same already verified snapshots without fabricating or fetching bars.
+    economic_path=capture_path
+    if buys:
+        economic_path={**capture_path,"closed_bars":[
+            bar for bar in capture_path["closed_bars"]
+            if clock(bar["start_at_utc"])>=horizon_start]}
     # The original model decision is final if no BUY: followup even SKIP/WAIT/
     # source-UNKNOWN cases, never reclassify ex-post MFE as earned trades.
-    results["prospective_1m_bars"]=len(capture_path["closed_bars"])
+    results["prospective_1m_bars"]=len(economic_path["closed_bars"])
     # Zero extra Kraken requests, receipts, or tasks: signal a missing
     # first minute while the event is still fresh instead of pretending
     # a later historic OHLC download was a live witnessed source path.
     results["early_1m_coverage"]=early_path_coverage(
-        assembled=capture_path,entry_at_utc=origin["event_time_utc"],
+        assembled=economic_path,entry_at_utc=horizon_start.isoformat(),
         observed_at_utc=capture_path["captured_at_utc"])
     results["horizons"]={}
-    buys=len(fills)==1
-    if len(fills)>1:
-        raise ValueError("multiple independent Paper fills on one child episode")
     for hrs in (6,24,72):
         if now<horizon_start+timedelta(hours=hrs):
             continue
         if buys:
             a=record_horizon(journal=journal,series_id=series_id,
-                             candidate_id=cid,captured_1m=capture_path,
+                             candidate_id=cid,captured_1m=economic_path,
                              horizon_hours=hrs)
         else:
             a=followup_no_buy(journal=journal,series_id=series_id,
@@ -479,7 +492,7 @@ def _require_released_paper_cloud(*,series_id:str,
         expected_repo_sha:str,expected_bundle_sha256:str,
         expected_strategy_sha256:str,
         read_active_series:Callable[[str],dict[str,Any]],
-        clock_now:Callable[[],str])->None:
+        clock_now:Callable[[],str])->dict[str,Any]:
     """Shared source-only precondition; CALL ONLY from one native owner lock.
 
     A self-reported Cloud config is not independent physical proof of a
@@ -522,6 +535,7 @@ def _require_released_paper_cloud(*,series_id:str,
             or config.get("old_followup_owner_preserved") is not True
             or config.get("independent_six_e2e_proofs_verified") is not True):
         raise ValueError("non-CANARY Paper release source mismatch or stale")
+    return original
 
 
 
@@ -823,7 +837,9 @@ def released_paper_first_scanner_rule_once(*,preflight:dict[str,Any],
         capture:Callable=capture_public_1m,
         acquire:Callable|None=None,
         existing_context:dict[str,Any]|None=None,
-        max_candidates:int|None=None)->dict[str,Any]:
+        max_candidates:int|None=None,
+        position_budget_contract:dict|None=None,position_ack_file:Path|None=None,
+        require_shared_paper_budget:bool=False)->dict[str,Any]:
     """Single released Scanner -> free rule P4 via existing locked OS owner.
 
     No budget, OpenAI key, model client, alternate Task or extra writer.
@@ -855,12 +871,28 @@ def released_paper_first_scanner_rule_once(*,preflight:dict[str,Any],
             or len({journal.resolve(),capture_dir.resolve(),
                     model_reservations.resolve()})!=3):
         raise ValueError("three independent existing V3 evidence roots required")
+    if type(require_shared_paper_budget) is not bool:
+        raise ValueError("exact shared Paper budget mode required")
     with _one_canary_owner(journal):
-        _require_released_paper_cloud(
+        original=_require_released_paper_cloud(
             series_id=series_id,expected_repo_sha=expected_repo_sha,
             expected_bundle_sha256=expected_bundle_sha256,
             expected_strategy_sha256=expected_strategy_sha256,
             read_active_series=read_active_series,clock_now=clock_now)
+        if require_shared_paper_budget or position_budget_contract is not None:
+            from paper_evaluator.v3_paper_position_protection_v1 import (
+                validate_position_execution_contract,scout_budget_status,shared_paper_budget)
+            contract=validate_position_execution_contract(
+                position_budget_contract,series_id,expected_strategy_sha256)
+            projection=shared_paper_budget(original,series_id,clock_now()) if require_shared_paper_budget else None
+            budget=(None if projection is None else projection["amount_eur"]) if require_shared_paper_budget else contract["initial_budget_eur"]
+            if (not isinstance(position_ack_file,Path)
+                    or (contract is not None and clock(clock_now())<clock(contract["effective_from_utc"]))
+                    or budget is None
+                    or not scout_budget_status(journal,series_id,position_ack_file,budget)):
+                return {"status":"FIRST_SCANNER_POSITION_BUDGET_HOLD",
+                        "model_http_calls":0,"orders":False,"paper_writer_active":False,
+                        "real_money_actions":False}
         if candidate_receipts(journal,series_id,candidate["candidate_id"]):
             return {"status":"FIRST_SCANNER_ALREADY_JOURNALED_NO_RULE_REPLAY",
                     "model_http_calls":0,"orders":False,"paper_writer_active":False}
@@ -1112,6 +1144,7 @@ def released_paper_reentry_child_model_once(*,
             snapshots=capture_dir,pair=child["pair"],
             entry_at_utc=original_candidate["event_time_utc"],
             observed_at_utc=clock_now(),max_live_capture_lag_minutes=15)
+        preserve_candidate_capture(capture_dir,series_id,child)
         result=one_candidate(
             candidate=child,series_id=series_id,
             local_receipts=journal,model_reservations=model_reservations,
@@ -1161,7 +1194,7 @@ def released_paper_reentry_child_model_once(*,
         }
 
 
-def released_paper_followup_tick_once(*,candidate:dict[str,Any],series_id:str,
+def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:str,
         journal:Path,capture_dir:Path,model_reservations:Path,ack_file:Path,
         expected_repo_sha:str,expected_bundle_sha256:str,
         expected_strategy_sha256:str,
@@ -1169,7 +1202,8 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any],series_id:str,
         clock_now:Callable[[],str]=utc_now,
         capture:Callable=capture_public_1m,
         fetch:Callable=fetch_public_entry_evidence,
-        ticker:Callable=evaluate.kraken_ticker)->dict[str,Any]:
+        ticker:Callable=evaluate.kraken_ticker,position_sweep:bool=False,
+        execution_contract:dict|None=None,require_shared_paper_budget:bool=False)->dict[str,Any]:
     """One *post-CAS* non-CANARY Paper followup using the SAME OS owner lock.
 
     The deploy-time owner must inject a trusted, fresh Supabase Cloud readback
@@ -1182,13 +1216,34 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any],series_id:str,
     model-free rule P4 lineage with no reservation. Missing/ambiguous results
     stay on HOLD before any public Kraken request or journal mutation.
     """
+    if (type(position_sweep) is not bool or type(require_shared_paper_budget) is not bool
+            or (position_sweep and candidate is not None)
+            or ((execution_contract is not None or require_shared_paper_budget) and not position_sweep)):
+        raise ValueError("exact position-sweep mode required")
     # Never permit a non-CANARY tick from the unguarded standalone CLI.
     with _one_canary_owner(journal):
-        _require_released_paper_cloud(
+        original=_require_released_paper_cloud(
             series_id=series_id,expected_repo_sha=expected_repo_sha,
             expected_bundle_sha256=expected_bundle_sha256,
             expected_strategy_sha256=expected_strategy_sha256,
             read_active_series=read_active_series,clock_now=clock_now)
+        if position_sweep:
+            from paper_evaluator.v3_paper_position_protection_v1 import validate_position_execution_contract,shared_paper_budget
+            contract=validate_position_execution_contract(execution_contract,series_id,expected_strategy_sha256)
+            # Same original OS lock, fresh exact Cloud pins and native release
+            # authority. Only the research-final gate is separated from open
+            # position protection. No extra native phase or independent owner.
+            return run_position_sweep(
+                series_id=series_id,journal=journal,capture_dir=capture_dir,ack_file=ack_file,
+                clock_now=clock_now,ticker=ticker,capture=capture,
+                authorize_candidate=lambda original: plan_canary_resume(
+                    candidate=original,series_id=series_id,journal=journal,
+                    model_reservations=model_reservations,ack_file=ack_file,
+                    _released_planner_capability=_RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK,
+                    _position_protection_only=True),
+                _capability=_LOCKED_SWEEP_CAPABILITY,
+                **({"require_shared_paper_budget":True,"shared_budget_projection":shared_paper_budget(original,series_id,clock_now())} if require_shared_paper_budget else {}),
+                **({"execution_contract":contract} if contract is not None else {}))
         # Reuse the ORIGINAL strict restart/HTTP reservation + P4 + immutable
         # Cloud-ACK identity planner. No P4 after crash => NO source GET and
         # never classify a pending model as a final NO_BUY at 6h/24h/72h.
@@ -1203,11 +1258,22 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any],series_id:str,
                         orders=False,real_money_actions=False)
         # Owner lock stays held THROUGH public source capture, journal and
         # outcome maturation. No concurrent second V3 followup can race.
-        return tick_once(
-            candidate=candidate,series_id=series_id,journal=journal,
-            capture_dir=capture_dir,clock_now=clock_now,capture=capture,
-            fetch=fetch,ticker=ticker,
-            _released_tick_capability=_RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK)
+        effective_capture=capture
+        if capture is capture_public_1m:
+            def effective_capture(**kw):
+                return reuse_or_capture(**kw,capture=capture,clock_now=clock_now)
+        try:
+            return tick_once(
+                candidate=candidate,series_id=series_id,journal=journal,
+                capture_dir=capture_dir,clock_now=clock_now,capture=effective_capture,
+                fetch=fetch,ticker=ticker,
+                _released_tick_capability=_RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK)
+        except PublicOHLCDeferred:
+            # Only the typed public-source exception is deferred. Disk,
+            # journal, authorization and malformed-data failures still HOLD.
+            return {"status":"FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE",
+                    "candidate_id":candidate["candidate_id"],"paper_only":True,
+                    "orders":False,"real_money_actions":False,"model_http_calls":0}
 
 
 
@@ -1400,7 +1466,8 @@ def _first_enrolled_canary_tick_once_unlocked(*, preflight:dict[str,Any],
 def plan_canary_resume(*,candidate:dict[str,Any],series_id:str,
                        journal:Path,model_reservations:Path,
                        ack_file:Path,
-                       _released_planner_capability:object=None)->dict[str,Any]:
+                       _released_planner_capability:object=None,
+                       _position_protection_only:bool=False)->dict[str,Any]:
     """Read-only journal/reservation/ACK restart gate, never a model replay.
 
     An HTTP reservation may have spent money even with no model response.
@@ -1414,6 +1481,8 @@ def plan_canary_resume(*,candidate:dict[str,Any],series_id:str,
     is_released=(isinstance(series_id,str)
                  and re.fullmatch(r"PAPER-V3-[0-9]{8}T[0-9]{6}Z",series_id)
                  and _released_planner_capability is _RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK)
+    if type(_position_protection_only) is not bool or (_position_protection_only and not is_released):
+        raise ValueError("position protection requires existing released owner")
     if (not (is_canary or is_released)
             or not isinstance(candidate,dict)
             or not isinstance(candidate.get("candidate_id"),str)
@@ -1574,6 +1643,12 @@ def plan_canary_resume(*,candidate:dict[str,Any],series_id:str,
     finals={r["phase"] for r in rows if r["phase"] in (
         "FOLLOWUP_6H","FOLLOWUP_24H","FOLLOWUP_72H")
         and r["result"] in ("MATURE_COMPLETE","CENSORED")}
+    if _position_protection_only:
+        fills=phases("PAPER_FILL")
+        if (p4["result"]!="BUY_SCOUT" or len(fills)!=1 or fills[0]["result"]!="PAPER_FILLED"
+                or phases("PAPER_EXIT")):
+            return block("POSITION_NOT_UNAMBIGUOUS_OPEN_ORIGINAL")
+        return dict(result,status="OPEN_POSITION_PROTECTION_INDEPENDENT_OF_RESEARCH",can_tick=True)
     if len(finals)==3:
         return block("ALL_FOLLOWUPS_FINAL_NO_NEW_SOURCE")
     return dict(result,status="FOLLOWUP_ONLY_SAFE_FOR_EXISTING_CANARY_TICK",

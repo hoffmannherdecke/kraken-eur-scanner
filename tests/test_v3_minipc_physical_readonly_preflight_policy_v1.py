@@ -1,4 +1,5 @@
 """Physical host readiness script must never mutate 28h observer/V2R4, spend, or sync."""
+import hashlib
 import re
 import unittest
 from pathlib import Path
@@ -107,6 +108,18 @@ class PhysicalReadinessPolicyTests(unittest.TestCase):
             r"git\s+pull|git\s+fetch|git\s+checkout|"
             r"curl|wget|python\.exe|pip\.exe)\b"
         )
+        # PR793 adds two fixed executable *path literals* solely for
+        # hash/identity comparison. Keep the command ban for every other
+        # token; never exempt an invocation or an arbitrary path.
+        if "function Read-V3PostCasCimProcess(" in s:
+            self.assertEqual(hashlib.sha256(SCRIPT.read_bytes()).hexdigest(),
+                             "596306defa076402aaad1a9e52c0af5b9420185ce3a0bcecdfc9e038229c9260")
+            for literal in (
+                r"$venv = 'C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe'",
+                r"$python = 'C:\Users\ADMIN\AppData\Local\Programs\Python\Python313\python.exe'",
+            ):
+                self.assertEqual(effective.count(literal), 1)
+                effective = effective.replace(literal, "$fixed_identity_path = 'READ_ONLY_PIN'")
         self.assertIsNone(re.search(banned,effective))
         for marker in (
             "Get-ScheduledTask","Get-FileHash","Get-Content",
@@ -309,8 +322,11 @@ class PhysicalReadinessPolicyTests(unittest.TestCase):
             "native_python_parent_matches_task_action_hint=$false",
             "native_powershell_process_token_is_system=$false",
             "native_runtime_identity_independently_verified=$false",
-            'Get-CimInstance Win32_Process -Filter "ProcessId=$PID"',
-            'Get-CimInstance Win32_Process -Filter "ProcessId=$parentId"',
+            'Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction Stop',
+            'Read-V3PostCasCimProcess $PID $readEligible',
+            'Read-V3PostCasCimProcess $parentId $readEligible',
+            'Read-V3PostCasCimProcess $parentId ($priorParentMatch -and $venvMatch)',
+            'native_process_read_failure=$null',
             "WindowsIdentity]::GetCurrent().User.Value",
             '$parentArgs.Contains($argsText)',
         ):

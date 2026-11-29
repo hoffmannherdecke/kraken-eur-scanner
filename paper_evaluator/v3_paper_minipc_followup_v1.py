@@ -47,6 +47,14 @@ def record_horizon(*,journal:Path,series_id:str,candidate_id:str,
             or captured_1m.get("source")!="KRAKEN_SPOT_EUR_PUBLIC"
             or not isinstance(captured_1m.get("closed_bars"),list)):
         raise ValueError("no actual Kraken closed 1m provenance")
+    # The archive starts at the original signal, not necessarily at the
+    # durable Paper fill. The economics validator intentionally refuses
+    # any pre-fill candle (including the partial entry minute). Filter the
+    # already provenance-validated archive at the actual fill boundary;
+    # never create a candle, skip a missing post-fill minute or move the fill.
+    entry=clock(fill["known_at_utc"])
+    post_fill_bars=[bar for bar in captured_1m["closed_bars"]
+                    if clock(bar["start_at_utc"]) >= entry]
     data=estimate_closed_1m_paper_path(
         candidate_id=candidate_id,pair=fill["pair"],
         entry_at_utc=fill["known_at_utc"],
@@ -54,7 +62,7 @@ def record_horizon(*,journal:Path,series_id:str,candidate_id:str,
         stop_eur=f["validated_stop_eur"],
         stage2_trigger_eur=f["validated_stage2_eur"],
         stage2_ttl_minutes=f["stage2_ttl_minutes"],
-        closed_1m_bars=captured_1m["closed_bars"],
+        closed_1m_bars=post_fill_bars,
         horizon_minutes=horizon_hours*60,
     )
     status=data["status"]

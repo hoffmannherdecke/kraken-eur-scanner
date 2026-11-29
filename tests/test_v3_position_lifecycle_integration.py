@@ -1,0 +1,466 @@
+"""Repository integration tests; all prices/clock/Cloud callbacks are fixtures.
+No physical release authority, credential access, live network or orders.
+"""
+from datetime import timedelta
+from pathlib import Path
+import hashlib
+import json
+import tempfile
+import unittest
+
+from paper_evaluator import v3_experimental_paper_journal_v1 as journal
+from paper_evaluator import v3_paper_cloud_receipt_sync_v1 as sync
+from paper_evaluator import v3_paper_position_protection_v1 as pos
+
+SERIES = "PAPER-V3-20261124T140152Z"
+REV = sync.REVISION
+REPO, BUNDLE, STRATEGY = "a"*40, "b"*64, "c"*64
+# Actual entry prices and risk marks; the paths and clocks below are test fixtures.
+A = ("test-algo", "ALGO/EUR", "2026-11-25T15:53:50Z", "2026-11-25T16:03:03Z", .06867, .06827, .06963957, 1.447413)
+B = ("test-night", "NIGHT/EUR", "2026-11-28T13:59:49Z", "2026-11-28T14:02:00Z", .04957, .04928, .04971871, 1.521518)
+
+
+class LedgerLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.j, self.c, self.m, self.a = (root/name for name in ("journal", "capture", "reservations", "ack"))
+        for path in (self.j, self.c, self.m, self.a): path.mkdir()
+        self.ack = self.a/"ack.json"
+        self.when = journal.clock("2026-11-29T12:25:54Z")
+        self.quotes, self.calls = {}, []
+
+    def clock(self): return self.when.isoformat()
+
+    def emit(self, record, phase, result, key, data, at=None):
+        cid, pair, signal, entry, *_ = record
+        row = journal.make_receipt(series_id=SERIES, revision=REV, candidate_id=cid, pair=pair,
+            event_time_utc=signal, known_at_utc=at or entry, phase=phase, result=result, event_key=key, data=data)
+        journal.store_receipt_explicitly(self.j, row)
+        return row
+
+    def fill(self, record, final=False):
+        cid, pair, signal, entry, ask, stop, trigger, cost = record
+        self.emit(record, "SCANNER_CAPTURE", "SEEN", "FIRST", {"candidate_origin":"SCANNER"}, signal)
+        for key in ("FIRST", "FRESHRECHECK"):
+            self.emit(record, "FULL_REVIEW_ELIGIBILITY", "PASS", key, {})
+        self.emit(record, "MODEL_REQUEST", "SKIP", "FRESHRECHECK", {"source_status":"FREE_RULE_V3_P4_NO_MODEL", "model_http_attempts_reserved":0})
+        self.emit(record, "P4_VALIDATION", "BUY_SCOUT", "FRESHRECHECK", {
+            "p4_decision":"BUY_SCOUT", "p4_status":"FULL_BUY_SCOUT_CONTRACT_VALIDATED_OFFLINE_NOT_RELEASE_EVIDENCE",
+            "rule_based_primary":True, "model_http_requests":0, "ask_eur":ask,
+            "validated_stop_eur":stop, "validated_stage2_eur":trigger, "total_cost_pct":cost})
+        self.emit(record, "PAPER_FILL", "PAPER_FILLED", "FRESHRECHECK", {
+            "paper_entry_ask_eur":ask, "paper_entry_qty":50/ask, "paper_entry_fee_eur":.3,
+            "validated_stop_eur":stop, "validated_stage2_eur":trigger, "stage2_ttl_minutes":30,
+            "total_cost_pct":cost, "source_status":"ASSUMED_VIRTUAL_PAPER_ASK_NOT_REAL_EXCHANGE_FILL"})
+        for h in (6,24,72):
+            self.emit(record, f"FOLLOWUP_{h}H", "PENDING", "FRESHRECHECK", {})
+            if final:
+                self.emit(record, f"FOLLOWUP_{h}H", "CENSORED", f"FINAL{h}H", {"censor_reason":"TEST_FIXTURE"}, self.clock())
+        pos.preserve_candidate_capture(self.c, SERIES, {"candidate_id":cid, "pair":pair, "event_time_utc":signal,
+            "altname":pair.replace("/", ""), "entry_origin":"SCANNER"})
+        self.quotes[pair.replace("/", "")] = {"bid":ask*1.02, "ask":ask*1.021}
+
+    def ack_all(self):
+        sync._replace_json(self.ack, {"schema":1, "series_id":SERIES, "revision":REV,
+            "acked":sorted(p.stem for p in self.j.glob("*.json"))})
+
+    def ticker(self, alias):
+        self.calls.append(alias); value = self.quotes[alias]
+        if isinstance(value, Exception): raise value
+        return value
+
+    def no_capture(self, **kw):
+        raise RuntimeError("no market network in fixture")
+
+    def sweep(self, **kw):
+        return pos.run_position_sweep(series_id=SERIES, journal=self.j, capture_dir=self.c, ack_file=self.ack,
+            clock_now=self.clock, ticker=self.ticker, capture=self.no_capture,
+            authorize_candidate=lambda c: {"can_tick":True}, _capability=pos._LOCKED_SWEEP_CAPABILITY,
+            capture_budget_seconds=0, **kw)
+
+    def lossy_post(self):
+        accepted, sent = {}, []
+        def post(url, token, payload):
+            sent.append([r["event_id"] for r in payload["receipts"]])
+            for row in payload["receipts"]:
+                self.assertEqual(hashlib.sha256(row["canonical_json"].encode()).hexdigest(),row["sha256"])
+                self.assertEqual(accepted.setdefault(row["event_id"],row["sha256"]),row["sha256"])
+            if len(sent)==1: raise TimeoutError("lost ACK after simulated remote commit")
+            return {"ok":True,"series_id":SERIES,"accepted_receipts":len(payload["receipts"])}
+        return post, accepted, sent
+
+    def test_partial_lifecycle_with_stage2_gap_and_lost_ack(self):
+        self.fill(A); self.fill(B); self.ack_all()
+        self.when=journal.clock(B[3])+timedelta(minutes=5)
+        self.quotes["NIGHTEUR"]={"bid":B[6]*1.0001,"ask":B[6]*1.0002}
+        stage={B[0]:dict(trigger_basis="FRESH_BID",candidate_id=B[0],max_effective_price_eur=B[6]*1.003,max_position_loss_eur=10)}
+        partial={B[0]:dict(candidate_id=B[0],partial_fraction=.4,min_net_gain_r=1,min_partial_eur=10)}
+        r=self.sweep(stage2_policies=stage,partial_policies=partial,initial_budget_eur=1000)
+        self.assertEqual(r["new_receipts"],1); self.assertTrue(r["position_checks_complete"])
+        self.quotes["ALGOEUR"]=TimeoutError()
+        self.assertAlmostEqual(r["accounting"]["open_cost_eur"],150.9)
+        self.when+=timedelta(seconds=5); self.quotes["NIGHTEUR"]={"bid":B[4]*1.15,"ask":B[4]*1.151}
+        self.assertEqual(self.sweep(stage2_policies=stage,partial_policies=partial,initial_budget_eur=1000)["new_receipts"],0)
+        self.ack_all(); r=self.sweep(stage2_policies=stage,partial_policies=partial,initial_budget_eur=1000)
+        self.assertEqual(r["new_receipts"],1); self.assertAlmostEqual(r["accounting"]["open_cost_eur"],110.66)
+        self.assertGreater(r["accounting"]["realized_net_pnl_eur"],0)
+        self.assertFalse(r["accounting"]["cloud_trade_ack_complete"])
+        self.assertEqual(self.sweep(stage2_policies=stage,partial_policies=partial,initial_budget_eur=1000)["new_receipts"],0)
+        self.when+=timedelta(seconds=5); self.quotes["NIGHTEUR"]={"bid":B[5]*.95,"ask":B[5]*.951}
+        r=self.sweep(stage2_policies=stage,partial_policies=partial,initial_budget_eur=1000)
+        self.assertEqual(r["new_receipts"],1); self.assertEqual(r["open_positions_after"],1)
+        self.assertAlmostEqual(r["accounting"]["open_cost_eur"],50.3)
+        post, accepted, sent=self.lossy_post()
+        args=dict(journal=self.j,series_id=SERIES,ack_file=self.ack,token="test-only-not-credential-00000000",post=post,
+                  _released_cloud_sync_capability=sync._RELEASED_CLOUD_SYNC_NATIVE_OWNER)
+        with self.assertRaises(sync.TransientCloudReceiptAckUnavailable): sync.sync_once(**args)
+        self.assertEqual(self.sweep(stage2_policies=stage,partial_policies=partial,initial_budget_eur=1000)["new_receipts"],0)
+        sync.sync_once(**args); self.assertEqual(sent[0],sent[1]); self.assertEqual(len(accepted),2)
+        inv=pos.position_inventory(self.j,SERIES,self.ack); account=pos.financial_snapshot(inv,1000)
+        self.assertTrue(account["cloud_trade_ack_complete"])
+        self.assertAlmostEqual(account["available_cash_eur"],1000-account["total_buy_cost_eur"]+account["cash_released_eur"])
+        self.assertAlmostEqual(account["total_buy_cost_eur"],account["open_cost_eur"]+account["cash_released_eur"]-account["realized_net_pnl_eur"])
+        self.assertIsNone(pos.financial_snapshot(inv)["available_cash_eur"])
+        self.assertEqual(account["positions"][B[0]]["remaining_qty"],0)
+
+    def test_all_stops_precede_stage2_and_no_double_spending(self):
+        # Two test-only simultaneous scouts; later position failure must block
+        # the earlier optional buy, but not a subsequent valid stop.
+        late=("test-night-late", "NIGHT/EUR", B[2], B[3], *B[4:])
+        early=("test-algo-early", "ALGO/EUR", B[2], B[3], *A[4:])
+        self.fill(early); self.fill(late); self.ack_all()
+        self.when=journal.clock(B[3])+timedelta(minutes=5)
+        policies={r[0]:dict(trigger_basis="FRESH_BID",candidate_id=r[0],max_effective_price_eur=r[6]*1.003,max_position_loss_eur=10) for r in (early,late)}
+        self.quotes["ALGOEUR"]={"bid":early[6]*1.0001,"ask":early[6]*1.0002}
+        self.quotes["NIGHTEUR"]=TimeoutError()
+        r=self.sweep(stage2_policies=policies,initial_budget_eur=151)
+        self.assertEqual(r["new_receipts"],0); self.assertFalse(r["position_checks_complete"])
+        self.quotes["NIGHTEUR"]={"bid":late[6]*1.0001,"ask":late[6]*1.0002}
+        self.assertEqual(self.sweep(stage2_policies=policies,initial_budget_eur=None)["new_receipts"],0)
+        r=self.sweep(stage2_policies=policies,initial_budget_eur=151)
+        self.assertEqual(r["new_receipts"],1); self.assertAlmostEqual(r["accounting"]["open_cost_eur"],150.9)
+        self.assertIsNone(r["accounting"]["spendable_cash_eur"])
+        self.ack_all(); self.assertEqual(self.sweep(stage2_policies=policies,initial_budget_eur=151)["new_receipts"],0)
+        self.quotes["ALGOEUR"]={"bid":early[5]*.9,"ask":early[5]*.901}
+        self.quotes["NIGHTEUR"]={"bid":late[5]*.9,"ask":late[5]*.901}
+        self.when+=timedelta(seconds=5)
+        r=self.sweep(stage2_policies=policies,initial_budget_eur=151)
+        self.assertEqual(r["new_receipts"],2); self.assertEqual(r["open_positions_after"],0)
+        self.assertIsNone(r["accounting"]["spendable_cash_eur"])
+        self.ack_all(); r=self.sweep(stage2_policies=policies,initial_budget_eur=151)
+        self.assertEqual(r["new_receipts"],0)
+        self.assertAlmostEqual(r["accounting"]["spendable_cash_eur"],151+r["accounting"]["realized_net_pnl_eur"])
+
+    def exit_policy(self, rec):
+        # Explicit TEST ONLY policy; never an economic selection or release.
+        return dict(candidate_id=rec[0],break_even_r=1,atr_period=3,momentum_period=3,momentum_band_atr=.5,
+                    atr_multiples={"RISING":3,"RANGE":2,"FALLING":1},time_review_minutes=20,
+                    partial_r=1,partial_fraction=.4,min_partial_eur=10)
+
+    def witnessed_fixture(self, rec, closes):
+        self.when=self.when.replace(second=0,microsecond=0)
+        rows=[]
+        for i,c in enumerate(closes):
+            at=self.when-timedelta(minutes=len(closes)-i)
+            rows.append(dict(start_at_utc=at.isoformat(),open=c,close=c,high=c*1.001,low=c*.999))
+        report=dict(kind="KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1",source="KRAKEN_SPOT_EUR_PUBLIC",pair=rec[1],altname=rec[1].replace("/",""),
+                    observed_at_utc=self.clock(),captured_at_utc=self.clock(),closed_bars=rows,orders=False,real_money_actions=False)
+        raw=(json.dumps(report,sort_keys=True,separators=(",",":"))+"\n").encode()
+        (self.c/(hashlib.sha256(raw).hexdigest()+".json")).write_bytes(raw)
+
+    def test_persistent_profit_stop_restart_and_gap(self):
+        self.fill(A,final=True); self.fill(B); self.ack_all()
+        p={A[0]:self.exit_policy(A)}; self.witnessed_fixture(A,[A[4]*k for k in (1.12,1.13,1.14,1.15)])
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.151,"ask":A[4]*1.152}; self.quotes["NIGHTEUR"]=TimeoutError()
+        r=self.sweep(exit_policies=p); self.assertEqual(r["new_receipts"],1); self.assertFalse(r["new_intake_allowed_before_recheck"])
+        inv=pos.position_inventory(self.j,SERIES,self.ack); st=inv["positions"][A[0]]["stop"]
+        self.assertGreater(st,A[4]); self.assertEqual(inv["positions"][A[0]]["protection_sequence"],1)
+        self.when+=timedelta(seconds=5); self.quotes["ALGOEUR"]={"bid":st*.98,"ask":st*.981}
+        r=self.sweep(); self.assertEqual(r["new_receipts"],1); self.assertEqual(r["open_positions_after"],1)
+        self.assertEqual(self.sweep()["new_receipts"],0)
+        inv=pos.position_inventory(self.j,SERIES,self.ack); e=next(r for r in inv["by"][A[0]] if r["phase"]=="PAPER_EXIT")
+        self.assertEqual(e["data"]["paper_exit_reason"],"NET_GAIN_PROTECTION"); self.assertLess(e["data"]["paper_exit_bid_eur"],st)
+        self.assertEqual(inv["accounting"][A[0]]["remaining_qty"],0); self.assertEqual(len(inv["pending_trade_event_ids"]),2)
+        post,accepted,sent=self.lossy_post()
+        args=dict(journal=self.j,series_id=SERIES,ack_file=self.ack,token="test-only-not-credential-00000000",post=post,
+                  _released_cloud_sync_capability=sync._RELEASED_CLOUD_SYNC_NATIVE_OWNER)
+        with self.assertRaises(sync.TransientCloudReceiptAckUnavailable): sync.sync_once(**args)
+        self.assertEqual(self.sweep()["new_receipts"],0)
+        sync.sync_once(**args); self.assertEqual(sent[0],sent[1]); self.assertEqual(len(accepted),2)
+        self.assertTrue(pos.financial_snapshot(pos.position_inventory(self.j,SERIES,self.ack),800)["cloud_trade_ack_complete"])
+
+    def test_missing_strategy_bars_do_not_disable_stop_or_capture(self):
+        self.fill(A); self.ack_all(); p={A[0]:self.exit_policy(A)}; calls=[]
+        def capture(**kw): calls.append(kw["pair"]); raise RuntimeError("fixture no network")
+        r=pos.run_position_sweep(series_id=SERIES,journal=self.j,capture_dir=self.c,ack_file=self.ack,clock_now=self.clock,
+            ticker=self.ticker,capture=capture,authorize_candidate=lambda c:{"can_tick":True},_capability=pos._LOCKED_SWEEP_CAPABILITY,exit_policies=p)
+        self.assertTrue(r["position_checks_complete"]); self.assertFalse(r["strategy_checks_complete"])
+        self.assertFalse(r["new_intake_allowed_before_recheck"]); self.assertEqual(calls,["ALGO/EUR"])
+        self.quotes["ALGOEUR"]={"bid":A[5]*.99,"ask":A[5]}; self.assertEqual(self.sweep(exit_policies=p)["open_positions_after"],0)
+
+    def test_duration_is_not_a_standalone_exit(self):
+        self.fill(A); self.ack_all(); p={A[0]:self.exit_policy(A)}
+        self.witnessed_fixture(A,[A[4]*k for k in (1.008,1.007,1.006,1.005)])
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.005,"ask":A[4]*1.006}
+        self.assertEqual(self.sweep(exit_policies=p)["new_receipts"],0)
+        self.when+=timedelta(seconds=5); self.quotes["ALGOEUR"]={"bid":A[4]*1.003,"ask":A[4]*1.004}
+        self.assertEqual(self.sweep(exit_policies=p)["open_positions_after"],0)
+        e=next(r for r in pos.position_inventory(self.j,SERIES,self.ack)["by"][A[0]] if r["phase"]=="PAPER_EXIT")
+        self.assertEqual(e["data"]["paper_exit_reason"],"MOMENTUM_STRUCTURE_TIME_EXIT")
+        self.assertEqual(e["data"]["market_phase_evidence"]["regime"],"FALLING")
+
+    def test_tightening_cancels_unused_stage2_and_policy_cannot_drift(self):
+        self.fill(A); self.ack_all(); self.when=journal.clock(A[3])+timedelta(minutes=10)
+        p={A[0]:self.exit_policy(A)}; self.witnessed_fixture(A,[A[4]*k for k in (1.12,1.13,1.14,1.15)])
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.151,"ask":A[4]*1.152}
+        r=self.sweep(exit_policies=p); self.assertEqual(r["positions"][0]["stage2_status"],"CANCELLED_AFTER_PROTECTION")
+        self.ack_all(); self.when+=timedelta(seconds=5)
+        r=self.sweep(exit_policies=p,stage2_policies={A[0]:dict(trigger_basis="FRESH_BID",candidate_id=A[0],max_effective_price_eur=1,max_position_loss_eur=100)})
+        self.assertEqual(r["new_receipts"],0); self.assertEqual(r["positions"][0]["stage2_status"],"CANCELLED_AFTER_PROTECTION")
+        original=pos.position_inventory(self.j,SERIES,self.ack)["positions"][A[0]]["stop"]
+        altered={A[0]:{**p[A[0]],"break_even_r":2}}
+        self.assertFalse(self.sweep(exit_policies=altered)["strategy_checks_complete"])
+        self.assertEqual(pos.position_inventory(self.j,SERIES,self.ack)["positions"][A[0]]["stop"],original)
+
+    def test_explicit_contract_budget_and_cutover_existing_positions(self):
+        self.fill(A); self.ack_all()
+        cutover=self.when.isoformat()
+        policy=self.exit_policy(A); del policy["candidate_id"]
+        contract=dict(kind="V3_POSITION_EXECUTION_CONTRACT_V1",series_id=SERIES,strategy_fingerprint_sha256=STRATEGY,
+            explicit_owner_strategy_decision="APPROVED_PAPER_EXIT_PARAMETERS_AND_BUDGET",owner_strategy_decision_sha256="d"*64,
+            economic_evidence_sha256="e"*64,budget_source_sha256="f"*64,initial_budget_eur=100.6,effective_from_utc=cutover,
+            existing_positions_policy="ORIGINAL_STOP_ONLY",exit_policy=policy,stage2_policy=dict(max_price_over_trigger_pct=.5,max_position_loss_eur=10))
+        c=pos.validate_position_execution_contract(contract,SERIES,STRATEGY)
+        self.assertTrue(pos.scout_budget_status(self.j,SERIES,self.ack,100.6))
+        self.assertFalse(pos.scout_budget_status(self.j,SERIES,self.ack,100.5))
+        with self.assertRaises(ValueError): pos.validate_position_execution_contract(contract,SERIES,"0"*64)
+        with self.assertRaises(ValueError): pos.validate_position_execution_contract({**contract,"initial_budget_eur":None},SERIES,STRATEGY)
+        self.assertEqual(pos.execution_policies(pos.position_inventory(self.j,SERIES,self.ack),c,self.clock()),({},{ }))
+        # Explicit cutover choice may enable gain protection on old scouts,
+        # but cannot reactivate any of their old Stage2 authorizations.
+        self.witnessed_fixture(A,[A[4]*k for k in (1.12,1.13,1.14,1.15)])
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.151,"ask":A[4]*1.152}
+        self.when+=timedelta(seconds=60)
+        self.assertEqual(self.sweep(execution_contract=c)["new_receipts"],0)
+        c={**c,"existing_positions_policy":"APPROVED_EXIT_RULES_FROM_CUTOVER"}
+        self.assertEqual(self.sweep(execution_contract=c)["new_receipts"],1)
+        self.assertFalse(pos.scout_budget_status(self.j,SERIES,self.ack,100.6))
+        self.ack_all();self.assertTrue(pos.scout_budget_status(self.j,SERIES,self.ack,100.6))
+        # Future contract does not disable previously durable protection.
+        stop=pos.position_inventory(self.j,SERIES,self.ack)["positions"][A[0]]["stop"]
+        self.when+=timedelta(seconds=5);self.quotes["ALGOEUR"]={"bid":stop*.98,"ask":stop*.981}
+        future={**c,"effective_from_utc":(self.when+timedelta(hours=1)).isoformat()}
+        r=self.sweep(execution_contract=future);self.assertEqual(r["open_positions_after"],0)
+        self.assertFalse(r["new_intake_allowed_before_recheck"])
+
+    def test_protection_only_rollback_preserves_all_stops_and_residuals(self):
+        # Fixture policy only. Disable all optional policies after durable
+        # Stage2, partial sale and two independently persisted stop updates.
+        self.fill(A,final=True); self.fill(B); self.ack_all()
+        self.when=journal.clock(B[3])+timedelta(minutes=5)
+        self.quotes["NIGHTEUR"]={"bid":B[6]*1.0001,"ask":B[6]*1.0002}
+        stage={B[0]:dict(trigger_basis="FRESH_BID",candidate_id=B[0],max_effective_price_eur=B[6]*1.003,max_position_loss_eur=10)}
+        self.assertEqual(self.sweep(stage2_policies=stage,initial_budget_eur=1000)["new_receipts"],1)
+        self.ack_all();self.when+=timedelta(seconds=5)
+        self.quotes["NIGHTEUR"]={"bid":B[4]*1.15,"ask":B[4]*1.151}
+        partial={B[0]:dict(candidate_id=B[0],partial_fraction=.4,min_net_gain_r=1,min_partial_eur=10)}
+        self.assertEqual(self.sweep(partial_policies=partial)["new_receipts"],1);self.ack_all()
+        self.when=journal.clock("2026-11-29T12:25:00Z")
+        for rec in (A,B):
+            self.witnessed_fixture(rec,[rec[4]*k for k in (1.12,1.13,1.14,1.15)])
+            self.quotes[rec[1].replace("/","")]={"bid":rec[4]*1.151,"ask":rec[4]*1.152}
+        self.assertEqual(self.sweep(exit_policies={r[0]:self.exit_policy(r) for r in (A,B)})["new_receipts"],2)
+        def snapshot():
+            inv=pos.position_inventory(self.j,SERIES,self.ack)
+            self.assertFalse(inv["conflicts"])
+            return {cid:(p["stop"],p["qty"],p["cost"],p["protection_sequence"]) for cid,p in inv["positions"].items()}
+        before=snapshot();self.assertEqual(len(before),2)
+        self.assertTrue(all(v[3]==1 for v in before.values()))
+        immutable={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in self.j.glob("*.json")}
+        self.when+=timedelta(seconds=5)
+        for rec in (A,B):
+            stop=before[rec[0]][0]
+            self.quotes[rec[1].replace("/","")]={"bid":stop*1.001,"ask":stop*1.002}
+        self.assertEqual(self.sweep()["new_receipts"],0);self.assertEqual(snapshot(),before)
+        self.when+=timedelta(seconds=5)
+        for rec in (A,B):
+            stop=before[rec[0]][0];bid=(stop+rec[5])/2
+            self.assertTrue(rec[5]<bid<stop)
+            self.quotes[rec[1].replace("/","")]={"bid":bid,"ask":bid*1.001}
+        r=self.sweep();self.assertEqual(r["new_receipts"],2);self.assertEqual(r["open_positions_after"],0)
+        self.assertIsNone(r["accounting"]["spendable_cash_eur"])
+        self.assertEqual(self.sweep()["new_receipts"],0)
+        inv=pos.position_inventory(self.j,SERIES,self.ack);self.assertFalse(inv["conflicts"])
+        for cid,s in before.items():
+            exits=[r for r in inv["by"][cid] if r["phase"]=="PAPER_EXIT"]
+            self.assertEqual(len(exits),1);self.assertEqual(exits[0]["data"]["paper_exit_reason"],"NET_GAIN_PROTECTION")
+            self.assertAlmostEqual(exits[0]["data"]["position_exit_qty"],s[1]);self.assertEqual(exits[0]["data"]["validated_stop_eur"],s[0])
+        self.assertEqual(immutable,{n:hashlib.sha256((self.j/n).read_bytes()).hexdigest() for n in immutable})
+        post,accepted,sent=self.lossy_post()
+        args=dict(journal=self.j,series_id=SERIES,ack_file=self.ack,token="test-only-not-credential-00000000",post=post,
+                  _released_cloud_sync_capability=sync._RELEASED_CLOUD_SYNC_NATIVE_OWNER)
+        with self.assertRaises(sync.TransientCloudReceiptAckUnavailable):sync.sync_once(**args)
+        self.assertEqual(self.sweep()["new_receipts"],0)
+        sync.sync_once(**args);self.assertEqual(sent[0],sent[1]);self.assertEqual(len(accepted),4)
+        final=pos.financial_snapshot(pos.position_inventory(self.j,SERIES,self.ack))
+        self.assertTrue(final["cloud_trade_ack_complete"]);self.assertEqual(final["open_cost_eur"],0)
+        self.assertIsNone(final["available_cash_eur"])
+
+    def cloud(self, sid):
+        return dict(series_id=SERIES,status="active",strategy_revision=REV,observed_at_utc=self.clock(),config=dict(
+            series_id=SERIES,strategy_revision=REV,release_repo_sha=REPO,runtime_bundle_fingerprint_sha256=BUNDLE,
+            strategy_fingerprint_sha256=STRATEGY,paper_only=True,real_money_actions_enabled=False,
+            automatic_activation_allowed=False,physical_v2r4_writer_fence_verified=True,
+            supervisor_old_intake_rearm_blocked=True,old_followup_owner_preserved=True,independent_six_e2e_proofs_verified=True))
+
+    def test_actual_native_dispatch_after_research_final_and_lost_ack(self):
+        # Import real source dispatcher, not a stand-in. Only transport/clock fixtures.
+        from paper_evaluator.v3_paper_minipc_native_launcher_v1 import dispatch_one_owned_paper_phase
+        self.fill(A,final=True); self.fill(B); self.ack_all()
+        self.quotes["ALGOEUR"]={"bid":A[5]*.95,"ask":A[5]*.951}; self.quotes["NIGHTEUR"]=TimeoutError()
+        common=dict(series_id=SERIES,repo_sha=REPO,bundle_sha256=BUNDLE,strategy_sha256=STRATEGY,
+            journal=self.j,capture_dir=self.c,model_reservations=self.m,ack_file=self.ack,
+            read_active_series=self.cloud,clock_now=self.clock)
+        def protect():
+            return dispatch_one_owned_paper_phase(phase="FOLLOWUP_6H24H72H",position_sweep=True,
+                source_capture=self.no_capture,source_ticker=self.ticker,**common)
+        r=protect(); self.assertEqual(r["new_receipts"],1); self.assertEqual(r["open_positions_after"],1)
+        self.assertFalse(r["new_intake_allowed_before_recheck"])
+        post,accepted,sent=self.lossy_post()
+        def ack():
+            return dispatch_one_owned_paper_phase(phase="CLOUD_RECEIPT_ACK",relay_token="test-only-not-credential-00000000",cloud_post=post,**common)
+        with self.assertRaises(sync.TransientCloudReceiptAckUnavailable): ack()
+        self.calls.clear(); self.assertEqual(protect()["new_receipts"],0); self.assertNotIn("ALGOEUR",self.calls)
+        ack(); self.assertEqual(sent[0],sent[1]); self.assertEqual(len(accepted),1)
+        self.quotes["NIGHTEUR"]={"bid":B[4]*1.05,"ask":B[4]*1.051}
+        r=protect(); self.assertTrue(r["position_checks_complete"]); self.assertTrue(r["new_intake_allowed_before_recheck"])
+        self.assertEqual(r["positions"][0]["stage2_status"],"EXPIRED")
+        self.assertTrue(r["accounting"]["cloud_trade_ack_complete"])
+        # A mismatched Cloud pin must fail before any ticker or journal mutation.
+        bad={**common,"read_active_series":lambda sid:{**self.cloud(sid),"status":"closed"}}
+        self.calls.clear(); before=set(self.j.glob("*.json"))
+        with self.assertRaises(ValueError):
+            dispatch_one_owned_paper_phase(phase="FOLLOWUP_6H24H72H",position_sweep=True,source_capture=self.no_capture,source_ticker=self.ticker,**bad)
+        self.assertEqual(before,set(self.j.glob("*.json"))); self.assertEqual(self.calls,[])
+
+
+    def test_native_dispatch_contract_cash_hold_and_protection(self):
+        # The real native dispatcher and original owner lock; fixture transport
+        # and clock only. This is not a physical Windows/Cloud release proof.
+        from paper_evaluator.v3_paper_minipc_native_launcher_v1 import dispatch_one_owned_paper_phase
+        self.fill(A); self.ack_all()
+        policy=self.exit_policy(A); del policy["candidate_id"]
+        contract=dict(kind="V3_POSITION_EXECUTION_CONTRACT_V1",series_id=SERIES,strategy_fingerprint_sha256=STRATEGY,
+            explicit_owner_strategy_decision="APPROVED_PAPER_EXIT_PARAMETERS_AND_BUDGET",owner_strategy_decision_sha256="d"*64,
+            economic_evidence_sha256="e"*64,budget_source_sha256="f"*64,initial_budget_eur=50.3,effective_from_utc=self.clock(),
+            existing_positions_policy="ORIGINAL_STOP_ONLY",exit_policy=policy,stage2_policy=None)
+        common=dict(series_id=SERIES,repo_sha=REPO,bundle_sha256=BUNDLE,strategy_sha256=STRATEGY,
+            journal=self.j,capture_dir=self.c,model_reservations=self.m,ack_file=self.ack,
+            read_active_series=self.cloud,clock_now=self.clock)
+        def protect(c):
+            return dispatch_one_owned_paper_phase(phase="FOLLOWUP_6H24H72H",position_sweep=True,
+                source_capture=self.no_capture,source_ticker=self.ticker,position_execution_contract=c,**common)
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.05,"ask":A[4]*1.051}
+        r=protect(contract)
+        self.assertAlmostEqual(r["accounting"]["spendable_cash_eur"],0)
+        candidate={"candidate_id":"budget-next","entry_origin":"SCANNER",
+                   "kind":"CANONICAL_CANDIDATE_HANDOFF_V1","action":"REVIEW_ONLY_NOT_ORDER"}
+        preflight=dict(series_id=SERIES,selected_candidates=[candidate],ingress={"capacity_deferred_originals":[]},
+            prospective_first_1m_capture_enrollment=[{}],review_preflights=[{"candidate_id":"budget-next","eligible_for_full_model_review":True}],
+            paper_writer_active=False,model_http_authorized=False)
+        before=set(self.j.glob("*.json"))
+        r=dispatch_one_owned_paper_phase(phase="FIRST_SCANNER_MODEL_P4",candidate=candidate,preflight=preflight,
+            source_capture=self.no_capture,position_execution_contract=contract,**common)
+        self.assertEqual(r["status"],"FIRST_SCANNER_POSITION_BUDGET_HOLD")
+        self.assertEqual(set(self.j.glob("*.json")),before)
+        self.calls.clear()
+        with self.assertRaises(ValueError): protect({**contract,"strategy_fingerprint_sha256":"0"*64})
+        self.assertEqual(self.calls,[])
+        # Exhausted capital cannot suppress a pre-existing protective sale.
+        self.when+=timedelta(seconds=5)
+        self.quotes["ALGOEUR"]={"bid":A[5]*.98,"ask":A[5]*.981}
+        self.assertEqual(protect(contract)["open_positions_after"],0)
+        self.assertIsNone(pos.financial_snapshot(pos.position_inventory(self.j,SERIES,self.ack),50.3)["spendable_cash_eur"])
+        self.ack_all()
+        self.assertGreater(pos.financial_snapshot(pos.position_inventory(self.j,SERIES,self.ack),50.3)["spendable_cash_eur"],0)
+
+
+    def budget_projection(self, amount):
+        return dict(kind="PAPER_APP_BUDGET_V1",series_id=SERIES,read_at=self.clock(),
+                    currency="EUR",amount_eur=amount,source="OWNER_CONFIGURED_PAPER",real_money=False)
+
+    def test_shared_budget_changes_preserve_positions_and_ack(self):
+        self.fill(A);self.fill(B);self.ack_all()
+        def sweep(amount):
+            return self.sweep(require_shared_paper_budget=True,
+                shared_budget_projection=None if amount is None else self.budget_projection(amount))
+        r=sweep(800);self.assertAlmostEqual(r["accounting"]["open_cost_eur"],100.6)
+        self.assertAlmostEqual(r["accounting"]["spendable_cash_eur"],699.4)
+        self.assertIsNone(r["accounting"]["initial_budget_eur"])
+        self.assertEqual(r["accounting"]["configured_paper_budget_eur"],800)
+        self.assertTrue(r["new_intake_allowed_before_recheck"])
+        r=sweep(100);self.assertAlmostEqual(r["accounting"]["available_cash_eur"],-.6)
+        self.assertEqual(r["accounting"]["spendable_cash_eur"],0)
+        self.assertFalse(r["new_intake_allowed_before_recheck"])
+        self.assertTrue(r["position_checks_complete"]);self.assertEqual(r["new_receipts"],0)
+        self.assertAlmostEqual(sweep(900)["accounting"]["spendable_cash_eur"],799.4)
+        stale=self.budget_projection(800);self.when+=timedelta(seconds=91)
+        r=self.sweep(require_shared_paper_budget=True,shared_budget_projection=stale)
+        self.assertIsNone(r["accounting"]["spendable_cash_eur"]);self.assertFalse(r["new_intake_allowed_before_recheck"])
+        self.quotes["ALGOEUR"]={"bid":A[5]*.98,"ask":A[5]*.981}
+        r=sweep(None);self.assertEqual(r["open_positions_after"],1)
+        self.assertTrue(r["position_checks_complete"]);self.assertEqual(r["new_receipts"],1)
+        self.assertEqual(sweep(800)["new_receipts"],0)
+        self.assertIsNone(sweep(800)["accounting"]["spendable_cash_eur"])
+        self.ack_all();self.assertGreater(sweep(800)["accounting"]["spendable_cash_eur"],699.4)
+
+    def test_shared_budget_projection_validation_and_transport(self):
+        b=self.budget_projection(800);v=dict(ok=True,kind="V3_PAPER_ACTIVE_SERIES_READONLY_V1",
+            series_id=SERIES,status="active",strategy_revision=REV,read_only=True,orders=False,
+            real_money_actions=False,cloud_cas_performed=False,physical_release_proofs_credited=0,
+            observed_at_utc=self.clock(),config={},paper_budget=b)
+        read=lambda:sync.read_active_paper_series(series_id=SERIES,token="test-only-not-credential-00000000",post=lambda *a:v)
+        self.assertEqual(pos.shared_paper_budget(read(),SERIES,self.clock()),b)
+        for key,value in (("amount_eur",True),("amount_eur",800.001),("amount_eur",float("nan")),
+                          ("series_id","OTHER"),("real_money",True),("currency","USD"),("read_at","2026-01-01T00:00:00Z")):
+            v["paper_budget"]={**b,key:value}
+            self.assertIsNone(pos.shared_paper_budget(read(),SERIES,self.clock()))
+        del v["paper_budget"];self.assertIsNone(pos.shared_paper_budget(read(),SERIES,self.clock()))
+
+    def test_native_shared_budget_hold_without_strategic_contract(self):
+        # Actual source dispatcher, original lock and live-read seam. Fixture
+        # transport only: no production release authority or price requests.
+        from paper_evaluator.v3_paper_minipc_native_launcher_v1 import dispatch_one_owned_paper_phase
+        self.fill(A);self.ack_all();amount=[800]
+        def cloud(sid):
+            v=self.cloud(sid)
+            if amount[0] is not None:v["paper_budget"]=self.budget_projection(amount[0])
+            return v
+        common=dict(series_id=SERIES,repo_sha=REPO,bundle_sha256=BUNDLE,strategy_sha256=STRATEGY,
+            journal=self.j,capture_dir=self.c,model_reservations=self.m,ack_file=self.ack,
+            read_active_series=cloud,clock_now=self.clock,require_shared_paper_budget=True)
+        def protect():
+            return dispatch_one_owned_paper_phase(phase="FOLLOWUP_6H24H72H",position_sweep=True,
+                source_capture=self.no_capture,source_ticker=self.ticker,**common)
+        self.assertAlmostEqual(protect()["accounting"]["spendable_cash_eur"],749.7)
+        amount[0]=50.3;r=protect();self.assertFalse(r["new_intake_allowed_before_recheck"])
+        self.assertTrue(r["position_checks_complete"]);self.assertEqual(r["new_receipts"],0)
+        candidate={"candidate_id":"budget-next","entry_origin":"SCANNER",
+                   "kind":"CANONICAL_CANDIDATE_HANDOFF_V1","action":"REVIEW_ONLY_NOT_ORDER"}
+        preflight=dict(series_id=SERIES,selected_candidates=[candidate],ingress={"capacity_deferred_originals":[]},
+            prospective_first_1m_capture_enrollment=[{}],review_preflights=[{"candidate_id":"budget-next","eligible_for_full_model_review":True}],
+            paper_writer_active=False,model_http_authorized=False)
+        before=set(self.j.glob("*.json"))
+        r=dispatch_one_owned_paper_phase(phase="FIRST_SCANNER_MODEL_P4",candidate=candidate,preflight=preflight,
+            source_capture=self.no_capture,**common)
+        self.assertEqual(r["status"],"FIRST_SCANNER_POSITION_BUDGET_HOLD")
+        self.assertEqual(set(self.j.glob("*.json")),before)
+        amount[0]=None;self.quotes["ALGOEUR"]={"bid":A[5]*.98,"ask":A[5]*.981}
+        self.assertEqual(protect()["open_positions_after"],0)
+        self.assertEqual(protect()["new_receipts"],0)
+        amount[0]=800;self.assertIsNone(protect()["accounting"]["spendable_cash_eur"])
+        self.ack_all();self.assertGreater(protect()["accounting"]["spendable_cash_eur"],749.7)
+
+
+if __name__ == "__main__": unittest.main()

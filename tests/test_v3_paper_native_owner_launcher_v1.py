@@ -618,7 +618,12 @@ class SingleNativeOwnerLauncherTests(unittest.TestCase):
         for text in (
             "native_python_parent_pid=$parentId",
             "native_python_parent_started_at_utc=$parentBorn.ToString('o')",
-            "$freshParent=@(Get-CimInstance Win32_Process",
+            'Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction Stop',
+            "$freshParent=@(Read-V3PostCasCimProcess $parentId ($priorParentMatch -and $venvMatch))",
+            "$freshParent.Count -eq 1 -and $parentId -gt 0",
+            "([datetime]$freshParent[0].CreationDate).ToUniversalTime() -eq $parentBorn",
+            "[string]$freshParent[0].ExecutablePath -ceq $parentExe",
+            "[string]$freshParent[0].CommandLine -ceq $parentArgs",
             "$stableParent", "native_runtime_identity_independently_verified=$false"):
             self.assertIn(text, source)
 

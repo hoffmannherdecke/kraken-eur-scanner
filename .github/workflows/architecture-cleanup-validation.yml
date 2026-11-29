@@ -281,10 +281,41 @@ jobs:
           python -m unittest tests.test_v3_minipc_physical_readonly_preflight_policy_v1 -v
       - name: V3 real WAIT-within-TTL and Paper 6h24h host observer no-lookahead regression
         run: |
-          python -m py_compile paper_evaluator/v3_paper_wait_observer_v1.py paper_evaluator/v3_paper_minipc_selective_tick_v1.py paper_evaluator/v3_extended_reentry_review_v1.py
-          python -m unittest tests.test_v3_paper_wait_observer_v1 tests.test_v3_paper_minipc_selective_tick_v1 tests.test_v3_extended_reentry_handoff_regression -v
-          python -m py_compile paper_evaluator/v3_paper_minipc_native_launcher_v1.py
-          python -m unittest tests.test_v3_paper_native_owner_launcher_v1 -v
+          # Preserve test failures; expose bounded offline error excerpts via annotations.
+          r7_checked() {
+            local log rc
+            log="$(mktemp)"
+            if "$@" >"$log" 2>&1; then
+              cat "$log"
+              rm -f "$log"
+              return 0
+            else
+              rc=$?
+              cat "$log"
+              python - "$log" <<'PY'
+          import re, sys
+          with open(sys.argv[1], "rb") as f:
+              f.seek(max(0, f.seek(0, 2) - 131072))
+              data = f.read(131072).decode("utf-8", errors="replace")
+          blocks = list(re.finditer(r"(?m)^(?:FAIL|ERROR): .+$", data))
+          for i, match in enumerate(blocks[:4]):
+              block = data[match.start():blocks[i+1].start() if i+1 < len(blocks) else len(data)]
+              lines = [x for x in block.splitlines() if x.strip() and not re.fullmatch(r"[-=]+", x.strip())]
+              msg = "\n".join(lines[:1] + lines[-7:])[:850]
+              print("::error title=R7 bounded regression::" + msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+          if not blocks:
+              msg = "\n".join(data.splitlines()[-8:])[:850]
+              print("::error title=R7 bounded command failure::" + msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+          PY
+              rm -f "$log"
+              return "$rc"
+            fi
+          }
+          r7_checked python -m py_compile paper_evaluator/v3_paper_wait_observer_v1.py paper_evaluator/v3_paper_minipc_selective_tick_v1.py paper_evaluator/v3_extended_reentry_review_v1.py
+          r7_checked python -m unittest tests.test_v3_paper_wait_observer_v1 tests.test_v3_paper_minipc_selective_tick_v1 tests.test_v3_extended_reentry_handoff_regression -v
+          r7_checked python -m py_compile paper_evaluator/v3_paper_minipc_native_launcher_v1.py
+          r7_checked python -m unittest tests.test_v3_paper_native_owner_launcher_v1 -v
+          r7_checked python -m unittest tests.test_v3_position_lifecycle_integration -v
       - name: V3 Mini-PC bounded real-model seam and 6h/24h Cloud-proof offline tests
         run: |
           python -m py_compile paper_evaluator/v3_paper_context_bridge_v1.py paper_evaluator/v3_paper_minipc_one_candidate_v1.py paper_evaluator/v3_paper_minipc_followup_v1.py paper_evaluator/v3_paper_minipc_closed_1m_capture_v1.py paper_evaluator/v3_paper_cloud_receipt_sync_v1.py paper_evaluator/v3_paper_missed_opportunity_followup_v1.py

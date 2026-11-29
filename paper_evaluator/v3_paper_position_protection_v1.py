@@ -1,0 +1,998 @@
+"""Development candidate for the existing V3 native owner's locked phase.
+
+No CLI, credentials, scheduler, independent writer or default production path.
+Only explicit paths and the existing owner wrapper may call the sweep. The
+capability is an accidental-misuse guard, not release authority. All fills are
+virtual Paper receipts. New Stage2 execution requires a separately approved
+policy; the technical baseline does not implicitly activate it.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import stat
+import time
+from collections import defaultdict
+from datetime import timedelta
+from pathlib import Path
+from typing import Any, Callable
+
+from paper_evaluator.v3_experimental_paper_journal_v1 import (
+    KIND, clock, make_receipt, store_receipt_explicitly,
+)
+from paper_evaluator.v3_paper_cloud_receipt_sync_v1 import REVISION
+
+_LOCKED_SWEEP_CAPABILITY = object()
+TRADE_PHASES = {"PAPER_FILL", "PAPER_STAGE2", "PAPER_PARTIAL_EXIT", "PAPER_STOP_UPDATE", "PAPER_EXIT"}
+FINAL_HORIZONS = {"FOLLOWUP_6H", "FOLLOWUP_24H", "FOLLOWUP_72H"}
+ORIGINS = {"SCANNER_CAPTURE", "P1_CHILD_ENROLLMENT", "SOURCE_CATALYST"}
+FEE = 0.006                  # existing V3 policy, each side
+SLIPPAGE = 0.0008            # existing free-rule P4 assumption, each side
+SCOUT_EUR = 50.0
+STAGE2_EUR = 50.0
+MAX_JOURNAL_FILES = 30000    # explicit capacity hold; no partial inventory
+MAX_CAPTURE_FILES = 30000
+MAX_RECEIPT_BYTES = 16000
+CAPTURE_LAG_MINUTES = 15     # existing prospective provenance contract
+CAPTURE_CADENCE_MINUTES = 5  # existing capture observation intent
+HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def _regular(path: Path, size: int) -> bytes:
+    if not path.is_file() or any(p.is_symlink() or getattr(p, "is_junction", lambda: False)() for p in (path, *path.parents)):
+        raise ValueError("unsafe evidence path")
+    n = path.stat().st_size
+    if not 0 < n <= size:
+        raise ValueError("bounded evidence size")
+    raw = path.read_bytes()
+    if len(raw) != n:
+        raise ValueError("evidence changed during read")
+    return raw
+
+
+def _json(path: Path, size: int) -> dict:
+    def unique(pairs):
+        d = {}
+        for k, v in pairs:
+            if k in d:
+                raise ValueError("duplicate JSON field")
+            d[k] = v
+        return d
+    def no_constant(_):
+        raise ValueError("nonfinite JSON")
+    v = json.loads(_regular(path, size), object_pairs_hook=unique, parse_constant=no_constant)
+    if not isinstance(v, dict):
+        raise ValueError("evidence object required")
+    return v
+
+
+def _number(x: Any, *, zero=False) -> float:
+    if type(x) not in (int, float) or not math.isfinite(x) or (x < 0 if zero else x <= 0):
+        raise ValueError("invalid positive/nonnegative Paper number")
+    return float(x)
+
+
+def _same(a, b) -> bool:
+    return math.isclose(a, b, rel_tol=1e-8, abs_tol=1e-9)
+
+
+def event_id(row: dict) -> str:
+    return hashlib.sha256("|".join(str(row[k]) for k in (
+        "series_id", "candidate_id", "phase", "event_key")).encode()).hexdigest()
+
+
+def _same_position(a: dict, b: dict) -> bool:
+    return all(a[k] == b[k] for k in ("series_id", "candidate_id", "revision", "pair")) and clock(a["event_time_utc"]) == clock(b["event_time_utc"])
+
+
+def _ack_ids(ack_file: Path, series_id: str) -> set[str]:
+    if not ack_file.exists():
+        return set()
+    a = _json(ack_file, 8_000_000)
+    ids = a.get("acked")
+    if (a.get("series_id") != series_id or a.get("revision") != REVISION
+            or not isinstance(ids, list) or any(not isinstance(x, str) or not HEX.fullmatch(x) for x in ids)
+            or len(ids) != len(set(ids))):
+        raise ValueError("foreign or ambiguous original ACK")
+    return set(ids)
+
+
+def _one(rows, phase):
+    match = [r for r in rows if r["phase"] == phase]
+    if len(match) > 1:
+        raise ValueError("ambiguous Paper trade transition")
+    return match[0] if match else None
+
+
+def position_inventory(journal: Path, series_id: str, ack_file: Path) -> dict:
+    """Extend the AP2 inventory: a complete journal fold, not a follow-up list.
+
+    Invalid trade lineage is quarantined per candidate; no such candidate can
+    be reopened or treated as a confirmed zero. A corrupt journal/ACK fails
+    closed globally. Caller holds the original owner lock for execution.
+    """
+    if not journal.is_dir() or journal.is_symlink():
+        raise ValueError("isolated original journal required")
+    acked = _ack_ids(ack_file, series_id)
+    by = defaultdict(list)
+    ids = set()
+    seen, pending = set(), set()
+    completed = defaultdict(set)
+    for i, path in enumerate(journal.glob("*.json"), 1):
+        if i > MAX_JOURNAL_FILES:
+            raise ValueError("complete journal exceeds bounded capacity")
+        row = _json(path, MAX_RECEIPT_BYTES)
+        if row.get("series_id") != series_id:
+            continue
+        eid = event_id(row)
+        if (row.get("kind") != KIND or row.get("revision") != REVISION
+                or row.get("orders") is not False or row.get("real_money_actions") is not False
+                or path.stem != eid or ("event_id" in row and row["event_id"] != eid) or eid in ids
+                or not isinstance(row.get("candidate_id"), str) or not isinstance(row.get("pair"), str)
+                or not row["pair"].endswith("/EUR") or clock(row["known_at_utc"]) < clock(row["event_time_utc"])):
+            raise ValueError("journal identity/integrity conflict")
+        ids.add(eid)
+        cid, phase = row["candidate_id"], row["phase"]
+        by[cid].append(row)
+        if phase == "SCANNER_CAPTURE":
+            seen.add(cid)
+            if row["event_key"] == "FIRST" and row["result"] == "SEEN":
+                pending.add(cid)
+        if phase in FINAL_HORIZONS and row["result"] in ("MATURE_COMPLETE", "CENSORED"):
+            completed[cid].add(phase)
+    research = {cid for cid in pending if len(completed[cid]) < 3}
+    positions, conflicts, closed, accounting = {}, {}, set(), {}
+    for cid, rows in by.items():
+        if not any(r["phase"] in TRADE_PHASES for r in rows):
+            continue
+        try:
+            fill = _one(rows, "PAPER_FILL")
+            stage2 = _one(rows, "PAPER_STAGE2")
+            partial = _one(rows, "PAPER_PARTIAL_EXIT")
+            exit_row = _one(rows, "PAPER_EXIT")
+            if fill is None or fill["result"] != "PAPER_FILLED":
+                raise ValueError("trade without unique original fill")
+            d = fill["data"]
+            ask = _number(d["paper_entry_ask_eur"])
+            qty = _number(d["paper_entry_qty"])
+            fee = _number(d["paper_entry_fee_eur"], zero=True)
+            stop = _number(d["validated_stop_eur"])
+            trigger = _number(d["validated_stage2_eur"])
+            ttl = d["stage2_ttl_minutes"]
+            original_cost = _number(d["total_cost_pct"])
+            if (not stop < ask < trigger or type(ttl) is not int or not 1 <= ttl <= 60
+                    or not _same(qty * ask, SCOUT_EUR) or not _same(fee, SCOUT_EUR * FEE)
+                    or original_cost < 1.2 or d.get("paper_stage2_triggered") is True
+                    or d.get("source_status") != "ASSUMED_VIRTUAL_PAPER_ASK_NOT_REAL_EXCHANGE_FILL"):
+                raise ValueError("unsupported original scout/Stage2 contract")
+            at = clock(fill["known_at_utc"])
+            expiry = at + timedelta(minutes=ttl)
+            cost = qty * ask + fee
+            initial_stop = stop
+            trade_ids = [event_id(fill)]
+            bases = {event_id(fill): (qty, cost, at)}
+            if stage2 is not None:
+                s = stage2["data"]
+                sq = _number(s["paper_stage2_qty"])
+                sp = _number(s["paper_stage2_fill_eur"])
+                sf = _number(s["paper_stage2_fee_eur"], zero=True)
+                if (stage2["result"] != "PAPER_FILLED" or stage2["event_key"] != "STAGE2"
+                        or not _same_position(fill, stage2) or not at < clock(stage2["known_at_utc"]) < expiry
+                        or s.get("paper_stage2_triggered") is not True
+                        or not _same(sq * sp, STAGE2_EUR) or not _same(sf, STAGE2_EUR * FEE)):
+                    raise ValueError("invalid Stage2 receipt lineage")
+                next_qty = qty + sq
+                next_cost = cost + sq * sp + sf
+                if (not _same(_number(s["position_remaining_qty"]), next_qty)
+                        or not _same(_number(s["position_cost_eur"]), next_cost)
+                        or not _same(_number(s["validated_stop_eur"]), stop)
+                        or not _same(_number(s["validated_stage2_eur"]), trigger)):
+                    raise ValueError("Stage2 quantity, cost or protection conflict")
+                qty, cost = next_qty, next_cost
+                trade_ids.append(event_id(stage2))
+                bases[event_id(stage2)] = (qty, cost, clock(stage2["known_at_utc"]))
+            buy_cost = cost
+            realized, cash_back = 0.0, 0.0
+            last = clock(stage2["known_at_utc"]) if stage2 else at
+            if partial is not None:
+                e = partial["data"]
+                sold = _number(e["position_exit_qty"])
+                remaining = _number(e["position_remaining_qty"])
+                px = _number(e["paper_exit_bid_eur"])
+                fee_out = _number(e["paper_exit_fee_eur"], zero=True)
+                allocated = cost * sold / qty
+                if (partial["result"] != "PARTIALLY_CLOSED" or partial["event_key"] != "PARTIAL"
+                        or not _same_position(fill, partial) or clock(partial["known_at_utc"]) < last
+                        or not 0 < sold < qty or not _same(remaining, qty - sold)
+                        or not _same(_number(e["position_cost_eur"]), cost)
+                        or not _same(_number(e["position_released_cost_eur"]), allocated)
+                        or not _same(_number(e["position_remaining_cost_eur"]), cost - allocated)
+                        or not _same(fee_out, sold * px * FEE)
+                        or not _same(float(e["position_net_pnl_eur"]), sold * px - fee_out - allocated)
+                        or float(e["position_net_pnl_eur"]) <= 0):
+                    raise ValueError("unreconciled partial exit receipt")
+                realized = sold * px - fee_out - allocated
+                cash_back = sold * px - fee_out
+                qty, cost = remaining, cost - allocated
+                last = clock(partial["known_at_utc"])
+                trade_ids.append(event_id(partial))
+                bases[event_id(partial)] = (qty, cost, last)
+            # Protection amendments are immutable, ordered and bound to the exact
+            # trade basis. Never re-arm Stage2 after a gain-protection decision.
+            updates = sorted((r for r in rows if r["phase"]=="PAPER_STOP_UPDATE"),
+                             key=lambda r:r["data"]["protection_sequence"])
+            previous_time = at
+            policy_hash = None
+            for seq,u in enumerate(updates,1):
+                d = u["data"]; t = clock(u["known_at_utc"])
+                basis = d["protection_basis_id"]
+                bqty, bcost, bat = bases[basis]
+                newest = max((k for k,v in bases.items() if v[2]<=t), key=lambda k:(bases[k][2], list(bases).index(k)))
+                new_stop = _number(d["validated_stop_eur"])
+                digest = d["exit_policy_sha256"]
+                if (u["result"]!="PASS" or u["event_key"]!=f"STOP_{seq:06d}" or d["protection_sequence"]!=seq
+                        or not _same_position(fill,u) or t<=previous_time or basis!=newest or t<bat
+                        or (stage2 is not None and t<clock(stage2["known_at_utc"]))
+                        or not HEX.fullmatch(str(digest)) or (policy_hash is not None and digest!=policy_hash)
+                        or not _same(_number(d["previous_stop_eur"]),stop)
+                        or not stop<new_stop<_number(d["bid_eur"])
+                        or not _same(_number(d["position_remaining_qty"]),bqty)
+                        or not _same(_number(d["position_cost_eur"]),bcost)
+                        or new_stop*bqty*(1-SLIPPAGE)*(1-FEE)<bcost-1e-8):
+                    raise ValueError("unreconciled persistent protection chain")
+                stop, previous_time, policy_hash = new_stop,t,digest
+                trade_ids.append(event_id(u))
+            if partial is not None and "exit_policy_sha256" in partial["data"]:
+                pd=partial["data"]; digest=pd["exit_policy_sha256"]
+                if (not HEX.fullmatch(str(digest)) or policy_hash not in (None,digest)
+                        or pd.get("protection_basis_id")!=event_id(stage2 or fill)):
+                    raise ValueError("partial exit policy/basis conflict")
+                policy_hash=digest
+            last=max(last,previous_time)
+            if exit_row is not None:
+                e = exit_row["data"]
+                if "exit_policy_sha256" in e and (not HEX.fullmatch(str(e["exit_policy_sha256"]))
+                        or policy_hash not in (None,e["exit_policy_sha256"])
+                        or e.get("protection_basis_id")!=event_id(partial or stage2 or fill)):
+                    raise ValueError("terminal exit policy/basis conflict")
+                if (exit_row["result"] != "CLOSED" or exit_row["event_key"] != "TERMINAL" or not _same_position(fill, exit_row)
+                        or clock(exit_row["known_at_utc"]) < last
+                        or (updates and not _same(_number(e["validated_stop_eur"]),stop))
+                        or not _same(_number(e["position_exit_qty"]), qty)
+                        or e.get("position_remaining_qty") != 0
+                        or not _same(_number(e["position_cost_eur"]), cost)
+                        or not _same(_number(e["paper_exit_fee_eur"], zero=True), qty * _number(e["paper_exit_bid_eur"]) * FEE)
+                        or not _same(float(e["position_net_pnl_eur"]), qty * _number(e["paper_exit_bid_eur"]) * (1-FEE) - cost)):
+
+                    raise ValueError("unreconciled terminal receipt")
+                trade_ids.append(event_id(exit_row))
+                realized += float(e["position_net_pnl_eur"])
+                cash_back += qty * _number(e["paper_exit_bid_eur"]) - _number(e["paper_exit_fee_eur"], zero=True)
+                closed.add(cid)
+                accounting[cid] = {"pair": fill["pair"], "buy_cost_eur": buy_cost, "remaining_cost_eur": 0.0,
+                                   "remaining_qty": 0.0, "realized_net_pnl_eur": realized, "cash_released_eur": cash_back,
+                                   "trade_cloud_acked": all(eid in acked for eid in trade_ids),
+                                   "position_status": "CLOSED", "original_entry_qty": _number(fill["data"]["paper_entry_qty"]),
+                                   "initial_stop_eur": initial_stop, "current_stop_eur": stop,
+                                   "stage2_expires_at_utc": expiry.isoformat(), "stage2_filled": stage2 is not None,
+                                   "partial_filled": partial is not None, "protection_sequence": len(updates),
+                                   "exit_policy_sha256": e.get("exit_policy_sha256",policy_hash),
+                                   "last_transition_at_utc": exit_row["known_at_utc"], "entry_revision": fill["revision"]}
+                continue
+            accounting[cid] = {"pair": fill["pair"], "buy_cost_eur": buy_cost, "remaining_cost_eur": cost,
+                               "remaining_qty": qty, "realized_net_pnl_eur": realized, "cash_released_eur": cash_back,
+                               "trade_cloud_acked": all(eid in acked for eid in trade_ids),
+                               "position_status": "OPEN", "original_entry_qty": _number(fill["data"]["paper_entry_qty"]),
+                               "initial_stop_eur": initial_stop, "current_stop_eur": stop,
+                               "stage2_expires_at_utc": expiry.isoformat(), "stage2_filled": stage2 is not None,
+                               "partial_filled": partial is not None, "protection_sequence": len(updates),
+                               "exit_policy_sha256": policy_hash, "last_transition_at_utc": last.isoformat(),
+                               "entry_revision": fill["revision"]}
+            positions[cid] = {"fill": fill, "stage2": stage2, "partial": partial, "qty": qty, "cost": cost,
+                              "buy_cost": buy_cost, "realized": realized, "cash_back": cash_back,
+                              "stop": stop, "initial_stop": initial_stop, "protection_sequence": len(updates),
+                              "protection_policy_sha256": policy_hash, "last_transition_at": last,
+                              "basis_id": event_id(partial or stage2 or fill),
+                              "trigger": trigger, "expires_at": expiry,
+                              "original_cost_pct": original_cost, "trade_ids": trade_ids,
+                              "pending_trade_ack": [eid for eid in trade_ids if eid not in acked]}
+            if len(completed[cid]) < 3:
+                research.add(cid)
+        except (ValueError, KeyError, TypeError, OverflowError) as exc:
+            # Never include raw payload or credential-bearing exceptions.
+            conflicts[cid] = type(exc).__name__
+    return {"positions": positions, "conflicts": conflicts, "closed": closed, "accounting": accounting,
+            "research_pending": research, "seen": seen, "by": by, "acked": acked,
+            "pending_event_ids": ids - acked, "acked_without_local": acked - ids,
+            "pending_trade_event_ids": {event_id(r) for rows in by.values() for r in rows
+                                        if r["phase"] in TRADE_PHASES and event_id(r) not in acked}}
+
+
+def financial_snapshot(inv: dict, initial_budget_eur=None) -> dict:
+    """Derived local journal accounting; no second position authority.
+
+    An external verified opening budget is required for cash balance; the
+    current native release has none. Local and Cloud-confirmed values differ
+    while trade ACKs are pending. Never use research outcomes as realized PnL.
+    """
+    complete = not inv["conflicts"] and not inv["acked_without_local"]
+    result = {"kind": "V3_PAPER_POSITION_ACCOUNTING_V1", "complete": complete,
+              "paper_only": True, "real_money_actions": False,
+              "ledger_scope": "LOCAL_ORIGINAL_JOURNAL", "cloud_inventory_verified": False,
+              "cloud_trade_ack_complete": complete and not inv["pending_trade_event_ids"],
+              "initial_budget_eur": None, "available_cash_eur": None, "spendable_cash_eur": None,
+              "open_cost_eur": None, "realized_net_pnl_eur": None,
+              "cash_released_eur": None, "total_buy_cost_eur": None, "positions": None}
+    if not complete:
+        return result
+    items = inv["accounting"]
+    for key in ("remaining_cost_eur", "realized_net_pnl_eur", "cash_released_eur", "buy_cost_eur"):
+        if any(not math.isfinite(r[key]) for r in items.values()):
+            raise ValueError("invalid accounting total")
+    invested = math.fsum(r["remaining_cost_eur"] for r in items.values())
+    realized = math.fsum(r["realized_net_pnl_eur"] for r in items.values())
+    released = math.fsum(r["cash_released_eur"] for r in items.values())
+    spent = math.fsum(r["buy_cost_eur"] for r in items.values())
+    if not _same(spent, invested + released - realized):
+        raise ValueError("Paper capital conservation conflict")
+    budget = None if initial_budget_eur is None else _number(initial_budget_eur, zero=True)
+    result.update(initial_budget_eur=budget, available_cash_eur=None if budget is None else budget-spent+released,
+                  open_cost_eur=invested, realized_net_pnl_eur=realized, cash_released_eur=released,
+                  total_buy_cost_eur=spent, positions=items)
+    if budget is not None and result["cloud_trade_ack_complete"]:
+        result["spendable_cash_eur"] = max(0.0, budget-spent+released)
+    return result
+
+
+# No new authority: this object can be populated in production ONLY from the
+# exact packet already authenticated by the existing originalhost release gate.
+# Fixture callers exercise the source seam; they cannot authorize a release.
+def validate_position_execution_contract(contract, series_id, strategy_sha256):
+    if contract is None:
+        return None
+    keys={"kind","series_id","strategy_fingerprint_sha256","explicit_owner_strategy_decision",
+          "owner_strategy_decision_sha256","economic_evidence_sha256","budget_source_sha256",
+          "initial_budget_eur","effective_from_utc","existing_positions_policy","exit_policy","stage2_policy"}
+    if (not isinstance(contract,dict) or set(contract)!=keys or contract["kind"]!="V3_POSITION_EXECUTION_CONTRACT_V1"
+            or contract["series_id"]!=series_id or contract["strategy_fingerprint_sha256"]!=strategy_sha256
+            or contract["explicit_owner_strategy_decision"]!="APPROVED_PAPER_EXIT_PARAMETERS_AND_BUDGET"
+            or not all(HEX.fullmatch(str(contract[k])) for k in ("strategy_fingerprint_sha256","owner_strategy_decision_sha256","economic_evidence_sha256","budget_source_sha256"))
+            or contract["existing_positions_policy"] not in ("ORIGINAL_STOP_ONLY","APPROVED_EXIT_RULES_FROM_CUTOVER")):
+        raise ValueError("exact separately approved position execution contract required")
+    budget=_number(contract["initial_budget_eur"])
+    clock(contract["effective_from_utc"])
+    policy=contract["exit_policy"]
+    pkeys={"break_even_r","atr_period","momentum_period","momentum_band_atr","atr_multiples","time_review_minutes","partial_r","partial_fraction","min_partial_eur"}
+    if not isinstance(policy,dict) or set(policy)!=pkeys:
+        raise ValueError("complete explicit exit parameters required")
+    if not all(type(policy[k]) is int and 1<=policy[k]<=4320 for k in ("atr_period","momentum_period","time_review_minutes")):
+        raise ValueError("bounded policy windows required")
+    for key in ("break_even_r","momentum_band_atr","partial_r","partial_fraction","min_partial_eur"):
+        _number(policy[key])
+    m=policy["atr_multiples"]
+    if policy["partial_fraction"]>=1 or not isinstance(m,dict) or set(m)!={"RISING","RANGE","FALLING"}:
+        raise ValueError("explicit regime and partial parameters required")
+    for v in m.values(): _number(v)
+    stage2=contract["stage2_policy"]
+    if stage2 is not None:
+        if not isinstance(stage2,dict) or set(stage2)!={"max_price_over_trigger_pct","max_position_loss_eur"}:
+            raise ValueError("separate Stage2 price and risk parameters required")
+        _number(stage2["max_price_over_trigger_pct"],zero=True); _number(stage2["max_position_loss_eur"])
+    # Strict portable copy; never mutate the authenticated packet object.
+    raw=json.dumps(contract,sort_keys=True,separators=(",",":"),allow_nan=False)
+    if len(raw.encode())>16000: raise ValueError("bounded strategy contract required")
+    return json.loads(raw)
+
+
+def shared_paper_budget(original, series_id, now):
+    """Owner-configured App projection from the already authenticated series read.
+
+    This is adjustable total Paper capital, not a historical opening balance.
+    Missing, stale or foreign data never grants capital; no fallback to a fixed
+    packet amount. The caller must enforce original Cloud/host/lock authority.
+    """
+    try:
+        b=original["paper_budget"]
+        if (not isinstance(b,dict) or set(b)!={"kind","series_id","read_at","currency","amount_eur","source","real_money"}
+                or b["kind"]!="PAPER_APP_BUDGET_V1" or b["series_id"]!=series_id
+                or original["series_id"]!=series_id or original["status"]!="active"
+                or b["currency"]!="EUR" or b["source"]!="OWNER_CONFIGURED_PAPER" or b["real_money"] is not False
+                or b["read_at"]!=original["observed_at_utc"]
+                or not 0<=(clock(now)-clock(b["read_at"])).total_seconds()<=90):
+            return None
+        value=b["amount_eur"]
+        if type(value) not in (int,float) or not 0<value<=1_000_000_000 or not math.isfinite(value) or abs(value*100-round(value*100))>0.00001:
+            return None
+        return dict(b)
+    except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+        return None
+
+
+def scout_budget_status(journal, series_id, ack_file, budget):
+    """Existing owner lock required. No fabricated zero or same-cycle credit."""
+    account=financial_snapshot(position_inventory(journal,series_id,ack_file),budget)
+    cash=account["spendable_cash_eur"]
+    return cash is not None and cash>=SCOUT_EUR*(1+FEE)
+
+
+def execution_policies(inv,contract,now):
+    if contract is None: return {},{}
+    at=clock(now); cutover=clock(contract["effective_from_utc"])
+    if at<cutover: return {},{}
+    exits, stages={},{}
+    for cid,p in inv["positions"].items():
+        existing=clock(p["fill"]["known_at_utc"])<cutover
+        if not existing or contract["existing_positions_policy"]=="APPROVED_EXIT_RULES_FROM_CUTOVER":
+            exits[cid]={**contract["exit_policy"],"candidate_id":cid}
+        # Never backdate or re-arm Stage2 for pre-cutover positions.
+        if not existing and contract["stage2_policy"] is not None:
+            s=contract["stage2_policy"]
+            stages[cid]={"candidate_id":cid,"trigger_basis":"FRESH_BID",
+                         "max_effective_price_eur":p["trigger"]*(1+s["max_price_over_trigger_pct"]/100),
+                         "max_position_loss_eur":s["max_position_loss_eur"]}
+    return exits,stages
+
+
+def candidate_capture(capture_dir: Path, series_id: str, cid: str, expected_pair: str, expected_event_time: str) -> dict:
+    identity = hashlib.sha256((series_id + "|" + cid).encode()).hexdigest()
+    c = _json(capture_dir / (identity + ".scanner"), 65536)
+    if (c.get("candidate_id") != cid or c.get("pair") != expected_pair
+            or clock(c["event_time_utc"]) != clock(expected_event_time)
+            or not isinstance(c.get("altname"), str) or not c["altname"].isalnum()):
+        raise ValueError("original candidate source mismatch")
+    return c
+
+
+def preserve_candidate_capture(capture_dir: Path, series_id: str, candidate: dict) -> None:
+    """Same existing .scanner identity, also for future authorized child/source fills.
+
+    Call only after original entry authority and validation, before durable fill.
+    Never rewrite a pre-existing original capture.
+    """
+    cid = candidate["candidate_id"]
+    identity = hashlib.sha256((series_id + "|" + cid).encode()).hexdigest()
+    target = capture_dir / (identity + ".scanner")
+    if target.exists():
+        if _json(target, 65536) != candidate:
+            raise ValueError("immutable candidate capture drift")
+        return
+    if not capture_dir.is_dir() or capture_dir.is_symlink():
+        raise ValueError("original capture directory required")
+    raw = json.dumps(candidate, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    if not 0 < len(raw) <= 65536:
+        raise ValueError("bounded candidate capture required")
+    with target.open("xb") as f:
+        f.write(raw); f.flush(); os.fsync(f.fileno())
+
+
+def _quote(raw: dict, started: str, finished: str, pair: str, max_age_seconds: int) -> dict:
+    t0, t1 = clock(started), clock(finished)
+    if not 0 <= (t1 - t0).total_seconds() <= max_age_seconds:
+        raise ValueError("quote request too slow or clock reversed")
+    if not isinstance(raw, dict) or raw.get("pair", pair) != pair:
+        raise ValueError("quote pair mismatch")
+    bid, ask = _number(raw["bid"]), _number(raw["ask"])
+    if bid > ask:
+        raise ValueError("crossed quote")
+    spread = 100 * (ask - bid) / ((ask + bid) / 2)
+    if "spread_pct" in raw and not math.isclose(_number(raw["spread_pct"], zero=True), spread, rel_tol=1e-4, abs_tol=1e-4):
+        raise ValueError("quote spread mismatch")
+    # Kraken public ticker may omit exchange observation time. Local receipt
+    # time is then the knowledge clock, explicitly not a trade timestamp.
+    observed = clock(raw.get("observed_at_utc", finished))
+    if not 0 <= (t1 - observed).total_seconds() <= max_age_seconds:
+        raise ValueError("stale/future quote")
+    return {"bid": bid, "ask": ask, "spread_pct": spread,
+            "observed_at": observed, "received_at": t1}
+
+
+def _stage2_state(p: dict, when) -> str:
+    if p["stage2"] is not None:
+        return "FILLED"
+    if p.get("partial") is not None:
+        return "CANCELLED_AFTER_PARTIAL"
+    if p.get("protection_sequence",0):
+        return "CANCELLED_AFTER_PROTECTION"
+    return "EXPIRED" if when >= p["expires_at"] else "PENDING"
+
+
+def _trade_receipt(p: dict, quote: dict, now: str, *, stage2_policy: dict | None = None, partial_policy: dict | None = None, strategic_reason: str | None = None):
+    """One deterministic decision. No arbitrary new take-profit thresholds.
+
+    Stage2 candidate is separately gated: the existing nominal, trigger and TTL
+    are inherited; an explicit approved maximum effective price/risk is needed.
+    An unapproved or expired Stage2 cannot prevent a stop.
+    """
+    f = p["fill"]
+    moment = clock(now)
+    if moment < quote["received_at"] or quote["observed_at"] < p.get("last_transition_at",clock(f["known_at_utc"])):
+        raise ValueError("decision predates quote/fill")
+    common = dict(series_id=f["series_id"], revision=f["revision"], candidate_id=f["candidate_id"],
+                  pair=f["pair"], event_time_utc=f["event_time_utc"], known_at_utc=now)
+    base = {"source_status": "VIRTUAL_PAPER_PUBLIC_TICKER_NOT_EXCHANGE_FILL",
+            "input_known_at_utc": quote["received_at"].isoformat(),
+            "bid_eur": quote["bid"], "ask_eur": quote["ask"], "spread_pct": quote["spread_pct"],
+            "validated_stop_eur": p["stop"], "estimated_slippage_pct_each_side": SLIPPAGE * 100}
+    if p.get("protection_policy_sha256"):
+        base.update(exit_policy_sha256=p["protection_policy_sha256"],protection_basis_id=p["basis_id"])
+    if strategic_reason not in (None,"MOMENTUM_STRUCTURE_TIME_EXIT"):
+        raise ValueError("unknown strategic exit reason")
+    if quote["bid"] <= p["stop"] or strategic_reason is not None:
+        # Never use the historical stop price as a guaranteed fill through a gap.
+        price = quote["bid"] * (1 - SLIPPAGE)
+        exit_fee = p["qty"] * price * FEE
+        pnl = p["qty"] * price - exit_fee - p["cost"]
+        return make_receipt(**common, phase="PAPER_EXIT", result="CLOSED", event_key="TERMINAL",
+                            data={**base, "paper_exit_bid_eur": price, "paper_exit_fee_eur": exit_fee,
+                                  "paper_exit_reason": ("NET_GAIN_PROTECTION" if p.get("protection_sequence",0) else "STOP")
+                                  if quote["bid"]<=p["stop"] else strategic_reason,
+                                  "first_stop_hit_at_utc": now if quote["bid"]<=p["stop"] else None,
+                                  "position_exit_qty": p["qty"], "position_remaining_qty": 0,
+                                  "position_cost_eur": p["cost"], "position_net_pnl_eur": pnl,
+                                  "position_net_return_pct": 100 * pnl / p["cost"]})
+    # A partial sale is a distinct immutable trade, not a terminal close. No
+    # parameter defaults or automatic selection. The native wrapper currently
+    # supplies no partial_policy; this execution path stays inactive until an
+    # exact strategy-release binding and economic approval are implemented.
+    if partial_policy is not None and p.get("protection_policy_sha256") and strategic_reason is None:
+        # The strategic caller must explicitly supply the verified digest via the
+        # existing p state; raw unbound test seam cannot change an active policy.
+        if partial_policy.get("exit_policy_sha256")!=p["protection_policy_sha256"]:
+            raise ValueError("partial policy must match persistent strategy")
+    if (partial_policy is not None and p.get("partial") is None and not p["pending_trade_ack"]
+            and moment>p.get("last_transition_at",clock(f["known_at_utc"]))):
+        if set(partial_policy)-{"exit_policy_sha256"} != {"candidate_id", "partial_fraction", "min_net_gain_r", "min_partial_eur"} or partial_policy["candidate_id"] != f["candidate_id"]:
+            raise ValueError("exact explicit partial policy required")
+        fraction = _number(partial_policy["partial_fraction"])
+        minimum = _number(partial_policy["min_partial_eur"])
+        gain_r = _number(partial_policy["min_net_gain_r"])
+        if fraction >= 1:
+            raise ValueError("partial fraction must be strictly below one")
+        px = quote["bid"] * (1-SLIPPAGE)
+        risk = p["cost"] - p["qty"] * p.get("initial_stop",p["stop"]) * (1-SLIPPAGE) * (1-FEE)
+        net = p["qty"] * px * (1-FEE) - p["cost"]
+        sold = p["qty"] * fraction
+        allocated = p["cost"] * fraction
+        fee_out = sold * px * FEE
+        pnl = sold * px - fee_out - allocated
+        if risk > 0 and net >= gain_r*risk and pnl > 0 and sold*px*(1-FEE) >= minimum and (p["qty"]-sold)*px*(1-FEE) >= minimum:
+            return make_receipt(**common, phase="PAPER_PARTIAL_EXIT", result="PARTIALLY_CLOSED", event_key="PARTIAL",
+                                data={**base, "paper_exit_bid_eur": px, "paper_exit_fee_eur": fee_out,
+                                      "paper_exit_reason": "NET_PROFIT_PARTIAL", "position_exit_qty": sold,
+                                      "position_remaining_qty": p["qty"]-sold, "position_cost_eur": p["cost"],
+                                      "position_released_cost_eur": allocated, "position_remaining_cost_eur": p["cost"]-allocated,
+                                      "position_net_pnl_eur": pnl, "position_net_return_pct": 100*pnl/allocated})
+    if (_stage2_state(p, moment) != "PENDING" or stage2_policy is None
+            or p["pending_trade_ack"] or quote["bid"] < p["trigger"]):
+        return None
+    # This branch is an inactive candidate until the strategic owner specifies
+    # the price/risk authorization for Stage2. No default cap is invented.
+    if (stage2_policy.get("trigger_basis") != "FRESH_BID"
+            or stage2_policy.get("candidate_id") != f["candidate_id"]):
+        return None
+    price = quote["ask"] * (1 + SLIPPAGE)
+    qty = STAGE2_EUR / price
+    fee = STAGE2_EUR * FEE
+    cost = p["cost"] + STAGE2_EUR + fee
+    stop_loss = cost - (p["qty"] + qty) * p["stop"] * (1 - SLIPPAGE) * (1 - FEE)
+    if (price > _number(stage2_policy["max_effective_price_eur"])
+            or stop_loss > _number(stage2_policy["max_position_loss_eur"])
+            or 1.2 + quote["spread_pct"] + 2 * SLIPPAGE * 100 > p["original_cost_pct"]):
+        return None
+    return make_receipt(**common, phase="PAPER_STAGE2", result="PAPER_FILLED", event_key="STAGE2",
+                        data={**base, "paper_stage2_triggered": True, "paper_stage2_fill_eur": price,
+                              "paper_stage2_qty": qty, "paper_stage2_fee_eur": fee,
+                              "validated_stage2_eur": p["trigger"], "position_remaining_qty": p["qty"] + qty,
+                              "position_cost_eur": cost})
+
+
+def strategic_protection(p, q, now, policy, assembled):
+    """Explicit candidate policy, no defaults; only complete recent witnessed bars.
+
+    This is not owner authorization. The native wrapper must not supply a
+    policy unless the exact release and economic evidence have been approved.
+    Hard stops are checked first, even with no policy or unavailable bars.
+    """
+    from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import require_prospective_assembled_path
+    keys={"candidate_id","break_even_r","atr_period","momentum_period","momentum_band_atr",
+          "atr_multiples","time_review_minutes","partial_r","partial_fraction","min_partial_eur"}
+    f=p["fill"]; t=clock(now)
+    if not isinstance(policy,dict) or set(policy)!=keys or policy["candidate_id"]!=f["candidate_id"]:
+        raise ValueError("exact explicit exit policy required")
+    ap,mp,tr=(policy[k] for k in ("atr_period","momentum_period","time_review_minutes"))
+    if not all(type(v) is int and 1<=v<=4320 for v in (ap,mp,tr)):
+        raise ValueError("bounded policy windows required")
+    br,band,pr,pf,minimum=(_number(policy[k]) for k in ("break_even_r","momentum_band_atr","partial_r","partial_fraction","min_partial_eur"))
+    multiples=policy["atr_multiples"]
+    if pf>=1 or not isinstance(multiples,dict) or set(multiples)!={"RISING","RANGE","FALLING"}:
+        raise ValueError("explicit regime and partial parameters required")
+    multiples={k:_number(v) for k,v in multiples.items()}
+    digest=hashlib.sha256(json.dumps(policy,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
+    if p.get("protection_policy_sha256") not in (None,digest):
+        raise ValueError("existing protection requires explicit strategy migration")
+    require_prospective_assembled_path(assembled=assembled,pair=f["pair"])
+    if clock(assembled["captured_at_utc"])>t:
+        raise ValueError("future path")
+    n=max(ap,mp)+1
+    bars=[b for b in assembled["closed_bars"] if clock(b["start_at_utc"])>=clock(f["known_at_utc"])][-n:]
+    if len(bars)!=n:
+        return {"status":"INSUFFICIENT_WITNESSED_BARS"}
+    times=[clock(b["start_at_utc"]) for b in bars]
+    if any(b-a!=timedelta(minutes=1) for a,b in zip(times,times[1:])) or not 0<=(t-times[-1]-timedelta(minutes=1)).total_seconds()<=(CAPTURE_CADENCE_MINUTES+2)*60:
+        return {"status":"STALE_OR_INCOMPLETE_WITNESSED_BARS"}
+    vals=[tuple(_number(b[k]) for k in ("open","high","low","close")) for b in bars]
+    if any(not l<=min(o,c)<=max(o,c)<=h for o,h,l,c in vals):
+        raise ValueError("invalid OHLC")
+    atr=math.fsum(max(h-l,abs(h-vals[i-1][3]),abs(l-vals[i-1][3])) for i,(_,h,l,_) in enumerate(vals) if i>=n-ap)/ap
+    if atr<=0: return {"status":"VOLATILITY_UNPROVEN"}
+    momentum=vals[-1][3]-vals[-mp-1][3]
+    regime="RISING" if momentum>band*atr else "FALLING" if momentum<-band*atr else "RANGE"
+    evidence={"regime":regime,"atr_eur":atr,"momentum_eur":momentum,"last_closed_at_utc":(times[-1]+timedelta(minutes=1)).isoformat()}
+    def evidenced(receipt):
+        if receipt is None: return None
+        return make_receipt(series_id=f["series_id"],revision=f["revision"],candidate_id=f["candidate_id"],pair=f["pair"],
+            event_time_utc=f["event_time_utc"],known_at_utc=now,phase=receipt["phase"],result=receipt["result"],event_key=receipt["event_key"],
+            data={**receipt["data"],"exit_policy_sha256":digest,"protection_basis_id":p["basis_id"],"market_phase_evidence":evidence})
+    risk=p["cost"]-p["qty"]*p.get("initial_stop",p["stop"])*(1-SLIPPAGE)*(1-FEE)
+    net=p["qty"]*q["bid"]*(1-SLIPPAGE)*(1-FEE)-p["cost"]
+    age=(t-clock(f["known_at_utc"])).total_seconds()/60
+    if age>=tr and regime=="FALLING" and q["bid"]<min(v[2] for v in vals[-mp:]):
+        return {"status":"EXIT","receipt":evidenced(_trade_receipt(p,q,now,strategic_reason="MOMENTUM_STRUCTURE_TIME_EXIT")),"evidence":evidence}
+    if risk>0 and net>=br*risk:
+        floor=p["cost"]/(p["qty"]*(1-SLIPPAGE)*(1-FEE))
+        stop=max(floor,vals[-1][3]-multiples[regime]*atr)
+        # Never backdate a newly tightened stop or cross the present bid.
+        if p["stop"]<stop<q["bid"] and t>p.get("last_transition_at",clock(f["known_at_utc"])):
+            seq=p.get("protection_sequence",0)+1
+            r=make_receipt(series_id=f["series_id"],revision=f["revision"],candidate_id=f["candidate_id"],pair=f["pair"],
+                event_time_utc=f["event_time_utc"],known_at_utc=now,phase="PAPER_STOP_UPDATE",result="PASS",event_key=f"STOP_{seq:06d}",
+                data={"previous_stop_eur":p["stop"],"validated_stop_eur":stop,"bid_eur":q["bid"],"ask_eur":q["ask"],
+                      "position_remaining_qty":p["qty"],"position_cost_eur":p["cost"],"protection_basis_id":p["basis_id"],
+                      "protection_sequence":seq,"exit_policy_sha256":digest,"market_phase_evidence":evidence,
+                      "input_known_at_utc":q["received_at"].isoformat()})
+            return {"status":"TIGHTEN","receipt":r,"evidence":evidence}
+    if regime!="RISING":
+        r=_trade_receipt(p,q,now,partial_policy={"candidate_id":f["candidate_id"],"partial_fraction":pf,"min_net_gain_r":pr,"min_partial_eur":minimum,"exit_policy_sha256":digest})
+        if r is not None: return {"status":"PARTIAL","receipt":evidenced(r),"evidence":evidence}
+    return {"status":"HOLD","evidence":evidence}
+
+
+def _recent_capture_index(capture_dir: Path, now: str) -> dict[str, dict]:
+    """Bounded reuse of existing immutable witnessed snapshots, no synthetic bars."""
+    at = clock(now)
+    found = {}
+    for i, p in enumerate(capture_dir.glob("*.json"), 1):
+        if i > MAX_CAPTURE_FILES:
+            raise ValueError("capture index capacity exceeded")
+        # Mtime only reduces candidate reads; never serves as market provenance.
+        if at.timestamp() - p.stat().st_mtime > CAPTURE_LAG_MINUTES * 60 + 120:
+            continue
+        raw = _regular(p, 1_000_000)
+        if hashlib.sha256(raw).hexdigest() != p.stem:
+            raise ValueError("capture SHA mismatch")
+        s = json.loads(raw)
+        if s.get("kind") != "KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1" or s.get("source") != "KRAKEN_SPOT_EUR_PUBLIC":
+            continue
+        observed, captured = clock(s["observed_at_utc"]), clock(s["captured_at_utc"])
+        if not observed <= captured <= at or s.get("orders") is not False or s.get("real_money_actions") is not False:
+            continue
+        bars = s.get("closed_bars")
+        if not isinstance(bars, list) or not bars or len(bars) > 720:
+            continue
+        if any(clock(b["start_at_utc"]) + timedelta(minutes=1) > observed for b in bars):
+            raise ValueError("open candle in capture")
+        last = max(clock(b["start_at_utc"]) + timedelta(minutes=1) for b in bars)
+        # A recently downloaded but old/illiquid bar is not a current path.
+        if (at - last).total_seconds() > CAPTURE_LAG_MINUTES * 60:
+            continue
+        item = {"captured": captured, "last_closed": last, "file": str(p), "sha256": p.stem,
+                "altname": s.get("altname"), "count": len(bars), "observed": observed}
+        old = found.get(s["pair"])
+        if old is None or (captured, last) > (old["captured"], old["last_closed"]):
+            found[s["pair"]] = item
+    return found
+
+
+def reuse_or_capture(*, pair, altname, outdir, capture, clock_now):
+    now = clock_now()
+    row = _recent_capture_index(outdir, now).get(pair)
+    if (row and row["altname"] == altname
+            and (clock(now) - row["captured"]).total_seconds() < CAPTURE_CADENCE_MINUTES * 60
+            and (clock(now) - row["last_closed"]).total_seconds() < CAPTURE_CADENCE_MINUTES * 60):
+        return {"status": "CLOSED_KRAKEN_1M_SNAPSHOT_SAVED", "count": row["count"],
+                "file": row["file"], "sha256": row["sha256"], "reused_verified_snapshot": True,
+                "observed_at_utc": row["observed"].isoformat(), "captured_at_utc": row["captured"].isoformat()}
+    return capture(pair=pair, altname=altname, outdir=outdir)
+
+
+def _research_capture(*, inv, series_id, capture_dir, capture, clock_now, budget_seconds, monotonic):
+    """Prioritize oldest due pair, deduplicate by pair, no full-history download.
+
+    Insufficient throughput is visible, not called complete. Research may be
+    deferred after protection; finalized/censored originals are never changed.
+    """
+    started = monotonic()
+    now = clock_now()
+    pairs, source_unknown = {}, 0
+    open_ids = set(inv["positions"])
+    for cid in inv["research_pending"] | open_ids:
+        rows = inv["by"][cid]
+        origin = next((r for r in rows if r["phase"] in ORIGINS), None)
+        if origin is None:
+            source_unknown += 1; continue
+        try:
+            c = candidate_capture(capture_dir, series_id, cid, origin["pair"], origin["event_time_utc"])
+            old = pairs.setdefault(c["pair"], c["altname"])
+            if old != c["altname"]:
+                raise ValueError("ambiguous pair mapping")
+        except (OSError, ValueError, KeyError, TypeError):
+            source_unknown += 1
+    index = _recent_capture_index(capture_dir, now)
+    at = clock(now)
+    due = [(pair, alias) for pair, alias in pairs.items() if pair not in index
+           or index[pair]["altname"] != alias
+           or (at - index[pair]["captured"]).total_seconds() >= CAPTURE_CADENCE_MINUTES * 60
+           or (at - index[pair]["last_closed"]).total_seconds() >= CAPTURE_CADENCE_MINUTES * 60]
+    protected_pairs = {p["fill"]["pair"] for p in inv["positions"].values()}
+    due.sort(key=lambda x: (x[0] not in protected_pairs,
+                           index[x[0]]["captured"].timestamp() if x[0] in index else 0, x[0]))
+    captured, failed, attempted = 0, 0, 0
+    for pair, alias in due:
+        if monotonic() - started >= budget_seconds:
+            break
+        attempted += 1
+        try:
+            r = capture(pair=pair, altname=alias, outdir=capture_dir)
+            if r.get("status") != "CLOSED_KRAKEN_1M_SNAPSHOT_SAVED" or not r.get("count"):
+                raise ValueError("no durable source capture")
+            captured += 1
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            failed += 1
+    return {"tracked_pairs": len(pairs), "due_pairs": len(due), "captured_pairs": captured,
+            "failed_pairs": failed, "deferred_pairs": len(due) - attempted,
+            "unknown_candidate_sources": source_unknown,
+            "coverage_complete_not_proven": True}
+
+
+def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_file: Path,
+                       clock_now: Callable, ticker: Callable, capture: Callable,
+                       authorize_candidate: Callable, _capability=None,
+                       max_quote_age_seconds: int = 60, capture_budget_seconds: float = 10.0,
+                       stage2_policies: dict | None = None, partial_policies: dict | None = None,
+                       initial_budget_eur=None, exit_policies: dict | None = None, execution_contract: dict | None = None,
+                       require_shared_paper_budget: bool=False, shared_budget_projection: dict | None=None, monotonic=time.monotonic) -> dict:
+    """One call from the existing authenticated/locked FOLLOWUP wrapper.
+
+    All positions are attempted before any research capture. No model or Cloud
+    POST; the existing ACK phase uploads immutable receipts, including after
+    restart. Unknown quote/lineage blocks new intake, not other valid stops.
+    """
+    if _capability is not _LOCKED_SWEEP_CAPABILITY:
+        raise ValueError("original locked owner required")
+    if type(max_quote_age_seconds) is not int or not 1 <= max_quote_age_seconds <= 120:
+        raise ValueError("bounded technical quote age required")
+    if not 0 <= capture_budget_seconds <= 30:
+        raise ValueError("bounded research time required")
+    if type(require_shared_paper_budget) is not bool or (shared_budget_projection is not None and not require_shared_paper_budget):
+        raise ValueError("exact shared Paper budget mode required")
+    if require_shared_paper_budget and initial_budget_eur is not None:
+        raise ValueError("fixed budget forbidden in shared budget mode")
+    inv = position_inventory(journal, series_id, ack_file)
+    if execution_contract is not None:
+        if initial_budget_eur is not None or any(x is not None for x in (exit_policies,stage2_policies,partial_policies)):
+            raise ValueError("cannot combine approved contract and injected policy")
+        execution_contract=validate_position_execution_contract(execution_contract,series_id,execution_contract.get("strategy_fingerprint_sha256"))
+        initial_budget_eur=execution_contract["initial_budget_eur"]
+        exit_policies,stage2_policies=execution_policies(inv,execution_contract,clock_now())
+    if require_shared_paper_budget:
+        # Budget projection is independently read under the original lock.
+        # Ignore the historical amount in a separately authorized strategy packet.
+        initial_budget_eur=None
+    def live_budget():
+        if not isinstance(shared_budget_projection,dict): return None
+        return shared_paper_budget({"paper_budget":shared_budget_projection,
+            "series_id":series_id,"status":"active","observed_at_utc":shared_budget_projection.get("read_at")},series_id,clock_now())
+    def account(inventory):
+        b=live_budget() if require_shared_paper_budget else None
+        amount=(None if b is None else b["amount_eur"]) if require_shared_paper_budget else initial_budget_eur
+        a=financial_snapshot(inventory,amount)
+        if require_shared_paper_budget:
+            a["paper_budget"]=b
+            a["configured_paper_budget_eur"]=amount
+            a["initial_budget_eur"]=None  # adjustable budget is not historical opening capital
+        return a
+    if inv["acked_without_local"]:
+        # A lost local receipt could be a close or a Stage2 fill. Do not
+        # infer exposure or repeat a trade from an incomplete journal.
+        return {"kind": "V3_NATIVE_POSITION_PROTECTION_CANDIDATE_V1", "series_id": series_id,
+                "checked_at_utc": clock_now(), "positions": [],
+                "position_checks_complete": False, "new_intake_allowed_before_recheck": False,
+                "open_positions_after": None, "conflicts": {"journal": "ACK_WITHOUT_LOCAL_RECEIPT"},
+                "acked_without_local_count": len(inv["acked_without_local"]),
+                "pending_trade_acks": len(inv["pending_trade_event_ids"]), "new_receipts": 0,
+                "accounting": account(inv),
+                "research": {"status": "SKIPPED_INCOMPLETE_JOURNAL"},
+                "paper_only": True, "orders": False, "real_money_actions": False}
+    results, cache, eligible = [], {}, []
+    # Only independently supplied, reconciled starting capital may fund an
+    # additional optional buy. Never recycle unacknowledged sale proceeds.
+    spendable = account(inv)["spendable_cash_eur"]
+    new_receipts = 0
+    strategy_complete = execution_contract is None or clock(clock_now())>=clock(execution_contract["effective_from_utc"])
+
+    def commit_trade(p, state, receipt):
+        nonlocal new_receipts, spendable
+        status, _ = store_receipt_explicitly(journal, receipt)
+        new_receipts += status == "IMMUTABLE_NEW_RECEIPT"
+        phase = receipt["phase"]
+        state.update(status={"PAPER_EXIT": "CLOSED_LOCAL_ACK_PENDING", "PAPER_STAGE2": "STAGE2_LOCAL_ACK_PENDING",
+                             "PAPER_PARTIAL_EXIT": "PARTIAL_LOCAL_ACK_PENDING", "PAPER_STOP_UPDATE": "PROTECTION_LOCAL_ACK_PENDING"}[phase],
+                     remaining_qty=receipt["data"]["position_remaining_qty"], pending_trade_ack=state["pending_trade_ack"] + 1)
+        if phase == "PAPER_STAGE2":
+            spendable -= STAGE2_EUR*(1+FEE)
+            state["stage2_status"] = "FILLED"
+        elif phase == "PAPER_PARTIAL_EXIT" and p["stage2"] is None:
+            state["stage2_status"] = "CANCELLED_AFTER_PARTIAL"
+        elif phase == "PAPER_STOP_UPDATE":
+            state["stop_eur"] = receipt["data"]["validated_stop_eur"]
+            if p["stage2"] is None: state["stage2_status"] = "CANCELLED_AFTER_PROTECTION"
+
+    def fresh(q, at):
+        return 0 <= (clock(at) - q["observed_at"]).total_seconds() <= max_quote_age_seconds
+
+    # First pass: ALL hard stops before any optional new exposure, even if a
+    # later coin has a stale quote or a breached stop. Each valid stop may
+    # execute independently of another position's failed price check.
+    for cid, p in sorted(inv["positions"].items(), key=lambda kv: (kv[1]["fill"]["known_at_utc"], kv[0])):
+        f = p["fill"]
+        state = {"candidate_id": cid, "pair": f["pair"], "remaining_qty": p["qty"],
+                 "stop_eur": p["stop"], "stage2_status": _stage2_state(p, clock(clock_now())),
+                 "pending_trade_ack": len(p["pending_trade_ack"]), "checked_at_utc": clock_now(),
+                 "last_valid_quote_at_utc": None, "status": "UNKNOWN"}
+        try:
+            candidate = candidate_capture(capture_dir, series_id, cid, f["pair"], f["event_time_utc"])
+            gate = authorize_candidate(candidate)
+            if gate.get("can_tick") is not True:
+                raise ValueError("original entry lineage not authorized for protection")
+            key = (f["pair"], candidate["altname"])
+            q = cache.get(key)
+            if q is None or not fresh(q, clock_now()):
+                start = clock_now(); raw = ticker(candidate["altname"]); finish = clock_now()
+                q = _quote(raw, start, finish, f["pair"], max_quote_age_seconds)
+                cache[key] = q
+            decision_at = clock_now()
+            if not fresh(q, decision_at):
+                raise ValueError("quote stale at decision")
+            r = _trade_receipt(p, q, decision_at)
+            state.update(checked_at_utc=decision_at, last_valid_quote_at_utc=q["observed_at"].isoformat(),
+                         bid_eur=q["bid"], stage2_status=_stage2_state(p, clock(decision_at)), status="HOLD_VALID")
+            if r is not None:
+                commit_trade(p, state, r)
+            else:
+                eligible.append((cid, p, q, state))
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError) as exc:
+            spendable = None
+            state.update(status="POSITION_CHECK_UNKNOWN", failure_class=type(exc).__name__)
+        results.append(state)
+
+    # Second pass: optional risk-reducing partial sales, after all hard stop
+    # attempts. Existing policy and individual ACK requirements still apply.
+    analysis_started = monotonic()
+    for cid, p, q, state in eligible:
+        policy = (partial_policies or {}).get(cid)
+        strategy = (exit_policies or {}).get(cid)
+        if policy is None and strategy is None:
+            continue
+        try:
+            decision_at = clock_now()
+            if not fresh(q, decision_at):
+                raise ValueError("quote stale before optional partial")
+            if strategy is not None:
+                if monotonic()-analysis_started>=10.0: raise ValueError("bounded optional analysis budget")
+                from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import assemble
+                # Bounded by existing capture-file capacity; use only the recent
+                # required window, with genuine witnessed original snapshots.
+                if sum(1 for _ in capture_dir.glob("*.json"))>MAX_CAPTURE_FILES:
+                    raise ValueError("capture capacity exceeded")
+                n=max(strategy["atr_period"],strategy["momentum_period"])+CAPTURE_CADENCE_MINUTES+3
+                begin=max(clock(p["fill"]["known_at_utc"]),clock(decision_at)-timedelta(minutes=n))
+                path=assemble(snapshots=capture_dir,pair=p["fill"]["pair"],entry_at_utc=begin.isoformat(),observed_at_utc=decision_at,max_live_capture_lag_minutes=CAPTURE_LAG_MINUTES)
+                decision_at=clock_now()
+                if monotonic()-analysis_started>=10.0 or not fresh(q,decision_at): raise ValueError("optional analysis budget or quote age exceeded")
+                result=strategic_protection(p,q,decision_at,strategy,path)
+                state["strategy_status"]=result["status"]
+                if "evidence" in result: state["market_phase_evidence"]=result["evidence"]
+                r=result.get("receipt")
+                if result["status"] not in ("HOLD","TIGHTEN","PARTIAL","EXIT"):
+                    spendable=None
+                    strategy_complete=False
+            else:
+                r = _trade_receipt(p, q, decision_at, partial_policy=policy)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError) as exc:
+            spendable = None
+            strategy_complete=False
+            state.update(strategy_status="STRATEGIC_EVIDENCE_UNKNOWN", strategy_failure_class=type(exc).__name__)
+            continue
+        if r is not None:
+            try:
+                commit_trade(p,state,r)
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError) as exc:
+                spendable=None
+                strategy_complete=False
+                state.update(status="POSITION_CHECK_UNKNOWN",failure_class=type(exc).__name__)
+
+    # Third pass: Stage2 only when all protections are known and fresh, no
+    # exit/partial was committed this sweep, and no existing trade ACK is due.
+    # Reserve the exact additional cost immediately; no same-cycle sale credit.
+    def protection_clear():
+        moment = clock_now()
+        return (not inv["conflicts"] and all(
+            state["status"] in {"HOLD_VALID", "STAGE2_LOCAL_ACK_PENDING"} and fresh(q, moment)
+            for _, _, q, state in eligible) and len(eligible) == len(results))
+
+    stage2_allowed = strategy_complete and new_receipts == 0 and not inv["pending_trade_event_ids"] and protection_clear()
+    for cid, p, q, state in eligible:
+        if state["status"] != "HOLD_VALID" or state["stage2_status"] != "PENDING":
+            continue
+        requested = (stage2_policies or {}).get(cid)
+        if requested is None:
+            state["stage2_status"] = "PENDING_EXECUTION_POLICY_NOT_RELEASED"
+            continue
+        if not stage2_allowed or not protection_clear():
+            state["stage2_status"] = "PENDING_PROTECTION_OR_ACK_PRIORITY"
+            continue
+        if (require_shared_paper_budget and live_budget() is None) or spendable is None or spendable < STAGE2_EUR*(1+FEE):
+            state["stage2_status"] = "PENDING_CAPITAL_NOT_VERIFIED_OR_INSUFFICIENT"
+            continue
+        try:
+            decision_at = clock_now()
+            if not fresh(q, decision_at):
+                raise ValueError("quote stale before optional Stage2")
+            r = _trade_receipt(p, q, decision_at, stage2_policy=requested)
+            if r is not None:
+                commit_trade(p, state, r)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError) as exc:
+            spendable = None
+            stage2_allowed = False
+            state.update(status="POSITION_CHECK_UNKNOWN", failure_class=type(exc).__name__)
+    # Reconstruct after any durable write to detect interrupted/contradictory
+    # trade state rather than treating an exception as an acknowledged fill.
+    after = position_inventory(journal, series_id, ack_file)
+    complete = not inv["conflicts"] and not after["conflicts"] and all(
+        r["status"] in {"HOLD_VALID", "CLOSED_LOCAL_ACK_PENDING", "STAGE2_LOCAL_ACK_PENDING", "PARTIAL_LOCAL_ACK_PENDING", "PROTECTION_LOCAL_ACK_PENDING"} for r in results)
+    moment = clock(clock_now())
+    # A slow sweep must not call every old quote current. No fabricated freshness.
+    complete = complete and all(r["last_valid_quote_at_utc"] is not None and
+        0 <= (moment - clock(r["last_valid_quote_at_utc"])).total_seconds() <= max_quote_age_seconds
+        for r in results if r["remaining_qty"] > 0)
+    research = {"status": "SKIPPED_PROTECTION_PRIORITY", "coverage_complete_not_proven": True}
+    if complete and capture_budget_seconds > 0:
+        try:
+            research = _research_capture(inv=after, series_id=series_id, capture_dir=capture_dir, capture=capture,
+                                         clock_now=clock_now, budget_seconds=capture_budget_seconds,
+                                         monotonic=monotonic)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            research = {"status": "RESEARCH_CAPTURE_UNKNOWN", "failure_class": type(exc).__name__,
+                        "coverage_complete_not_proven": True}
+    final = clock(clock_now())
+    complete = complete and all(r["last_valid_quote_at_utc"] is not None and
+        0 <= (final - clock(r["last_valid_quote_at_utc"])).total_seconds() <= max_quote_age_seconds
+        for r in results if r["remaining_qty"] > 0)
+    # An unacknowledged terminal is NOT a reason to perform it again. The
+    # original ACK mechanism will reconcile it; intake waits for trade ACKs.
+    trade_pending = sum(1 for rows in after["by"].values() for r in rows
+                        if r["phase"] in TRADE_PHASES and event_id(r) not in after["acked"])
+    accounting=account(after)
+    cash=accounting["spendable_cash_eur"]
+    budget_ready=not require_shared_paper_budget or (cash is not None and cash>=SCOUT_EUR*(1+FEE))
+    return {"kind": "V3_NATIVE_POSITION_PROTECTION_CANDIDATE_V1", "series_id": series_id,
+            "checked_at_utc": final.isoformat(), "positions": results,
+            "position_checks_complete": complete, "strategy_checks_complete": strategy_complete,
+            "new_intake_allowed_before_recheck": complete and strategy_complete and trade_pending == 0 and budget_ready,
+            "open_positions_after": len(after["positions"]), "conflicts": after["conflicts"],
+            "pending_trade_acks": trade_pending, "new_receipts": new_receipts,
+            "research": research, "accounting": accounting,
+            "paper_only": True, "orders": False, "real_money_actions": False}
