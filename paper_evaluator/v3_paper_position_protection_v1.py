@@ -267,7 +267,7 @@ def financial_snapshot(inv: dict, initial_budget_eur=None) -> dict:
               "paper_only": True, "real_money_actions": False,
               "ledger_scope": "LOCAL_ORIGINAL_JOURNAL", "cloud_inventory_verified": False,
               "cloud_trade_ack_complete": complete and not inv["pending_trade_event_ids"],
-              "initial_budget_eur": None, "available_cash_eur": None,
+              "initial_budget_eur": None, "available_cash_eur": None, "spendable_cash_eur": None,
               "open_cost_eur": None, "realized_net_pnl_eur": None,
               "cash_released_eur": None, "total_buy_cost_eur": None, "positions": None}
     if not complete:
@@ -286,6 +286,8 @@ def financial_snapshot(inv: dict, initial_budget_eur=None) -> dict:
     result.update(initial_budget_eur=budget, available_cash_eur=None if budget is None else budget-spent+released,
                   open_cost_eur=invested, realized_net_pnl_eur=realized, cash_released_eur=released,
                   total_buy_cost_eur=spent, positions=items)
+    if budget is not None and result["cloud_trade_ack_complete"]:
+        result["spendable_cash_eur"] = max(0.0, budget-spent+released)
     return result
 
 
@@ -529,7 +531,8 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                        clock_now: Callable, ticker: Callable, capture: Callable,
                        authorize_candidate: Callable, _capability=None,
                        max_quote_age_seconds: int = 60, capture_budget_seconds: float = 10.0,
-                       stage2_policies: dict | None = None, partial_policies: dict | None = None, monotonic=time.monotonic) -> dict:
+                       stage2_policies: dict | None = None, partial_policies: dict | None = None,
+                       initial_budget_eur=None, monotonic=time.monotonic) -> dict:
     """One call from the existing authenticated/locked FOLLOWUP wrapper.
 
     All positions are attempted before any research capture. No model or Cloud
@@ -552,10 +555,13 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                 "open_positions_after": None, "conflicts": {"journal": "ACK_WITHOUT_LOCAL_RECEIPT"},
                 "acked_without_local_count": len(inv["acked_without_local"]),
                 "pending_trade_acks": len(inv["pending_trade_event_ids"]), "new_receipts": 0,
-                "accounting": financial_snapshot(inv),
+                "accounting": financial_snapshot(inv, initial_budget_eur),
                 "research": {"status": "SKIPPED_INCOMPLETE_JOURNAL"},
                 "paper_only": True, "orders": False, "real_money_actions": False}
     results, cache = [], {}
+    # Only independently supplied, reconciled starting capital may fund an
+    # additional optional buy. Never recycle unacknowledged sale proceeds.
+    spendable = financial_snapshot(inv, initial_budget_eur)["spendable_cash_eur"]
     new_receipts = 0
     for cid, p in sorted(inv["positions"].items(), key=lambda kv: kv[1]["fill"]["known_at_utc"]):
         f = p["fill"]
@@ -577,7 +583,9 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             decision_at = clock_now()
             if not 0 <= (clock(decision_at) - q["observed_at"]).total_seconds() <= max_quote_age_seconds:
                 raise ValueError("quote stale at decision")
-            r = _trade_receipt(p, q, decision_at, stage2_policy=(stage2_policies or {}).get(cid),
+            requested_stage2 = (stage2_policies or {}).get(cid)
+            funded_stage2 = requested_stage2 if spendable is not None and spendable >= STAGE2_EUR*(1+FEE) else None
+            r = _trade_receipt(p, q, decision_at, stage2_policy=funded_stage2,
                                partial_policy=(partial_policies or {}).get(cid))
             state.update(checked_at_utc=decision_at, last_valid_quote_at_utc=q["observed_at"].isoformat(),
                          bid_eur=q["bid"], stage2_status=_stage2_state(p, clock(decision_at)), status="HOLD_VALID")
@@ -588,12 +596,19 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                                      "PAPER_PARTIAL_EXIT": "PARTIAL_LOCAL_ACK_PENDING"}[r["phase"]],
                              remaining_qty=r["data"]["position_remaining_qty"], pending_trade_ack=state["pending_trade_ack"] + 1)
                 if r["phase"] == "PAPER_STAGE2":
+                    spendable -= STAGE2_EUR*(1+FEE)
                     state["stage2_status"] = "FILLED"
                 elif r["phase"] == "PAPER_PARTIAL_EXIT" and p["stage2"] is None:
                     state["stage2_status"] = "CANCELLED_AFTER_PARTIAL"
-            elif state["stage2_status"] == "PENDING" and not (stage2_policies or {}).get(cid):
-                state["stage2_status"] = "PENDING_EXECUTION_POLICY_NOT_RELEASED"
+            elif state["stage2_status"] == "PENDING":
+                if requested_stage2 is None:
+                    state["stage2_status"] = "PENDING_EXECUTION_POLICY_NOT_RELEASED"
+                elif funded_stage2 is None:
+                    state["stage2_status"] = "PENDING_CAPITAL_NOT_VERIFIED_OR_INSUFFICIENT"
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError) as exc:
+            # A failed durable write or unknown position must not permit more
+            # exposure in the same sweep. Protective exits remain eligible.
+            spendable = None
             state.update(status="POSITION_CHECK_UNKNOWN", failure_class=type(exc).__name__)
         results.append(state)
     # Reconstruct after any durable write to detect interrupted/contradictory
@@ -628,5 +643,5 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             "position_checks_complete": complete, "new_intake_allowed_before_recheck": complete and trade_pending == 0,
             "open_positions_after": len(after["positions"]), "conflicts": after["conflicts"],
             "pending_trade_acks": trade_pending, "new_receipts": new_receipts,
-            "research": research, "accounting": financial_snapshot(after),
+            "research": research, "accounting": financial_snapshot(after, initial_budget_eur),
             "paper_only": True, "orders": False, "real_money_actions": False}
