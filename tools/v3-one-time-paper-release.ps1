@@ -998,13 +998,27 @@ function Invoke-V3OneTimePaperRelease {
     # retains its own warning and recovery. No pre-CAS or initial release relaxation.
     $aftercareReady=Test-V3PaperHistoricalAftercareDelayOnHost $observed ([string]$plan.series_id)
    }
-   if([string]$local.native_task_state -cne 'Running' -or
-      $local.native_task_has_one_action -ne $true -or $local.native_task_principal_system -ne $true -or
-      $local.native_python_parent_matches_task_action_hint -ne $true -or
-      $local.native_powershell_process_token_is_system -ne $true -or
-      $local.old_intake_tasks_disabled -ne $true -or -not $aftercareReady -or
-      [string]$local.native_task_action_sha256 -cne [string]$receipt.native_task_action_sha256 -or
-      [string]$local.native_task_launcher_file_sha256 -cne [string]$receipt.native_task_launcher_file_sha256){
+   # Preserve the original predicates; disclose only fixed failed check names.
+   $failed=@()
+   if([string]$local.native_task_state -cne 'Running'){$failed+='TASK_RUNNING'}
+   if($local.native_task_has_one_action -ne $true){$failed+='TASK_ACTION_COUNT'}
+   if($local.native_task_principal_system -ne $true){$failed+='TASK_SYSTEM'}
+   if($local.native_python_parent_matches_task_action_hint -ne $true){$failed+='PARENT_PROCESS'}
+   if($local.native_powershell_process_token_is_system -ne $true){$failed+='SYSTEM_TOKEN'}
+   if($local.old_intake_tasks_disabled -ne $true){$failed+='OLD_INTAKE_DISABLED'}
+   if(-not $aftercareReady){$failed+='AFTERCARE_READY'}
+   if([string]$local.native_task_action_sha256 -cne [string]$receipt.native_task_action_sha256){$failed+='TASK_ACTION_PIN'}
+   if([string]$local.native_task_launcher_file_sha256 -cne [string]$receipt.native_task_launcher_file_sha256){$failed+='LAUNCHER_PIN'}
+   if($failed.Count){
+    $readFailure=$null
+    if('native_process_read_failure' -cin @($local.PSObject.Properties.Name) -and
+       $local.native_process_read_failure -cin @('CIM_TIMEOUT','CIM_RPC_BUSY','CIM_OTHER')){
+     $readFailure=[string]$local.native_process_read_failure
+    }
+    $inventoryStatus=if($local.status -ceq 'NOT_INDEPENDENT_RELEASE_EVIDENCE'){'COMPLETE'}else{'UNREADABLE'}
+    [Console]::Error.WriteLine('V3_NATIVE_GUARD_FAILURE_V1 '+([ordered]@{
+     failed_checks=@($failed);read_failure=$readFailure;inventory_status=$inventoryStatus
+    }|ConvertTo-Json -Compress))
     throw 'V3_PAPER_ACTUAL_NATIVE_TASK_PROCESS_SOURCE_HOLD'
    }
    # The existing supervisor observes the new fence on its own cadence.
