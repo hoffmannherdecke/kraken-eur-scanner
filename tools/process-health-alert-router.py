@@ -298,6 +298,7 @@ def self_test():
 # No Supabase credentials, trading authority, or new scheduler are required.
 LOCAL_CODES = {
     "LOCAL_GITHUB_UNREACHABLE": "GitHub API dauerhaft vom Mini-PC nicht erreichbar",
+    "LOCAL_V3_WRITER_AUTHORITY_OR_UNAVAILABLE": "V3-Paper-Writer: Autorisierungspruefung dauerhaft gestoert oder Writer nicht verfuegbar",
     "LOCAL_SUPABASE_UNREACHABLE": "Supabase-Verbindung oder Status-Relay dauerhaft gestoert",
     "LOCAL_ARCHIVE_DRIVES": "Mindestens ein Archivziel vom Watchdog nicht erreichbar",
     "LOCAL_ARCHIVE_JOB": "Automatische Archivierung: Ergebnis fehlt, ist ueberfaellig oder fehlgeschlagen",
@@ -342,6 +343,12 @@ def local_observations(sample, state, now, github_ok, supabase_ok):
     faults = {}
     detail = {}
     faults["LOCAL_GITHUB_UNREACHABLE"] = not github_ok
+    # Only the existing local Watchdog's bound, tri-state observation is
+    # accepted. Missing/unknown evidence cannot clear an alerted incident.
+    writer_fault = sample.get("writer_authority_fault")
+    faults["LOCAL_V3_WRITER_AUTHORITY_OR_UNAVAILABLE"] = (
+        writer_fault if type(writer_fault) is bool else None
+    )
     hb = sample.get("status_sync") or {}
     hb_age = local_age(hb.get("checked_at_utc"), now)
     relay_healthy = hb.get("status") == "HEALTHY" and hb_age is not None and hb_age <= 180
@@ -552,12 +559,17 @@ def local_self_test():
     fresh=(t-timedelta(minutes=2)).isoformat()
     old=(t-timedelta(hours=6)).isoformat()
     sample={"status_sync":{"status":"HEALTHY","checked_at_utc":fresh},
+            "writer_authority_fault":False,
             "drives":{"c":True,"mistral":True},
             "archive":{"state":"Ready","result":0,"last_run":old,"log_matches_run":True,
                        "markers":["NO_ARCHIVE_REQUIRED_PASS"]},
             "tunnel":{"state":"Running","last_run":old,"restart_count":999,"failed_runs":[]}}
     faults,_=local_observations(sample,{},t,True,True)
     assert all(v is False for v in faults.values())
+    for observed in (True, None, "true", False):
+        sample["writer_authority_fault"]=observed
+        faults,_=local_observations(sample,{},t,True,True)
+        assert faults["LOCAL_V3_WRITER_AUTHORITY_OR_UNAVAILABLE"] is (observed if type(observed) is bool else None)
     faults,_=local_observations(sample,{},t,False,False)
     assert faults["LOCAL_GITHUB_UNREACHABLE"] is True
     assert faults["LOCAL_SUPABASE_UNREACHABLE"] is False

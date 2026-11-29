@@ -1858,12 +1858,8 @@ def _originalhost_native_diagnostics(stderr):
     return result
 
 
-def _owner_http_retry_at(exc, now):
-    """Pause only a typed temporary failure at the exact owner GET boundary.
-
-    No cached authority and no phase dispatch during this wait. Unknown errors,
-    conflicting fixed HOLDs, TLS, authorization and identity failures stay HOLD.
-    """
+def _owner_http_retry_at(exc, now, attempt=0):
+    """Retry only typed temporary failures at the read-only owner GET boundary."""
     if (type(exc) is not _OriginalhostReadbackHold
             or exc.detail.get("category") != "POWERSHELL_UNCLASSIFIED_ERROR"
             or exc.detail.get("returncode") != 1):
@@ -1872,14 +1868,23 @@ def _owner_http_retry_at(exc, now):
     if not isinstance(http, dict):
         return None
     status = http["status"]
+    web_status = http["web_status"]
     rate_limited = status == 429 or (status == 403 and http["remaining"] == 0)
-    if not rate_limited or http["web_status"] != "ProtocolError":
+    if rate_limited and web_status == "ProtocolError":
+        retry_at = now + timedelta(seconds=max(60, (http["retry_after_sec"] or 0) + 1))
+        if http["reset_epoch"] is not None:
+            retry_at = max(retry_at, datetime.fromtimestamp(http["reset_epoch"], timezone.utc)
+                           + timedelta(seconds=1))
+        return retry_at
+    temporary_server = web_status == "ProtocolError" and status in (500, 502, 503, 504)
+    temporary_network = status is None and web_status in (
+        "NameResolutionFailure", "ConnectFailure", "ReceiveFailure", "SendFailure",
+        "ConnectionClosed", "KeepAliveFailure", "Timeout", "ProxyNameResolutionFailure",
+    )
+    if not (temporary_server or temporary_network):
         return None
-    retry_at = now + timedelta(seconds=max(60, (http["retry_after_sec"] or 0) + 1))
-    if http["reset_epoch"] is not None:
-        retry_at = max(retry_at, datetime.fromtimestamp(http["reset_epoch"], timezone.utc)
-                       + timedelta(seconds=1))
-    return retry_at
+    delay = min(300, 30 * (2 ** min(max(attempt, 0), 4)))
+    return now + timedelta(seconds=max(delay, (http["retry_after_sec"] or 0) + 1))
 
 
 def authenticated_originalhost_release_provider(*, args, repeated=False, bootstrap=False) -> dict[str, Any]:
@@ -2015,6 +2020,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     approval_sha = None
     current_phase = "BOOTSTRAP"
     owner_retry_at = None
+    owner_retry_attempt = 0
+    owner_wait_cycle = "WAITING_FOR_OWNER_RATE_LIMIT_RESET"
+    owner_wait_detail = None
 
     def authorize(*, bootstrap=False):
         nonlocal deadline, approval_sha
@@ -2120,11 +2128,14 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             while True:
                 _check_runtime_deadline(deadline)
                 moment = _originalhost_wall_clock_utc()
-                if owner_retry_at is not None and moment < owner_retry_at:
-                    # No phase, Cloud write, model call or authority request until due.
-                    publish("DEGRADED_AUTHORITY_READ", "WAITING_FOR_OWNER_RATE_LIMIT_RESET")
-                    pause(owner_retry_at)
-                    continue
+                if owner_retry_at is not None:
+                    # Refresh before the bounded wait and before a potentially slow
+                    # readback. No phase or authority request during the backoff.
+                    publish("DEGRADED_AUTHORITY_READ", owner_wait_cycle,
+                            failure_detail=owner_wait_detail)
+                    if moment < owner_retry_at:
+                        pause(owner_retry_at)
+                        continue
                 owner_retry_at = None
                 try:
                     # Retain the same independently authorized Cloud/journal phase
@@ -2209,6 +2220,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         run_phase("CLOUD_RECEIPT_ACK")
                     _check_runtime_deadline(deadline)
                     publish("HEALTHY" if scanner_ready else "DEGRADED_SCANNER_INPUT", cycle_status)
+                    # Only a successfully completed, freshly authorized cycle
+                    # resets the consecutive temporary-failure backoff.
+                    owner_retry_attempt = 0
+                    owner_wait_detail = None
                 except TransientCloudReadUnavailable:
                     _check_runtime_deadline(deadline)
                     publish("DEGRADED_CLOUD_READ", "WAITING_FOR_FRESH_ACTIVE_PAPER_SERIES")
@@ -2235,12 +2250,20 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                                 failure_detail=exc.detail)
                         pause()
                         continue
-                    owner_retry_at = _owner_http_retry_at(exc, _originalhost_wall_clock_utc())
+                    owner_retry_at = _owner_http_retry_at(
+                        exc, _originalhost_wall_clock_utc(), owner_retry_attempt)
                     if owner_retry_at is None:
                         raise
+                    owner_retry_attempt = min(4, owner_retry_attempt + 1)
+                    http = exc.native_diagnostics["owner_http_failure"]
+                    owner_wait_cycle = (
+                        "WAITING_FOR_OWNER_RATE_LIMIT_RESET"
+                        if http["status"] in (403, 429) else "WAITING_FOR_OWNER_READ_RECOVERY"
+                    )
+                    owner_wait_detail = exc.detail
                     persist_readback_failure(exc, owner_retry_at)
-                    publish("DEGRADED_AUTHORITY_READ", "WAITING_FOR_OWNER_RATE_LIMIT_RESET",
-                            failure_detail=exc.detail)
+                    publish("DEGRADED_AUTHORITY_READ", owner_wait_cycle,
+                            failure_detail=owner_wait_detail)
                 pause()
         except PaperRuntimeLeaseExpired:
             publish("EXPIRED")
