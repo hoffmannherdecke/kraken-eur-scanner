@@ -492,7 +492,7 @@ def _require_released_paper_cloud(*,series_id:str,
         expected_repo_sha:str,expected_bundle_sha256:str,
         expected_strategy_sha256:str,
         read_active_series:Callable[[str],dict[str,Any]],
-        clock_now:Callable[[],str])->None:
+        clock_now:Callable[[],str])->dict[str,Any]:
     """Shared source-only precondition; CALL ONLY from one native owner lock.
 
     A self-reported Cloud config is not independent physical proof of a
@@ -535,6 +535,7 @@ def _require_released_paper_cloud(*,series_id:str,
             or config.get("old_followup_owner_preserved") is not True
             or config.get("independent_six_e2e_proofs_verified") is not True):
         raise ValueError("non-CANARY Paper release source mismatch or stale")
+    return original
 
 
 
@@ -837,7 +838,8 @@ def released_paper_first_scanner_rule_once(*,preflight:dict[str,Any],
         acquire:Callable|None=None,
         existing_context:dict[str,Any]|None=None,
         max_candidates:int|None=None,
-        position_budget_contract:dict|None=None,position_ack_file:Path|None=None)->dict[str,Any]:
+        position_budget_contract:dict|None=None,position_ack_file:Path|None=None,
+        require_shared_paper_budget:bool=False)->dict[str,Any]:
     """Single released Scanner -> free rule P4 via existing locked OS owner.
 
     No budget, OpenAI key, model client, alternate Task or extra writer.
@@ -869,20 +871,25 @@ def released_paper_first_scanner_rule_once(*,preflight:dict[str,Any],
             or len({journal.resolve(),capture_dir.resolve(),
                     model_reservations.resolve()})!=3):
         raise ValueError("three independent existing V3 evidence roots required")
+    if type(require_shared_paper_budget) is not bool:
+        raise ValueError("exact shared Paper budget mode required")
     with _one_canary_owner(journal):
-        _require_released_paper_cloud(
+        original=_require_released_paper_cloud(
             series_id=series_id,expected_repo_sha=expected_repo_sha,
             expected_bundle_sha256=expected_bundle_sha256,
             expected_strategy_sha256=expected_strategy_sha256,
             read_active_series=read_active_series,clock_now=clock_now)
-        if position_budget_contract is not None:
+        if require_shared_paper_budget or position_budget_contract is not None:
             from paper_evaluator.v3_paper_position_protection_v1 import (
-                validate_position_execution_contract,scout_budget_status)
+                validate_position_execution_contract,scout_budget_status,shared_paper_budget)
             contract=validate_position_execution_contract(
                 position_budget_contract,series_id,expected_strategy_sha256)
+            projection=shared_paper_budget(original,series_id,clock_now()) if require_shared_paper_budget else None
+            budget=(None if projection is None else projection["amount_eur"]) if require_shared_paper_budget else contract["initial_budget_eur"]
             if (not isinstance(position_ack_file,Path)
-                    or clock(clock_now())<clock(contract["effective_from_utc"])
-                    or not scout_budget_status(journal,series_id,position_ack_file,contract["initial_budget_eur"])):
+                    or (contract is not None and clock(clock_now())<clock(contract["effective_from_utc"]))
+                    or budget is None
+                    or not scout_budget_status(journal,series_id,position_ack_file,budget)):
                 return {"status":"FIRST_SCANNER_POSITION_BUDGET_HOLD",
                         "model_http_calls":0,"orders":False,"paper_writer_active":False,
                         "real_money_actions":False}
@@ -1196,7 +1203,7 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
         capture:Callable=capture_public_1m,
         fetch:Callable=fetch_public_entry_evidence,
         ticker:Callable=evaluate.kraken_ticker,position_sweep:bool=False,
-        execution_contract:dict|None=None)->dict[str,Any]:
+        execution_contract:dict|None=None,require_shared_paper_budget:bool=False)->dict[str,Any]:
     """One *post-CAS* non-CANARY Paper followup using the SAME OS owner lock.
 
     The deploy-time owner must inject a trusted, fresh Supabase Cloud readback
@@ -1209,18 +1216,19 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
     model-free rule P4 lineage with no reservation. Missing/ambiguous results
     stay on HOLD before any public Kraken request or journal mutation.
     """
-    if (type(position_sweep) is not bool or (position_sweep and candidate is not None)
-            or (execution_contract is not None and not position_sweep)):
+    if (type(position_sweep) is not bool or type(require_shared_paper_budget) is not bool
+            or (position_sweep and candidate is not None)
+            or ((execution_contract is not None or require_shared_paper_budget) and not position_sweep)):
         raise ValueError("exact position-sweep mode required")
     # Never permit a non-CANARY tick from the unguarded standalone CLI.
     with _one_canary_owner(journal):
-        _require_released_paper_cloud(
+        original=_require_released_paper_cloud(
             series_id=series_id,expected_repo_sha=expected_repo_sha,
             expected_bundle_sha256=expected_bundle_sha256,
             expected_strategy_sha256=expected_strategy_sha256,
             read_active_series=read_active_series,clock_now=clock_now)
         if position_sweep:
-            from paper_evaluator.v3_paper_position_protection_v1 import validate_position_execution_contract
+            from paper_evaluator.v3_paper_position_protection_v1 import validate_position_execution_contract,shared_paper_budget
             contract=validate_position_execution_contract(execution_contract,series_id,expected_strategy_sha256)
             # Same original OS lock, fresh exact Cloud pins and native release
             # authority. Only the research-final gate is separated from open
@@ -1234,6 +1242,7 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
                     _released_planner_capability=_RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK,
                     _position_protection_only=True),
                 _capability=_LOCKED_SWEEP_CAPABILITY,
+                **({"require_shared_paper_budget":True,"shared_budget_projection":shared_paper_budget(original,series_id,clock_now())} if require_shared_paper_budget else {}),
                 **({"execution_contract":contract} if contract is not None else {}))
         # Reuse the ORIGINAL strict restart/HTTP reservation + P4 + immutable
         # Cloud-ACK identity planner. No P4 after crash => NO source GET and
