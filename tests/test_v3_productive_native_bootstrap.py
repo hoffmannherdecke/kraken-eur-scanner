@@ -7,6 +7,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 from paper_evaluator import v3_paper_minipc_native_launcher_v1 as native
+from paper_evaluator import v3_experimental_paper_journal_v1 as journal_contract
+from paper_evaluator import v3_paper_cloud_receipt_sync_v1 as sync
 from paper_evaluator.v3_paper_native_scanner_input_v1 import original_candidate
 
 
@@ -101,6 +103,7 @@ class RepeatedPaperTests(unittest.TestCase):
         self.state.mkdir()
         self.journal = self.root / "journal"
         self.journal.mkdir()
+        self.ack_file = self.root / "ack.json"
         self.heartbeat = self.state / "v3-paper-single-writer-heartbeat.json"
         self.now = datetime(2026, 1, 1, tzinfo=timezone.utc)
         self.deadline = self.now + timedelta(seconds=65)
@@ -125,7 +128,7 @@ class RepeatedPaperTests(unittest.TestCase):
 
     def run_writer(self):
         return native._run_repeated_paper(args=None, spec=self.spec,
-            params={"journal": self.journal, "capture_dir": self.capture_dir}, packet={"primary_decision_route": native.FREE_RULE_ROUTE,
+            params={"journal": self.journal, "capture_dir": self.capture_dir, "ack_file": self.ack_file}, packet={"primary_decision_route": native.FREE_RULE_ROUTE,
                     "bounded_research_scope":{"max_observation_days":1, "max_candidates":4}},
             token="offline")
 
@@ -144,6 +147,11 @@ class RepeatedPaperTests(unittest.TestCase):
         def dispatch(**kwargs):
             kwargs["originalhost_release_readback"]()
             self.phases.append(kwargs["phase"])
+            if kwargs.get("position_sweep") is True:
+                self.assertEqual(kwargs["phase"], "FOLLOWUP_6H24H72H")
+                return {"position_checks_complete": True, "new_intake_allowed_before_recheck": True,
+                        "positions": []}
+            return {"status": "NO_UNSYNCED_V3_RECEIPTS"}
 
         def pause(seconds):
             nonlocal revoked
@@ -160,12 +168,12 @@ class RepeatedPaperTests(unittest.TestCase):
              patch.object(native.time, "sleep", side_effect=pause):
             with self.assertRaisesRegex(ValueError, "signed approval unavailable"):
                 native._run_repeated_paper(args=None, spec=self.spec,
-                    params={"journal": self.journal, "capture_dir": self.capture_dir},
+                    params={"journal": self.journal, "capture_dir": self.capture_dir, "ack_file": self.ack_file},
                     packet={"primary_decision_route": native.FREE_RULE_ROUTE,
                             "bounded_research_scope": {"max_observation_days": None,
                                                        "max_candidates": None}},
                     token="offline")
-        self.assertEqual(self.phases, ["CLOUD_RECEIPT_ACK", "CLOUD_RECEIPT_ACK"])
+        self.assertEqual(self.phases, ["FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK"] * 2)
         self.assertEqual([beat["status"] for beat in self.heartbeats], ["HEALTHY", "HEALTHY"])
         self.assertTrue(all(beat["expires_at_utc"] is None for beat in self.heartbeats))
         self.assertEqual(json.loads(self.heartbeat.read_text())["status"], "HOLD")
@@ -189,14 +197,22 @@ class RepeatedPaperTests(unittest.TestCase):
             self.phases.append(phase)
             if phase == "FIRST_SCANNER_MODEL_P4":
                 self.assertEqual(kwargs["preflight"], preflight)
-                (self.journal / "scanner.json").write_text(json.dumps({
-                    "series_id": self.spec["series_id"], **candidate,
-                    "phase": "SCANNER_CAPTURE", "result": "SEEN", "event_key": "FIRST",
-                }))
-            elif phase == "FOLLOWUP_6H24H72H":
+                # R7 folds actual immutable identity, not an arbitrary scanner.json.
+                receipt = journal_contract.make_receipt(
+                    series_id=self.spec["series_id"], revision=sync.REVISION,
+                    candidate_id=candidate["candidate_id"], pair="ALGO/EUR",
+                    event_time_utc=self.now.isoformat(), known_at_utc=self.now.isoformat(),
+                    phase="SCANNER_CAPTURE", result="SEEN", event_key="FIRST",
+                    data={"candidate_origin": "SCANNER"})
+                journal_contract.store_receipt_explicitly(self.journal, receipt)
+            elif phase == "FOLLOWUP_6H24H72H" and kwargs.get("position_sweep") is not True:
                 self.assertEqual(kwargs["candidate"], candidate)
             with self.assertRaisesRegex(ValueError, "ANOTHER_CANARY_OWNER"):
                 self.run_writer()
+            if kwargs.get("position_sweep") is True:
+                self.assertEqual(phase, "FOLLOWUP_6H24H72H")
+                return {"position_checks_complete": True, "new_intake_allowed_before_recheck": True,
+                        "positions": []}
             return {"status": {
                 "FIRST_SCANNER_MODEL_P4": "FIRST_SCANNER_FREE_RULE_P4_DURABLE_WAIT_FOR_FOLLOWUP",
                 "FOLLOWUP_6H24H72H": "NONCANARY_FOLLOWUP_HOLD_ALL_FOLLOWUPS_FINAL_NO_NEW_SOURCE",
@@ -215,9 +231,9 @@ class RepeatedPaperTests(unittest.TestCase):
              patch.object(native, "prepare_next_scanner_input", side_effect=prepare), \
              patch.object(native.time, "sleep", side_effect=wait):
             self.run_writer()
-            self.assertEqual(self.phases, ["CLOUD_RECEIPT_ACK", "FIRST_SCANNER_MODEL_P4",
-                                          "FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK"]
-                              + ["CLOUD_RECEIPT_ACK", "FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK"] * 2)
+            self.assertEqual(self.phases, ["FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK",
+                                          "FIRST_SCANNER_MODEL_P4", "FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK"]
+                              + ["FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK", "FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK"] * 2)
             self.assertTrue(all(row["status"] == "HEALTHY" and row["paper_only"]
                                 and not row["orders"] for row in self.heartbeats))
             self.assertEqual(json.loads(self.heartbeat.read_text())["status"], "EXPIRED")
@@ -225,7 +241,7 @@ class RepeatedPaperTests(unittest.TestCase):
                 self.run_writer()
             self.deadline += timedelta(seconds=20)
             self.run_writer()
-            self.assertEqual(len(self.phases), 13)
+            self.assertEqual(len(self.phases), 17)
 
     def test_missing_wrong_or_expired_signature_never_dispatches_or_writes_heartbeat(self):
         for lease in (None, {**self.lease, "scope": "V3_PAPER_RUNTIME"},
