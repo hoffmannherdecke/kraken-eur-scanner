@@ -559,12 +559,17 @@ def local_self_test():
     fresh=(t-timedelta(minutes=2)).isoformat()
     old=(t-timedelta(hours=6)).isoformat()
     sample={"status_sync":{"status":"HEALTHY","checked_at_utc":fresh},
+            "writer_authority_fault":False,
             "drives":{"c":True,"mistral":True},
             "archive":{"state":"Ready","result":0,"last_run":old,"log_matches_run":True,
                        "markers":["NO_ARCHIVE_REQUIRED_PASS"]},
             "tunnel":{"state":"Running","last_run":old,"restart_count":999,"failed_runs":[]}}
     faults,_=local_observations(sample,{},t,True,True)
     assert all(v is False for v in faults.values())
+    for observed in (True, None, "true", False):
+        sample["writer_authority_fault"]=observed
+        faults,_=local_observations(sample,{},t,True,True)
+        assert faults["LOCAL_V3_WRITER_AUTHORITY_OR_UNAVAILABLE"] is (observed if type(observed) is bool else None)
     faults,_=local_observations(sample,{},t,False,False)
     assert faults["LOCAL_GITHUB_UNREACHABLE"] is True
     assert faults["LOCAL_SUPABASE_UNREACHABLE"] is False
