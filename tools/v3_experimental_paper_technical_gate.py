@@ -1090,6 +1090,140 @@ def _evidence_content_error(
 
 
 # BEGIN PR692 ORIGINAL PROOF REUSE
+def _same_series_runtime_transition_error(
+        name: str, data: bytes, packet: dict[str, Any],
+        postcas_runtime_series: str | None) -> str | None:
+    """Check a new same-series dry-run witness, never an operating authority.
+
+    Initial V2R4 cutover evidence remains in its original scope. Independent
+    owner verification, exact runtime pins and CMS approval still apply.
+    """
+    prefix = name + " same-series runtime transition: "
+    try:
+        binding = packet["same_series_runtime_transition"]
+        if (not isinstance(binding, dict)
+                or set(binding) != {"kind", "series_id", "previous", "next",
+                                    "previous_release_packet_sha256", "rollback_bundle_sha256"}
+                or binding["kind"] != "V3_SAME_SERIES_RUNTIME_TRANSITION_V1"
+                or not isinstance(postcas_runtime_series, str)
+                or not re.fullmatch(r"PAPER-V3-[0-9]{8}T[0-9]{6}Z", postcas_runtime_series)
+                or binding["series_id"] != postcas_runtime_series):
+            return prefix + "explicit current post-CAS series binding required"
+        previous, successor = binding["previous"], binding["next"]
+        for identity in (previous, successor):
+            if (not isinstance(identity, dict)
+                    or set(identity) != {"repo_sha", "bundle_sha256", "strategy_sha256",
+                                         "manifest_sha256"}
+                    or not isinstance(identity["repo_sha"], str)
+                    or not re.fullmatch(r"[a-f0-9]{40}", identity["repo_sha"])
+                    or any(not isinstance(identity[key], str) or not SHA.fullmatch(identity[key])
+                           for key in ("bundle_sha256", "strategy_sha256", "manifest_sha256"))):
+                return prefix + "exact old/new runtime pins required"
+        if (previous == successor
+                or successor["bundle_sha256"] != packet["code_fingerprint_sha256"]
+                or successor["strategy_sha256"] != packet["strategy_fingerprint_sha256"]
+                or any(not isinstance(binding[key], str) or not SHA.fullmatch(binding[key])
+                       for key in ("previous_release_packet_sha256", "rollback_bundle_sha256"))):
+            return prefix + "runtime or rollback fingerprint mismatch"
+        stage = Path(__file__).absolute().parent.parent
+        manifest = stage / "v3-paper-inactive-source-manifest.json"
+        if (stage.name != "V3Paper-INACTIVE-" + successor["repo_sha"][:12]
+                or stage.parent.name != "Staging" or not manifest.is_file()
+                or any(p.is_symlink() or getattr(p, "is_junction", lambda: False)()
+                       for p in (manifest, *manifest.parents))
+                or not 1 <= manifest.stat().st_size <= 131072):
+            return prefix + "exact inactive source stage required"
+        raw = manifest.read_bytes()
+        if (hashlib.sha256(raw).hexdigest() != successor["manifest_sha256"]
+                or json.loads(raw)["source_git_sha"] != successor["repo_sha"]):
+            return prefix + "staged successor manifest mismatch"
+        if not 1 <= len(data) <= 65536:
+            return prefix + "bounded evidence required"
+        proof = json.loads(data)
+        if (not isinstance(proof, dict) or proof.get("kind") != PROOF_KIND
+                or proof.get("proof_id") != name
+                or proof.get("cutover_witness_mode") != binding["kind"]
+                or proof.get("fixture_only") is not False
+                or proof.get("real_e2e_fixture_only") is not False):
+            return prefix + "distinct real same-series evidence required"
+        sources = proof["source_originals"]
+        if not isinstance(sources, list) or len(sources) != 3:
+            return prefix + "physical, Cloud and independent review originals required"
+        records, digests, times = {}, {}, {}
+        for item in sources:
+            origin, oid, record, digest = (item[k] for k in (
+                "origin", "original_id", "original_record", "original_sha256"))
+            if (origin not in {"MINIPC_PHYSICAL", "SUPABASE_CLOUD", "WORK"}
+                    or origin in records or not isinstance(oid, str)
+                    or not ORIGINAL_ID.fullmatch(oid) or not isinstance(record, dict)
+                    or record.get("source_id") != oid or record.get("transition") != binding
+                    or record.get("fixture_only") is True
+                    or record.get("real_e2e_fixture_only") is True
+                    or record.get("production_mutated") is not False
+                    or record.get("real_money_actions") is not False
+                    or record.get("dry_run_only") is not True):
+                return prefix + "independent original identity or effect boundary mismatch"
+            canonical = json.dumps(record, sort_keys=True, separators=(",", ":"),
+                                   allow_nan=False).encode("utf-8")
+            if hashlib.sha256(canonical).hexdigest() != digest:
+                return prefix + "original receipt digest mismatch"
+            stamp = datetime.fromisoformat(record["observed_at_utc"].replace("Z", "+00:00"))
+            if stamp.utcoffset() is None:
+                return prefix + "original observation timezone missing"
+            records[origin], digests[origin], times[origin] = record, digest, stamp
+        host, cloud, review = (records[k] for k in ("MINIPC_PHYSICAL", "SUPABASE_CLOUD", "WORK"))
+        if (abs((times["MINIPC_PHYSICAL"] - times["SUPABASE_CLOUD"]).total_seconds()) > 90
+                or times["WORK"] < max(times["MINIPC_PHYSICAL"], times["SUPABASE_CLOUD"])):
+            return prefix + "independent observation chronology mismatch"
+        host_checks = (
+            "original_task_identity_and_source_pins_verified",
+            "previous_signed_release_packet_verified",
+            "physical_writer_fence_dry_run_passed",
+            "single_writer_exclusion_tested",
+            "precommit_original_backup_verified",
+            "precommit_restore_only_before_cloud_commit_tested",
+            "old_supervisor_intake_rearm_fence_tested",
+            "unknown_python_worker_blocks_unclassified",
+            "partial_restore_keeps_fence_until_actual_worker_ack",
+            "compatible_rollback_runtime_tested",
+            "original_positions_journal_and_ack_preserved_tested",
+        )
+        cloud_checks = (
+            "single_active_unique_index_present",
+            "expected_runtime_identity_cas_dry_run_passed",
+            "stale_runtime_identity_cas_rejected_tested",
+            "ambiguous_cloud_outcome_quarantines_both_tested",
+            "postcommit_no_predecessor_restart_tested",
+        )
+        if (host.get("computer_name") != "MINI-PC"
+                or host.get("new_v3_writer_started") is not False
+                or host.get("production_writer_changed") is not False
+                or host.get("observed_active_series_id") != postcas_runtime_series
+                or host.get("observed_active_runtime") != previous
+                or any(host.get(k) is not True for k in host_checks)):
+            return prefix + "physical fence, compatible rollback or position continuity incomplete"
+        cloud_identity = {k: previous[k] for k in ("repo_sha", "bundle_sha256", "strategy_sha256")}
+        if (cloud.get("project_ref") != PRODUCTION_ORIGINAL_PROJECT
+                or cloud.get("read_only") is not True
+                or cloud.get("active_series_count") != 1
+                or type(cloud.get("active_series_count")) is not int
+                or cloud.get("observed_active_series_id") != postcas_runtime_series
+                or cloud.get("observed_active_runtime") != cloud_identity
+                or cloud.get("active_paper_series_changed") is not False
+                or cloud.get("cloud_cas_performed") is not False
+                or cloud.get("series_rotation_performed") is not False
+                or any(cloud.get(k) is not True for k in cloud_checks)):
+            return prefix + "original Cloud runtime CAS or single-series boundary incomplete"
+        if (review.get("independent_original_receipts_verified") is not True
+                or review.get("verified_receipt_sha256") != {
+                    k: digests[k] for k in ("MINIPC_PHYSICAL", "SUPABASE_CLOUD")}
+                or review.get("same_series_transition_reviewed") is not True):
+            return prefix + "independent exact-original review missing"
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, OverflowError):
+        return prefix + "invalid or incomplete original transition evidence"
+    return None
+
+
 def _pr692_original_proof_pins(*, pr699: bool = False,
                                postcas_reuse: bool = False) -> tuple[str, str] | None:
     """Keep historical proof bytes only on the observed equivalent stage.
@@ -1576,7 +1710,11 @@ def validate_experimental_paper_packet(root: Path, revision: str,
             name,data,expected_code_sha=packet.get("code_fingerprint_sha256"),
             expected_strategy_sha=packet.get("strategy_fingerprint_sha256"),free_rule=free_rule)
         # BEGIN PR692 ORIGINAL PROOF REUSE
-        if content_error and retained_pins and retained.get(name) == digest:
+        if (name == "V3_SINGLE_WRITER_FENCE_CLOUD_CAS_DRYRUN"
+                and "same_series_runtime_transition" in packet):
+            content_error = _same_series_runtime_transition_error(
+                name, data, packet, postcas_runtime_series)
+        elif content_error and retained_pins and retained.get(name) == digest:
             content_error = _evidence_content_error(
                 name,data,expected_code_sha=retained_pins[0],
                 expected_strategy_sha=retained_pins[1],free_rule=True)
