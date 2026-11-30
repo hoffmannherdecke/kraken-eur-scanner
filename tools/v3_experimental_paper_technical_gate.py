@@ -1375,6 +1375,24 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
                 or regression.get("isolated_current_source_only") is not True):
             return prefix + "current affected-scope regression incomplete"
 
+        output_path = regression["output_evidence_path"]
+        if (not isinstance(output_path, str) or not output_path.startswith("research/")
+                or Path(output_path).is_absolute() or ".." in Path(output_path).parts):
+            return prefix + "bounded actual regression output path required"
+        output = bounded(root / output_path, 262144, research)
+        if hashlib.sha256(output).hexdigest() != regression["output_sha256"]:
+            return prefix + "actual regression output digest mismatch"
+        log = output.decode("utf-8")
+        counts = re.findall(r"(?m)^Ran (\d+) tests? in [^\r\n]+$", log)
+        results = re.findall(r"(?m)^([^\r\n]+) \.\.\. ok[ \t]*\r?$", log)
+        if (counts != [str(regression["tests_run"])]
+                or len(results) != regression["tests_run"]
+                or len(set(results)) != len(results)
+                or not re.search(r"(?m)^OK\s*\Z", log)
+                or any(not any(re.search(r"\(" + re.escape(module) + r"\.[^)]+\)$", result)
+                               for result in results) for module in modules)):
+            return prefix + "actual targeted regression result incomplete"
+
         scoped = review["retained_original_scope_reviews"][name]
         dispositions = scoped["changed_files"]
         if (scoped.get("kind") != "V3_SAME_SERIES_RETAINED_ORIGINAL_SCOPE_V1"
@@ -1846,6 +1864,8 @@ def validate_experimental_paper_packet(root: Path, revision: str,
         "V3_JOURNAL_REASONS_ERRORS_6H24H_FOLLOWUP_CENSURE": "6759eb883486ba9fa59f27b35d2616409e06812999f91bb9e17358ec81fa4098",
     }
     if "historical_proof_reuse" in packet:
+        if "same_series_runtime_transition" in packet:
+            block("same-series runtime evidence cannot relabel historical proof reuse")
         if free_rule and packet["historical_proof_reuse"] == "PR692_ORIGINALS_EXACT_STAGE_EQUIVALENCE_V1":
             retained_pins = _pr692_original_proof_pins()
             pr699_pins = _pr692_original_proof_pins(pr699=True)
