@@ -107,6 +107,39 @@ def _one(rows, phase):
     return match[0] if match else None
 
 
+def _policy_lineage_step(data, current, previous_at, event_at):
+    """Fold an immutable strategic receipt, without resetting any trade state.
+
+    Migration metadata is provenance from the authenticated position contract,
+    not an independent authorization. The native signed packet remains the
+    only production entry point. Rollback is a new forward-dated migration.
+    """
+    digest = data.get("exit_policy_sha256")
+    migration = data.get("exit_policy_migration")
+    if digest is None:
+        if "exit_policy_migration" in data:
+            raise ValueError("migration without policy fingerprint")
+        return current
+    if not HEX.fullmatch(str(digest)):
+        raise ValueError("invalid protection policy fingerprint")
+    if current in (None, digest):
+        if "exit_policy_migration" in data:
+            raise ValueError("unexpected or repeated policy migration")
+        return digest
+    keys = {"previous_exit_policy_sha256", "next_exit_policy_sha256",
+            "effective_from_utc", "owner_strategy_decision_sha256",
+            "economic_evidence_sha256", "strategy_fingerprint_sha256"}
+    if (not isinstance(migration, dict) or set(migration) != keys
+            or migration["previous_exit_policy_sha256"] != current
+            or migration["next_exit_policy_sha256"] != digest
+            or not all(isinstance(migration[k],str) and HEX.fullmatch(migration[k]) for k in
+                       ("owner_strategy_decision_sha256", "economic_evidence_sha256",
+                        "strategy_fingerprint_sha256"))
+            or not previous_at < clock(migration["effective_from_utc"]) <= event_at):
+        raise ValueError("existing protection requires explicit strategy migration")
+    return digest
+
+
 def position_inventory(journal: Path, series_id: str, ack_file: Path) -> dict:
     """Extend the AP2 inventory: a complete journal fold, not a follow-up list.
 
@@ -225,7 +258,6 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path) -> dict:
             updates = sorted((r for r in rows if r["phase"]=="PAPER_STOP_UPDATE"),
                              key=lambda r:r["data"]["protection_sequence"])
             previous_time = at
-            policy_hash = None
             for seq,u in enumerate(updates,1):
                 d = u["data"]; t = clock(u["known_at_utc"])
                 basis = d["protection_basis_id"]
@@ -236,26 +268,35 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path) -> dict:
                 if (u["result"]!="PASS" or u["event_key"]!=f"STOP_{seq:06d}" or d["protection_sequence"]!=seq
                         or not _same_position(fill,u) or t<=previous_time or basis!=newest or t<bat
                         or (stage2 is not None and t<clock(stage2["known_at_utc"]))
-                        or not HEX.fullmatch(str(digest)) or (policy_hash is not None and digest!=policy_hash)
+                        or not HEX.fullmatch(str(digest))
                         or not _same(_number(d["previous_stop_eur"]),stop)
                         or not stop<new_stop<_number(d["bid_eur"])
                         or not _same(_number(d["position_remaining_qty"]),bqty)
                         or not _same(_number(d["position_cost_eur"]),bcost)
                         or new_stop*bqty*(1-SLIPPAGE)*(1-FEE)<bcost-1e-8):
                     raise ValueError("unreconciled persistent protection chain")
-                stop, previous_time, policy_hash = new_stop,t,digest
+                stop, previous_time = new_stop,t
                 trade_ids.append(event_id(u))
             if partial is not None and "exit_policy_sha256" in partial["data"]:
-                pd=partial["data"]; digest=pd["exit_policy_sha256"]
-                if (not HEX.fullmatch(str(digest)) or policy_hash not in (None,digest)
-                        or pd.get("protection_basis_id")!=event_id(stage2 or fill)):
+                if partial["data"].get("protection_basis_id")!=event_id(stage2 or fill):
                     raise ValueError("partial exit policy/basis conflict")
-                policy_hash=digest
+            # Policy transitions follow actual receipt chronology, not the
+            # accounting fold order (partial quantity is folded before stops).
+            # All original amount/basis/sequence/strict stop checks above stay.
+            policy_hash = None
+            policy_at = at
+            policy_events = [*updates, *([stage2] if stage2 else []),
+                             *([partial] if partial else []), *([exit_row] if exit_row else [])]
+            for event in sorted(policy_events, key=lambda row: clock(row["known_at_utc"])):
+                event_at = clock(event["known_at_utc"])
+                if event["phase"]=="PAPER_STAGE2" and "exit_policy_migration" in event["data"]:
+                    raise ValueError("Stage2 cannot migrate exit policy")
+                policy_hash = _policy_lineage_step(event["data"], policy_hash, policy_at, event_at)
+                policy_at = event_at
             last=max(last,previous_time)
             if exit_row is not None:
                 e = exit_row["data"]
                 if "exit_policy_sha256" in e and (not HEX.fullmatch(str(e["exit_policy_sha256"]))
-                        or policy_hash not in (None,e["exit_policy_sha256"])
                         or e.get("protection_basis_id")!=event_id(partial or stage2 or fill)):
                     raise ValueError("terminal exit policy/basis conflict")
                 if (exit_row["result"] != "CLOSED" or exit_row["event_key"] != "TERMINAL" or not _same_position(fill, exit_row)
@@ -356,12 +397,20 @@ def validate_position_execution_contract(contract, series_id, strategy_sha256):
     keys={"kind","series_id","strategy_fingerprint_sha256","explicit_owner_strategy_decision",
           "owner_strategy_decision_sha256","economic_evidence_sha256","budget_source_sha256",
           "initial_budget_eur","effective_from_utc","existing_positions_policy","exit_policy","stage2_policy"}
-    if (not isinstance(contract,dict) or set(contract)!=keys or contract["kind"]!="V3_POSITION_EXECUTION_CONTRACT_V1"
+    if (not isinstance(contract,dict) or set(contract)-{"existing_policy_migrations"}!=keys or contract["kind"]!="V3_POSITION_EXECUTION_CONTRACT_V1"
             or contract["series_id"]!=series_id or contract["strategy_fingerprint_sha256"]!=strategy_sha256
             or contract["explicit_owner_strategy_decision"]!="APPROVED_PAPER_EXIT_PARAMETERS_AND_BUDGET"
             or not all(HEX.fullmatch(str(contract[k])) for k in ("strategy_fingerprint_sha256","owner_strategy_decision_sha256","economic_evidence_sha256","budget_source_sha256"))
             or contract["existing_positions_policy"] not in ("ORIGINAL_STOP_ONLY","APPROVED_EXIT_RULES_FROM_CUTOVER")):
         raise ValueError("exact separately approved position execution contract required")
+    if "existing_policy_migrations" in contract:
+        migrations=contract["existing_policy_migrations"]
+        if (contract["existing_positions_policy"]!="APPROVED_EXIT_RULES_FROM_CUTOVER"
+                or not isinstance(migrations,dict) or not 1<=len(migrations)<=100
+                or any(not isinstance(cid,str) or not 1<=len(cid)<=150
+                       or not isinstance(digest,str) or not HEX.fullmatch(digest)
+                       for cid,digest in migrations.items())):
+            raise ValueError("exact explicit existing-position migration map required")
     budget=_number(contract["initial_budget_eur"])
     clock(contract["effective_from_utc"])
     policy=contract["exit_policy"]
@@ -426,7 +475,20 @@ def execution_policies(inv,contract,now):
     for cid,p in inv["positions"].items():
         existing=clock(p["fill"]["known_at_utc"])<cutover
         if not existing or contract["existing_positions_policy"]=="APPROVED_EXIT_RULES_FROM_CUTOVER":
-            exits[cid]={**contract["exit_policy"],"candidate_id":cid}
+            policy={**contract["exit_policy"],"candidate_id":cid}
+            digest=hashlib.sha256(json.dumps(policy,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
+            current=p.get("protection_policy_sha256")
+            prior=contract.get("existing_policy_migrations",{}).get(cid)
+            if existing and current not in (None,digest) and prior is not None:
+                policy["exit_policy_migration"]={
+                    "previous_exit_policy_sha256":prior,
+                    "next_exit_policy_sha256":digest,
+                    "effective_from_utc":contract["effective_from_utc"],
+                    "owner_strategy_decision_sha256":contract["owner_strategy_decision_sha256"],
+                    "economic_evidence_sha256":contract["economic_evidence_sha256"],
+                    "strategy_fingerprint_sha256":contract["strategy_fingerprint_sha256"],
+                }
+            exits[cid]=policy
         # Never backdate or re-arm Stage2 for pre-cutover positions.
         if not existing and contract["stage2_policy"] is not None:
             s=contract["stage2_policy"]
@@ -600,8 +662,10 @@ def strategic_protection(p, q, now, policy, assembled):
     keys={"candidate_id","break_even_r","atr_period","momentum_period","momentum_band_atr",
           "atr_multiples","time_review_minutes","partial_r","partial_fraction","min_partial_eur"}
     f=p["fill"]; t=clock(now)
-    if not isinstance(policy,dict) or set(policy)!=keys or policy["candidate_id"]!=f["candidate_id"]:
+    if not isinstance(policy,dict) or set(policy)-{"exit_policy_migration"}!=keys or policy["candidate_id"]!=f["candidate_id"]:
         raise ValueError("exact explicit exit policy required")
+    policy=dict(policy)
+    migration=policy.pop("exit_policy_migration",None)
     ap,mp,tr=(policy[k] for k in ("atr_period","momentum_period","time_review_minutes"))
     if not all(type(v) is int and 1<=v<=4320 for v in (ap,mp,tr)):
         raise ValueError("bounded policy windows required")
@@ -611,8 +675,10 @@ def strategic_protection(p, q, now, policy, assembled):
         raise ValueError("explicit regime and partial parameters required")
     multiples={k:_number(v) for k,v in multiples.items()}
     digest=hashlib.sha256(json.dumps(policy,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
-    if p.get("protection_policy_sha256") not in (None,digest):
-        raise ValueError("existing protection requires explicit strategy migration")
+    current=p.get("protection_policy_sha256")
+    _policy_lineage_step({"exit_policy_sha256":digest, **({"exit_policy_migration":migration} if migration is not None else {})},
+                         current,p.get("last_transition_at",clock(f["known_at_utc"])),t)
+    migration_data={"exit_policy_migration":migration} if migration is not None else {}
     require_prospective_assembled_path(assembled=assembled,pair=f["pair"])
     if clock(assembled["captured_at_utc"])>t:
         raise ValueError("future path")
@@ -635,7 +701,7 @@ def strategic_protection(p, q, now, policy, assembled):
         if receipt is None: return None
         return make_receipt(series_id=f["series_id"],revision=f["revision"],candidate_id=f["candidate_id"],pair=f["pair"],
             event_time_utc=f["event_time_utc"],known_at_utc=now,phase=receipt["phase"],result=receipt["result"],event_key=receipt["event_key"],
-            data={**receipt["data"],"exit_policy_sha256":digest,"protection_basis_id":p["basis_id"],"market_phase_evidence":evidence})
+            data={**receipt["data"],"exit_policy_sha256":digest,"protection_basis_id":p["basis_id"],"market_phase_evidence":evidence,**migration_data})
     risk=p["cost"]-p["qty"]*p.get("initial_stop",p["stop"])*(1-SLIPPAGE)*(1-FEE)
     net=p["qty"]*q["bid"]*(1-SLIPPAGE)*(1-FEE)-p["cost"]
     age=(t-clock(f["known_at_utc"])).total_seconds()/60
@@ -651,11 +717,11 @@ def strategic_protection(p, q, now, policy, assembled):
                 event_time_utc=f["event_time_utc"],known_at_utc=now,phase="PAPER_STOP_UPDATE",result="PASS",event_key=f"STOP_{seq:06d}",
                 data={"previous_stop_eur":p["stop"],"validated_stop_eur":stop,"bid_eur":q["bid"],"ask_eur":q["ask"],
                       "position_remaining_qty":p["qty"],"position_cost_eur":p["cost"],"protection_basis_id":p["basis_id"],
-                      "protection_sequence":seq,"exit_policy_sha256":digest,"market_phase_evidence":evidence,
+                      "protection_sequence":seq,"exit_policy_sha256":digest,"market_phase_evidence":evidence,**migration_data,
                       "input_known_at_utc":q["received_at"].isoformat()})
             return {"status":"TIGHTEN","receipt":r,"evidence":evidence}
     if regime!="RISING":
-        r=_trade_receipt(p,q,now,partial_policy={"candidate_id":f["candidate_id"],"partial_fraction":pf,"min_net_gain_r":pr,"min_partial_eur":minimum,"exit_policy_sha256":digest})
+        r=_trade_receipt({**p,"protection_policy_sha256":digest},q,now,partial_policy={"candidate_id":f["candidate_id"],"partial_fraction":pf,"min_net_gain_r":pr,"min_partial_eur":minimum,"exit_policy_sha256":digest})
         if r is not None: return {"status":"PARTIAL","receipt":evidenced(r),"evidence":evidence}
     return {"status":"HOLD","evidence":evidence}
 
