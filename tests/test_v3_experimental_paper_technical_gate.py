@@ -1676,6 +1676,34 @@ class SameSeriesRuntimeTransitionTests(unittest.TestCase):
         self.write_raw(json.dumps(proof).encode("utf-8"))
         self.assertTrue(self.validate(self.series))
 
+    def test_native_dispatch_passes_explicit_same_series_scope_not_legacy_alias(self):
+        from paper_evaluator import v3_paper_minipc_native_launcher_v1 as native
+        self.packet["strategy_revision"] = native.REVISION
+        self.write_proof()
+        args = dict(phase="CLOUD_RECEIPT_ACK", series_id=self.series,
+                    repo_sha=self.binding["next"]["repo_sha"],
+                    bundle_sha256=self.packet["code_fingerprint_sha256"],
+                    strategy_sha256=self.packet["strategy_fingerprint_sha256"],
+                    journal=self.root, capture_dir=self.root, model_reservations=self.root,
+                    ack_file=self.root, read_active_series=Mock())
+        owner = Mock(side_effect=AssertionError("owner must not be called on rejected proof"))
+        with patch.object(native, "validate_one_owner_contract"), patch.object(
+                native, "validate_experimental_paper_packet", return_value=["test stop"]) as validate:
+            with self.assertRaisesRegex(ValueError, "six independent"):
+                native.dispatch_after_native_release_readback(
+                    originalhost_readback=owner, release_root=self.root,
+                    release_packet=self.packet, **args)
+            validate.assert_called_once_with(self.root, native.REVISION, self.packet,
+                                             postcas_runtime_series=self.series)
+            validate.reset_mock()
+            self.packet["historical_proof_reuse"] = "PR699_PR700_EXACT_POSTCAS_REUSE_20261124_V1"
+            with self.assertRaisesRegex(ValueError, "cannot relabel"):
+                native.dispatch_after_native_release_readback(
+                    originalhost_readback=owner, release_root=self.root,
+                    release_packet=self.packet, **args)
+            validate.assert_not_called()
+            owner.assert_not_called()
+
     def test_current_packet_and_remaining_five_proofs_still_required(self):
         self.write_proof()
         self.packet["code_fingerprint_sha256"] = "0" * 64
