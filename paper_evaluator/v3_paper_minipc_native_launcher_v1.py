@@ -534,7 +534,10 @@ def dispatch_after_native_release_readback(*,
     # the authenticated current repeated-runtime authority below can run it.
     postcas_reuse = (release_packet.get("historical_proof_reuse") ==
                      "PR699_PR700_EXACT_POSTCAS_REUSE_20261124_V1")
-    if postcas_reuse:
+    same_series_transition = "same_series_runtime_transition" in release_packet
+    if same_series_transition and "historical_proof_reuse" in release_packet:
+        raise ValueError("same-series runtime evidence cannot relabel historical proof reuse")
+    if postcas_reuse or same_series_transition:
         proof_errors = validate_experimental_paper_packet(
             release_root, REVISION, release_packet,
             postcas_runtime_series=phase_args["series_id"])
@@ -695,7 +698,7 @@ def dispatch_after_native_release_readback(*,
             raise ValueError("native originalhost release readback stale or future")
     except (KeyError, AttributeError, TypeError, OverflowError) as exc:
         raise ValueError("native originalhost readback timestamp invalid") from exc
-    if postcas_reuse or unbounded_packet:
+    if postcas_reuse or same_series_transition or unbounded_packet:
         # The signed originalhost provider has already checked the live
         # committed CAS receipt, activation binding and exact runtime spec.
         # A historical proof must never authorize a one-shot/pre-CAS path.
