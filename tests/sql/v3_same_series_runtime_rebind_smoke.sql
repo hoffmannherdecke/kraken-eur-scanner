@@ -1,0 +1,139 @@
+-- Only included by existing disposable PostgreSQL 17 architecture smoke.
+-- Synthetic rows and pins are not Originalhost/Cloud release evidence.
+-- The surrounding original CAS fixture owns the transaction and rollback.
+\set ON_ERROR_STOP on
+set local v3_same_series.scope='V3_PAPER_SAME_SERIES_INSTALL';
+select set_config('v3_same_series.ci_original_reader_sha256',
+ encode(sha256(convert_to(pg_get_functiondef(
+  'v3_cas_audit.read_paper_release_epoch_v1(text)'::regprocedure),'UTF8')),'hex'),true) \gset
+\i /v3_ci/v3_same_series_ci_unlocked.sql
+
+-- Assert the original role boundary, not only the direct ACL text.
+do $acl$
+declare role_name text;
+begin
+ foreach role_name in array array['anon','authenticated','service_role',
+   'v3_cas_audit_reader','v3_cas_audit_reader_actor','v3_cas_executor',
+   'v3_cas_executor_actor','v3_cas_audit_writer','v3_cas_audit_writer_actor'] loop
+  if has_table_privilege(role_name,'v3_cas_audit.runtime_rebind_v1','INSERT,UPDATE,DELETE,TRUNCATE')
+     or has_function_privilege(role_name,
+       'v3_cas_audit.rebind_paper_runtime_v1(text,text,text,text,text,text)','EXECUTE') then
+   raise exception 'same-series foreign write authority: %',role_name;
+  end if;
+ end loop;
+end $acl$;
+
+-- Before any rebind, the independent reader must remain backward compatible.
+set session authorization v3_cas_audit_reader_actor;
+set role v3_cas_audit_reader;
+do $before$
+declare r jsonb;
+begin
+ r:=v3_cas_audit.read_paper_release_epoch_v1('V3CAS-AUDIT-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+ if r->>'state' is distinct from 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE'
+    or r->>'repo_sha' is distinct from repeat('d',40)
+    or r ? 'same_series_runtime_transition' then
+  raise exception 'historical reader compatibility drift';
+ end if;
+end $before$;
+reset role;
+set session authorization postgres;
+
+set local v3_same_series.scope='V3_PAPER_SAME_SERIES_REBIND';
+do $cas$
+declare
+ epoch constant text:='V3CAS-AUDIT-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+ old_config jsonb; sid text; trans jsonb; old_id jsonb; next_id jsonb;
+ raw text; digest text; r jsonb; before_epoch jsonb; caught boolean;
+begin
+ select series_id,config into strict sid,old_config from public.paper_series where status='active';
+ select to_jsonb(e) into strict before_epoch from v3_cas_audit.epoch_v1 e where epoch_id=epoch;
+ old_id:=jsonb_build_object('repo_sha',old_config->>'release_repo_sha',
+  'bundle_sha256',old_config->>'runtime_bundle_fingerprint_sha256',
+  'strategy_sha256',old_config->>'strategy_fingerprint_sha256','manifest_sha256',repeat('1',64));
+ next_id:=jsonb_build_object('repo_sha',repeat('9',40),'bundle_sha256',repeat('8',64),
+  'strategy_sha256',repeat('7',64),'manifest_sha256',repeat('2',64));
+ trans:=jsonb_build_object('kind','V3_SAME_SERIES_RUNTIME_TRANSITION_V1','series_id',sid,
+  'previous',old_id,'next',next_id,'previous_release_packet_sha256',repeat('3',64),
+  'rollback_bundle_sha256',repeat('4',64));
+ raw:=trans::text; digest:=encode(sha256(convert_to(raw,'UTF8')),'hex');
+
+ -- A caller's invalid transition digest must not change active state.
+ caught:=false;
+ begin
+  perform v3_cas_audit.rebind_paper_runtime_v1(epoch,raw,repeat('0',64),repeat('5',64),repeat('6',64),repeat('a',64));
+ exception when others then
+  if sqlerrm<>'V3_SAME_SERIES_AUTHORITY_OR_INPUT_HOLD' then raise; end if;
+  caught:=true;
+ end;
+ if not caught or exists(select from v3_cas_audit.runtime_rebind_v1)
+    or (select config from public.paper_series where series_id=sid) is distinct from old_config then
+  raise exception 'incorrect transition digest was accepted';
+ end if;
+
+ -- Exact CAS, no second series, no historical epoch rewrite.
+ r:=v3_cas_audit.rebind_paper_runtime_v1(epoch,raw,digest,repeat('5',64),repeat('6',64),repeat('a',64));
+ if r->>'kind' is distinct from 'V3_SAME_SERIES_RUNTIME_REBIND_V1'
+    or r->'next' is distinct from next_id or (r->>'ordinal')::int<>1
+    or (select count(*) from public.paper_series where status='active')<>1
+    or (select config from public.paper_series where series_id=sid) is distinct from
+      old_config||jsonb_build_object('release_repo_sha',repeat('9',40),
+       'runtime_bundle_fingerprint_sha256',repeat('8',64),'strategy_fingerprint_sha256',repeat('7',64))
+    or (select to_jsonb(e) from v3_cas_audit.epoch_v1 e where epoch_id=epoch) is distinct from before_epoch
+    or (select count(*) from v3_cas_audit.runtime_rebind_v1)<>1 then
+  raise exception 'same-series exact CAS or historic preservation failed';
+ end if;
+ -- Neither stale previous identity nor repeated dispatch may be accepted.
+ caught:=false;
+ begin
+  perform v3_cas_audit.rebind_paper_runtime_v1(epoch,raw,digest,repeat('b',64),repeat('c',64),repeat('d',64));
+ exception when others then
+  if sqlerrm<>'V3_SAME_SERIES_STALE_OR_UNSAFE_RUNTIME' then raise; end if;
+  caught:=true;
+ end;
+ if not caught or (select count(*) from v3_cas_audit.runtime_rebind_v1)<>1 then
+  raise exception 'stale predecessor CAS accepted';
+ end if;
+ if (select followup->>'horizon6h' from public.paper_candidate_outcomes where candidate_id='preserve-old-wait')<>'PENDING'
+    or (select status from public.paper_trade_results where candidate_id='preserve-old-open-trade')<>'OPEN' then
+  raise exception 'historical positions or followup changed';
+ end if;
+end $cas$;
+
+set session authorization v3_cas_audit_reader_actor;
+set role v3_cas_audit_reader;
+do $after$
+declare r jsonb;
+begin
+ r:=v3_cas_audit.read_paper_release_epoch_v1('V3CAS-AUDIT-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+ if r->>'state' is distinct from 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE'
+    or r->>'release_commit' is distinct from repeat('d',40)
+    or r->>'repo_sha' is distinct from repeat('9',40)
+    or r->'same_series_runtime_transition'->'next'->>'bundle_sha256' is distinct from repeat('8',64)
+    or r->>'runtime_transition_approval_sha256' is distinct from repeat('5',64)
+    or r->>'runtime_transition_stop_receipt_sha256' is distinct from repeat('6',64)
+    or r->>'runtime_transition_release_packet_sha256' is distinct from repeat('a',64)
+    or coalesce(r->>'runtime_transition_sha256','') !~ '^[a-f0-9]{64}$' then
+  raise exception 'independent same-series witness mismatch';
+ end if;
+end $after$;
+reset role;
+set session authorization postgres;
+
+-- Rewriting only the service-role-writable runtime config cannot forge the
+-- protected reader witness, including a return to the historical CAS commit.
+savepoint rebind_drift;
+update public.paper_series set config=config||jsonb_build_object('release_repo_sha',repeat('d',40)) where status='active';
+set session authorization v3_cas_audit_reader_actor;
+set role v3_cas_audit_reader;
+do $drift$
+begin
+ perform v3_cas_audit.read_paper_release_epoch_v1('V3CAS-AUDIT-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+ raise exception 'same-series config drift was signed';
+exception when others then
+ if sqlerrm<>'V3_PAPER_FOLLOWUP_POSTCAS_SUCCESSOR_HOLD' then raise; end if;
+end $drift$;
+reset role;
+set session authorization postgres;
+rollback to rebind_drift;
+\echo V3_SAME_SERIES_PG17_ATOMIC_REBIND_READER_ACL_AND_DRIFT_PASS
