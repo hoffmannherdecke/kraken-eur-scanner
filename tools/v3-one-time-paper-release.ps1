@@ -72,7 +72,7 @@ function Read-V3PaperIndependentReceipt([object]$Context,[string]$Json,[string]$
  $rbProperty=$Context.authorization.claims.bindings.PSObject.Properties['same_series_runtime_transition_binding']
  if($null -ne $rbProperty){
   $rb=$rbProperty.Value
-  if([string]$Context.authorization.claims.scope -cne 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -or
+  if([string]$Context.authorization.claims.scope -cnotin @('V3_PAPER_RUNTIME_UNTIL_REVOKED','V3_PAPER_ACTIVATE','V3_PAPER_SAME_SERIES_PREPARE_START') -or
      $null -eq $rb -or [string]$rb.historical_cas_commit -cnotmatch '^[a-f0-9]{40}$' -or
      [string]$r.kind -cne 'V3_PAPER_RELEASE_EPOCH_READER_V1' -or
      [string]$r.state -cne 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' -or
@@ -986,7 +986,7 @@ function Invoke-V3OneTimePaperRelease {
  [string]$PaperPlanJson,[string]$RuntimeSpecJson,[string]$HostReceiptJson,[string]$HostReceiptCms,
  [Security.SecureString]$PostgresPassword,[string]$CaFile,[switch]$ReplaceExistingCas)
  $scope=@{PaperOpenEpoch='CLOUD_STAGE4_EPOCH_OPEN';PaperSealEpoch='CLOUD_STAGE5_EPOCH_SEAL';PaperPrepare='V3_PAPER_PREPARE';PaperStop='V3_PAPER_STOP';PaperCas='V3_PAPER_CAS';InstallPaperCas='V3_PAPER_CAS_INSTALL';
-  PaperActivate='V3_PAPER_ACTIVATE';PaperRollback='V3_PAPER_ROLLBACK';PaperPostStopFenceArchive='V3_PAPER_POSTSTOP_FENCE_ARCHIVE';PaperPostArchiveRestore='V3_PAPER_POSTARCHIVE_RESTORE';PaperHostReadback='V3_PAPER_RUNTIME';PaperRuntimeBootstrap='V3_PAPER_RUNTIME';PaperResume='V3_PAPER_RESUME';PaperSameSeriesStop='V3_PAPER_SAME_SERIES_STOP';PaperSameSeriesRebind='V3_PAPER_SAME_SERIES_REBIND'}[$Mode]
+  PaperActivate='V3_PAPER_ACTIVATE';PaperRollback='V3_PAPER_ROLLBACK';PaperPostStopFenceArchive='V3_PAPER_POSTSTOP_FENCE_ARCHIVE';PaperPostArchiveRestore='V3_PAPER_POSTARCHIVE_RESTORE';PaperHostReadback='V3_PAPER_RUNTIME';PaperRuntimeBootstrap='V3_PAPER_RUNTIME';PaperResume='V3_PAPER_RESUME';PaperSameSeriesStop='V3_PAPER_SAME_SERIES_STOP';PaperSameSeriesRebind='V3_PAPER_SAME_SERIES_REBIND';PaperSameSeriesPrepareStart='V3_PAPER_SAME_SERIES_PREPARE_START'}[$Mode]
  if(-not $scope){throw 'V3_PAPER_UNKNOWN_MODE'}
  if($ReplaceExistingCas -and $Mode -cne 'InstallPaperCas'){throw 'V3_CAS_REPLACEMENT_MODE_HOLD'}
  Assert-V3PaperOriginalHost $Mode $PackageRoot $ExpectedReleaseCommit
@@ -1035,6 +1035,10 @@ function Invoke-V3OneTimePaperRelease {
   $ctx=[pscustomobject]@{authorization=$auth;commit=$ExpectedReleaseCommit;plan=$null;
    fence=(Get-V3PaperFencePath)}
   $casReceiptHash=if($Mode -eq 'PaperActivate'){Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $HostReceiptJson)}
+  elseif($Mode -ceq 'PaperSameSeriesPrepareStart'){
+   if([string]$b.host_receipt_sha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_REBIND_PREPARE_SIGNED_READER_PIN_HOLD'}
+   [string]$b.host_receipt_sha256
+  }
   $receipt=if($Mode -ne 'PaperOpenEpoch'){Read-V3PaperIndependentReceipt $ctx $HostReceiptJson $HostReceiptCms $casReceiptHash}
   if($Mode -in @('PaperHostReadback','PaperRuntimeBootstrap')){
    $spec=Read-V3PaperPinnedJson $RuntimeSpecJson $b.runtime_spec_sha256
@@ -1161,6 +1165,12 @@ function Invoke-V3OneTimePaperRelease {
   $base=Get-V3PaperStateBase $auth.claims.release_id
   $casLatch=$base+'.cas.attempted.json'
   Assert-V3PaperDeadline $ctx
+  if($Mode -ceq 'PaperSameSeriesPrepareStart'){
+   if(-not $inventory.ContainsKey('tools/v3-one-time-paper-same-series.ps1')){throw 'V3_REBIND_SIGNED_ARTIFACTS_REQUIRED'}
+   . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
+   $intakePair=Open-V3PaperIntakePair
+   return Invoke-V3PaperSameSeriesPrepareStart $ctx $receipt $PackageRoot $RuntimeSpecJson $ExpectedAuthorityAdmissionSha256 $inventory
+  }
   # After a possible CAS, recovery must also reach an already enabled task
   # whose exact disabled definition was signed before activation.
   $allowEnabledWriter=$Mode -in @('PaperResume','PaperRollback') -and [IO.File]::Exists($casLatch)
@@ -1379,12 +1389,19 @@ function Invoke-V3OneTimePaperRelease {
    return @{kind='V3_PAPER_CAS_RETURNED_INDEPENDENT_COMMIT_READER_REQUIRED';retry_authorized=$false}
   }
   if($Mode -eq 'PaperActivate'){
-   if([string]$f.phase -cne 'QUIESCED' -or -not [IO.File]::Exists($casLatch) -or [string]$receipt.state -cne 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' -or
+   $sameSeriesActivation=$null -ne $plan.PSObject.Properties['same_series_runtime_transition_binding']
+   $expectedPhase=if($sameSeriesActivation){'CLOUD_COMMITTED'}else{'QUIESCED'}
+   if([string]$f.phase -cne $expectedPhase -or -not [IO.File]::Exists($casLatch) -or [string]$receipt.state -cne 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' -or
       [string]$receipt.kind -cne 'V3_PAPER_RELEASE_EPOCH_READER_V1' -or
       [string]$receipt.successor_series_id -cne [string]$plan.series_id -or
       [string]$receipt.repo_sha -cne $ctx.commit -or [string]$receipt.bundle_sha256 -cne [string]$plan.bundle_sha256 -or
       [string]$receipt.strategy_sha256 -cne [string]$plan.strategy_sha256){throw 'V3_PAPER_COMMITTED_INDEPENDENT_READER_REQUIRED'}
-   $epoch=Assert-V3PaperEpochPlan $ctx $inventory
+   if($sameSeriesActivation){
+    if(-not $inventory.ContainsKey('tools/v3-one-time-paper-same-series.ps1')){throw 'V3_REBIND_SIGNED_ARTIFACTS_REQUIRED'}
+    . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
+    $null=Assert-V3SameSeriesActivationPrepared $ctx $receipt
+    $epoch=$plan.cas_epoch
+   }else{$epoch=Assert-V3PaperEpochPlan $ctx $inventory}
    Assert-V3PaperEpochReceipt $receipt $epoch
    foreach($key in @('preinvoke_epoch_id','preinvoke_intent_id','preinvoke_request_sha256','preinvoke_source_sha256',
      'preinvoke_fence_sha256','preinvoke_inhibit_receipt_sha256')){
@@ -1434,10 +1451,14 @@ function Invoke-V3OneTimePaperRelease {
    Assert-V3PaperDeadline $runtimeContext
    Assert-V3PaperDeadline $ctx
    Write-V3PaperReceipt ($base+'.activate.attempted.json') $attempt
-   Set-V3PaperFence $ctx 'CLOUD_COMMITTED'
+   $sameSeriesStartAttempted=$false
+   try{
+   if($sameSeriesActivation){$null=Assert-V3SameSeriesActivationPrepared $ctx $receipt}
+   else{Set-V3PaperFence $ctx 'CLOUD_COMMITTED'}
    Assert-V3PaperDeadline $ctx
    Assert-V3PaperDeadline $runtimeContext
    Assert-V3PaperNoCompetingTasks
+   $sameSeriesStartAttempted=$sameSeriesActivation
    Enable-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop|Out-Null
    Assert-V3PaperDeadline $runtimeContext
    $startedAt=[datetimeoffset]::UtcNow
@@ -1449,6 +1470,10 @@ function Invoke-V3OneTimePaperRelease {
     Start-Sleep -Seconds 2
    }while([datetimeoffset]::UtcNow -lt $deadline)
    throw 'V3_PAPER_POST_START_HEALTH_READBACK_HOLD_NO_RETRY'
+   }catch{
+    if($sameSeriesStartAttempted){Stop-V3SameSeriesFailedStart}
+    throw
+   }
   }
   if($Mode -eq 'PaperRollback'){
    if([IO.File]::Exists($casLatch) -or [string]$f.phase -ceq 'CLOUD_COMMITTED'){
