@@ -15,6 +15,103 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
  $null=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root $file),[ref]$t,[ref]$e)
  Need ($e.Count -eq 0) 'PAPER_PARSE_FAILURE'
 }
+# Windows venv topology: one proxy and its exact heartbeat worker, not two
+# independent native Writers. Exercise actual shared identity function and
+# same-series STOP admission with disposable in-memory inputs only.
+& {
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ $venv='C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe'
+ $base='C:\Users\ADMIN\AppData\Local\Programs\Python\Python313\python.exe'
+ $argsText='-I -B v3_paper_minipc_native_launcher_v1.py --paper'
+ $action=[pscustomobject]@{Execute=$venv;Arguments=$argsText;WorkingDirectory='fixture'}
+ $now=[datetimeoffset]::UtcNow.AddSeconds(-1)
+ $parent=[pscustomobject]@{Name='python.exe';ProcessId=8008;ParentProcessId=1828;
+  ExecutablePath=$venv;CreationDate=$now.AddSeconds(-60).UtcDateTime;
+  CommandLine=('"'+$venv+'" '+$argsText)}
+ $child=[pscustomobject]@{Name='python.exe';ProcessId=16204;ParentProcessId=8008;
+  ExecutablePath=$base;CreationDate=$now.AddSeconds(-59).UtcDateTime;
+  CommandLine=('"'+$base+'" '+$argsText)}
+ $fixture=@{rows=@($parent,$child);second=$null;reads=0;badHash=$false;state='Running';enabled=$true}
+ function Get-CimInstance {
+  param($ClassName,$Filter,$ErrorAction)
+  Need ($ClassName -ceq 'Win32_Process') 'UNEXPECTED_CIM_CLASS'
+  if($Filter -like 'ProcessId=*'){
+   return @($fixture.rows|Where-Object {$_.ProcessId -eq [int]($Filter.Split('=')[1])})
+  }
+  Need ($Filter -ceq "Name='python.exe' OR Name='pythonw.exe'") 'UNEXPECTED_CIM_QUERY'
+  $fixture.reads++
+  if($fixture.reads -eq 2 -and $null -ne $fixture.second){return $fixture.second}
+  return $fixture.rows
+ }
+ function Get-FileHash {
+  param($LiteralPath,$Algorithm,$ErrorAction)
+  Need ($Algorithm -ceq 'SHA256') 'UNEXPECTED_EXECUTABLE_HASH_ALGORITHM'
+  if($fixture.badHash){return @{Hash=('0'*64)}}
+  if($LiteralPath -ceq $venv){return @{Hash='72b29481593c5da37c99248c82777fbfb56217ea7809b771bc760d0a9ecb179b'}}
+  Need ($LiteralPath -ceq $base) 'UNEXPECTED_EXECUTABLE_PATH'
+  return @{Hash='85b71d8c6ec1905935f74be0c9869aae198d00e98f39df699ec66f9c5a84cecd'}
+ }
+ $id=Get-V3PaperNativeWriterIdentity $action 16204 $now ($now.AddSeconds(-61))
+ Need ($null -ne $id -and $id.launcher_pid -eq 8008 -and $id.worker_pid -eq 16204) 'PINNED_VENV_WRITER_PAIR_NOT_ACCEPTED'
+ Need ($null -eq (Get-V3PaperNativeWriterIdentity $action 8008 $now)) 'PROXY_AS_HEARTBEAT_ACCEPTED'
+ Need ($null -eq (Get-V3PaperNativeWriterIdentity $action 16204 $now ($now.AddSeconds(-30)))) 'OLD_PAIR_AS_NEW_START_ACCEPTED'
+ $child.ParentProcessId=9999
+ Need ($null -eq (Get-V3PaperNativeWriterIdentity $action 16204 $now)) 'INDEPENDENT_WRITER_ACCEPTED'
+ $child.ParentProcessId=8008
+ $child.CommandLine+=' --drift'
+ Need ($null -eq (Get-V3PaperNativeWriterIdentity $action 16204 $now)) 'WRITER_ARGUMENT_DRIFT_ACCEPTED'
+ $child.CommandLine=('"'+$base+'" '+$argsText)
+ $fixture.badHash=$true
+ Need ($null -eq (Get-V3PaperNativeWriterIdentity $action 16204 $now)) 'WRONG_INTERPRETER_HASH_ACCEPTED'
+ $fixture.badHash=$false
+ $fixture.rows=@($parent)
+ Need ($null -eq (Get-V3PaperNativeWriterIdentity $action 16204 $now)) 'ORPHAN_PROXY_ACCEPTED'
+ $fixture.rows=@($child)
+ Need ($null -eq (Get-V3PaperNativeWriterIdentity $action 16204 $now)) 'ORPHAN_WORKER_ACCEPTED'
+ $extra=$child.PSObject.Copy();$extra.ProcessId=333
+ $fixture.rows=@($parent,$child,$extra)
+ Need ($null -eq (Get-V3PaperNativeWriterIdentity $action 16204 $now)) 'THIRD_WRITER_ACCEPTED'
+ $fixture.rows=@($parent,$child)
+ $drift=$child.PSObject.Copy();$drift.CreationDate=$child.CreationDate.AddSeconds(1)
+ $fixture.reads=0;$fixture.second=@($parent,$drift)
+ Need ($null -eq (Get-V3PaperNativeWriterIdentity $action 16204 $now)) 'REPLACED_PID_ACCEPTED'
+ $fixture.second=$null
+ # Use the actual STOP precondition function; only host IO boundaries mocked.
+ function Assert-V3PaperTaskPins {}
+ function Assert-V3PaperProcesses {}
+ function Assert-V3PaperNoCompetingTasks {}
+ function Assert-V3PaperFence {}
+ $fenceBytes=[Text.Encoding]::UTF8.GetBytes('fixture fence')
+ $heartbeatBytes=[Text.Encoding]::UTF8.GetBytes((@{pid=16204;checked_at_utc=$now.ToString('o')}|ConvertTo-Json -Compress))
+ function Read-V3ReleaseLocalBytes {
+  param($Path,$MaxBytes)
+  if($Path -ceq 'fixture-fence'){return ,$fenceBytes}
+  Need ($Path -like '*v3-paper-single-writer-heartbeat.json') 'UNEXPECTED_HOST_READ'
+  return ,$heartbeatBytes
+ }
+ function Get-ScheduledTask {
+  param($TaskName,$TaskPath)
+  if($TaskName -cne 'CryptoMiniPC-V3PaperSingleWriter'){
+   return @{State='Disabled';Settings=@{Enabled=$false}}
+  }
+  return @{State=$fixture.state;Actions=@($action);Settings=@{
+   Enabled=$fixture.enabled;RestartCount=0;MultipleInstances='IgnoreNew';ExecutionTimeLimit='PT0S'}}
+ }
+ $ctx=[pscustomobject]@{plan=@{};fence='fixture-fence'}
+ $plan=[pscustomobject]@{previous_fence_sha256=(Get-V3ReleaseSha256 $fenceBytes);
+  previous_writer_action_sha256=(Get-V3PaperTaskActionSha256 $action)}
+ $null=Assert-V3SameSeriesHost $ctx $plan
+ $fixture.rows=@($parent,$child,$extra)
+ Reject {Assert-V3SameSeriesHost $ctx $plan} 'V3_REBIND_RUNNING_WRITER_IDENTITY_HOLD'
+ $fixture.state='Disabled';$fixture.enabled=$false
+ $fixture.rows=@($parent,$child)
+ Reject {Assert-V3SameSeriesHost $ctx $plan -Stopped} 'V3_REBIND_STOP_NOT_CONFIRMED_HOLD'
+ $fixture.rows=@($child)
+ Reject {Assert-V3SameSeriesHost $ctx $plan -Stopped} 'V3_REBIND_STOP_NOT_CONFIRMED_HOLD'
+ $fixture.rows=@()
+ $null=Assert-V3SameSeriesHost $ctx $plan -Stopped
+ Write-Output 'V3_PINNED_VENV_WRITER_CHAIN_AND_ZERO_PROCESS_STOP_PASS'
+}
 # Original process identity and replacement detection use the same inventory.
 & {
  $old=[datetime]::new(2026,11,23,15,53,45,[DateTimeKind]::Utc)
