@@ -58,7 +58,30 @@ function Read-V3PaperIndependentReceipt([object]$Context,[string]$Json,[string]$
   $fresh=$at -le $now -and [math]::Abs(($Context.authorization.not_before-$at).TotalSeconds) -le 90 -and
    (Get-V3ReleaseSha256 $raw) -ceq [string]$Context.authorization.claims.bindings.host_receipt_sha256
  }
- if(-not $fresh -or [string]$r.release_commit -cne $Context.commit -or
+ $expectedCasCommit=$Context.commit
+ $rbProperty=$Context.authorization.claims.bindings.PSObject.Properties['same_series_runtime_transition_binding']
+ if($null -ne $rbProperty){
+  $rb=$rbProperty.Value
+  if([string]$Context.authorization.claims.scope -cne 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -or
+     $null -eq $rb -or [string]$rb.historical_cas_commit -cnotmatch '^[a-f0-9]{40}$' -or
+     [string]$r.kind -cne 'V3_PAPER_RELEASE_EPOCH_READER_V1' -or
+     [string]$r.state -cne 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' -or
+     [string]$r.repo_sha -cne $Context.commit -or
+     [string]$r.same_series_runtime_transition.kind -cne 'V3_SAME_SERIES_RUNTIME_TRANSITION_V1' -or
+     [string]$r.same_series_runtime_transition.next.repo_sha -cne $Context.commit){
+   throw 'V3_PAPER_INDEPENDENT_RUNTIME_TRANSITION_HOLD'
+  }
+  foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+   $wireKey=if($key -ceq 'transition_sha256'){'runtime_transition_sha256'}else{'runtime_transition_'+$key}
+   if([string]$rb.$key -cnotmatch '^[a-f0-9]{64}$' -or [string]$r.$wireKey -cne [string]$rb.$key){
+    throw 'V3_PAPER_INDEPENDENT_RUNTIME_TRANSITION_BINDING_HOLD'
+   }
+  }
+  $expectedCasCommit=[string]$rb.historical_cas_commit
+ }elseif($r.PSObject.Properties['same_series_runtime_transition']){
+  throw 'V3_PAPER_INDEPENDENT_UNEXPECTED_RUNTIME_TRANSITION_HOLD'
+ }
+ if(-not $fresh -or [string]$r.release_commit -cne $expectedCasCommit -or
     [string]$r.release_id -cne $Context.authorization.claims.release_id -or
     [string]$r.plan_sha256 -cne $Context.authorization.claims.bindings.plan_sha256){throw 'V3_PAPER_INDEPENDENT_CURRENT_RECEIPT_HOLD'}
  return $r
@@ -86,6 +109,45 @@ function Get-V3PaperRepeatedStart([object]$Context,[object]$Spec,[object]$CloudR
  }
  $packetBytes=Read-V3ReleaseLocalBytes $Spec.release_packet 1048576
  $packet=[Text.UTF8Encoding]::new($false,$true).GetString($packetBytes)|ConvertFrom-Json -ErrorAction Stop
+ $planRb=$plan.PSObject.Properties['same_series_runtime_transition_binding']
+ $authRb=$auth.claims.bindings.PSObject.Properties['same_series_runtime_transition_binding']
+ $packetRb=$packet.PSObject.Properties['same_series_runtime_transition']
+ if($null -ne $planRb -or $null -ne $authRb -or $null -ne $packetRb){
+  if(-not $unbounded -or $null -eq $planRb -or $null -eq $authRb -or $null -eq $packetRb -or
+     $null -eq $planRb.Value -or $null -eq $authRb.Value -or $null -eq $packetRb.Value -or
+     $packet.PSObject.Properties['historical_proof_reuse']){
+   throw 'V3_PAPER_RUNTIME_START_TRANSITION_SCOPE_HOLD'
+  }
+  foreach($key in @('historical_cas_commit','transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+   if([string]$planRb.Value.$key -cne [string]$authRb.Value.$key){
+    throw 'V3_PAPER_RUNTIME_START_TRANSITION_PLAN_HOLD'
+   }
+  }
+  if([string]$authRb.Value.release_packet_sha256 -cne [string]$Receipt.approved_six_proof_release_packet_sha256){
+   throw 'V3_PAPER_RUNTIME_START_TRANSITION_PACKET_HOLD'
+  }
+  $ct=$CloudReceipt.same_series_runtime_transition
+  $pt=$packetRb.Value
+  foreach($key in @('kind','series_id','previous_release_packet_sha256','rollback_bundle_sha256')){
+   if(-not [string]$pt.$key -or [string]$ct.$key -cne [string]$pt.$key){
+    throw 'V3_PAPER_RUNTIME_START_TRANSITION_EVIDENCE_HOLD'
+   }
+  }
+  foreach($side in @('previous','next')){
+   foreach($key in @('repo_sha','bundle_sha256','strategy_sha256','manifest_sha256')){
+    if(-not [string]$pt.$side.$key -or [string]$ct.$side.$key -cne [string]$pt.$side.$key){
+     throw 'V3_PAPER_RUNTIME_START_TRANSITION_IDENTITY_HOLD'
+    }
+   }
+  }
+  if([string]$pt.kind -cne 'V3_SAME_SERIES_RUNTIME_TRANSITION_V1' -or
+     [string]$pt.series_id -cne [string]$plan.series_id -or
+     [string]$pt.next.repo_sha -cne $Context.commit -or
+     [string]$pt.next.bundle_sha256 -cne [string]$plan.bundle_sha256 -or
+     [string]$pt.next.strategy_sha256 -cne [string]$plan.strategy_sha256){
+   throw 'V3_PAPER_RUNTIME_START_TRANSITION_SUCCESSOR_HOLD'
+  }
+ }
  $assignment=$Receipt.successor_series_assignment
  if([string]$Receipt.native_task_action_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
     [string]$Receipt.native_task_launcher_file_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
