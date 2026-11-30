@@ -1529,5 +1529,192 @@ class V3OriginalCloudKnownAtSequenceTests(unittest.TestCase):
             self.assess(rows)
 
 
+class SameSeriesRuntimeTransitionTests(unittest.TestCase):
+    """Synthetic validator fixtures only; never original release evidence."""
+
+    proof_id = "V3_SINGLE_WRITER_FENCE_CLOUD_CAS_DRYRUN"
+    series = "PAPER-V3-20261124T140152Z"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.packet = fixture(self.root)
+        self.stage = self.root / "Staging" / ("V3Paper-INACTIVE-" + "c" * 12)
+        (self.stage / "tools").mkdir(parents=True)
+        self.manifest = self.stage / "v3-paper-inactive-source-manifest.json"
+        raw = json.dumps({"source_git_sha": "c" * 40}).encode("utf-8")
+        self.manifest.write_bytes(raw)
+        self.binding = {
+            "kind": "V3_SAME_SERIES_RUNTIME_TRANSITION_V1", "series_id": self.series,
+            "previous": {"repo_sha": "d" * 40, "bundle_sha256": "e" * 64,
+                         "strategy_sha256": "f" * 64, "manifest_sha256": "1" * 64},
+            "next": {"repo_sha": "c" * 40, "bundle_sha256": "a" * 64,
+                     "strategy_sha256": "b" * 64,
+                     "manifest_sha256": hashlib.sha256(raw).hexdigest()},
+            "previous_release_packet_sha256": "2" * 64, "rollback_bundle_sha256": "3" * 64,
+        }
+        self.packet["same_series_runtime_transition"] = self.binding
+        common = {"transition": self.binding, "observed_at_utc": "2026-11-30T12:00:00Z",
+                  "dry_run_only": True, "production_mutated": False, "real_money_actions": False}
+        host = dict(common, source_id="host-original", computer_name="MINI-PC",
+                    new_v3_writer_started=False, production_writer_changed=False,
+                    observed_active_series_id=self.series,
+                    observed_active_runtime=self.binding["previous"])
+        for key in ("original_task_identity_and_source_pins_verified",
+                    "previous_signed_release_packet_verified",
+                    "physical_writer_fence_dry_run_passed", "single_writer_exclusion_tested",
+                    "precommit_original_backup_verified",
+                    "precommit_restore_only_before_cloud_commit_tested",
+                    "old_supervisor_intake_rearm_fence_tested",
+                    "unknown_python_worker_blocks_unclassified",
+                    "partial_restore_keeps_fence_until_actual_worker_ack",
+                    "compatible_rollback_runtime_tested",
+                    "original_positions_journal_and_ack_preserved_tested"):
+            host[key] = True
+        cloud = dict(common, source_id="cloud-original", project_ref=technical_gate.PRODUCTION_ORIGINAL_PROJECT,
+                     read_only=True, active_series_count=1, observed_active_series_id=self.series,
+                     observed_active_runtime={k: self.binding["previous"][k] for k in (
+                         "repo_sha", "bundle_sha256", "strategy_sha256")},
+                     active_paper_series_changed=False, cloud_cas_performed=False,
+                     series_rotation_performed=False)
+        for key in ("single_active_unique_index_present", "expected_runtime_identity_cas_dry_run_passed",
+                    "stale_runtime_identity_cas_rejected_tested",
+                    "ambiguous_cloud_outcome_quarantines_both_tested",
+                    "postcommit_no_predecessor_restart_tested"):
+            cloud[key] = True
+        review = dict(common, source_id="review-original", independent_original_receipts_verified=True,
+                      same_series_transition_reviewed=True)
+        self.records = {"MINIPC_PHYSICAL": host, "SUPABASE_CLOUD": cloud, "WORK": review}
+        self.row = next(row for row in self.packet["experimental_paper_technical_proofs"]
+                        if row["id"] == self.proof_id)
+        self.path = self.root / self.row["evidence_path"]
+        self.old = self.path.read_bytes()
+
+    def digest(self, record):
+        return hashlib.sha256(json.dumps(record, sort_keys=True, separators=(",", ":"),
+                                         allow_nan=False).encode("utf-8")).hexdigest()
+
+    def write_proof(self):
+        review = self.records["WORK"]
+        review["verified_receipt_sha256"] = {
+            key: self.digest(self.records[key]) for key in ("MINIPC_PHYSICAL", "SUPABASE_CLOUD")}
+        proof = {"kind": PROOF_KIND, "proof_id": self.proof_id,
+                 "cutover_witness_mode": self.binding["kind"], "fixture_only": False,
+                 "real_e2e_fixture_only": False,
+                 "source_originals": [{"origin": origin, "original_id": record["source_id"],
+                                       "original_record": record, "original_sha256": self.digest(record)}
+                                      for origin, record in self.records.items()]}
+        self.write_raw(json.dumps(proof, sort_keys=True).encode("utf-8"))
+
+    def write_raw(self, raw):
+        self.path.write_bytes(raw)
+        self.row["sha256"] = hashlib.sha256(raw).hexdigest()
+
+    def validate(self, series):
+        with patch.object(technical_gate, "__file__", str(self.stage / "tools" / "gate.py")):
+            return validate_experimental_paper_packet(
+                self.root, self.packet["strategy_revision"], self.packet, postcas_runtime_series=series)
+
+    def test_explicit_same_series_binding_and_unchanged_legacy_path(self):
+        self.write_proof()
+        self.assertEqual(self.validate(self.series), [])
+        for series in (None, "PAPER-V3-20261125T140152Z", "PAPER-V2R4-20261124T140152Z"):
+            self.assertTrue(self.validate(series))
+        del self.packet["same_series_runtime_transition"]
+        self.assertTrue(self.validate(self.series))
+        self.write_raw(self.old)
+        self.assertEqual(self.validate(None), [])
+
+    def test_legacy_proof_is_not_relabelled(self):
+        self.write_raw(self.old)
+        self.assertTrue(self.validate(self.series))
+
+    def test_safety_boundaries_fail_closed_even_when_rehashed(self):
+        cases = (
+            ("MINIPC_PHYSICAL", "single_writer_exclusion_tested", False),
+            ("MINIPC_PHYSICAL", "previous_signed_release_packet_verified", False),
+            ("MINIPC_PHYSICAL", "compatible_rollback_runtime_tested", False),
+            ("MINIPC_PHYSICAL", "original_positions_journal_and_ack_preserved_tested", False),
+            ("MINIPC_PHYSICAL", "production_writer_changed", True),
+            ("MINIPC_PHYSICAL", "partial_restore_keeps_fence_until_actual_worker_ack", False),
+            ("SUPABASE_CLOUD", "active_series_count", 2),
+            ("SUPABASE_CLOUD", "active_series_count", True),
+            ("SUPABASE_CLOUD", "observed_active_series_id", "PAPER-V3-20261125T140152Z"),
+            ("SUPABASE_CLOUD", "expected_runtime_identity_cas_dry_run_passed", False),
+            ("SUPABASE_CLOUD", "stale_runtime_identity_cas_rejected_tested", False),
+            ("SUPABASE_CLOUD", "ambiguous_cloud_outcome_quarantines_both_tested", False),
+            ("SUPABASE_CLOUD", "postcommit_no_predecessor_restart_tested", False),
+            ("SUPABASE_CLOUD", "cloud_cas_performed", True),
+            ("SUPABASE_CLOUD", "series_rotation_performed", True),
+            ("SUPABASE_CLOUD", "fixture_only", True),
+            ("WORK", "independent_original_receipts_verified", False),
+            ("WORK", "real_money_actions", True),
+        )
+        for origin, key, bad in cases:
+            with self.subTest(origin=origin, key=key):
+                record = self.records[origin]
+                present, original = key in record, record.get(key)
+                record[key] = bad
+                self.write_proof()
+                self.assertTrue(self.validate(self.series))
+                if present:
+                    record[key] = original
+                else:
+                    del record[key]
+        self.write_proof()
+        self.assertEqual(self.validate(self.series), [])
+
+    def test_manifest_and_receipt_integrity(self):
+        self.write_proof()
+        raw = self.manifest.read_bytes()
+        self.manifest.write_bytes(raw + b" ")
+        self.assertTrue(self.validate(self.series))
+        self.manifest.write_bytes(raw)
+        proof = json.loads(self.path.read_bytes())
+        proof["source_originals"][0]["original_sha256"] = "0" * 64
+        self.write_raw(json.dumps(proof).encode("utf-8"))
+        self.assertTrue(self.validate(self.series))
+
+    def test_native_dispatch_passes_explicit_same_series_scope_not_legacy_alias(self):
+        from paper_evaluator import v3_paper_minipc_native_launcher_v1 as native
+        self.packet["strategy_revision"] = native.REVISION
+        self.write_proof()
+        args = dict(phase="CLOUD_RECEIPT_ACK", series_id=self.series,
+                    repo_sha=self.binding["next"]["repo_sha"],
+                    bundle_sha256=self.packet["code_fingerprint_sha256"],
+                    strategy_sha256=self.packet["strategy_fingerprint_sha256"],
+                    journal=self.root, capture_dir=self.root, model_reservations=self.root,
+                    ack_file=self.root, read_active_series=Mock())
+        owner = Mock(side_effect=AssertionError("owner must not be called on rejected proof"))
+        with patch.object(native, "validate_one_owner_contract"), patch.object(
+                native, "validate_experimental_paper_packet", return_value=["test stop"]) as validate:
+            with self.assertRaisesRegex(ValueError, "six independent"):
+                native.dispatch_after_native_release_readback(
+                    originalhost_readback=owner, release_root=self.root,
+                    release_packet=self.packet, **args)
+            validate.assert_called_once_with(self.root, native.REVISION, self.packet,
+                                             postcas_runtime_series=self.series)
+            validate.reset_mock()
+            self.packet["historical_proof_reuse"] = "PR699_PR700_EXACT_POSTCAS_REUSE_20261124_V1"
+            with self.assertRaisesRegex(ValueError, "cannot relabel"):
+                native.dispatch_after_native_release_readback(
+                    originalhost_readback=owner, release_root=self.root,
+                    release_packet=self.packet, **args)
+            validate.assert_not_called()
+            owner.assert_not_called()
+
+    def test_current_packet_and_remaining_five_proofs_still_required(self):
+        self.write_proof()
+        self.packet["code_fingerprint_sha256"] = "0" * 64
+        self.assertTrue(self.validate(self.series))
+        self.packet["code_fingerprint_sha256"] = "a" * 64
+        self.packet["physical_single_writer_cutover_ack_obtained"] = True
+        self.assertTrue(self.validate(self.series))
+        self.packet["physical_single_writer_cutover_ack_obtained"] = False
+        self.packet["experimental_paper_technical_proofs"].pop(0)
+        self.assertTrue(self.validate(self.series))
+
+
 if __name__=="__main__":
     unittest.main()
