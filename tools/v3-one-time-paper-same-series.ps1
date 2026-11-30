@@ -26,17 +26,7 @@ function Read-V3SameSeriesTradingBytes([string]$Path,[int]$Limit=65536) {
  return ,(Read-V3ReleaseLocalBytes $Path $Limit)
 }
 function Get-V3SameSeriesWriterProcesses {
- $workers=@()
- foreach($p in @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction Stop)){
-  if([string]::IsNullOrWhiteSpace($p.CommandLine)){
-   if(@(Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ProcessId)" -ErrorAction Stop).Count){
-    throw 'V3_REBIND_UNKNOWN_PYTHON_PROCESS_HOLD'
-   }
-   continue
-  }
-  if($p.CommandLine -like '*v3_paper_minipc_native_launcher_v1*'){$workers+=@($p)}
- }
- return $workers
+ Get-V3PaperNativeWriterProcesses
 }
 function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped) {
  Assert-V3PaperTaskPins $OldContext.plan -AllowDisabledIntake -AllowRunningWriter:(-not $Stopped)
@@ -57,16 +47,18 @@ function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped) {
     (Get-V3PaperTaskActionSha256 $writer.Actions[0]) -cne [string]$Plan.previous_writer_action_sha256){
   throw 'V3_REBIND_WRITER_TASK_HOLD'
  }
- $workers=@(Get-V3SameSeriesWriterProcesses)
  if($Stopped){
+  $workers=@(Get-V3SameSeriesWriterProcesses)
   if($writer.State -cne 'Disabled' -or $writer.Settings.Enabled -ne $false -or $workers.Count){
    throw 'V3_REBIND_STOP_NOT_CONFIRMED_HOLD'
   }
  }else{
-  if($writer.State -cne 'Running' -or $writer.Settings.Enabled -ne $true -or $workers.Count -ne 1 -or
-     ([string]$workers[0].CommandLine).IndexOf([string]$writer.Actions[0].Arguments,[StringComparison]::OrdinalIgnoreCase) -lt 0){
+  if($writer.State -cne 'Running' -or $writer.Settings.Enabled -ne $true){
    throw 'V3_REBIND_RUNNING_WRITER_IDENTITY_HOLD'
   }
+  $hb=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
+  $identity=Get-V3PaperNativeWriterIdentity $writer.Actions[0] ([int]$hb.pid) ([datetimeoffset]$hb.checked_at_utc)
+  if($null -eq $identity){throw 'V3_REBIND_RUNNING_WRITER_IDENTITY_HOLD'}
  }
  return $writer
 }
