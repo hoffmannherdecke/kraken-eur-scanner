@@ -20,6 +20,8 @@ const cases=[
  ['writer failure',v=>v.hosts[0].writer.ok=false,0,true,'bad'],
  ['scanner failure',v=>v.hosts[0].scanner_ok=false,0,true,'bad'],
  ['duplicate supervisor',v=>v.hosts[0].issues.push({...v.hosts[0].issues[0]}),0,true,'warn'],
+ ['stale writer heartbeat despite positive flag',v=>v.hosts[0].writer.detail=v.hosts[0].writer.detail.replace('39.5','181'),0,true,'warn'],
+ ['future writer heartbeat despite positive flag',v=>v.hosts[0].writer.detail=v.hosts[0].writer.detail.replace('39.5','-31'),0,true,'warn'],
  ['stale supervisor',v=>v.hosts[0].issues[0].detail=v.hosts[0].issues[0].detail.replace('102.4','301'),0,true,'warn'],
  ['unknown writer',v=>delete v.hosts[0].writer,0,true,'warn'],
  ['unknown scanner',v=>delete v.hosts[0].scanner_ok,0,true,'warn'],
