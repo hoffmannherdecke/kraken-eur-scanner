@@ -9,9 +9,64 @@ function Get-V3ReleaseSha256([byte[]]$Bytes) {
  finally {$hash.Dispose()}
 }
 
-function Read-V3ReleaseJson([byte[]]$Bytes) {
+# Explicitly scoped JSON for the nested same-series evidence format only.
+# Keep the historical global-key admission for the personal CMS claims:
+# their original literal timestamp validation relies on global uniqueness.
+function Assert-V3ReleaseObjectScopedKeys([string]$Wire) {
+ $pattern='\G[ \t\r\n]*(?<token>"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4}))*"|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|[{}\[\]:,])'
+ $lexer=[regex]::new($pattern,[Text.RegularExpressions.RegexOptions]::CultureInvariant,[timespan]::FromSeconds(5))
+ $tokens=$lexer.Matches($Wire)
+ if($tokens.Count -lt 2){throw 'V3_RELEASE_JSON_SYNTAX_HOLD'}
+ $last=$tokens[$tokens.Count-1]
+ if($Wire.Substring($last.Index+$last.Length) -cnotmatch '\A[ \t\r\n]*\z'){throw 'V3_RELEASE_JSON_SYNTAX_HOLD'}
+ $cursor=@{index=0}
+ function Peek-V3ReleaseScopedToken {
+  if($cursor.index -ge $tokens.Count){throw 'V3_RELEASE_JSON_SYNTAX_HOLD'}
+  return $tokens[$cursor.index].Groups['token'].Value
+ }
+ function Take-V3ReleaseScopedToken {
+  $token=Peek-V3ReleaseScopedToken
+  $cursor.index++
+  return $token
+ }
+ function Read-V3ReleaseScopedValue([int]$Depth) {
+  if($Depth -gt 64){throw 'V3_RELEASE_JSON_DEPTH_HOLD'}
+  $token=Take-V3ReleaseScopedToken
+  if($token -ceq '{'){
+   $keys=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+   if((Peek-V3ReleaseScopedToken) -ceq '}'){$null=Take-V3ReleaseScopedToken;return}
+   while($true){
+    $key=Take-V3ReleaseScopedToken
+    if($key -cnotmatch '\A"[A-Za-z0-9_./-]+"\z'){throw 'V3_RELEASE_JSON_KEY_HOLD'}
+    if(-not $keys.Add($key.Substring(1,$key.Length-2))){throw 'V3_RELEASE_DUPLICATE_KEY_HOLD'}
+    if((Take-V3ReleaseScopedToken) -cne ':'){throw 'V3_RELEASE_JSON_SYNTAX_HOLD'}
+    Read-V3ReleaseScopedValue ($Depth+1)
+    $delimiter=Take-V3ReleaseScopedToken
+    if($delimiter -ceq '}'){return}
+    if($delimiter -cne ','){throw 'V3_RELEASE_JSON_SYNTAX_HOLD'}
+   }
+  }
+  if($token -ceq '['){
+   if((Peek-V3ReleaseScopedToken) -ceq ']'){$null=Take-V3ReleaseScopedToken;return}
+   while($true){
+    Read-V3ReleaseScopedValue ($Depth+1)
+    $delimiter=Take-V3ReleaseScopedToken
+    if($delimiter -ceq ']'){return}
+    if($delimiter -cne ','){throw 'V3_RELEASE_JSON_SYNTAX_HOLD'}
+   }
+  }
+  # The contiguous lexer has already validated each scalar's entire syntax.
+  if($token.StartsWith('"') -or $token -cmatch '\A[-0-9]' -or $token -cin @('true','false','null')){return}
+  throw 'V3_RELEASE_JSON_SYNTAX_HOLD'
+ }
+ Read-V3ReleaseScopedValue 0
+ if($cursor.index -ne $tokens.Count){throw 'V3_RELEASE_JSON_SYNTAX_HOLD'}
+}
+function Read-V3ReleaseJson([byte[]]$Bytes,[switch]$ObjectScopedKeys) {
  if($null -eq $Bytes -or $Bytes.Length -lt 2 -or $Bytes.Length -gt 65536){throw 'V3_RELEASE_JSON_SIZE_HOLD'}
  $wire=[Text.UTF8Encoding]::new($false,$true).GetString($Bytes)
+ if($ObjectScopedKeys){Assert-V3ReleaseObjectScopedKeys $wire}
+ else{
  # Restrict field names to literal ASCII. This disallows escaped-key aliases
  # as well as duplicate properties at any nesting level before deserialization.
  $keys=[regex]::Matches($wire,'"(?<key>(?:[^"\\]|\\.)*)"\s*:')
@@ -19,6 +74,7 @@ function Read-V3ReleaseJson([byte[]]$Bytes) {
   if($key.Groups['key'].Value -cnotmatch '^[A-Za-z0-9_./-]+$'){throw 'V3_RELEASE_JSON_KEY_HOLD'}
  }
  if(@($keys|Group-Object {$_.Groups['key'].Value}|Where-Object Count -gt 1).Count){throw 'V3_RELEASE_DUPLICATE_KEY_HOLD'}
+ }
  $value=$wire|ConvertFrom-Json -ErrorAction Stop
  if($value -isnot [pscustomobject]){throw 'V3_RELEASE_JSON_OBJECT_HOLD'}
  return $value

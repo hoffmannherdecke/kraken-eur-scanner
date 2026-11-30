@@ -112,7 +112,7 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
  $b=$Auth.claims.bindings
  $planRaw=Read-V3SameSeriesTradingBytes $PlanJson
  if((Get-V3ReleaseSha256 $planRaw) -cne [string]$b.plan_sha256){throw 'V3_REBIND_SIGNED_PLAN_HOLD'}
- $plan=Read-V3ReleaseJson $planRaw
+ $plan=Read-V3ReleaseJson -ObjectScopedKeys $planRaw
  if([string]$plan.kind -cne 'V3_PAPER_SAME_SERIES_TRANSITION_PLAN_V1' -or
     [string]$plan.repo_sha -cne [string]$Auth.claims.release_commit -or
     [string]$plan.series_id -cnotmatch '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$' -or
@@ -125,7 +125,7 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
  }
  $raw=Read-V3SameSeriesTradingBytes $plan.transition_path 16384
  if((Get-V3ReleaseSha256 $raw) -cne [string]$plan.transition_sha256){throw 'V3_REBIND_TRANSITION_BYTES_HOLD'}
- $t=Read-V3ReleaseJson $raw
+ $t=Read-V3ReleaseJson -ObjectScopedKeys $raw
  if([string]$t.kind -cne 'V3_SAME_SERIES_RUNTIME_TRANSITION_V1' -or
     [string]$t.series_id -cne [string]$plan.series_id -or
     [string]$t.next.repo_sha -cne [string]$plan.repo_sha){throw 'V3_REBIND_TRANSITION_SCOPE_HOLD'}
@@ -137,7 +137,7 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
  }
  $oldRaw=Read-V3SameSeriesTradingBytes $plan.previous_plan_path
  if((Get-V3ReleaseSha256 $oldRaw) -cne [string]$plan.previous_plan_sha256){throw 'V3_REBIND_PREVIOUS_PLAN_HOLD'}
- $old=Read-V3ReleaseJson $oldRaw
+ $old=Read-V3ReleaseJson -ObjectScopedKeys $oldRaw
  if([string]$old.kind -cne 'V3_ONE_TIME_PAPER_RELEASE_PLAN_V1' -or
     [string]$old.series_id -cne [string]$t.series_id -or
     [string]$old.cas_epoch.epoch_id -cnotmatch '^V3CAS-AUDIT-[a-f0-9]{32}$'){throw 'V3_REBIND_PREVIOUS_EPOCH_HOLD'}
@@ -148,7 +148,7 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
  if([string]$b.reader_certificate_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
     (Get-V3ReleaseSha256 $readerRaw) -cne [string]$b.host_receipt_sha256){throw 'V3_REBIND_INDEPENDENT_READER_PIN_HOLD'}
  Assert-V3ReleaseCms $readerRaw (Read-V3SameSeriesTradingBytes $HostReceiptCms 32768) $b.reader_certificate_sha256
- $reader=Read-V3ReleaseJson $readerRaw
+ $reader=Read-V3ReleaseJson -ObjectScopedKeys $readerRaw
  $age=([datetimeoffset]::UtcNow-[datetimeoffset]::Parse([string]$reader.observed_at_utc)).TotalSeconds
  if($age -lt 0 -or $age -gt 90 -or
     [string]$reader.kind -cne 'V3_PAPER_RELEASE_EPOCH_READER_V1' -or
@@ -188,7 +188,7 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
   if($Mode -ceq 'PaperSameSeriesStop'){
    if([IO.File]::Exists($casLatch)){throw 'V3_REBIND_CAS_ALREADY_ATTEMPTED_HOLD'}
    $writer=Assert-V3SameSeriesHost $ctx $plan
-   $hb=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
+   $hb=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
    $hbAge=([datetimeoffset]::UtcNow-[datetimeoffset]::Parse([string]$hb.checked_at_utc)).TotalSeconds
    if($hbAge -lt -30 -or $hbAge -gt 180 -or [string]$hb.status -cne 'HEALTHY' -or
       [string]$hb.series_id -cne [string]$t.series_id -or
@@ -231,7 +231,7 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
   $stopRaw=Read-V3ReleaseLocalBytes $stopPath
   $stopSha=Get-V3ReleaseSha256 $stopRaw
   if($stopSha -cne [string]$b.stop_receipt_sha256){throw 'V3_REBIND_SIGNED_STOP_RECEIPT_HOLD'}
-  $stop=Read-V3ReleaseJson $stopRaw
+  $stop=Read-V3ReleaseJson -ObjectScopedKeys $stopRaw
   if([string]$stop.kind -cne 'V3_SAME_SERIES_STOP_ORIGINALHOST_V1' -or
      [string]$stop.state -cne 'DISABLED_NO_WRITER_PROCESS' -or
      [string]$stop.release_id -cne [string]$Auth.claims.release_id -or
@@ -346,7 +346,7 @@ function Get-V3SameSeriesAuditContext($Context,$Reader) {
  }
  $preRaw=Read-V3SameSeriesTradingBytes $p.same_series_precommit_plan_path
  if((Get-V3ReleaseSha256 $preRaw) -cne [string]$b.same_series_precommit_plan_sha256){throw 'V3_REBIND_PRECOMMIT_PLAN_PIN_HOLD'}
- $pre=Read-V3ReleaseJson $preRaw
+ $pre=Read-V3ReleaseJson -ObjectScopedKeys $preRaw
  if([string]$pre.kind -cne 'V3_PAPER_SAME_SERIES_TRANSITION_PLAN_V1' -or
     [string]$pre.repo_sha -cne $Context.commit -or [string]$pre.series_id -cne [string]$p.series_id -or
     [string]$pre.historical_cas_commit -cne [string]$rb.historical_cas_commit -or
@@ -354,7 +354,7 @@ function Get-V3SameSeriesAuditContext($Context,$Reader) {
     [string]$pre.release_packet_sha256 -cne [string]$rb.release_packet_sha256){throw 'V3_REBIND_PRECOMMIT_PLAN_SCOPE_HOLD'}
  $tRaw=Read-V3SameSeriesTradingBytes $pre.transition_path 16384
  if((Get-V3ReleaseSha256 $tRaw) -cne [string]$rb.transition_sha256){throw 'V3_REBIND_POSTCOMMIT_TRANSITION_PIN_HOLD'}
- $t=Read-V3ReleaseJson $tRaw
+ $t=Read-V3ReleaseJson -ObjectScopedKeys $tRaw
  $ct=$Reader.same_series_runtime_transition
  foreach($key in @('kind','series_id','previous_release_packet_sha256','rollback_bundle_sha256')){
   if(-not [string]$t.$key -or [string]$ct.$key -cne [string]$t.$key){throw 'V3_REBIND_POSTCOMMIT_TRANSITION_HOLD'}
@@ -371,7 +371,7 @@ function Get-V3SameSeriesAuditContext($Context,$Reader) {
  }
  $oldRaw=Read-V3SameSeriesTradingBytes $pre.previous_plan_path
  if((Get-V3ReleaseSha256 $oldRaw) -cne [string]$pre.previous_plan_sha256){throw 'V3_REBIND_POSTCOMMIT_PREVIOUS_PLAN_HOLD'}
- $old=Read-V3ReleaseJson $oldRaw
+ $old=Read-V3ReleaseJson -ObjectScopedKeys $oldRaw
  foreach($key in @('repo_sha','bundle_sha256','strategy_sha256')){
   if([string]$old.$key -cne [string]$t.previous.$key -or
      [string]$p.$key -cne [string]$t.next.$key -or
@@ -393,7 +393,7 @@ function Get-V3SameSeriesAuditContext($Context,$Reader) {
  $base=Get-V3PaperStateBase $Context.authorization.claims.release_id
  $stopRaw=Read-V3ReleaseLocalBytes ($base+'.same-series.stop.completed.json')
  if((Get-V3ReleaseSha256 $stopRaw) -cne [string]$rb.stop_receipt_sha256){throw 'V3_REBIND_POSTCOMMIT_STOP_PIN_HOLD'}
- $stop=Read-V3ReleaseJson $stopRaw
+ $stop=Read-V3ReleaseJson -ObjectScopedKeys $stopRaw
  if([string]$stop.kind -cne 'V3_SAME_SERIES_STOP_ORIGINALHOST_V1' -or
     [string]$stop.state -cne 'DISABLED_NO_WRITER_PROCESS' -or
     [string]$stop.release_id -cne [string]$Context.authorization.claims.release_id -or
@@ -404,7 +404,7 @@ function Get-V3SameSeriesAuditContext($Context,$Reader) {
  foreach($key in @('transition_sha256','release_packet_sha256','previous_fence_sha256','previous_writer_action_sha256')){
   if([string]$stop.$key -cne [string]$pre.$key){throw 'V3_REBIND_POSTCOMMIT_STOP_BINDING_HOLD'}
  }
- $cas=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes ($base+'.cas.attempted.json'))
+ $cas=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ($base+'.cas.attempted.json'))
  if([string]$cas.state -cne 'DISPATCH_UNKNOWN'){throw 'V3_REBIND_POSTCOMMIT_CAS_LATCH_HOLD'}
  foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
   if([string]$cas.$key -cne [string]$rb.$key){throw 'V3_REBIND_POSTCOMMIT_CAS_LATCH_DRIFT'}
@@ -517,7 +517,7 @@ function Assert-V3SameSeriesActivationPrepared($Context,$Reader) {
  $b=$Context.authorization.claims.bindings
  $raw=Read-V3ReleaseLocalBytes ($a.base+'.same-series.prepare.completed.json')
  if((Get-V3ReleaseSha256 $raw) -cne [string]$b.same_series_prepared_receipt_sha256){throw 'V3_REBIND_ACTIVATION_PREPARE_RECEIPT_HOLD'}
- $r=Read-V3ReleaseJson $raw
+ $r=Read-V3ReleaseJson -ObjectScopedKeys $raw
  if([string]$r.kind -cne 'V3_SAME_SERIES_DISABLED_START_PREPARED_V1' -or
     [string]$r.release_id -cne [string]$Context.authorization.claims.release_id -or
     $r.writer_started -ne $false -or $r.real_money_actions -ne $false){throw 'V3_REBIND_ACTIVATION_PREPARE_SCOPE_HOLD'}
@@ -594,7 +594,7 @@ function Invoke-V3SameSeriesPrecommitRestore($Context,$Plan,$Transition,$Reader,
   $oldCtx=[pscustomobject]@{authorization=$runtime;commit=$old.repo_sha;plan=$old;fence=$Context.fence}
   $prior=Read-V3PaperIndependentReceipt $oldCtx $boot.host_receipt $boot.host_cms $b.host_receipt_sha256
   $null=Get-V3PaperRepeatedStart $oldCtx $spec $prior
-  $priorActivation=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes ((Get-V3PaperStateBase $runtime.claims.release_id)+'.activate.attempted.json'))
+  $priorActivation=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ((Get-V3PaperStateBase $runtime.claims.release_id)+'.activate.attempted.json'))
   if([string]$priorActivation.runtime_approval_sha256 -cne [string]$runtime.approval_sha256 -or
      [string]$priorActivation.post_cas_receipt_sha256 -cne [string]$b.host_receipt_sha256){
    throw 'V3_RESTORE_ORIGINAL_ACTIVATION_LATCH_HOLD'

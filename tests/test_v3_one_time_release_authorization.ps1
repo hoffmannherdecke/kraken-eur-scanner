@@ -4,6 +4,40 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $root=Split-Path $PSScriptRoot -Parent
 Import-Module (Join-Path $root 'tools/v3-one-time-release-authorization.psm1') -Force
+# Same-series evidence has repeated names in different objects; a duplicate
+# or alias inside any one object must still be rejected. Exercise this same
+# parser on both PowerShell editions before any disposable fixture effects.
+function Test-V3SameSeriesScopedJson {
+ $wire='{"kind":"V3_SAME_SERIES_RUNTIME_TRANSITION_V1","previous":{"repo_sha":"old","bundle_sha256":"a","strategy_sha256":"b","manifest_sha256":"c"},"next":{"repo_sha":"new","bundle_sha256":"d","strategy_sha256":"e","manifest_sha256":"f"},"tasks":[{"name":"one","enabled":false},{"name":"two","enabled":true}],"note":"escaped \"kind\": text","count":1.5e-2,"nil":null}'
+ $bytes=[Text.Encoding]::UTF8.GetBytes($wire)
+ $value=Read-V3ReleaseJson -ObjectScopedKeys $bytes
+ if($value.previous.repo_sha -cne 'old' -or $value.next.repo_sha -cne 'new' -or
+    @($value.tasks).Count -ne 2 -or $value.tasks[0].enabled -ne $false -or
+    $value.tasks[1].enabled -ne $true){throw 'V3_SAME_SERIES_SCOPED_JSON_POSITIVE_HOLD'}
+ $legacyDenied=$false
+ try{$null=Read-V3ReleaseJson $bytes}catch{if($_.Exception.Message -like '*V3_RELEASE_DUPLICATE_KEY_HOLD*'){$legacyDenied=$true}else{throw}}
+ if(-not $legacyDenied){throw 'V3_SAME_SERIES_LEGACY_AUTHORITY_GLOBAL_KEY_GUARD_LOST'}
+ $cases=@(
+  @{wire='{"previous":{"repo_sha":"a","repo_sha":"b"}}';error='V3_RELEASE_DUPLICATE_KEY_HOLD'},
+  @{wire='{"next":{"repo_sha":"a","REPO_SHA":"b"}}';error='V3_RELEASE_DUPLICATE_KEY_HOLD'},
+  @{wire='{"next":{"repo_\u0073ha":"a"}}';error='V3_RELEASE_JSON_KEY_HOLD'},
+  @{wire='{"tasks":[{"name":"a","name":"b"}]}';error='V3_RELEASE_DUPLICATE_KEY_HOLD'},
+  @{wire='{"next":{"repo_sha":"a",}}';error='V3_RELEASE_JSON_KEY_HOLD'},
+  @{wire='{"next":[1,]}';error='V3_RELEASE_JSON_SYNTAX_HOLD'},
+  @{wire='{"next":true}garbage';error='V3_RELEASE_JSON_SYNTAX_HOLD'},
+  @{wire='{"next":01}';error='V3_RELEASE_JSON_SYNTAX_HOLD'},
+  @{wire='{"next":"bad\q"}';error='V3_RELEASE_JSON_SYNTAX_HOLD'},
+  @{wire=('{"x":'+('['*66)+'0'+(']'*66)+'}');error='V3_RELEASE_JSON_DEPTH_HOLD'}
+ )
+ foreach($case in $cases){
+  $denied=$false
+  try{$null=Read-V3ReleaseJson -ObjectScopedKeys ([Text.Encoding]::UTF8.GetBytes($case.wire))}
+  catch{if($_.Exception.Message -like ('*'+$case.error+'*')){$denied=$true}else{throw}}
+  if(-not $denied){throw ('V3_SAME_SERIES_SCOPED_JSON_NEGATIVE_ACCEPTED: '+$case.error)}
+ }
+ Write-Output 'V3_SAME_SERIES_OBJECT_SCOPED_JSON_AND_LEGACY_AUTHORITY_PASS'
+}
+Test-V3SameSeriesScopedJson
 if($FrameworkChild){
  if($env:OS -cne 'Windows_NT' -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted'){
   throw 'RELEASE_FRAMEWORK_TEST_DISPOSABLE_WINDOWS_ONLY'
