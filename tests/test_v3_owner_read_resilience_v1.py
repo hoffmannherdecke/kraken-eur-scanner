@@ -853,7 +853,7 @@ tools/v3-paper-positive-source-candidate.py fe4ec43f5105bd5e1967d20cc71358704db8
         fn = next(n for n in tree.body if getattr(n,"name","") ==
                   "dispatch_after_native_release_readback")
         node = next(n for n in fn.body if isinstance(n,ast.If)
-                    and ast.unparse(n.test)=="postcas_reuse or unbounded_packet")
+                    and ast.unparse(n.test)=="postcas_reuse or same_series_transition or unbounded_packet")
         compiled = compile(ast.Module(body=[node],type_ignores=[]),"actual native lease","exec")
         scope = "V3_PAPER_RUNTIME_UNTIL_REVOKED"
         kind = "V3_NATIVE_UNBOUNDED_PAPER_RUNTIME_SPEC_V1"
@@ -863,14 +863,18 @@ tools/v3-paper-positive-source-candidate.py fe4ec43f5105bd5e1967d20cc71358704db8
             spec[field] = field
         lease = dict(scope=scope,runtime_spec=spec,approval_sha256="a"*64,
                      not_before_utc=(NOW-timedelta(seconds=1)).isoformat(),expires_at_utc=None)
-        def check(current):
-            exec(compiled,dict(globals(),postcas_reuse=True,unbounded_packet=True,
+        def check(current, same_series=False):
+            exec(compiled,dict(globals(),postcas_reuse=not same_series,
+                same_series_transition=same_series,unbounded_packet=True,
                 report={"runtime_lease":current},phase_args=dict(spec),release_root="root",
                 UNBOUNDED_SCOPE=scope,UNBOUNDED_SPEC=kind,
                 REPEATED_SPEC="V3_NATIVE_REPEATED_PAPER_RUNTIME_SPEC_V1",
                 FILE_SHA=re.compile("[a-f0-9]{64}"),_originalhost_wall_clock_utc=lambda:NOW,
                 release_packet={"bounded_research_scope":{"max_observation_days":None}}))
         check(lease)
+        check(lease, same_series=True)
+        with self.assertRaises(ValueError):
+            check(dict(lease, approval_sha256="bad"), same_series=True)
         for kw in (dict(scope="V3_PAPER_RUNTIME_REPEATED"),dict(approval_sha256="bad"),
                    dict(not_before_utc=(NOW+timedelta(seconds=1)).isoformat()),
                    dict(expires_at_utc=""),dict(runtime_spec=None)):
