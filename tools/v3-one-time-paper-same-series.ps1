@@ -1,0 +1,641 @@
+# Same-series extension of the existing signed #99 Paper operator.
+# Dot-source only after originalhost, CMS, admission, inventory and lease checks.
+# No entry point, new task, credential, service or automatic retry.
+function Read-V3SameSeriesStage([string]$Root,$Identity) {
+ $raw=Read-V3ReleaseLocalBytes (Join-Path $Root 'v3-paper-inactive-source-manifest.json') 131072
+ if((Get-V3ReleaseSha256 $raw) -cne [string]$Identity.manifest_sha256){throw 'V3_REBIND_MANIFEST_HOLD'}
+ $m=[Text.UTF8Encoding]::new($false,$true).GetString($raw)|ConvertFrom-Json -ErrorAction Stop
+ if([string]$m.source_git_sha -cne [string]$Identity.repo_sha -or
+    @($m.source_manifest).Count -lt 1 -or @($m.source_manifest).Count -gt 256){throw 'V3_REBIND_INVENTORY_HOLD'}
+ $seen=@{}
+ foreach($row in $m.source_manifest){
+  $rel=[string]$row.relative_path
+  if($rel -cnotmatch '^[A-Za-z0-9_./-]+$' -or $rel.StartsWith('/') -or
+     ($rel.Split('/') -contains '..') -or $seen.ContainsKey($rel) -or
+     [string]$row.sha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_REBIND_INVENTORY_PATH_HOLD'}
+  $seen[$rel]=[string]$row.sha256
+  if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Join-Path $Root $rel) 1048576)) -cne [string]$row.sha256){
+   throw 'V3_REBIND_INVENTORY_BYTES_HOLD'
+  }
+ }
+ return $seen
+}
+function Read-V3SameSeriesTradingBytes([string]$Path,[int]$Limit=65536) {
+ if(-not $Path.StartsWith('C:\Users\ADMIN\Trading\',[StringComparison]::OrdinalIgnoreCase) -or
+    $Path -cne [IO.Path]::GetFullPath($Path)){throw 'V3_REBIND_LOCAL_TRADING_PATH_HOLD'}
+ return ,(Read-V3ReleaseLocalBytes $Path $Limit)
+}
+function Get-V3SameSeriesWriterProcesses {
+ $workers=@()
+ foreach($p in @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction Stop)){
+  if([string]::IsNullOrWhiteSpace($p.CommandLine)){
+   if(@(Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ProcessId)" -ErrorAction Stop).Count){
+    throw 'V3_REBIND_UNKNOWN_PYTHON_PROCESS_HOLD'
+   }
+   continue
+  }
+  if($p.CommandLine -like '*v3_paper_minipc_native_launcher_v1*'){$workers+=@($p)}
+ }
+ return $workers
+}
+function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped) {
+ Assert-V3PaperTaskPins $OldContext.plan -AllowDisabledIntake -AllowRunningWriter:(-not $Stopped)
+ Assert-V3PaperProcesses $OldContext.plan -Absent
+ Assert-V3PaperNoCompetingTasks
+ $null=Assert-V3PaperFence $OldContext @('CLOUD_COMMITTED')
+ if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $OldContext.fence)) -cne [string]$Plan.previous_fence_sha256){
+  throw 'V3_REBIND_ORIGINAL_FENCE_BYTES_HOLD'
+ }
+ foreach($name in @('CryptoMiniPC-V2R4PaperCandidates','CryptoMiniPC-V2R4PaperWait')){
+  $task=Get-ScheduledTask -TaskPath '\' -TaskName $name
+  if($task.State -cne 'Disabled' -or $task.Settings.Enabled -ne $false){throw 'V3_REBIND_OLD_INTAKE_HOLD'}
+ }
+ $writer=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'
+ if(@($writer.Actions).Count -ne 1 -or $writer.Settings.RestartCount -ne 0 -or
+    [string]$writer.Settings.MultipleInstances -cne 'IgnoreNew' -or
+    [string]$writer.Settings.ExecutionTimeLimit -cne 'PT0S' -or
+    (Get-V3PaperTaskActionSha256 $writer.Actions[0]) -cne [string]$Plan.previous_writer_action_sha256){
+  throw 'V3_REBIND_WRITER_TASK_HOLD'
+ }
+ $workers=@(Get-V3SameSeriesWriterProcesses)
+ if($Stopped){
+  if($writer.State -cne 'Disabled' -or $writer.Settings.Enabled -ne $false -or $workers.Count){
+   throw 'V3_REBIND_STOP_NOT_CONFIRMED_HOLD'
+  }
+ }else{
+  if($writer.State -cne 'Running' -or $writer.Settings.Enabled -ne $true -or $workers.Count -ne 1 -or
+     ([string]$workers[0].CommandLine).IndexOf([string]$writer.Actions[0].Arguments,[StringComparison]::OrdinalIgnoreCase) -lt 0){
+   throw 'V3_REBIND_RUNNING_WRITER_IDENTITY_HOLD'
+  }
+ }
+ return $writer
+}
+function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transition,[hashtable]$Inventory) {
+ $gate='tools/v3_experimental_paper_technical_gate.py'
+ $newFiles=Read-V3SameSeriesStage $PackageRoot $Transition.next
+ $oldRoot=Join-Path (Split-Path $PackageRoot -Parent) ('V3Paper-INACTIVE-'+([string]$Transition.previous.repo_sha).Substring(0,12))
+ $null=Read-V3SameSeriesStage $oldRoot $Transition.previous
+ foreach($rel in $Inventory.Keys){
+  if(-not $newFiles.ContainsKey($rel) -or $newFiles[$rel] -cne $Inventory[$rel]){
+   throw 'V3_REBIND_SIGNED_ARTIFACT_MANIFEST_HOLD'
+  }
+ }
+ if(-not $newFiles.ContainsKey($gate) -or $newFiles[$gate] -cne $Inventory[$gate]){
+  throw 'V3_REBIND_TECHNICAL_GATE_PIN_HOLD'
+ }
+ $py='C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe'
+ if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $py 104857600)) -cne [string]$Plan.python_executable_sha256){
+  throw 'V3_REBIND_INTERPRETER_HOLD'
+ }
+ $packet=Read-V3SameSeriesTradingBytes $Plan.release_packet_path
+ $transitionBytes=Read-V3SameSeriesTradingBytes $Plan.transition_path 16384
+ if((Get-V3ReleaseSha256 $packet) -cne [string]$Plan.release_packet_file_sha256 -or
+    (Get-V3ReleaseSha256 $transitionBytes) -cne [string]$Plan.transition_sha256){
+  throw 'V3_REBIND_PROOF_FILE_BINDING_HOLD'
+ }
+ # Same existing six-proof validator; no synthetic PASS and no runtime dispatch.
+ $code="import sys,json,hashlib; from pathlib import Path; r=Path(sys.argv[1]); sys.path.insert(0,str(r)); from tools import v3_experimental_paper_technical_gate as g; p=Path(sys.argv[2]); t=Path(sys.argv[3]); pb=p.read_bytes(); tb=t.read_bytes(); o=json.loads(pb); v=json.loads(tb); c=lambda x:json.dumps(x,sort_keys=True,separators=(',',':'),allow_nan=False).encode('utf-8'); assert sys.flags.optimize==0 and Path(g.__file__).resolve()==(r/'tools/v3_experimental_paper_technical_gate.py').resolve() and hashlib.sha256(pb).hexdigest()==sys.argv[4] and hashlib.sha256(tb).hexdigest()==sys.argv[5] and tb==c(v) and hashlib.sha256(c(o)).hexdigest()==sys.argv[6] and o['same_series_runtime_transition']==v and 'historical_proof_reuse' not in o; e=g.validate_experimental_paper_packet(p.parent,'V3-EXPERIMENTAL-PAPER-20261011-ALL-LESSONS-001',o,postcas_runtime_series=v['series_id']); print(json.dumps({'errors':e})); sys.exit(2 if e else 0)"
+ $wire=@(& $py -I -B -c $code $PackageRoot $Plan.release_packet_path $Plan.transition_path $Plan.release_packet_file_sha256 $Plan.transition_sha256 $Plan.release_packet_sha256)
+ if($LASTEXITCODE -ne 0 -or $wire.Count -ne 1){throw 'V3_REBIND_SIX_PROOF_VALIDATOR_HOLD'}
+ $result=$wire[0]|ConvertFrom-Json -ErrorAction Stop
+ if($null -eq $result.errors -or @($result.errors).Count -ne 0){throw 'V3_REBIND_SIX_PROOF_VALIDATOR_HOLD'}
+ if((Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes $Plan.release_packet_path)) -cne [string]$Plan.release_packet_file_sha256 -or
+    (Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes $Plan.transition_path 16384)) -cne [string]$Plan.transition_sha256){
+  throw 'V3_REBIND_PROOF_DRIFT_HOLD'
+ }
+}
+function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[string]$PlanJson,
+ [string]$HostReceiptJson,[string]$HostReceiptCms,[hashtable]$Inventory,
+ [Security.SecureString]$PostgresPassword,[string]$CaFile) {
+ $scope=@{PaperSameSeriesStop='V3_PAPER_SAME_SERIES_STOP';PaperSameSeriesRebind='V3_PAPER_SAME_SERIES_REBIND';PaperSameSeriesRestore='V3_PAPER_SAME_SERIES_PRECOMMIT_RESTORE'}[$Mode]
+ if(-not $scope -or [string]$Auth.claims.scope -cne $scope){throw 'V3_REBIND_AUTHORITY_SCOPE_HOLD'}
+ $b=$Auth.claims.bindings
+ $planRaw=Read-V3SameSeriesTradingBytes $PlanJson
+ if((Get-V3ReleaseSha256 $planRaw) -cne [string]$b.plan_sha256){throw 'V3_REBIND_SIGNED_PLAN_HOLD'}
+ $plan=Read-V3ReleaseJson $planRaw
+ if([string]$plan.kind -cne 'V3_PAPER_SAME_SERIES_TRANSITION_PLAN_V1' -or
+    [string]$plan.repo_sha -cne [string]$Auth.claims.release_commit -or
+    [string]$plan.series_id -cnotmatch '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$' -or
+    [string]$plan.historical_cas_commit -cnotmatch '^[a-f0-9]{40}$' -or
+    $plan.cloud_install_required -isnot [bool]){throw 'V3_REBIND_PLAN_IDENTITY_HOLD'}
+ foreach($key in @('previous_plan_sha256','transition_sha256','release_packet_file_sha256',
+   'release_packet_sha256','previous_fence_sha256','previous_writer_action_sha256',
+   'previous_runtime_approval_sha256','python_executable_sha256')){
+  if([string]$plan.$key -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_REBIND_SIGNED_PLAN_PIN_HOLD'}
+ }
+ $raw=Read-V3SameSeriesTradingBytes $plan.transition_path 16384
+ if((Get-V3ReleaseSha256 $raw) -cne [string]$plan.transition_sha256){throw 'V3_REBIND_TRANSITION_BYTES_HOLD'}
+ $t=Read-V3ReleaseJson $raw
+ if([string]$t.kind -cne 'V3_SAME_SERIES_RUNTIME_TRANSITION_V1' -or
+    [string]$t.series_id -cne [string]$plan.series_id -or
+    [string]$t.next.repo_sha -cne [string]$plan.repo_sha){throw 'V3_REBIND_TRANSITION_SCOPE_HOLD'}
+ foreach($side in @('previous','next')){
+  if([string]$t.$side.repo_sha -cnotmatch '^[a-f0-9]{40}$'){throw 'V3_REBIND_SOURCE_PIN_HOLD'}
+  foreach($key in @('bundle_sha256','strategy_sha256','manifest_sha256')){
+   if([string]$t.$side.$key -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_REBIND_RUNTIME_PIN_HOLD'}
+  }
+ }
+ $oldRaw=Read-V3SameSeriesTradingBytes $plan.previous_plan_path
+ if((Get-V3ReleaseSha256 $oldRaw) -cne [string]$plan.previous_plan_sha256){throw 'V3_REBIND_PREVIOUS_PLAN_HOLD'}
+ $old=Read-V3ReleaseJson $oldRaw
+ if([string]$old.kind -cne 'V3_ONE_TIME_PAPER_RELEASE_PLAN_V1' -or
+    [string]$old.series_id -cne [string]$t.series_id -or
+    [string]$old.cas_epoch.epoch_id -cnotmatch '^V3CAS-AUDIT-[a-f0-9]{32}$'){throw 'V3_REBIND_PREVIOUS_EPOCH_HOLD'}
+ foreach($key in @('repo_sha','bundle_sha256','strategy_sha256')){
+  if([string]$old.$key -cne [string]$t.previous.$key){throw 'V3_REBIND_PREVIOUS_RUNTIME_HOLD'}
+ }
+ $readerRaw=Read-V3SameSeriesTradingBytes $HostReceiptJson
+ if([string]$b.reader_certificate_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+    (Get-V3ReleaseSha256 $readerRaw) -cne [string]$b.host_receipt_sha256){throw 'V3_REBIND_INDEPENDENT_READER_PIN_HOLD'}
+ Assert-V3ReleaseCms $readerRaw (Read-V3SameSeriesTradingBytes $HostReceiptCms 32768) $b.reader_certificate_sha256
+ $reader=Read-V3ReleaseJson $readerRaw
+ $age=([datetimeoffset]::UtcNow-[datetimeoffset]::Parse([string]$reader.observed_at_utc)).TotalSeconds
+ if($age -lt 0 -or $age -gt 90 -or
+    [string]$reader.kind -cne 'V3_PAPER_RELEASE_EPOCH_READER_V1' -or
+    [string]$reader.state -cne 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' -or
+    [string]$reader.release_commit -cne [string]$plan.historical_cas_commit -or
+    [string]$reader.successor_series_id -cne [string]$t.series_id -or
+    [string]$reader.plan_sha256 -cne [string]$plan.previous_plan_sha256){
+  throw 'V3_REBIND_INDEPENDENT_PREVIOUS_READER_HOLD'
+ }
+ foreach($key in @('repo_sha','bundle_sha256','strategy_sha256')){
+  if([string]$reader.$key -cne [string]$t.previous.$key){throw 'V3_REBIND_READER_PREVIOUS_IDENTITY_HOLD'}
+ }
+ Assert-V3PaperEpochReceipt $reader $old.cas_epoch
+ foreach($key in @('preinvoke_epoch_id','preinvoke_intent_id','preinvoke_request_sha256',
+    'preinvoke_source_sha256','preinvoke_fence_sha256','preinvoke_inhibit_receipt_sha256')){
+  if(-not [string]$old.cas_request.new_v3_config.$key -or
+     [string]$reader.$key -cne [string]$old.cas_request.new_v3_config.$key){throw 'V3_REBIND_HISTORICAL_CAS_BINDING_HOLD'}
+ }
+ $ctx=[pscustomobject]@{authorization=$Auth;commit=$old.repo_sha;plan=$old;fence=(Get-V3PaperFencePath)}
+ Import-Module (Join-Path $PSScriptRoot 'v3-one-time-originalhost-release.psm1') -Force
+ Import-Module (Join-Path $PSScriptRoot 'v3-one-time-release-authorization.psm1') -Scope Local
+ $mutex=[Threading.Mutex]::new($false,'Global\V3Pr661OriginalhostOneShotOperator')
+ $held=$false;$intakePair=$null
+ try{
+  try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{throw 'V3_REBIND_ABANDONED_OPERATOR_HOLD'}
+  if(-not $held){throw 'V3_REBIND_CONCURRENT_OPERATOR_HOLD'}
+  $base=Get-V3PaperStateBase $Auth.claims.release_id
+  $stopPath=$base+'.same-series.stop.completed.json'
+  $casLatch=$base+'.cas.attempted.json'
+  Assert-V3PaperDeadline $ctx
+  if($Mode -ceq 'PaperSameSeriesRestore'){
+   $oldRoot=Join-Path (Split-Path $PackageRoot -Parent) ('V3Paper-INACTIVE-'+([string]$t.previous.repo_sha).Substring(0,12))
+   $null=Read-V3SameSeriesStage $oldRoot $t.previous
+  }else{Assert-V3SameSeriesPreflightPacket $PackageRoot $plan $t $Inventory}
+  $intakePair=Open-V3PaperIntakePair
+  if([IO.File]::Exists($base+'.same-series.restore.attempted.json')){throw 'V3_REBIND_RESTORE_ATTEMPTED_NO_RETRY'}
+  if($Mode -ceq 'PaperSameSeriesStop'){
+   if([IO.File]::Exists($casLatch)){throw 'V3_REBIND_CAS_ALREADY_ATTEMPTED_HOLD'}
+   $writer=Assert-V3SameSeriesHost $ctx $plan
+   $hb=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
+   $hbAge=([datetimeoffset]::UtcNow-[datetimeoffset]::Parse([string]$hb.checked_at_utc)).TotalSeconds
+   if($hbAge -lt -30 -or $hbAge -gt 180 -or [string]$hb.status -cne 'HEALTHY' -or
+      [string]$hb.series_id -cne [string]$t.series_id -or
+      [string]$hb.release_repo_sha -cne [string]$t.previous.repo_sha -or
+      [string]$hb.runtime_bundle_sha256 -cne [string]$t.previous.bundle_sha256 -or
+      [string]$hb.strategy_sha256 -cne [string]$t.previous.strategy_sha256 -or
+      [string]$hb.runtime_approval_sha256 -cne [string]$plan.previous_runtime_approval_sha256 -or
+      [string]$hb.runtime_scope -cne 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -or $null -ne $hb.expires_at_utc -or
+      $hb.paper_only -ne $true -or $hb.orders -ne $false -or $hb.real_money_actions -ne $false){
+    throw 'V3_REBIND_PREVIOUS_HEARTBEAT_HOLD'
+   }
+   Assert-V3PaperDeadline $ctx
+   if(([datetimeoffset]::UtcNow-[datetimeoffset]::Parse([string]$reader.observed_at_utc)).TotalSeconds -gt 90){
+    throw 'V3_REBIND_READER_STALE_BEFORE_STOP_HOLD'
+   }
+   Write-V3PaperReceipt ($base+'.same-series.stop.attempted.json') @{
+    approval_sha256=$Auth.approval_sha256;transition_sha256=$plan.transition_sha256;
+    release_packet_sha256=$plan.release_packet_sha256}
+   Disable-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop|Out-Null
+   Stop-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
+   $until=[datetimeoffset]::UtcNow.AddSeconds(40)
+   do{
+    $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'
+    if($task.State -ceq 'Disabled' -and -not $task.Settings.Enabled -and @(Get-V3SameSeriesWriterProcesses).Count -eq 0){break}
+    Start-Sleep -Seconds 1
+   }while([datetimeoffset]::UtcNow -lt $until)
+   $null=Assert-V3SameSeriesHost $ctx $plan -Stopped
+   $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'))
+   Write-V3PaperReceipt $stopPath ([ordered]@{
+    kind='V3_SAME_SERIES_STOP_ORIGINALHOST_V1';state='DISABLED_NO_WRITER_PROCESS';
+    release_id=$Auth.claims.release_id;series_id=$t.series_id;transition_sha256=$plan.transition_sha256;
+    release_packet_sha256=$plan.release_packet_sha256;stop_approval_sha256=$Auth.approval_sha256;
+    previous_fence_sha256=$plan.previous_fence_sha256;previous_writer_action_sha256=$plan.previous_writer_action_sha256;
+    disabled_writer_xml_sha256=(Get-V3ReleaseSha256 $xml);observed_at_utc=[datetimeoffset]::UtcNow.ToString('o');
+    cloud_cas_performed=$false;writer_started=$false;real_money_actions=$false})
+   return @{kind='V3_SAME_SERIES_STOP_RETURNED';stop_receipt_path=$stopPath;
+    stop_receipt_sha256=(Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $stopPath));cloud_cas_performed=$false;writer_started=$false}
+  }
+  if($Mode -cnotin @('PaperSameSeriesRebind','PaperSameSeriesRestore')){throw 'V3_REBIND_UNKNOWN_MODE'}
+  $stopRaw=Read-V3ReleaseLocalBytes $stopPath
+  $stopSha=Get-V3ReleaseSha256 $stopRaw
+  if($stopSha -cne [string]$b.stop_receipt_sha256){throw 'V3_REBIND_SIGNED_STOP_RECEIPT_HOLD'}
+  $stop=Read-V3ReleaseJson $stopRaw
+  if([string]$stop.kind -cne 'V3_SAME_SERIES_STOP_ORIGINALHOST_V1' -or
+     [string]$stop.state -cne 'DISABLED_NO_WRITER_PROCESS' -or
+     [string]$stop.release_id -cne [string]$Auth.claims.release_id -or
+     [string]$stop.series_id -cne [string]$t.series_id -or
+     $stop.cloud_cas_performed -ne $false -or $stop.writer_started -ne $false -or $stop.real_money_actions -ne $false){
+   throw 'V3_REBIND_STOP_RECEIPT_SCOPE_HOLD'
+  }
+  foreach($key in @('transition_sha256','release_packet_sha256','previous_fence_sha256','previous_writer_action_sha256')){
+   if([string]$stop.$key -cne [string]$plan.$key){throw 'V3_REBIND_STOP_RECEIPT_BINDING_HOLD'}
+  }
+  $null=Assert-V3SameSeriesHost $ctx $plan -Stopped
+  $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'))
+  if((Get-V3ReleaseSha256 $xml) -cne [string]$stop.disabled_writer_xml_sha256){throw 'V3_REBIND_DISABLED_TASK_DRIFT_HOLD'}
+  if($Mode -ceq 'PaperSameSeriesRestore'){
+   return Invoke-V3SameSeriesPrecommitRestore $ctx $plan $t $reader $PackageRoot $base $stopSha
+  }
+  if($null -eq $PostgresPassword){throw 'V3_REBIND_EXISTING_ADMIN_CREDENTIAL_REQUIRED'}
+  $sqlRel='supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql'
+  $sqlBytes=Read-V3ReleaseLocalBytes (Join-Path $PackageRoot $sqlRel) 1048576
+  if((Get-V3ReleaseSha256 $sqlBytes) -cne $Inventory[$sqlRel]){throw 'V3_REBIND_SQL_ARTIFACT_HOLD'}
+  $sql=[Text.UTF8Encoding]::new($false,$true).GetString($sqlBytes)
+  if($plan.cloud_install_required){
+   $lock="RAISE EXCEPTION 'V3_SAME_SERIES_SOURCE_INACTIVE_SIGNED_OPERATOR_REQUIRED';"
+   if(([regex]::Matches($sql,[regex]::Escape($lock))).Count -ne 1 -or
+      ([regex]::Matches($sql,'(?m)^BEGIN;\s*$')).Count -ne 1 -or
+      -not $sql.TrimEnd().EndsWith('COMMIT;')){throw 'V3_REBIND_INACTIVE_SQL_ANCHOR_HOLD'}
+   $sql=$sql.Replace($lock,'-- Exact signed same-series installation admitted by existing operator.')
+   $sql=$sql.Replace('BEGIN;','BEGIN;'+[char]10+"SET LOCAL v3_same_series.scope='V3_PAPER_SAME_SERIES_INSTALL';")
+   $sql=$sql.TrimEnd().Substring(0,$sql.TrimEnd().Length-7)
+  }else{
+   foreach($key in @('rebind_definition_sha256','reader_definition_sha256')){
+    if([string]$plan.$key -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_REBIND_INSTALLED_DEFINITION_PIN_HOLD'}
+   }
+   $sql=@'
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+DO $installed$
+BEGIN
+ IF NOT pg_try_advisory_xact_lock(82314,4) OR NOT EXISTS (
+   SELECT 1 FROM pg_proc p WHERE p.oid=to_regprocedure('v3_cas_audit.rebind_paper_runtime_v1(text,text,text,text,text,text)')
+   AND pg_get_userbyid(p.proowner)='postgres' AND NOT p.prosecdef
+   AND encode(sha256(convert_to(pg_get_functiondef(p.oid),'UTF8')),'hex')='__REBIND_PIN__'
+   AND NOT EXISTS (SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee<>p.proowner)
+ ) OR NOT EXISTS (
+   SELECT 1 FROM pg_proc p WHERE p.oid=to_regprocedure('v3_cas_audit.read_paper_release_epoch_v1(text)')
+   AND pg_get_userbyid(p.proowner)='postgres' AND p.prosecdef AND p.provolatile='s'
+   AND p.proacl::text='{postgres=X/postgres,v3_cas_audit_reader=X/postgres}'
+   AND encode(sha256(convert_to(pg_get_functiondef(p.oid),'UTF8')),'hex')='__READER_PIN__'
+ ) OR NOT EXISTS (
+   SELECT 1 FROM pg_class c WHERE c.oid=to_regclass('v3_cas_audit.runtime_rebind_v1')
+   AND pg_get_userbyid(c.relowner)='postgres' AND c.relrowsecurity
+   AND NOT EXISTS (SELECT 1 FROM aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a WHERE a.grantee<>c.relowner)
+ ) THEN RAISE EXCEPTION 'V3_REBIND_INSTALLED_DEFINITION_OR_ACL_HOLD'; END IF;
+END $installed$;
+'@
+   $sql=$sql.Replace('__REBIND_PIN__',[string]$plan.rebind_definition_sha256).Replace('__READER_PIN__',[string]$plan.reader_definition_sha256)
+  }
+  $encoded=[Convert]::ToBase64String($raw)
+  $expiry=$Auth.expires_at.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+  $epoch=[string]$old.cas_epoch.epoch_id
+  $tail=@'
+
+SET LOCAL v3_same_series.scope='V3_PAPER_SAME_SERIES_REBIND';
+DO $deadline$ BEGIN IF clock_timestamp()>='__EXPIRY__'::timestamptz THEN RAISE EXCEPTION 'V3_REBIND_EXPIRED'; END IF; END $deadline$;
+SELECT v3_cas_audit.rebind_paper_runtime_v1('__EPOCH__',convert_from(decode('__ENCODED__','base64'),'UTF8'),'__TRANSITION__','__APPROVAL__','__STOP__','__PACKET__')::text;
+DO $deadline$ BEGIN IF clock_timestamp()>='__EXPIRY__'::timestamptz THEN RAISE EXCEPTION 'V3_REBIND_EXPIRED'; END IF; END $deadline$;
+COMMIT;
+'@
+  $tail=$tail.Replace('__EXPIRY__',$expiry).Replace('__EPOCH__',$epoch).Replace('__ENCODED__',$encoded)
+  $tail=$tail.Replace('__TRANSITION__',[string]$plan.transition_sha256).Replace('__APPROVAL__',[string]$Auth.approval_sha256)
+  $sql += $tail.Replace('__STOP__',$stopSha).Replace('__PACKET__',[string]$plan.release_packet_sha256)
+  Assert-V3PaperDeadline $ctx
+  if(([datetimeoffset]::UtcNow-[datetimeoffset]::Parse([string]$reader.observed_at_utc)).TotalSeconds -gt 90){
+   throw 'V3_REBIND_READER_STALE_BEFORE_DISPATCH_HOLD'
+  }
+  $null=Assert-V3SameSeriesHost $ctx $plan -Stopped
+  Write-V3PaperReceipt $casLatch ([ordered]@{state='DISPATCH_UNKNOWN';approval_sha256=$Auth.approval_sha256;
+   transition_sha256=$plan.transition_sha256;stop_receipt_sha256=$stopSha;release_packet_sha256=$plan.release_packet_sha256})
+  $wire=Invoke-V3ReleasePg -Sql $sql -Password $PostgresPassword -Ca $CaFile
+  $row=$wire|ConvertFrom-Json -ErrorAction Stop
+  if([string]$row.kind -cne 'V3_SAME_SERIES_RUNTIME_REBIND_V1' -or
+     [string]$row.series_id -cne [string]$t.series_id -or [string]$row.epoch_id -cne $epoch -or
+     [string]$row.transition_sha256 -cne [string]$plan.transition_sha256 -or
+     [string]$row.approval_sha256 -cne [string]$Auth.approval_sha256 -or
+     [string]$row.stop_receipt_sha256 -cne $stopSha -or
+     [string]$row.release_packet_sha256 -cne [string]$plan.release_packet_sha256){
+   throw 'V3_REBIND_RESULT_UNKNOWN_NO_RETRY'
+  }
+  foreach($side in @('previous','next')){
+   foreach($key in @('repo_sha','bundle_sha256','strategy_sha256','manifest_sha256')){
+    if([string]$row.$side.$key -cne [string]$t.$side.$key){throw 'V3_REBIND_RESULT_UNKNOWN_NO_RETRY'}
+   }
+  }
+  Write-V3PaperReceipt ($base+'.cas.returned.json') $row
+  return @{kind='V3_SAME_SERIES_CAS_RETURNED_INDEPENDENT_READER_REQUIRED';writer_started=$false;retry_authorized=$false}
+ }finally{
+  if($null -ne $intakePair){foreach($lease in $intakePair.leases){$lease.readonly_definition_handle.Dispose()}}
+  if($held){$mutex.ReleaseMutex()};$mutex.Dispose()
+ }
+}
+
+# The post-commit phases must correlate the real private-audit reader with
+# both durable local latches; a caller-supplied committed flag is insufficient.
+function Get-V3SameSeriesAuditContext($Context,$Reader) {
+ $p=$Context.plan;$b=$Context.authorization.claims.bindings
+ $rb=$p.same_series_runtime_transition_binding
+ foreach($key in @('historical_cas_commit','transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+  $pattern=if($key -ceq 'historical_cas_commit'){'^[a-f0-9]{40}$'}else{'^[a-f0-9]{64}$'}
+  if([string]$rb.$key -cnotmatch $pattern -or
+     [string]$rb.$key -cne [string]$b.same_series_runtime_transition_binding.$key){throw 'V3_REBIND_POSTCOMMIT_BINDING_HOLD'}
+ }
+ $preRaw=Read-V3SameSeriesTradingBytes $p.same_series_precommit_plan_path
+ if((Get-V3ReleaseSha256 $preRaw) -cne [string]$b.same_series_precommit_plan_sha256){throw 'V3_REBIND_PRECOMMIT_PLAN_PIN_HOLD'}
+ $pre=Read-V3ReleaseJson $preRaw
+ if([string]$pre.kind -cne 'V3_PAPER_SAME_SERIES_TRANSITION_PLAN_V1' -or
+    [string]$pre.repo_sha -cne $Context.commit -or [string]$pre.series_id -cne [string]$p.series_id -or
+    [string]$pre.historical_cas_commit -cne [string]$rb.historical_cas_commit -or
+    [string]$pre.transition_sha256 -cne [string]$rb.transition_sha256 -or
+    [string]$pre.release_packet_sha256 -cne [string]$rb.release_packet_sha256){throw 'V3_REBIND_PRECOMMIT_PLAN_SCOPE_HOLD'}
+ $tRaw=Read-V3SameSeriesTradingBytes $pre.transition_path 16384
+ if((Get-V3ReleaseSha256 $tRaw) -cne [string]$rb.transition_sha256){throw 'V3_REBIND_POSTCOMMIT_TRANSITION_PIN_HOLD'}
+ $t=Read-V3ReleaseJson $tRaw
+ $ct=$Reader.same_series_runtime_transition
+ foreach($key in @('kind','series_id','previous_release_packet_sha256','rollback_bundle_sha256')){
+  if(-not [string]$t.$key -or [string]$ct.$key -cne [string]$t.$key){throw 'V3_REBIND_POSTCOMMIT_TRANSITION_HOLD'}
+ }
+ foreach($side in @('previous','next')){
+  foreach($key in @('repo_sha','bundle_sha256','strategy_sha256','manifest_sha256')){
+   if(-not [string]$t.$side.$key -or [string]$ct.$side.$key -cne [string]$t.$side.$key){
+    throw 'V3_REBIND_POSTCOMMIT_RUNTIME_HOLD'
+   }
+  }
+ }
+ if([string]$t.kind -cne 'V3_SAME_SERIES_RUNTIME_TRANSITION_V1' -or [string]$t.series_id -cne [string]$p.series_id){
+  throw 'V3_REBIND_POSTCOMMIT_TRANSITION_KIND_HOLD'
+ }
+ $oldRaw=Read-V3SameSeriesTradingBytes $pre.previous_plan_path
+ if((Get-V3ReleaseSha256 $oldRaw) -cne [string]$pre.previous_plan_sha256){throw 'V3_REBIND_POSTCOMMIT_PREVIOUS_PLAN_HOLD'}
+ $old=Read-V3ReleaseJson $oldRaw
+ foreach($key in @('repo_sha','bundle_sha256','strategy_sha256')){
+  if([string]$old.$key -cne [string]$t.previous.$key -or
+     [string]$p.$key -cne [string]$t.next.$key -or
+     [string]$Reader.$key -cne [string]$t.next.$key){throw 'V3_REBIND_POSTCOMMIT_IDENTITY_HOLD'}
+ }
+ if([string]$old.kind -cne 'V3_ONE_TIME_PAPER_RELEASE_PLAN_V1' -or
+    [string]$old.series_id -cne [string]$p.series_id -or
+    [string]$Reader.successor_series_id -cne [string]$p.series_id -or
+    [string]$Reader.state -cne 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' -or
+    [string]$Reader.release_commit -cne [string]$rb.historical_cas_commit){throw 'V3_REBIND_POSTCOMMIT_READER_HOLD'}
+ Assert-V3PaperEpochReceipt $Reader $old.cas_epoch
+ Assert-V3PaperEpochReceipt $Reader $p.cas_epoch
+ foreach($key in @('preinvoke_epoch_id','preinvoke_intent_id','preinvoke_request_sha256',
+   'preinvoke_source_sha256','preinvoke_fence_sha256','preinvoke_inhibit_receipt_sha256')){
+  if(-not [string]$old.cas_request.new_v3_config.$key -or
+     [string]$Reader.$key -cne [string]$old.cas_request.new_v3_config.$key -or
+     [string]$Reader.$key -cne [string]$p.cas_request.new_v3_config.$key){throw 'V3_REBIND_POSTCOMMIT_ORIGINAL_CAS_HOLD'}
+ }
+ $base=Get-V3PaperStateBase $Context.authorization.claims.release_id
+ $stopRaw=Read-V3ReleaseLocalBytes ($base+'.same-series.stop.completed.json')
+ if((Get-V3ReleaseSha256 $stopRaw) -cne [string]$rb.stop_receipt_sha256){throw 'V3_REBIND_POSTCOMMIT_STOP_PIN_HOLD'}
+ $stop=Read-V3ReleaseJson $stopRaw
+ if([string]$stop.kind -cne 'V3_SAME_SERIES_STOP_ORIGINALHOST_V1' -or
+    [string]$stop.state -cne 'DISABLED_NO_WRITER_PROCESS' -or
+    [string]$stop.release_id -cne [string]$Context.authorization.claims.release_id -or
+    [string]$stop.series_id -cne [string]$p.series_id -or
+    $stop.cloud_cas_performed -ne $false -or $stop.writer_started -ne $false -or $stop.real_money_actions -ne $false){
+  throw 'V3_REBIND_POSTCOMMIT_STOP_SCOPE_HOLD'
+ }
+ foreach($key in @('transition_sha256','release_packet_sha256','previous_fence_sha256','previous_writer_action_sha256')){
+  if([string]$stop.$key -cne [string]$pre.$key){throw 'V3_REBIND_POSTCOMMIT_STOP_BINDING_HOLD'}
+ }
+ $cas=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes ($base+'.cas.attempted.json'))
+ if([string]$cas.state -cne 'DISPATCH_UNKNOWN'){throw 'V3_REBIND_POSTCOMMIT_CAS_LATCH_HOLD'}
+ foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+  if([string]$cas.$key -cne [string]$rb.$key){throw 'V3_REBIND_POSTCOMMIT_CAS_LATCH_DRIFT'}
+ }
+ return [pscustomobject]@{pre=$pre;transition=$t;previous_plan=$old;base=$base;stop=$stop;binding=$rb}
+}
+function Assert-V3SameSeriesWriterDisabled {
+ $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'
+ if($task.State -cne 'Disabled' -or $task.Settings.Enabled -ne $false -or
+    @($task.Actions).Count -ne 1 -or $task.Settings.RestartCount -ne 0 -or
+    [string]$task.Settings.MultipleInstances -cne 'IgnoreNew' -or [string]$task.Settings.ExecutionTimeLimit -cne 'PT0S' -or
+    @(Get-V3SameSeriesWriterProcesses).Count){throw 'V3_REBIND_DISABLED_SINGLE_WRITER_HOLD'}
+ Assert-V3PaperNoCompetingTasks
+ return $task
+}
+function Invoke-V3PaperSameSeriesPrepareStart($Context,$Reader,[string]$PackageRoot,
+ [string]$RuntimeSpecJson,[string]$AdmissionSha,[hashtable]$Inventory) {
+ if([string]$Context.authorization.claims.scope -cne 'V3_PAPER_SAME_SERIES_PREPARE_START'){
+  throw 'V3_REBIND_PREPARE_AUTHORITY_HOLD'
+ }
+ $p=$Context.plan;$b=$Context.authorization.claims.bindings
+ $a=Get-V3SameSeriesAuditContext $Context $Reader
+ $oldContext=[pscustomobject]@{authorization=$Context.authorization;commit=$a.previous_plan.repo_sha;
+  plan=$a.previous_plan;fence=$Context.fence}
+ Assert-V3SameSeriesPreflightPacket $PackageRoot $a.pre $a.transition $Inventory
+ $null=Assert-V3SameSeriesHost $oldContext $a.pre -Stopped
+ $spec=Read-V3PaperPinnedJson $RuntimeSpecJson $b.runtime_spec_sha256
+ Assert-V3PaperRuntimeSpec $spec $p
+ if([string]$spec.kind -cne 'V3_NATIVE_UNBOUNDED_PAPER_RUNTIME_SPEC_V1' -or
+    [string]$spec.release_packet -cne [string]$a.pre.release_packet_path){
+  throw 'V3_REBIND_PREPARE_RUNTIME_SPEC_HOLD'
+ }
+ $args=Get-V3PaperNativeActionArguments $p $PackageRoot $RuntimeSpecJson $AdmissionSha $Context.commit -PrepareDisabledAction
+ $action=New-ScheduledTaskAction -Execute 'C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe' -Argument $args -WorkingDirectory $PackageRoot
+ $actionSha=Get-V3PaperTaskActionSha256 $action
+ if($actionSha -cne [string]$b.expected_native_task_action_sha256){throw 'V3_REBIND_PREPARE_SIGNED_ACTION_HOLD'}
+ $before=[string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter')
+ if((Get-V3ReleaseSha256 ([Text.Encoding]::UTF8.GetBytes($before))) -cne [string]$a.stop.disabled_writer_xml_sha256){
+  throw 'V3_REBIND_PREPARE_STOPPED_TASK_DRIFT'
+ }
+ Assert-V3PaperDeadline $Context
+ $age=([datetimeoffset]::UtcNow-[datetimeoffset]::Parse([string]$Reader.observed_at_utc)).TotalSeconds
+ if($age -lt 0 -or $age -gt 90){throw 'V3_REBIND_PREPARE_READER_STALE_HOLD'}
+ Write-V3PaperReceipt ($a.base+'.same-series.prepare.attempted.json') @{
+  approval_sha256=$Context.authorization.approval_sha256;transition_sha256=$a.binding.transition_sha256}
+ Set-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -Action $action -ErrorAction Stop|Out-Null
+ $task=Assert-V3SameSeriesWriterDisabled
+ if((Get-V3PaperTaskActionSha256 $task.Actions[0]) -cne $actionSha){throw 'V3_REBIND_PREPARE_ACTION_READBACK_HOLD'}
+ $after=[string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter')
+ # Verify the only XML delta is the explicitly signed action.
+ [xml]$x=$before;[xml]$y=$after
+ $n1=$x.SelectSingleNode('/*[local-name()="Task"]/*[local-name()="Actions"]')
+ $n2=$y.SelectSingleNode('/*[local-name()="Task"]/*[local-name()="Actions"]')
+ if($null -eq $n1 -or $null -eq $n2){throw 'V3_REBIND_PREPARE_XML_ACTION_HOLD'}
+ if($n1.Attributes.Count -ne $n2.Attributes.Count){throw 'V3_REBIND_PREPARE_XML_ACTION_SCOPE_HOLD'}
+ foreach($attribute in $n1.Attributes){
+  if($null -eq $n2.Attributes[$attribute.Name] -or $n2.Attributes[$attribute.Name].Value -cne $attribute.Value){
+   throw 'V3_REBIND_PREPARE_XML_ACTION_SCOPE_HOLD'
+  }
+ }
+ $null=$n1.ParentNode.RemoveChild($n1);$null=$n2.ParentNode.RemoveChild($n2)
+ if($x.DocumentElement.OuterXml -cne $y.DocumentElement.OuterXml){throw 'V3_REBIND_PREPARE_NON_ACTION_XML_DRIFT'}
+ $xmlPath=$a.base+'.same-series.v3-disabled.xml'
+ $xmlBytes=[Text.Encoding]::UTF8.GetBytes($after)
+ $stream=[IO.File]::Open($xmlPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+ try{$stream.Write($xmlBytes,0,$xmlBytes.Length);$stream.Flush($true)}finally{$stream.Dispose()}
+ $xmlSha=Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $xmlPath 1048576)
+ if($xmlSha -cne (Get-V3ReleaseSha256 $xmlBytes)){throw 'V3_REBIND_PREPARE_XML_BACKUP_HOLD'}
+ # Preserve the committed old-intake fence and its ACL. Change only the
+ # three runtime identity fields after the independently observed Cloud commit.
+ $f=Assert-V3PaperFence $oldContext @('CLOUD_COMMITTED')
+ if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $Context.fence)) -cne [string]$a.pre.previous_fence_sha256){
+  throw 'V3_REBIND_PREPARE_ORIGINAL_FENCE_DRIFT'
+ }
+ $acl=Get-Acl -LiteralPath $Context.fence
+ $f.proposed_v3_repo_sha=$p.repo_sha
+ $f.proposed_v3_bundle_sha256=$p.bundle_sha256
+ $f.proposed_v3_strategy_sha256=$p.strategy_sha256
+ $tmp=$Context.fence+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+ $backup=$a.base+'.same-series.previous-fence.json'
+ Write-V3PaperReceipt $tmp $f
+ Set-Acl -LiteralPath $tmp -AclObject $acl
+ Assert-V3PaperDeadline $Context
+ $null=Assert-V3SameSeriesWriterDisabled
+ if([IO.File]::Exists($backup) -or
+    (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $Context.fence)) -cne [string]$a.pre.previous_fence_sha256){
+  throw 'V3_REBIND_PREPARE_FENCE_REPLACE_HOLD'
+ }
+ [IO.File]::Replace($tmp,$Context.fence,$backup)
+ if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $backup)) -cne [string]$a.pre.previous_fence_sha256 -or
+    (Get-Acl -LiteralPath $Context.fence).Sddl -cne $acl.Sddl){throw 'V3_REBIND_PREPARE_FENCE_BACKUP_OR_ACL_HOLD'}
+ $null=Assert-V3PaperFence $Context @('CLOUD_COMMITTED')
+ $null=Assert-V3SameSeriesWriterDisabled
+ $result=[ordered]@{kind='V3_SAME_SERIES_DISABLED_START_PREPARED_V1';release_id=$Context.authorization.claims.release_id;
+  series_id=$p.series_id;repo_sha=$p.repo_sha;bundle_sha256=$p.bundle_sha256;strategy_sha256=$p.strategy_sha256;
+  transition_sha256=$a.binding.transition_sha256;approval_sha256=$a.binding.approval_sha256;
+  stop_receipt_sha256=$a.binding.stop_receipt_sha256;release_packet_sha256=$a.binding.release_packet_sha256;
+  preparation_approval_sha256=$Context.authorization.approval_sha256;native_task_action_sha256=$actionSha;
+  disabled_writer_xml_path=$xmlPath;disabled_writer_xml_sha256=$xmlSha;
+  fence_sha256=(Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $Context.fence));
+  runtime_spec_sha256=$b.runtime_spec_sha256;observed_at_utc=[datetimeoffset]::UtcNow.ToString('o');
+  writer_started=$false;real_money_actions=$false}
+ $path=$a.base+'.same-series.prepare.completed.json'
+ Write-V3PaperReceipt $path $result
+ return @{kind=$result.kind;receipt_path=$path;receipt_sha256=(Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $path));
+  disabled_writer_xml_path=$xmlPath;disabled_writer_xml_sha256=$xmlSha;writer_started=$false}
+}
+function Assert-V3SameSeriesActivationPrepared($Context,$Reader) {
+ $a=Get-V3SameSeriesAuditContext $Context $Reader
+ $b=$Context.authorization.claims.bindings
+ $raw=Read-V3ReleaseLocalBytes ($a.base+'.same-series.prepare.completed.json')
+ if((Get-V3ReleaseSha256 $raw) -cne [string]$b.same_series_prepared_receipt_sha256){throw 'V3_REBIND_ACTIVATION_PREPARE_RECEIPT_HOLD'}
+ $r=Read-V3ReleaseJson $raw
+ if([string]$r.kind -cne 'V3_SAME_SERIES_DISABLED_START_PREPARED_V1' -or
+    [string]$r.release_id -cne [string]$Context.authorization.claims.release_id -or
+    $r.writer_started -ne $false -or $r.real_money_actions -ne $false){throw 'V3_REBIND_ACTIVATION_PREPARE_SCOPE_HOLD'}
+ foreach($key in @('series_id','repo_sha','bundle_sha256','strategy_sha256')){
+  if([string]$r.$key -cne [string]$Context.plan.$key){throw 'V3_REBIND_ACTIVATION_PREPARE_IDENTITY_HOLD'}
+ }
+ foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+  if([string]$r.$key -cne [string]$a.binding.$key){throw 'V3_REBIND_ACTIVATION_PREPARE_CAS_HOLD'}
+ }
+ $task=Assert-V3SameSeriesWriterDisabled
+ $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'))
+ if((Get-V3PaperTaskActionSha256 $task.Actions[0]) -cne [string]$r.native_task_action_sha256 -or
+    (Get-V3ReleaseSha256 $xml) -cne [string]$r.disabled_writer_xml_sha256 -or
+    (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $Context.fence)) -cne [string]$r.fence_sha256 -or
+    [string]$r.runtime_spec_sha256 -cne [string]$b.runtime_spec_sha256){throw 'V3_REBIND_ACTIVATION_PREPARE_DRIFT_HOLD'}
+ $taskPins=@($Context.plan.tasks|Where-Object {$_.name -ceq 'CryptoMiniPC-V3PaperSingleWriter'})
+ if($taskPins.Count -ne 1 -or [string]$taskPins[0].xml_path -cne [string]$r.disabled_writer_xml_path -or
+    [string]$taskPins[0].xml_sha256 -cne [string]$r.disabled_writer_xml_sha256){throw 'V3_REBIND_ACTIVATION_TASK_PLAN_HOLD'}
+ $null=Assert-V3PaperFence $Context @('CLOUD_COMMITTED')
+ return $a
+}
+function Stop-V3SameSeriesFailedStart {
+ Disable-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop|Out-Null
+ $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'
+ if($task.State -ceq 'Running' -or @(Get-V3SameSeriesWriterProcesses).Count){
+  Stop-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
+ }
+ $until=[datetimeoffset]::UtcNow.AddSeconds(40)
+ do{
+  $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'
+  if($task.State -ceq 'Disabled' -and -not $task.Settings.Enabled -and @(Get-V3SameSeriesWriterProcesses).Count -eq 0){break}
+  Start-Sleep -Seconds 1
+ }while([datetimeoffset]::UtcNow -lt $until)
+ $null=Assert-V3SameSeriesWriterDisabled
+}
+
+# Restore is strictly before any CAS dispatch. It does not repair or undo
+# a committed or ambiguous Cloud transition and never starts the new runtime.
+function Invoke-V3SameSeriesPrecommitRestore($Context,$Plan,$Transition,$Reader,
+ [string]$PackageRoot,[string]$Base,[string]$StopSha) {
+ if([string]$Context.authorization.claims.scope -cne 'V3_PAPER_SAME_SERIES_PRECOMMIT_RESTORE' -or
+    [IO.File]::Exists($Base+'.cas.attempted.json') -or
+    [IO.File]::Exists($Base+'.same-series.prepare.attempted.json') -or
+    [IO.File]::Exists($Base+'.activate.attempted.json')){throw 'V3_RESTORE_PRECOMMIT_ONLY_HOLD'}
+ foreach($key in @('previous_runtime_spec_sha256','previous_admission_sha256')){
+  if([string]$Plan.$key -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_RESTORE_ORIGINAL_AUTHORITY_PIN_HOLD'}
+ }
+ $old=$Context.plan;$boot=$old.runtime_bootstrap
+ $oldRoot=Join-Path (Split-Path $PackageRoot -Parent) ('V3Paper-INACTIVE-'+([string]$Transition.previous.repo_sha).Substring(0,12))
+ $files=Read-V3SameSeriesStage $oldRoot $Transition.previous
+ $inv=Get-V3PaperReleaseInventory $oldRoot
+ foreach($rel in $inv.Keys){
+  if(-not $files.ContainsKey($rel) -or $files[$rel] -cne $inv[$rel]){throw 'V3_RESTORE_ORIGINAL_ARTIFACT_HOLD'}
+ }
+ $leases=Open-V3ReleasePackageReadLease $oldRoot $inv
+ try{
+  $admission=Read-V3SameSeriesTradingBytes $boot.admission_json
+  $pin=Assert-V3ReleaseAuthorityAdmission $admission $Plan.previous_admission_sha256 $old.repo_sha -UseExistingCadenceRead
+  $raw=Read-V3SameSeriesTradingBytes $boot.approval_json
+  if((Get-V3ReleaseSha256 $raw) -cne [string]$Plan.previous_runtime_approval_sha256){throw 'V3_RESTORE_ORIGINAL_RUNTIME_APPROVAL_HOLD'}
+  $params=@{Payload=$raw;Cms=(Read-V3SameSeriesTradingBytes $boot.approval_cms 32768);
+   ReviewedAuthorityCertificateSha256=$pin;Scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';
+   ExpectedReleaseCommit=$old.repo_sha;ExpectedArtifacts=$inv}
+  $runtime=Assert-V3OneTimeReleaseAuthorization @params
+  $b=$runtime.claims.bindings
+  if([string]$b.plan_sha256 -cne [string]$Plan.previous_plan_sha256 -or
+     [string]$b.runtime_spec_sha256 -cne [string]$Plan.previous_runtime_spec_sha256){
+   throw 'V3_RESTORE_ORIGINAL_RUNTIME_PLAN_HOLD'
+  }
+  $spec=Read-V3PaperPinnedJson $Plan.previous_runtime_spec_path $Plan.previous_runtime_spec_sha256
+  Assert-V3PaperRuntimeSpec $spec $old
+  if([string]$spec.kind -cne 'V3_NATIVE_UNBOUNDED_PAPER_RUNTIME_SPEC_V1' -or
+     [string]$spec.paper_plan -cne [string]$Plan.previous_plan_path){throw 'V3_RESTORE_ORIGINAL_SPEC_HOLD'}
+  $oldCtx=[pscustomobject]@{authorization=$runtime;commit=$old.repo_sha;plan=$old;fence=$Context.fence}
+  $prior=Read-V3PaperIndependentReceipt $oldCtx $boot.host_receipt $boot.host_cms $b.host_receipt_sha256
+  $null=Get-V3PaperRepeatedStart $oldCtx $spec $prior
+  $priorActivation=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes ((Get-V3PaperStateBase $runtime.claims.release_id)+'.activate.attempted.json'))
+  if([string]$priorActivation.runtime_approval_sha256 -cne [string]$runtime.approval_sha256 -or
+     [string]$priorActivation.post_cas_receipt_sha256 -cne [string]$b.host_receipt_sha256){
+   throw 'V3_RESTORE_ORIGINAL_ACTIVATION_LATCH_HOLD'
+  }
+  $task=Assert-V3SameSeriesHost $Context $Plan -Stopped
+  if([string]$task.Actions[0].Arguments -cne (Get-V3PaperNativeActionArguments $old $oldRoot $Plan.previous_runtime_spec_path $Plan.previous_admission_sha256 $old.repo_sha) -or
+     (Get-V3PaperTaskActionSha256 $task.Actions[0]) -cne [string]$b.start_authority.native_task_action_sha256 -or
+     [string]$b.start_authority.native_task_launcher_file_sha256 -cne $inv['paper_evaluator/v3_paper_minipc_native_launcher_v1.py']){
+   throw 'V3_RESTORE_ORIGINAL_ACTION_BINDING_HOLD'
+  }
+  Assert-V3PaperDeadline $Context
+  Assert-V3PaperDeadline $oldCtx
+  $age=([datetimeoffset]::UtcNow-[datetimeoffset]::Parse([string]$Reader.observed_at_utc)).TotalSeconds
+  if($age -lt 0 -or $age -gt 90 -or [IO.File]::Exists($Base+'.cas.attempted.json')){
+   throw 'V3_RESTORE_CURRENT_PRECOMMIT_READER_HOLD'
+  }
+  Write-V3PaperReceipt ($Base+'.same-series.restore.attempted.json') @{
+   approval_sha256=$Context.authorization.approval_sha256;stop_receipt_sha256=$StopSha;
+   transition_sha256=$Plan.transition_sha256;original_runtime_approval_sha256=$runtime.approval_sha256}
+  try{
+   Assert-V3PaperDeadline $Context
+   Enable-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop|Out-Null
+   $startedAt=[datetimeoffset]::UtcNow
+   Start-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
+   $until=$startedAt.AddSeconds(150)
+   do{
+    $health=Get-V3PaperRepeatedHealth $oldCtx $runtime $task.Actions[0] $startedAt
+    if($null -ne $health){
+     $result=[ordered]@{kind='V3_SAME_SERIES_PRECOMMIT_ORIGINAL_RUNTIME_RESTORED_V1';
+      series_id=$old.series_id;repo_sha=$old.repo_sha;bundle_sha256=$old.bundle_sha256;
+      strategy_sha256=$old.strategy_sha256;cloud_cas_performed=$false;new_writer_started=$false;
+      original_runtime_readback=$health}
+     Write-V3PaperReceipt ($Base+'.same-series.restore.completed.json') $result
+     return $result
+    }
+    Start-Sleep -Seconds 2
+   }while([datetimeoffset]::UtcNow -lt $until)
+   throw 'V3_RESTORE_ORIGINAL_HEALTH_HOLD_NO_RETRY'
+  }catch{
+   Stop-V3SameSeriesFailedStart
+   throw
+  }
+ }finally{foreach($stream in $leases){$stream.Dispose()}}
+}

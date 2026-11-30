@@ -184,8 +184,60 @@ if($env:OS -eq 'Windows_NT'){
 }
 $inventoryWire=& (Join-Path $root 'tools/v3-one-time-release.ps1') -Mode PaperInventory -PackageRoot $root
 $inventory=$inventoryWire|ConvertFrom-Json
+# Exact inventory, including all new signed same-series components.
+# Keep the original three inert flags and verify every file digest independently.
+$legacyPaths=@(
+ 'tools/v3-one-time-release.ps1','tools/v3-one-time-release-authorization.psm1',
+ 'tools/v3-one-time-originalhost-release.psm1','tools/check-minipc-v3-physical-writer-readiness.ps1',
+ 'tools/minipc-v3-paper-cutover-operator-INACTIVE.ps1',
+ 'supabase/v3-cas-prepared-fence-abort-INACTIVE.sql',
+ 'supabase/v3-cas-prepared-fence-abort-release.sql',
+ 'supabase/v3-cas-prepared-fence-abort-release-readback.sql',
+ 'tools/v3-one-time-paper-release.ps1',
+ 'supabase/v3-cas-audit-stage4-followup-release.sql',
+ 'supabase/v3-cas-audit-stage5-original-epoch-seal-INACTIVE.sql',
+ 'tools/v3-notebook-cas-audit-original-readonly-witness-INACTIVE.ps1',
+ 'paper_evaluator/v3_paper_minipc_native_launcher_v1.py',
+ 'supabase/v3-experimental-paper-atomic-cas-INACTIVE-20261013.sql')
+$rbPaths=@('tools/v3-one-time-paper-same-series.ps1',
+ 'supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql',
+ 'tools/v3_experimental_paper_technical_gate.py')
+$expectedPaths=@($legacyPaths+$rbPaths)
 Need ($inventory.production_authorized -eq $false -and $inventory.cloud_contacted -eq $false -and
- $inventory.host_mutated -eq $false -and @($inventory.artifacts.PSObject.Properties).Count -eq 14) 'PRODUCTIVE_INVENTORY_NOT_INERT_OR_INCOMPLETE'
+ $inventory.host_mutated -eq $false -and @($inventory.artifacts.PSObject.Properties).Count -eq $expectedPaths.Count) 'PRODUCTIVE_INVENTORY_NOT_INERT_OR_INCOMPLETE'
+foreach($rel in $expectedPaths){
+ $prop=$inventory.artifacts.PSObject.Properties[$rel]
+ Need ($null -ne $prop -and [string]$prop.Value -ceq (Get-V3ReleaseSha256 ([IO.File]::ReadAllBytes((Join-Path $root $rel))))) ('PRODUCTIVE_INVENTORY_ARTIFACT_MISMATCH: '+$rel)
+}
+# Synthetic file inventory only: legacy packages preserve their exact fourteen
+# bindings; a partial new artifact set or missing gate must fail closed.
+$inventoryTmp=Join-Path ([IO.Path]::GetTempPath()) ('v3-inventory-test-'+[guid]::NewGuid().ToString('N'))
+$null=New-Item $inventoryTmp -ItemType Directory
+try{
+ foreach($rel in $legacyPaths){
+  $dest=Join-Path $inventoryTmp $rel
+  $null=New-Item (Split-Path $dest -Parent) -ItemType Directory -Force
+  [IO.File]::WriteAllText($dest,'synthetic inventory bytes: '+$rel)
+ }
+ $legacy=Get-V3PaperReleaseInventory $inventoryTmp
+ Need ($legacy.Count -eq 14) 'LEGACY_INVENTORY_DRIFT'
+ foreach($rel in $legacyPaths){
+  Need ($legacy.ContainsKey($rel) -and $legacy[$rel] -ceq (Get-V3ReleaseSha256 ([IO.File]::ReadAllBytes((Join-Path $inventoryTmp $rel))))) 'LEGACY_INVENTORY_PIN_DRIFT'
+ }
+ [IO.File]::WriteAllText((Join-Path $inventoryTmp $rbPaths[0]),'synthetic operator')
+ Reject {Get-V3PaperReleaseInventory $inventoryTmp} 'V3_REBIND_ARTIFACT_SET_HOLD'
+ [IO.File]::WriteAllText((Join-Path $inventoryTmp $rbPaths[1]),'synthetic SQL')
+ $missingGateAccepted=$false
+ try{$null=Get-V3PaperReleaseInventory $inventoryTmp;$missingGateAccepted=$true}catch{}
+ Need (-not $missingGateAccepted) 'MISSING_SAME_SERIES_GATE_ACCEPTED'
+ [IO.File]::WriteAllText((Join-Path $inventoryTmp $rbPaths[2]),'synthetic gate')
+ $full=Get-V3PaperReleaseInventory $inventoryTmp
+ Need ($full.Count -eq 17) 'SAME_SERIES_INVENTORY_INCOMPLETE'
+ foreach($rel in $expectedPaths){
+  Need ($full.ContainsKey($rel) -and $full[$rel] -ceq (Get-V3ReleaseSha256 ([IO.File]::ReadAllBytes((Join-Path $inventoryTmp $rel))))) 'SAME_SERIES_INVENTORY_PIN_DRIFT'
+ }
+}finally{Remove-Item -LiteralPath $inventoryTmp -Recurse -Force}
+Write-Host 'V3_SAME_SERIES_EXACT_INERT_INVENTORY_PASS'
 # .NET Framework PowerShell 5.1 resolves CMS from System.Security.
 if($null -eq ('System.Security.Cryptography.Pkcs.SignedCms' -as [type])){
  Add-Type -AssemblyName System.Security

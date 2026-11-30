@@ -42,6 +42,12 @@ jobs:
         shell: pwsh
         run: |
           ./tests/test_v3_one_time_paper_release.ps1
+          foreach ($p in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-paper-same-series.ps1','tools/v3-one-time-release.ps1','tools/v3-one-time-release-authorization.psm1','tools/v3-notebook-cas-audit-original-readonly-witness-INACTIVE.ps1')) {
+            $tokens=$null; $errors=$null
+            $null=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $p),[ref]$tokens,[ref]$errors)
+            if(@($errors).Count){$errors|ForEach-Object {Write-Host $_.Message};throw "V3_SAME_SERIES_OPERATOR_PARSE_HOLD: $p"}
+          }
+          Write-Host 'V3_SAME_SERIES_OPERATOR_PARSE_PASS'
           python -m unittest tests.test_v3_productive_native_bootstrap -v
       - name: V3 CAS isolated real PostgreSQL 17 native ACL/transaction tests
         run: |
@@ -348,7 +354,7 @@ jobs:
           set -euo pipefail
           changed="$(git diff --name-only HEAD^1 HEAD)"
           case "$changed" in
-            *tests/sql/v3_experimental_paper_atomic_cas_smoke.sql*|*supabase/v3-experimental-paper-atomic-cas-INACTIVE-20261013.sql*|*tools/v3-one-time-paper-release.ps1*) ;;
+            *tests/sql/v3_experimental_paper_atomic_cas_smoke.sql*|*tests/sql/v3_same_series_runtime_rebind_smoke.sql*|*supabase/v3-experimental-paper-atomic-cas-INACTIVE-20261013.sql*|*supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql*|*tools/v3-one-time-paper-release.ps1*|*tools/v3-one-time-paper-same-series.ps1*|*.github/workflows/architecture-cleanup-validation.yml*) ;;
             *) echo 'SKIP_V3_CAS_SQL_UNCHANGED_NO_DOCKER'; exit 0 ;;
           esac
           echo 'START_DISPOSABLE_POSTGRES17_NO_NETWORK_NO_SUPABASE'
@@ -372,6 +378,11 @@ jobs:
           fi
           grep -Fq 'V3_CAS_INSTALL_SOURCE_INACTIVE_APPROVAL_REQUIRED' "$RUNNER_TEMP/v3_arch_original_lock.log"
           test "$(docker exec "$name" psql -X -Atc "select count(*) from pg_proc where proname='rotate_v2r4_to_v3_experimental_paper'" -U postgres -d postgres)" = 0
+          # The actual new inactive source must fail before any DDL.
+          if docker exec "$name" psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c "SET v3_same_series.scope='V3_PAPER_SAME_SERIES_INSTALL'" -f supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql >"$RUNNER_TEMP/v3_same_series_locked.log" 2>&1; then
+            echo V3_SAME_SERIES_SOURCE_WRONGLY_EXECUTABLE >&2; exit 1
+          fi
+          grep -Fq 'V3_SAME_SERIES_SOURCE_INACTIVE_SIGNED_OPERATOR_REQUIRED' "$RUNNER_TEMP/v3_same_series_locked.log"
           python3 - <<'PY'
           import os
           from pathlib import Path
@@ -385,6 +396,21 @@ jobs:
           test = Path("tests/sql/v3_experimental_paper_atomic_cas_smoke.sql").read_text("utf-8")
           original = r"\ir ../../supabase/v3-experimental-paper-atomic-cas-INACTIVE-20261013.sql"
           assert test.count(original) == 1
+          # The new SQL is admitted ONLY inside the existing disposable fixture.
+          # The fixture reader's own definition hash is substituted only here,
+          # never in repository source or a production installation builder.
+          rebind = Path("supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql").read_text("utf-8")
+          lock2 = " RAISE EXCEPTION 'V3_SAME_SERIES_SOURCE_INACTIVE_SIGNED_OPERATOR_REQUIRED';"
+          pin = "'ffb6c5611e2d0c4284854371e9355f9737fd4efd6c24d8589bc4c6a01152f784'"
+          assert rebind.count(lock2) == rebind.count(pin) == 1
+          assert rebind.count("\nBEGIN;\n") == 1 and rebind.rstrip().endswith("COMMIT;")
+          rebind = rebind.replace(lock2, " NULL; -- disposable CI-only", 1)
+          rebind = rebind.replace(pin, "current_setting('v3_same_series.ci_original_reader_sha256',true)", 1)
+          rebind = rebind.replace("\nBEGIN;\n", "\n", 1).rstrip()[:-7]
+          (root / "v3_same_series_ci_unlocked.sql").write_text(rebind + "\n", "utf-8")
+          anchor = r"\echo V3_PG17_POSTCAS_INDEPENDENT_READER_SUCCESS_UNKNOWN_DRIFT_PASS"
+          assert test.count(anchor) == 1
+          test = test.replace(anchor, anchor + "\n" + r"\i /work/tests/sql/v3_same_series_runtime_rebind_smoke.sql", 1)
           (root / "v3_arch_ci_smoke.sql").write_text(test.replace(original, r"\i /v3_ci/v3_arch_ci_unlocked.sql"), "utf-8")
           stage4 = Path("supabase/v3-cas-audit-stage4-followup-release.sql").read_text("utf-8")
           start = stage4.index("CREATE OR REPLACE FUNCTION v3_cas_audit.read_paper_release_epoch_v1")

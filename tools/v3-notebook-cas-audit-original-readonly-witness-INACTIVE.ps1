@@ -468,8 +468,33 @@ foreach ($check in $checks) {
             $wire=($output|Out-String).Trim()
             if($wire.Length -lt 100 -or $wire.Length -gt 4096){throw 'V3_PAPER_RELEASE_READER_WIRE_HOLD'}
             $row=$wire|ConvertFrom-Json -ErrorAction Stop
+            # The historical CAS commit is not the current runtime commit.
+            # Only the exact private audit transition may change that identity.
+            $expectedCasCommit=[string]$paperPlan.repo_sha
+            $rbProperty=$paperPlan.PSObject.Properties['same_series_runtime_transition_binding']
+            if($null -ne $rbProperty){
+             $rb=$rbProperty.Value
+             if($null -eq $rb -or [string]$rb.historical_cas_commit -cnotmatch '^[a-f0-9]{40}$' -or
+                [string]$row.state -cne 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' -or
+                [string]$row.same_series_runtime_transition.kind -cne 'V3_SAME_SERIES_RUNTIME_TRANSITION_V1' -or
+                [string]$row.same_series_runtime_transition.series_id -cne [string]$paperPlan.series_id -or
+                [string]$row.same_series_runtime_transition.next.repo_sha -cne [string]$paperPlan.repo_sha -or
+                [string]$row.same_series_runtime_transition.next.bundle_sha256 -cne [string]$paperPlan.bundle_sha256 -or
+                [string]$row.same_series_runtime_transition.next.strategy_sha256 -cne [string]$paperPlan.strategy_sha256){
+              throw 'V3_PAPER_READER_SAME_SERIES_IDENTITY_HOLD'
+             }
+             foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+              $wireKey=if($key -ceq 'transition_sha256'){'runtime_transition_sha256'}else{'runtime_transition_'+$key}
+              if([string]$rb.$key -cnotmatch '^[a-f0-9]{64}$' -or [string]$row.$wireKey -cne [string]$rb.$key){
+               throw 'V3_PAPER_READER_SAME_SERIES_AUDIT_BINDING_HOLD'
+              }
+             }
+             $expectedCasCommit=[string]$rb.historical_cas_commit
+            }elseif($row.PSObject.Properties['same_series_runtime_transition']){
+             throw 'V3_PAPER_READER_UNEXPECTED_RUNTIME_TRANSITION_HOLD'
+            }
             if([string]$row.kind -cne 'V3_PAPER_RELEASE_EPOCH_READER_V1' -or
-               [string]$row.release_commit -cne [string]$paperPlan.repo_sha -or
+               [string]$row.release_commit -cne $expectedCasCommit -or
                [string]$row.state -cnotin @('INSTALL_APPROVED_OLD_ONLY_NO_ATTEMPTS',
                  'PRESTOP_INHIBITED_OLD_ONLY_NO_ATTEMPTS','STOP_CONFIRMED_INTENT_COMMITTED',
                  'SEALED_INTENT_EXECUTOR_INHIBITED','SEALED_INTENT_INHIBIT_STOP_CONFIRMED',
