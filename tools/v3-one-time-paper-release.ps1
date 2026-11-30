@@ -226,6 +226,63 @@ function Assert-V3PaperNoCompetingTasks {
  })
  if($writers.Count){throw 'V3_PAPER_COMPETING_NATIVE_WRITER_HOLD'}
 }
+# Windows venv starts a pinned interpreter proxy and a pinned base worker.
+# Reuse the exact executable pins and argument/birth checks of the physical
+# readiness observer. Two unrelated launchers never form one logical writer.
+function Get-V3PaperNativeWriterProcesses {
+ $workers=@()
+ foreach($p in @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction Stop)){
+  if([string]::IsNullOrWhiteSpace($p.CommandLine)){
+   if(@(Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ProcessId)" -ErrorAction Stop).Count){
+    throw 'V3_REBIND_UNKNOWN_PYTHON_PROCESS_HOLD'
+   }
+   continue
+  }
+  if($p.CommandLine -like '*v3_paper_minipc_native_launcher_v1*'){$workers+=@($p)}
+ }
+ return $workers
+}
+function Get-V3PaperNativeWriterIdentity([object]$Action,[int]$HeartbeatPid,
+ [datetimeoffset]$HeartbeatAt,[datetimeoffset]$StartedAt=[datetimeoffset]::MinValue) {
+ $venv='C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe'
+ $python='C:\Users\ADMIN\AppData\Local\Programs\Python\Python313\python.exe'
+ $arguments=[string]$Action.Arguments
+ if([string]$Action.Execute -ine $venv -or [string]::IsNullOrWhiteSpace($arguments) -or
+    $HeartbeatPid -le 0 -or $HeartbeatAt -gt [datetimeoffset]::UtcNow){return}
+ $rows=@(Get-V3PaperNativeWriterProcesses)
+ if($rows.Count -ne 2){return}
+ $parents=@($rows|Where-Object {$_.ExecutablePath -ieq $venv})
+ $children=@($rows|Where-Object {$_.ExecutablePath -ieq $python -and $_.ProcessId -eq $HeartbeatPid})
+ if($parents.Count -ne 1 -or $children.Count -ne 1){return}
+ $parent=$parents[0];$child=$children[0]
+ if($parent.ProcessId -le 0 -or $parent.ProcessId -eq $child.ProcessId -or
+    $child.ParentProcessId -ne $parent.ProcessId -or $parent.ParentProcessId -eq $child.ProcessId -or
+    $null -eq $parent.CreationDate -or $null -eq $child.CreationDate -or
+    [datetimeoffset]$parent.CreationDate -lt $StartedAt -or
+    [datetimeoffset]$parent.CreationDate -gt [datetimeoffset]$child.CreationDate -or
+    [datetimeoffset]$child.CreationDate -gt $HeartbeatAt){return}
+ foreach($row in @($parent,$child)){
+  if([string]$row.CommandLine -notmatch '^(?:"[^"]+"|[^\s"]+) (.*)$' -or
+     $Matches[1] -cne $arguments){return}
+ }
+ $venvPin='72b29481593c5da37c99248c82777fbfb56217ea7809b771bc760d0a9ecb179b'
+ $pythonPin='85b71d8c6ec1905935f74be0c9869aae198d00e98f39df699ec66f9c5a84cecd'
+ if((Get-FileHash -LiteralPath $venv -Algorithm SHA256 -ErrorAction Stop).Hash -ine $venvPin -or
+    (Get-FileHash -LiteralPath $python -Algorithm SHA256 -ErrorAction Stop).Hash -ine $pythonPin){return}
+ # Fresh complete inventory rejects a third process and PID recycling/drift.
+ $again=@(Get-V3PaperNativeWriterProcesses)
+ if($again.Count -ne 2){return}
+ foreach($row in @($parent,$child)){
+  $match=@($again|Where-Object {$_.ProcessId -eq $row.ProcessId})
+  if($match.Count -ne 1 -or $match[0].CreationDate -ne $row.CreationDate -or
+     $match[0].ParentProcessId -ne $row.ParentProcessId -or
+     $match[0].ExecutablePath -ine $row.ExecutablePath -or
+     $match[0].CommandLine -cne $row.CommandLine){return}
+ }
+ if((Get-FileHash -LiteralPath $venv -Algorithm SHA256 -ErrorAction Stop).Hash -ine $venvPin -or
+    (Get-FileHash -LiteralPath $python -Algorithm SHA256 -ErrorAction Stop).Hash -ine $pythonPin){return}
+ return [pscustomobject]@{launcher_pid=[int]$parent.ProcessId;worker_pid=[int]$child.ProcessId}
+}
 function Get-V3PaperRepeatedHealth([object]$Context,[object]$Runtime,[object]$Action,[datetimeoffset]$StartedAt) {
  Assert-V3PaperDeadline $Context
  Assert-V3PaperNoCompetingTasks
@@ -260,10 +317,8 @@ function Get-V3PaperRepeatedHealth([object]$Context,[object]$Runtime,[object]$Ac
     [string]$super.v3_paper_successor_readonly.status -cne 'LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'){return}
  $processId=[int]$heartbeat.pid
  if($processId -le 0){return}
- $worker=Get-CimInstance Win32_Process -Filter "ProcessId=$processId" -ErrorAction Stop
- if($null -eq $worker -or [string]$worker.ExecutablePath -ine [string]$Action.Execute -or
-    -not ([string]$worker.CommandLine).EndsWith(' '+[string]$Action.Arguments,[StringComparison]::Ordinal) -or
-    [datetimeoffset]$worker.CreationDate -lt $StartedAt -or [datetimeoffset]$worker.CreationDate -gt $heartbeatAt){return}
+ $identity=Get-V3PaperNativeWriterIdentity $Action $processId $heartbeatAt $StartedAt
+ if($null -eq $identity){return}
  return @{kind='V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1';series_id=$plan.series_id;release_commit=$Context.commit;
   writer_pid=$processId;task_action_sha256=(Get-V3PaperTaskActionSha256 $Action);
   heartbeat_at_utc=$heartbeatAt.ToUniversalTime().ToString('o');supervisor_at_utc=$superAt.ToUniversalTime().ToString('o');
