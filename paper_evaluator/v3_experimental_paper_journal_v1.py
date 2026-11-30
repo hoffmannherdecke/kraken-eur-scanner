@@ -59,7 +59,7 @@ DATA_FIELDS=frozenset({
     "paper_stage2_triggered","paper_stage2_fill_eur","paper_stage2_fee_eur",
     "paper_stage2_qty","position_exit_qty","position_remaining_qty","position_cost_eur",
     "position_released_cost_eur","position_remaining_cost_eur",
-    "previous_stop_eur","protection_basis_id","protection_sequence","exit_policy_sha256",
+    "previous_stop_eur","protection_basis_id","protection_sequence","exit_policy_sha256","exit_policy_migration",
     "paper_exit_bid_eur","paper_exit_fee_eur","paper_exit_reason",
     "position_net_pnl_eur","position_net_return_pct",
     "mfe_pct","mae_pct","close_return_pct","first_stop_hit_at_utc",
@@ -138,6 +138,8 @@ def make_receipt(*,series_id:str,revision:str,candidate_id:str,pair:str,
     if not isinstance(data,dict) or not set(data).issubset(DATA_FIELDS):
         raise ValueError("only canonical non-secret telemetry fields allowed")
     _validate_tree(data)
+    if "exit_policy_migration" in data and (phase not in {"PAPER_STOP_UPDATE","PAPER_PARTIAL_EXIT","PAPER_EXIT"} or not isinstance(data["exit_policy_migration"],dict) or not HEX.fullmatch(str(data.get("exit_policy_sha256")))):
+        raise ValueError("migration must be attached to a strategic protection receipt")
     if phase=="PAPER_STAGE2":
         if result!="PAPER_FILLED" or event_key!="STAGE2" or data.get("paper_stage2_triggered") is not True:
             raise ValueError("canonical Stage2 transition required")

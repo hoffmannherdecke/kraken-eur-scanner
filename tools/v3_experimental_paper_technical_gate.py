@@ -1224,15 +1224,215 @@ def _same_series_runtime_transition_error(
     return None
 
 
+# Original PR699 envelopes remain byte-identical and retain their original
+# code/strategy pins. The new transition witness is NOT a historical alias.
+_SAME_SERIES_RETAINED_ORIGINALS = {
+    "V3_REAL_MODEL_COIN_PIT_P4_INPUT_E2E": "537af1118cfa3090c4760ad346e0454e7c4b624f1236857e832cde708c81d990",
+    "V3_JOURNAL_REASONS_ERRORS_6H24H_FOLLOWUP_CENSURE": "6759eb883486ba9fa59f27b35d2616409e06812999f91bb9e17358ec81fa4098",
+}
+_SAME_SERIES_RETAINED_MODULES = {
+    "V3_REAL_MODEL_COIN_PIT_P4_INPUT_E2E": (
+        "tests.test_v3_paper_minipc_selective_tick_v1",
+        "tests.test_v3_paper_minipc_one_candidate_v1",
+        "tests.test_v3_paper_native_owner_launcher_v1",
+        "tests.test_successor_coin_entry_evidence_v1",
+        "tests.test_v3_first_pit_presignal_15m_v1",
+    ),
+    "V3_JOURNAL_REASONS_ERRORS_6H24H_FOLLOWUP_CENSURE": (
+        "tests.test_v3_paper_wait_observer_v1",
+        "tests.test_v3_paper_mini_cloud_followup_v1",
+        "tests.test_v3_paper_missed_opportunity_followup_v1",
+        "tests.test_v3_experimental_paper_journal_v1",
+        "tests.test_v3_position_lifecycle_integration",
+    ),
+}
+
+
+def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
+    """Reuse only an independently re-reviewed scope of an original proof.
+
+    The prior signed packet and its actually accepted source-equivalence
+    lineage must still validate. A new physical transition witness, complete
+    source delta, current bounded regression and independent review bind the
+    old envelope to the new release. No historical byte/pin is rewritten,
+    no approval is inferred from this schema check. The native owner/CMS
+    still authenticates the complete new packet before any operation.
+    """
+    prefix = name + " retained same-series scope: "
+    try:
+        if (name not in _SAME_SERIES_RETAINED_ORIGINALS
+                or packet.get("primary_decision_route") != FREE_RULE_ROUTE
+                or "historical_proof_reuse" in packet
+                or hashlib.sha256(data).hexdigest() != _SAME_SERIES_RETAINED_ORIGINALS[name]):
+            return prefix + "exact original envelope and separate current transition required"
+
+        def bounded(path, limit, base):
+            path = Path(path)
+            if (not path.is_file() or not path.resolve(strict=True).is_relative_to(base.resolve(strict=True))
+                    or any(p.is_symlink() or getattr(p, "is_junction", lambda: False)()
+                           for p in (path, *path.parents))
+                    or not 1 <= path.stat().st_size <= limit):
+                raise ValueError("unsafe retained evidence path")
+            raw = path.read_bytes()
+            if not 1 <= len(raw) <= limit:
+                raise ValueError("retained evidence size changed")
+            return raw
+
+        def digest(obj):
+            return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                                               allow_nan=False).encode("utf-8")).hexdigest()
+
+        research = root / "research"
+        cas_id = "V3_SINGLE_WRITER_FENCE_CLOUD_CAS_DRYRUN"
+        cas_row = by_id[cas_id]
+        cas_path = cas_row["evidence_path"]
+        if (cas_row.get("status") != "VERIFIED_PHYSICAL_OR_CLOUD_E2E"
+                or not isinstance(cas_path, str) or not cas_path.startswith("research/")
+                or Path(cas_path).is_absolute() or ".." in Path(cas_path).parts):
+            return prefix + "new transition proof row missing"
+        cas_raw = bounded(root / cas_path, 65536, research)
+        if (hashlib.sha256(cas_raw).hexdigest() != cas_row["sha256"]
+                or _same_series_runtime_transition_error(cas_id, cas_raw, packet, series)):
+            return prefix + "new independent transition proof incomplete"
+        transition = packet["same_series_runtime_transition"]
+        previous, successor = transition["previous"], transition["next"]
+        originals = {x["origin"]: x for x in json.loads(cas_raw)["source_originals"]}
+        host = originals["MINIPC_PHYSICAL"]["original_record"]
+        review = originals["WORK"]["original_record"]
+        previous_packet = json.loads(bounded(
+            research / "same-series-previous-release-packet.json", 65536, research))
+        if (digest(previous_packet) != transition["previous_release_packet_sha256"]
+                or previous_packet.get("historical_proof_reuse") != "PR699_PR700_EXACT_POSTCAS_REUSE_20261124_V1"
+                or previous_packet.get("primary_decision_route") != FREE_RULE_ROUTE
+                or previous_packet.get("code_fingerprint_sha256") != previous["bundle_sha256"]
+                or previous_packet.get("strategy_fingerprint_sha256") != previous["strategy_sha256"]
+                or previous_packet.get("strategy_revision") != packet.get("strategy_revision")
+                or previous_packet.get("paper_only") is not True
+                or previous_packet.get("real_money_actions") is not False):
+            return prefix + "exact prior signed release packet not retained"
+        prior_rows = previous_packet["experimental_paper_technical_proofs"]
+        if (not isinstance(prior_rows, list) or len(prior_rows) != len(PROOFS)
+                or {r["id"] for r in prior_rows} != PROOFS):
+            return prefix + "prior six-proof packet incomplete"
+        prior_row = next(r for r in prior_rows if r["id"] == name)
+        if (prior_row.get("status") != "VERIFIED_PHYSICAL_OR_CLOUD_E2E"
+                or prior_row.get("sha256") != hashlib.sha256(data).hexdigest()):
+            return prefix + "original was not the prior approved envelope"
+
+        stage = Path(__file__).absolute().parent.parent
+        old_stage = stage.parent / ("V3Paper-INACTIVE-" + previous["repo_sha"][:12])
+        marker = "v3-paper-inactive-source-manifest.json"
+
+        def inventory(source, identity):
+            raw = bounded(source / marker, 131072, source)
+            manifest = json.loads(raw)
+            rows = manifest["source_manifest"]
+            if (hashlib.sha256(raw).hexdigest() != identity["manifest_sha256"]
+                    or manifest["source_git_sha"] != identity["repo_sha"]
+                    or not 1 <= len(rows) <= 256):
+                raise ValueError("source inventory identity mismatch")
+            result = {}
+            for row in rows:
+                rel, pin = row["relative_path"], row["sha256"]
+                if (not isinstance(rel, str) or not re.fullmatch(r"[A-Za-z0-9_./-]+", rel)
+                        or rel.startswith("/") or ".." in Path(rel).parts or "//" in rel
+                        or rel in result or not isinstance(pin, str) or not SHA.fullmatch(pin)):
+                    raise ValueError("source inventory row invalid")
+                result[rel] = pin
+            return result
+
+        old_inventory, new_inventory = inventory(old_stage, previous), inventory(stage, successor)
+        old_gate = old_stage / "tools/v3_experimental_paper_technical_gate.py"
+        if hashlib.sha256(bounded(old_gate, 524288, old_stage)).hexdigest() != old_inventory.get(
+                "tools/v3_experimental_paper_technical_gate.py"):
+            return prefix + "prior actual validator bytes mismatch"
+        pins = _pr692_original_proof_pins(pr699=True, postcas_reuse=True, stage_root=old_stage)
+        if pins is None or _evidence_content_error(name, data, expected_code_sha=pins[0],
+                                                    expected_strategy_sha=pins[1], free_rule=True):
+            return prefix + "original scoped provenance not verified against prior stage"
+
+        delta = {p: {"previous_sha256": old_inventory.get(p), "next_sha256": new_inventory.get(p)}
+                 for p in sorted(set(old_inventory) | set(new_inventory))
+                 if old_inventory.get(p) != new_inventory.get(p)}
+        if not delta:
+            return prefix + "runtime transition requires actual source delta"
+        delta_sha = digest(delta)
+        regression = host["retained_scope_regressions"][name]
+        modules = _SAME_SERIES_RETAINED_MODULES[name]
+        if (regression.get("kind") != "V3_RETAINED_SCOPE_TARGETED_REGRESSION_V1"
+                or regression.get("proof_id") != name
+                or regression.get("original_envelope_sha256") != _SAME_SERIES_RETAINED_ORIGINALS[name]
+                or regression.get("next_runtime") != successor
+                or regression.get("source_delta_sha256") != delta_sha
+                or regression.get("test_modules") != list(modules)
+                or type(regression.get("tests_run")) is not int or regression["tests_run"] < len(modules)
+                or any(type(regression.get(k)) is not int or regression[k] != 0
+                       for k in ("failures", "errors", "skipped"))
+                or regression.get("result") != "PASS"
+                or not SHA.fullmatch(str(regression.get("output_sha256")))
+                or regression.get("production_mutated") is not False
+                or regression.get("real_money_actions") is not False
+                or regression.get("isolated_current_source_only") is not True):
+            return prefix + "current affected-scope regression incomplete"
+
+        output_path = regression["output_evidence_path"]
+        if (not isinstance(output_path, str) or not output_path.startswith("research/")
+                or Path(output_path).is_absolute() or ".." in Path(output_path).parts):
+            return prefix + "bounded actual regression output path required"
+        output = bounded(root / output_path, 262144, research)
+        if hashlib.sha256(output).hexdigest() != regression["output_sha256"]:
+            return prefix + "actual regression output digest mismatch"
+        log = output.decode("utf-8")
+        counts = re.findall(r"(?m)^Ran (\d+) tests? in [^\r\n]+$", log)
+        results = re.findall(r"(?m)^([^\r\n]+) \.\.\. ok[ \t]*\r?$", log)
+        if (counts != [str(regression["tests_run"])]
+                or len(results) != regression["tests_run"]
+                or len(set(results)) != len(results)
+                or not re.search(r"(?m)^OK\s*\Z", log)
+                or any(not any(re.search(r"\(" + re.escape(module) + r"\.[^)]+\)$", result)
+                               for result in results) for module in modules)):
+            return prefix + "actual targeted regression result incomplete"
+
+        scoped = review["retained_original_scope_reviews"][name]
+        dispositions = scoped["changed_files"]
+        if (scoped.get("kind") != "V3_SAME_SERIES_RETAINED_ORIGINAL_SCOPE_V1"
+                or scoped.get("proof_id") != name
+                or scoped.get("original_envelope_sha256") != _SAME_SERIES_RETAINED_ORIGINALS[name]
+                or scoped.get("previous_release_packet_sha256") != transition["previous_release_packet_sha256"]
+                or scoped.get("next_runtime") != successor
+                or scoped.get("source_delta_sha256") != delta_sha
+                or scoped.get("verified_scope_regression_sha256") != digest(regression)
+                or scoped.get("verified_cloud_original_sha256") != originals["SUPABASE_CLOUD"]["original_sha256"]
+                or scoped.get("original_scope_unchanged_or_targeted_delta_verified") is not True
+                or scoped.get("physical_cloud_contract_unchanged") is not True
+                or not isinstance(dispositions, dict) or set(dispositions) != set(delta)):
+            return prefix + "independent exact-scope delta review incomplete"
+        for path, entry in dispositions.items():
+            if (not isinstance(entry, dict)
+                    or set(entry) != {"previous_sha256", "next_sha256", "disposition", "reason"}
+                    or any(entry[k] != delta[path][k] for k in ("previous_sha256", "next_sha256"))
+                    or entry["disposition"] not in ("UNAFFECTED_CONTRACT", "TARGETED_REGRESSION_PASS")
+                    or not isinstance(entry["reason"], str) or not 1 <= len(entry["reason"].strip()) <= 500):
+                return prefix + "changed dependency not independently dispositioned"
+        # A changed physical Cloud contract requires a new original proof,
+        # not an inherited scope. Current owner/CMS verifies the actual
+        # independent review and complete packet separately.
+    except (AttributeError, KeyError, OSError, StopIteration, TypeError, ValueError, OverflowError):
+        return prefix + "invalid or incomplete retained scope originals"
+    return None
+
+
 def _pr692_original_proof_pins(*, pr699: bool = False,
-                               postcas_reuse: bool = False) -> tuple[str, str] | None:
+                               postcas_reuse: bool = False,
+                               stage_root: Path | None = None) -> tuple[str, str] | None:
     """Keep historical proof bytes only on the observed equivalent stage.
 
     This is a bounded provenance mapping, not a cutover or signer approval.
     The native launcher still requires the current compiled runtime pins and
     the independent signature over the complete current proof packet.
     """
-    gate = Path(__file__).absolute()
+    gate = (Path(__file__).absolute() if stage_root is None else
+            stage_root / "tools/v3_experimental_paper_technical_gate.py")
     stage = gate.parent.parent
     try:
         manifest = json.loads((stage / "v3-paper-inactive-source-manifest.json").read_bytes())
@@ -1664,6 +1864,8 @@ def validate_experimental_paper_packet(root: Path, revision: str,
         "V3_JOURNAL_REASONS_ERRORS_6H24H_FOLLOWUP_CENSURE": "6759eb883486ba9fa59f27b35d2616409e06812999f91bb9e17358ec81fa4098",
     }
     if "historical_proof_reuse" in packet:
+        if "same_series_runtime_transition" in packet:
+            block("same-series runtime evidence cannot relabel historical proof reuse")
         if free_rule and packet["historical_proof_reuse"] == "PR692_ORIGINALS_EXACT_STAGE_EQUIVALENCE_V1":
             retained_pins = _pr692_original_proof_pins()
             pr699_pins = _pr692_original_proof_pins(pr699=True)
@@ -1714,6 +1916,11 @@ def validate_experimental_paper_packet(root: Path, revision: str,
                 and "same_series_runtime_transition" in packet):
             content_error = _same_series_runtime_transition_error(
                 name, data, packet, postcas_runtime_series)
+        elif (content_error and "same_series_runtime_transition" in packet
+                and name in _SAME_SERIES_RETAINED_ORIGINALS
+                and digest == _SAME_SERIES_RETAINED_ORIGINALS[name]):
+            content_error = _same_series_retained_scope_error(
+                root, name, data, packet, postcas_runtime_series, by_id)
         elif content_error and retained_pins and retained.get(name) == digest:
             content_error = _evidence_content_error(
                 name,data,expected_code_sha=retained_pins[0],

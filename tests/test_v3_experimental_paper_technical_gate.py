@@ -1676,6 +1676,100 @@ class SameSeriesRuntimeTransitionTests(unittest.TestCase):
         self.write_raw(json.dumps(proof).encode("utf-8"))
         self.assertTrue(self.validate(self.series))
 
+    def test_retained_original_scope_requires_exact_predecessor_delta_and_output(self):
+        # Synthetic structure test, never operational release evidence.
+        name="V3_REAL_MODEL_COIN_PIT_P4_INPUT_E2E"
+        self.packet["primary_decision_route"]=technical_gate.FREE_RULE_ROUTE
+        by_id={row["id"]:row for row in self.packet["experimental_paper_technical_proofs"]}
+        data=(self.root/by_id[name]["evidence_path"]).read_bytes()
+        original_sha=hashlib.sha256(data).hexdigest()
+        gate_path="tools/v3_experimental_paper_technical_gate.py"
+        old_stage=self.stage.parent/("V3Paper-INACTIVE-"+"d"*12)
+        (old_stage/"tools").mkdir(parents=True)
+        old_gate=b"# isolated prior gate fixture\n"
+        (old_stage/gate_path).write_bytes(old_gate)
+        old_hash=hashlib.sha256(old_gate).hexdigest()
+        old_manifest=json.dumps({"source_git_sha":"d"*40,"source_manifest":[
+            {"relative_path":gate_path,"sha256":old_hash}]}).encode()
+        (old_stage/self.manifest.name).write_bytes(old_manifest)
+        self.binding["previous"]["manifest_sha256"]=hashlib.sha256(old_manifest).hexdigest()
+        new_manifest=json.dumps({"source_git_sha":"c"*40,"source_manifest":[
+            {"relative_path":gate_path,"sha256":"9"*64}]}).encode()
+        self.manifest.write_bytes(new_manifest)
+        self.binding["next"]["manifest_sha256"]=hashlib.sha256(new_manifest).hexdigest()
+        prior=copy.deepcopy(self.packet)
+        del prior["same_series_runtime_transition"]
+        prior.update(historical_proof_reuse="PR699_PR700_EXACT_POSTCAS_REUSE_20261124_V1",
+                     code_fingerprint_sha256="e"*64,strategy_fingerprint_sha256="f"*64)
+        prior_path=self.root/"research/same-series-previous-release-packet.json"
+        prior_path.write_text(json.dumps(prior),encoding="utf-8")
+        self.binding["previous_release_packet_sha256"]=self.digest(prior)
+        delta={gate_path:{"previous_sha256":old_hash,"next_sha256":"9"*64}}
+        modules=list(technical_gate._SAME_SERIES_RETAINED_MODULES[name])
+        output=("\n".join(f"test_example ({m}.Fixture.test_example) ... ok" for m in modules)
+                +f"\n\nRan {len(modules)} tests in 0.1s\n\nOK\n").encode()
+        output_rel="research/retained-scope-fixture-output.txt"
+        output_path=self.root/output_rel
+        output_path.write_bytes(output)
+        regression=dict(kind="V3_RETAINED_SCOPE_TARGETED_REGRESSION_V1",proof_id=name,
+            original_envelope_sha256=original_sha,next_runtime=self.binding["next"],
+            source_delta_sha256=self.digest(delta),test_modules=modules,tests_run=len(modules),
+            failures=0,errors=0,skipped=0,result="PASS",output_evidence_path=output_rel,
+            output_sha256=hashlib.sha256(output).hexdigest(),production_mutated=False,
+            real_money_actions=False,isolated_current_source_only=True)
+        self.records["MINIPC_PHYSICAL"]["retained_scope_regressions"]={name:regression}
+        scope=dict(kind="V3_SAME_SERIES_RETAINED_ORIGINAL_SCOPE_V1",proof_id=name,
+            original_envelope_sha256=original_sha,previous_release_packet_sha256=self.binding["previous_release_packet_sha256"],
+            next_runtime=self.binding["next"],source_delta_sha256=self.digest(delta),
+            verified_scope_regression_sha256=self.digest(regression),
+            verified_cloud_original_sha256=self.digest(self.records["SUPABASE_CLOUD"]),
+            original_scope_unchanged_or_targeted_delta_verified=True,physical_cloud_contract_unchanged=True,
+            changed_files={gate_path:{**delta[gate_path],"disposition":"TARGETED_REGRESSION_PASS",
+                                      "reason":"Synthetic exact delta regression fixture"}})
+        self.records["WORK"]["retained_original_scope_reviews"]={name:scope}
+        with patch.object(technical_gate,"__file__",str(self.stage/"tools/gate.py")), \
+             patch.dict(technical_gate._SAME_SERIES_RETAINED_ORIGINALS,{name:original_sha}), \
+             patch.object(technical_gate,"_pr692_original_proof_pins",return_value=("e"*64,"f"*64)) as old_pins, \
+             patch.object(technical_gate,"_evidence_content_error",return_value=None) as old_schema:
+            def check():
+                self.write_proof()
+                return technical_gate._same_series_retained_scope_error(
+                    self.root,name,data,self.packet,self.series,by_id)
+            self.assertIsNone(check())
+            old_pins.assert_called_with(pr699=True,postcas_reuse=True,stage_root=old_stage)
+            old_schema.assert_called_with(name,data,expected_code_sha="e"*64,expected_strategy_sha="f"*64,free_rule=True)
+            output_path.write_bytes(output+b"\nchanged")
+            self.assertIn("output digest",check())
+            for wrong in (output.replace(b" ... ok",b" ... FAIL",1),
+                          output.replace(modules[0].encode(),modules[1].encode(),1),
+                          output.replace(b"OK\n",b"FAILED\n"),
+                          b"Ran 5 tests in 0.1s\nOK\n"):
+                output_path.write_bytes(wrong)
+                regression["output_sha256"]=hashlib.sha256(wrong).hexdigest()
+                scope["verified_scope_regression_sha256"]=self.digest(regression)
+                self.assertIn("regression result incomplete",check())
+            output_path.write_bytes(output)
+            regression["output_sha256"]=hashlib.sha256(output).hexdigest()
+            scope["verified_scope_regression_sha256"]=self.digest(regression)
+            entry=scope["changed_files"].pop(gate_path)
+            self.assertIn("delta review incomplete",check())
+            scope["changed_files"][gate_path]=entry
+            scope["physical_cloud_contract_unchanged"]=False
+            self.assertIn("delta review incomplete",check())
+            scope["physical_cloud_contract_unchanged"]=True
+            regression["tests_run"]+=1
+            scope["verified_scope_regression_sha256"]=self.digest(regression)
+            self.assertIn("regression result incomplete",check())
+            regression["tests_run"]-=1
+            scope["verified_scope_regression_sha256"]=self.digest(regression)
+            self.assertIsNone(check())
+            with patch.object(technical_gate,"_pr692_original_proof_pins",return_value=None):
+                self.assertIn("original scoped provenance",check())
+            prior["strategy_fingerprint_sha256"]="0"*64
+            prior_path.write_text(json.dumps(prior),encoding="utf-8")
+            self.assertIn("prior signed release packet",check())
+
+
     def test_native_dispatch_passes_explicit_same_series_scope_not_legacy_alias(self):
         from paper_evaluator import v3_paper_minipc_native_launcher_v1 as native
         self.packet["strategy_revision"] = native.REVISION
