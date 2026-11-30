@@ -463,4 +463,117 @@ class LedgerLifecycle(unittest.TestCase):
         self.ack_all();self.assertGreater(protect()["accounting"]["spendable_cash_eur"],749.7)
 
 
+    def _migration_contract(self, policy, effective, prior=None, approval="d"):
+        return dict(kind="V3_POSITION_EXECUTION_CONTRACT_V1",series_id=SERIES,
+            strategy_fingerprint_sha256=STRATEGY,
+            explicit_owner_strategy_decision="APPROVED_PAPER_EXIT_PARAMETERS_AND_BUDGET",
+            owner_strategy_decision_sha256=approval*64,economic_evidence_sha256="e"*64,
+            budget_source_sha256="f"*64,initial_budget_eur=800,
+            effective_from_utc=effective,existing_positions_policy="APPROVED_EXIT_RULES_FROM_CUTOVER",
+            exit_policy={k:v for k,v in policy.items() if k!="candidate_id"},stage2_policy=None,
+            **({"existing_policy_migrations":{A[0]:prior}} if prior is not None else {}))
+
+    def test_explicit_parameter_migration_restart_rollback_and_ack(self):
+        # Actual ledger, strategy planner and immutable receipt append. Quotes,
+        # times and owner decisions here are fixtures, not production authority.
+        self.fill(A); self.ack_all()
+        self.when=journal.clock(A[3])+timedelta(minutes=10)
+        old=self.exit_policy(A)
+        self.witnessed_fixture(A,[A[4]*k for k in (1.12,1.13,1.14,1.15)])
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.151,"ask":A[4]*1.152}
+        first=self._migration_contract(old,self.clock())
+        def position():
+            inv=pos.position_inventory(self.j,SERIES,self.ack)
+            self.assertFalse(inv["conflicts"])
+            return inv["positions"][A[0]]
+        self.assertEqual(self.sweep(execution_contract=first)["new_receipts"],1)
+        p0=position(); old_hash=p0["protection_policy_sha256"]
+        self.ack_all()
+        immutable={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in self.j.glob("*.json")}
+        self.when+=timedelta(minutes=10)
+        self.witnessed_fixture(A,[A[4]*k for k in (1.22,1.23,1.24,1.25)])
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.251,"ask":A[4]*1.252}
+        new={**old,"atr_multiples":{"RISING":1,"RANGE":1,"FALLING":1}}
+        effective=(self.when-timedelta(minutes=1)).isoformat()
+        for bad in (self._migration_contract(new,effective),
+                    self._migration_contract(new,effective,"0"*64),
+                    self._migration_contract(new,first["effective_from_utc"],old_hash)):
+            r=self.sweep(execution_contract=bad)
+            self.assertEqual(r["new_receipts"],0)
+            self.assertFalse(r["strategy_checks_complete"])
+            self.assertEqual(position()["stop"],p0["stop"])
+        future=self._migration_contract(new,(self.when+timedelta(minutes=1)).isoformat(),old_hash)
+        self.assertEqual(self.sweep(execution_contract=future)["new_receipts"],0)
+        approved=self._migration_contract(new,effective,old_hash,approval="a")
+        self.assertEqual(self.sweep(execution_contract=approved)["new_receipts"],1)
+        p1=position(); new_hash=p1["protection_policy_sha256"]
+        self.assertNotEqual(old_hash,new_hash)
+        self.assertGreater(p1["stop"],p0["stop"])
+        self.assertEqual((p1["qty"],p1["cost"]),(p0["qty"],p0["cost"]))
+        self.assertEqual(p1["protection_sequence"],2)
+        self.assertEqual(self.sweep(execution_contract=approved)["new_receipts"],0)
+        # A lost ACK cannot repeat or remove the migrated stop.
+        post,accepted,sent=self.lossy_post()
+        args=dict(journal=self.j,series_id=SERIES,ack_file=self.ack,
+            token="test-only-not-credential-00000000",post=post,
+            _released_cloud_sync_capability=sync._RELEASED_CLOUD_SYNC_NATIVE_OWNER)
+        with self.assertRaises(sync.TransientCloudReceiptAckUnavailable):sync.sync_once(**args)
+        self.assertEqual(position()["stop"],p1["stop"])
+        sync.sync_once(**args);self.assertEqual(sent[0],sent[1]);self.assertEqual(len(accepted),1)
+        self.when+=timedelta(minutes=10)
+        self.witnessed_fixture(A,[A[4]*k for k in (1.32,1.33,1.34,1.35)])
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.351,"ask":A[4]*1.352}
+        rollback=self._migration_contract(old,(self.when-timedelta(minutes=1)).isoformat(),new_hash,approval="b")
+        self.assertEqual(self.sweep(execution_contract=rollback)["new_receipts"],1)
+        p2=position()
+        self.assertEqual(p2["protection_policy_sha256"],old_hash)
+        self.assertGreaterEqual(p2["stop"],p1["stop"])
+        self.assertEqual(p2["protection_sequence"],3)
+        self.assertEqual((p2["qty"],p2["cost"]),(p0["qty"],p0["cost"]))
+        self.assertEqual(immutable,{n:hashlib.sha256((self.j/n).read_bytes()).hexdigest() for n in immutable})
+        self.ack_all();self.when+=timedelta(seconds=5)
+        self.quotes["ALGOEUR"]={"bid":p2["stop"]*.98,"ask":p2["stop"]*.981}
+        self.assertEqual(self.sweep()["open_positions_after"],0)
+        self.assertEqual(self.sweep()["new_receipts"],0)
+        inv=pos.position_inventory(self.j,SERIES,self.ack);self.assertFalse(inv["conflicts"])
+        self.assertEqual(inv["accounting"][A[0]]["current_stop_eur"],p2["stop"])
+        self.assertEqual(inv["accounting"][A[0]]["remaining_qty"],0)
+
+    def test_migration_partial_exit_chronology_and_tamper_hold(self):
+        self.fill(A);self.ack_all()
+        self.when=journal.clock(A[3])+timedelta(minutes=10)
+        old=self.exit_policy(A)
+        self.witnessed_fixture(A,[A[4]*k for k in (1.12,1.13,1.14,1.15)])
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.151,"ask":A[4]*1.152}
+        self.assertEqual(self.sweep(execution_contract=self._migration_contract(old,self.clock()))["new_receipts"],1)
+        self.ack_all()
+        before=pos.position_inventory(self.j,SERIES,self.ack)["positions"][A[0]]
+        self.when+=timedelta(minutes=10)
+        self.witnessed_fixture(A,[A[4]*1.25]*4)
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.251,"ask":A[4]*1.252}
+        new={**old,"break_even_r":100}
+        contract=self._migration_contract(new,(self.when-timedelta(minutes=1)).isoformat(),
+                                           before["protection_policy_sha256"],approval="a")
+        self.assertEqual(self.sweep(execution_contract=contract)["new_receipts"],1)
+        inv=pos.position_inventory(self.j,SERIES,self.ack)
+        self.assertFalse(inv["conflicts"])
+        after=inv["positions"][A[0]]
+        self.assertEqual(after["stop"],before["stop"])
+        self.assertAlmostEqual(after["qty"],before["qty"]*.6)
+        self.assertAlmostEqual(after["cost"],before["cost"]*.6)
+        self.assertIsNotNone(after["partial"])
+        self.assertEqual(self.sweep(execution_contract=contract)["new_receipts"],0)
+        # Corrupt only a disposable copy of a migration receipt; the fold
+        # must quarantine it even though the event ID is unchanged.
+        receipt=after["partial"]
+        target=self.j/(pos.event_id(receipt)+".json")
+        raw=target.read_bytes()
+        corrupt=json.loads(raw)
+        corrupt["data"]["exit_policy_migration"]["previous_exit_policy_sha256"]="0"*64
+        target.write_text(json.dumps(corrupt),encoding="utf-8")
+        self.assertIn(A[0],pos.position_inventory(self.j,SERIES,self.ack)["conflicts"])
+        target.write_bytes(raw)
+        self.assertFalse(pos.position_inventory(self.j,SERIES,self.ack)["conflicts"])
+
+
 if __name__ == "__main__": unittest.main()
