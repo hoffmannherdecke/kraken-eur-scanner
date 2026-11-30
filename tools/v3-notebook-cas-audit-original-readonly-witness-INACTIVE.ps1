@@ -468,8 +468,949 @@ foreach ($check in $checks) {
             $wire=($output|Out-String).Trim()
             if($wire.Length -lt 100 -or $wire.Length -gt 4096){throw 'V3_PAPER_RELEASE_READER_WIRE_HOLD'}
             $row=$wire|ConvertFrom-Json -ErrorAction Stop
+            # The historical CAS commit is not the current runtime commit.
+            # Only the exact private audit transition may change that identity.
+            $expectedCasCommit=[string]$paperPlan.repo_sha
+            $rbProperty=$paperPlan.PSObject.Properties['same_series_runtime_transition_binding']
+            if($null -ne $rbProperty){
+             $rb=$rbProperty.Value
+             if($null -eq $rb -or [string]$rb.historical_cas_commit -cnotmatch '^[a-f0-9]{40}
+             throw 'V3_PAPER_RELEASE_READER_STATE_OR_COMMIT_HOLD'
+            }
+            foreach($field in @('epoch_id','source_sha256','fence_sha256','caller_acl_sha256')){
+             if([string]$row.$field -cne [string]$epoch.$field){throw 'V3_PAPER_RELEASE_READER_EPOCH_DRIFT'}
+            }
+            if($row.state -ceq 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' -and
+               ([string]$row.successor_series_id -cne [string]$paperPlan.series_id -or
+                [string]$row.repo_sha -cne [string]$paperPlan.repo_sha -or
+                [string]$row.bundle_sha256 -cne [string]$paperPlan.bundle_sha256 -or
+                [string]$row.strategy_sha256 -cne [string]$paperPlan.strategy_sha256)){
+             throw 'V3_PAPER_RELEASE_READER_SUCCESSOR_DRIFT'
+            }
+            if($row.state -cin @('STOP_CONFIRMED_INTENT_COMMITTED','SEALED_INTENT_EXECUTOR_INHIBITED',
+               'SEALED_INTENT_INHIBIT_STOP_CONFIRMED','CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE')){
+             foreach($field in @('preinvoke_epoch_id','preinvoke_intent_id','preinvoke_request_sha256',
+              'preinvoke_source_sha256','preinvoke_fence_sha256','preinvoke_inhibit_receipt_sha256')){
+              if([string]$row.$field -cne [string]$paperPlan.cas_request.new_v3_config.$field){
+               throw 'V3_PAPER_RELEASE_READER_CAS_REQUEST_DRIFT'
+              }
+             }
+            }
+            $at=Read-V3ReaderUtcLiteral -RawJson $wire -Name 'observed_at_utc'
+            $age=([datetimeoffset]::UtcNow-$at.utc).TotalSeconds
+            if($age -lt 0 -or $age -gt 60){throw 'V3_PAPER_RELEASE_READER_STALE_HOLD'}
+            $row.observed_at_utc=$at.text
+            $row | Add-Member -NotePropertyName release_id -NotePropertyValue $PaperReleaseId
+            $row | Add-Member -NotePropertyName plan_sha256 -NotePropertyValue $planSha
+            $signed=Save-V3SignedNotebookReaderSnapshot ($row|ConvertTo-Json -Depth 6 -Compress) $ReviewedNotebookCertificateSha256
+            $signed | ConvertTo-Json -Compress
+            $passed++
+            continue
+        }
+        if($IssuerPrestopSignedCurrent){
+            if($LASTEXITCODE -ne 0){throw 'V3_ISSUER_PRESTOP_READER_SQL_HOLD'}
+            $holdClass='ISSUER_PRESTOP_READER_JSON_AND_PINS'
+            $wire=($output|Out-String).Trim()
+            if($wire.Length -lt 150 -or $wire.Length -gt 4096){throw 'V3_ISSUER_PRESTOP_WIRE_SIZE_HOLD'}
+            $row=$wire|ConvertFrom-Json -ErrorAction Stop
+            foreach($field in @('cloud_active_series_count','cloud_original_active_series_count')){
+                if($wire -cnotmatch ('"'+$field+'"\s*:\s*1(?=\s*[,}])')){
+                    throw 'V3_SIGNED_READER_PUBLIC_ORIGINAL_ONLY_HOLD'
+                }
+            }
+            if($wire -cnotmatch '"cloud_cas_rpc_count"\s*:\s*0(?=\s*[,}])' -or
+               $wire -cnotmatch '"cloud_executor_can_login"\s*:\s*false(?=\s*[,}])'){
+                throw 'V3_SIGNED_READER_PUBLIC_CAS_OR_LOGIN_HOLD'
+            }
+            $cloudAt=Read-V3ReaderUtcLiteral -RawJson $wire -Name 'cloud_observed_at_utc'
+            $cloudAge=([datetimeoffset]::UtcNow-$cloudAt.utc).TotalSeconds
+            if($cloudAge -lt -5 -or $cloudAge -gt 60){throw 'V3_SIGNED_READER_PUBLIC_STALE_HOLD'}
+
+            $fields=@('kind','observed_at_utc','actor','requested_role','epoch_id',
+              'source_sha256','original_fence_sha256','caller_acl_sha256',
+              'issuer_actor','inhibit_started_at_utc','state','native_stop_done',
+              'unknown_count','cas_or_paper_authorized',
+                'cloud_active_series_count','cloud_original_active_series_count',
+                'cloud_cas_rpc_count','cloud_executor_can_login','cloud_observed_at_utc')
+            $actual=@($row.PSObject.Properties.Name)
+            if($row -isnot [pscustomobject] -or $actual.Count -ne $fields.Count -or
+               @($actual|Where-Object {$_ -cnotin $fields}).Count -ne 0){
+                throw 'V3_ISSUER_PRESTOP_WIRE_FIELDS_HOLD'
+            }
+            foreach($field in $fields){
+                if(@([regex]::Matches($wire,('"'+[regex]::Escape($field)+'"\s*:'))).Count -ne 1){
+                    throw 'V3_ISSUER_PRESTOP_DUPLICATE_FIELD_HOLD'
+                }
+            }
+            $at=Read-V3ReaderUtcLiteral -RawJson $wire -Name 'observed_at_utc'
+            $age=([datetimeoffset]::UtcNow-$at.utc).TotalSeconds
+            if($age -lt -5 -or $age -gt 30 -or
+               [string]$row.kind -cne 'V3_CAS_ISSUER_COMMITTED_PRESTOP_READER_V1' -or
+               [string]$row.actor -cne 'v3_cas_audit_reader_actor' -or
+               [string]$row.requested_role -cne 'v3_cas_audit_reader' -or
+               [string]$row.issuer_actor -cne 'v3_cas_inhibit_issuer_actor' -or
+               [string]$row.state -cne 'INHIBITED' -or
+               [string]$row.epoch_id -cnotmatch '^V3CAS-AUDIT-[a-f0-9]{32}$' -or
+               [string]$row.source_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+               [string]$row.original_fence_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+               [string]$row.caller_acl_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+               $row.native_stop_done -ne $false -or
+               [string]$row.unknown_count -cne '0' -or
+               $row.cas_or_paper_authorized -ne $false){
+                throw 'V3_ISSUER_PRESTOP_NOT_INHIBITED_OR_STALE_HOLD'
+            }
+            $signed=Save-V3SignedNotebookReaderSnapshot -RawJson $wire -CertSha256 $ReviewedNotebookCertificateSha256
+            [pscustomobject]@{
+                kind='V3_NOTEBOOK_ISSUER_PRESTOP_READER_CMS_TRANSFER_V1'
+                status='SIGNED_COMMITTED_PRESTOP_INHIBIT_NOT_RELEASE'
+                local_directory=$signed.local_directory
+                receipt='reader.json';signature='reader.cms'
+                certificate_sha256=$signed.certificate_sha256
+                issuer_transaction_readback_signed=$true
+                continuous_unknown_custody_proven=$false
+                native_task_stop_authorized=$false
+                cas_or_paper_authorized=$false
+            }|ConvertTo-Json -Compress -Depth 3
+            $passed++
+        } elseif($PreparedAbortSignedCurrent){
+            if($LASTEXITCODE -ne 0){throw 'V3_PREPARED_ABORT_READER_SQL_HOLD'}
+            $holdClass='PREPARED_ABORT_READER_JSON_AND_ISSUER'
+            $wire=($output|Out-String).Trim()
+            if($wire.Length -lt 100 -or $wire.Length -gt 4096){
+                throw 'V3_PREPARED_ABORT_WIRE_SIZE_HOLD'
+            }
+            $row=$wire|ConvertFrom-Json -ErrorAction Stop
+            foreach($field in @('cloud_active_series_count','cloud_original_active_series_count')){
+                if($wire -cnotmatch ('"'+$field+'"\s*:\s*1(?=\s*[,}])')){
+                    throw 'V3_SIGNED_READER_PUBLIC_ORIGINAL_ONLY_HOLD'
+                }
+            }
+            if($wire -cnotmatch '"cloud_cas_rpc_count"\s*:\s*0(?=\s*[,}])' -or
+               $wire -cnotmatch '"cloud_executor_can_login"\s*:\s*false(?=\s*[,}])'){
+                throw 'V3_SIGNED_READER_PUBLIC_CAS_OR_LOGIN_HOLD'
+            }
+            $cloudAt=Read-V3ReaderUtcLiteral -RawJson $wire -Name 'cloud_observed_at_utc'
+            $cloudAge=([datetimeoffset]::UtcNow-$cloudAt.utc).TotalSeconds
+            if($cloudAge -lt -5 -or $cloudAge -gt 60){throw 'V3_SIGNED_READER_PUBLIC_STALE_HOLD'}
+
+            $fields=@('kind','epoch_id','source_sha256','prepared_fence_sha256',
+                'caller_acl_sha256','issuer_actor','receipt_sha256','state',
+                'created_at_utc','observed_at_utc',
+                'cloud_active_series_count','cloud_original_active_series_count',
+                'cloud_cas_rpc_count','cloud_executor_can_login','cloud_observed_at_utc')
+            $actual=@($row.PSObject.Properties.Name)
+            if($actual.Count -ne $fields.Count -or
+               @($actual|Where-Object {$_ -cnotin $fields}).Count -ne 0){
+                throw 'V3_PREPARED_ABORT_WIRE_FIELDS'
+            }
+            foreach($field in $fields){
+                if(@([regex]::Matches($wire,('"'+[regex]::Escape($field)+'"\s*:'))).Count -ne 1){
+                    throw 'V3_PREPARED_ABORT_WIRE_DUPLICATE'
+                }
+            }
+            $time=[regex]::Match($wire,'"observed_at_utc"\s*:\s*"(?<utc>[^"\\]*)"')
+            if(-not $time.Success -or [string]$time.Groups['utc'].Value -cnotmatch
+                '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$'){
+                throw 'V3_PREPARED_ABORT_WIRE_TIME'
+            }
+            $observed=[datetimeoffset]::ParseExact([string]$time.Groups['utc'].Value,
+                "yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'",
+                [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::AssumeUniversal)
+            $createdLiteral=[regex]::Match($wire,'"created_at_utc"\s*:\s*"(?<utc>[^"\\]*)"')
+            if(-not $createdLiteral.Success -or [string]$createdLiteral.Groups['utc'].Value -cnotmatch
+               '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$'){
+                throw 'V3_PREPARED_ABORT_CREATION_TIME_HOLD'
+            }
+            $created=[datetimeoffset]::ParseExact([string]$createdLiteral.Groups['utc'].Value,
+                "yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'",[Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::AssumeUniversal)
+            if($created -gt $observed){throw 'V3_PREPARED_ABORT_CREATION_AFTER_OBSERVATION'}
+            $age=([datetimeoffset]::UtcNow-$observed).TotalSeconds
+            if($age -lt -5 -or $age -gt 60 -or
+               [string]$row.kind -cne 'V3_CAS_PREPARED_FENCE_ABORT_READER_RECEIPT_V1' -or
+               [string]$row.epoch_id -cnotmatch '^V3CAS-AUDIT-[a-f0-9]{32}$' -or
+               [string]$row.source_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+               [string]$row.prepared_fence_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+               [string]$row.caller_acl_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+               [string]$row.receipt_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+               [string]$row.issuer_actor -cne 'v3_cas_inhibit_issuer_actor' -or
+               [string]$row.state -cne 'ABORT_RECORDED_NOT_RELEASED'){
+                throw 'V3_PREPARED_ABORT_INVALID_OR_STALE_ROW'
+            }
+            $holdClass='PREPARED_ABORT_LOCAL_SIGNED_READER_SNAPSHOT'
+            $signed=Save-V3SignedNotebookReaderSnapshot -RawJson $wire -CertSha256 $ReviewedNotebookCertificateSha256
+            [pscustomobject]@{
+                kind='V3_NOTEBOOK_PREPARED_ABORT_CMS_TRANSFER_V1'
+                status='SIGNED_CURRENT_ABORT_ROW_NOT_RUNTIME_RELEASE'
+                local_directory=$signed.local_directory
+                receipt='reader.json';signature='reader.cms'
+                certificate_sha256=$signed.certificate_sha256
+                cloud_reader_provenance_independently_accepted_here=$false
+                complete_unknown_history_proven=$false
+                marker_only_cancel_authorized=$false
+                native_task_change_authorized=$false
+                cas_or_paper_authorized=$false
+            }|ConvertTo-Json -Compress -Depth 3
+            $passed++
+        } elseif($ForwardT0SignedCurrent){
+            if($LASTEXITCODE -ne 0){throw 'V3_FORWARD_T0_SQL_HOLD'}
+            $holdClass='FORWARD_T0_CURRENT_JSON'
+            $wire=($output|Out-String).Trim()
+            if($wire.Length -lt 100 -or $wire.Length -gt 4096){
+                throw 'V3_FORWARD_T0_UNSAFE_WIRE_SIZE'
+            }
+            $row=$wire|ConvertFrom-Json -ErrorAction Stop
+            $fields=@('kind','observed_at_utc','actor','requested_role',
+                'active_series_count','original_active_series_count','epoch_count',
+                'intent_count','attempt_count','dispatch_unknown_count','inhibit_count',
+                'cas_rpc_count','executor_can_login','history_never_proven',
+                'complete_attempt_unknown_custody_authenticated','t0_authenticated',
+                'armed_marker_cancel_authorized','native_stop_restore_authorized',
+                'cas_or_v3_paper_authorized')
+            $actual=@($row.PSObject.Properties.Name)
+            if($actual.Count -ne $fields.Count -or
+               @($actual|Where-Object {$_ -cnotin $fields}).Count -ne 0){
+                throw 'V3_FORWARD_T0_FIELDS_INVALID'
+            }
+            foreach($field in $fields){
+                if(@([regex]::Matches($wire,('"'+[regex]::Escape($field)+'"\s*:'))).Count -ne 1){
+                    throw 'V3_FORWARD_T0_DUPLICATE_FIELD'
+                }
+            }
+            $holdClass='FORWARD_T0_IDENTITY_AND_FRESHNESS'
+            $at=Read-V3ReaderUtcLiteral -RawJson $wire -Name 'observed_at_utc'
+            $age=([datetimeoffset]::UtcNow-$at.utc).TotalSeconds
+            if([string]$row.kind -cne 'V3_CAS_FORWARD_T0_CURRENT_CATALOG_READONLY_V1' -or
+               [string]$row.actor -cne 'v3_cas_audit_reader_actor' -or
+               [string]$row.requested_role -cne 'v3_cas_audit_reader' -or
+               $age -lt -5 -or $age -gt 60){
+                throw 'V3_FORWARD_T0_ACTOR_OR_TIME_HOLD'
+            }
+            $holdClass='FORWARD_T0_CURRENT_DENIAL_POSTURE'
+            foreach($field in @('active_series_count','original_active_series_count')){
+                if($wire -cnotmatch ('"'+$field+'"\s*:\s*1(?=\s*[,}])')){
+                    throw 'V3_FORWARD_T0_OLD_ONLY_HOLD'
+                }
+            }
+            foreach($field in @('epoch_count','intent_count','attempt_count',
+              'dispatch_unknown_count','inhibit_count','cas_rpc_count')){
+                if($wire -cnotmatch ('"'+$field+'"\s*:\s*0(?=\s*[,}])')){
+                    throw 'V3_FORWARD_T0_NONZERO_OR_UNTYPED_HOLD'
+                }
+            }
+            foreach($field in @('executor_can_login','history_never_proven',
+              'complete_attempt_unknown_custody_authenticated','t0_authenticated',
+              'armed_marker_cancel_authorized','native_stop_restore_authorized',
+              'cas_or_v3_paper_authorized')){
+                if($wire -cnotmatch ('"'+$field+'"\s*:\s*false(?=\s*[,}])')){
+                    throw 'V3_FORWARD_T0_AUTHORITY_HOLD'
+                }
+            }
+            # Sign exactly the original genuine Reader query bytes. The
+            # certificate pin is an input from an independent reviewer, NOT
+            # an issuer authorization conferred by this code.
+            $holdClass='FORWARD_T0_LOCAL_CMS_SIGNATURE'
+            $signed=Save-V3SignedNotebookReaderSnapshot -RawJson $wire -CertSha256 $ReviewedNotebookCertificateSha256
+            [pscustomobject]@{
+                kind='V3_NOTEBOOK_FORWARD_T0_CURRENT_CMS_TRANSFER_V1'
+                status='SIGNED_CURRENT_ONLY_NOT_T0_AUTHORIZED'
+                local_directory=$signed.local_directory
+                receipt='reader.json';signature='reader.cms'
+                certificate_sha256=$signed.certificate_sha256
+                independent_signer_issuer_authorized=$false
+                originalhost_bound=$false
+                complete_attempt_unknown_custody_proven=$false
+                t0_authorized=$false
+                native_stop_restore_authorized=$false
+                armed_marker_cancel_authorized=$false
+                cas_or_v3_paper_authorized=$false
+            }|ConvertTo-Json -Compress -Depth 3
+            $passed++
+        } elseif($PrecommitRestoreCustody){
+            if($LASTEXITCODE -ne 0){throw 'V3_RESTORE_CUSTODY_SQL_HOLD'}
+            $wire=($output|Out-String).Trim()
+            $row=$wire|ConvertFrom-Json -ErrorAction Stop
+            $at=Read-V3ReaderUtcLiteral -RawJson $wire -Name 'observed_at_utc'
+            if([string]$row.kind -cne 'V3_NOTEBOOK_CURRENT_NO_CAS_CAPABILITY_CUSTODY_V1' -or
+               [string]$row.actor -cne 'v3_cas_audit_reader_actor' -or
+               [string]$row.role -cne 'v3_cas_audit_reader' -or
+               [string]$row.epochs -cne '0' -or
+               [string]$row.intents -cne '0' -or
+               [string]$row.installed_cas_rpc_count -cne '0' -or
+               $row.executor_login -ne $false -or
+               $row.operator_can_set_executor -ne $false -or
+               $row.reader_writer_set_role -ne $false -or
+               $row.reader_can_append -ne $false -or
+               $row.historical_cas_never_proven -ne $false -or
+               $row.restore_authorized -ne $false -or
+               ([datetimeoffset]::UtcNow-$at.utc).TotalSeconds -lt -5 -or
+               ([datetimeoffset]::UtcNow-$at.utc).TotalSeconds -gt 60){
+              throw 'V3_RESTORE_CUSTODY_CURRENT_DATABASE_NEGATIVE_GATE_HOLD'
+            }
+            # Caller-supplied fence SHA is bound in the CMS but not itself
+            # independently observed by the Notebook; host must re-read.
+            $row|Add-Member -NotePropertyName original_fence_sha256 -NotePropertyValue $ReviewedOriginalFenceSha256
+            $signed=$row|ConvertTo-Json -Compress -Depth 3
+            (Save-V3SignedNotebookReaderSnapshot -RawJson $signed -CertSha256 $ReviewedNotebookCertificateSha256)|ConvertTo-Json -Compress -Depth 3
+            $passed++
+        } elseif($PostcommitDurableIntent){
+            if($LASTEXITCODE -ne 0){throw 'V3_DURABLE_INTENT_READER_SQL_HOLD'}
+            $row=(($output|Out-String).Trim()|ConvertFrom-Json -ErrorAction Stop)
+            $wireJson=($output|Out-String).Trim()
+            $at=Read-V3ReaderUtcLiteral -RawJson $wireJson -Name 'observed_at_utc'
+            $opened=Read-V3ReaderUtcLiteral -RawJson $wireJson -Name 'opened_at_utc'
+            $created=Read-V3ReaderUtcLiteral -RawJson $wireJson -Name 'intent_created_at_utc'
+            if($null -eq $row -or
+                [string]$row.kind -cne 'V3_ORIGINAL_READER_DURABLE_PREINVOKE_INTENT_V1' -or
+                [string]$row.actor -cne 'v3_cas_audit_reader_actor' -or
+                [string]$row.role -cne 'v3_cas_audit_reader' -or
+                [string]$row.epoch_count -cne '1' -or
+                [string]$row.intent_count -cne '1' -or
+                [string]$row.ordinal -cne '1' -or
+                [string]$row.next_ordinal -cne '2' -or
+                [string]$row.intent_state -cne 'PREINVOKE_INTENT' -or
+                $row.sealed -ne $false -or
+                [string]$row.predecessor_series_id -cne 'PAPER-V2R4-20261009T110135Z' -or
+                [string]$row.expected_rpc -cne 'public.rotate_v2r4_to_v3_experimental_paper' -or
+                [string]$row.intent_rpc -cne [string]$row.expected_rpc -or
+                [string]$row.epoch_id -cnotmatch '^V3CAS-AUDIT-[a-f0-9]{32}$' -or
+                [string]$row.intent_id -cnotmatch '^[a-f0-9-]{36}$' -or
+                [string]$row.source_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+                [string]$row.fence_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+                [string]$row.caller_acl_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+                [string]$row.request_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+                [string]$row.intent_source_sha256 -cne [string]$row.source_sha256 -or
+                [string]$row.intent_fence_sha256 -cne [string]$row.fence_sha256 -or
+                $created.utc -lt $opened.utc -or $created.utc -gt $at.utc -or
+                ($at.utc-$created.utc).TotalSeconds -gt 300 -or
+                ([datetimeoffset]::UtcNow-$at.utc).TotalSeconds -gt 90 -or
+                ([datetimeoffset]::UtcNow-$at.utc).TotalSeconds -lt -5){
+                throw 'V3_DURABLE_INTENT_SINGLE_READER_HOLD'
+            }
+            [pscustomobject]@{
+                kind='V3_ORIGINAL_READER_DURABLE_PREINVOKE_INTENT_V1'
+                status='CURRENT_ONE_COMMITTED_PREINVOKE_INTENT_NOT_CAS_RELEASE'
+                observed_at_utc=$at.text
+                epoch_id=[string]$row.epoch_id
+                intent_id=[string]$row.intent_id
+                source_sha256=[string]$row.source_sha256
+                fence_sha256=[string]$row.fence_sha256
+                caller_acl_sha256=[string]$row.caller_acl_sha256
+                request_sha256=[string]$row.request_sha256
+                # The original authenticated PostgreSQL Reader projected only
+                # the original public audit fields, never a password or token.
+                # This claim alone is NOT an authenticated off-host receipt.
+                # A separately reviewed Python adapter checks exact shape,
+                # source/fence/request matches and reconstructs canonical
+                # unsigned CMS bytes before an independent signer is used.
+                original_reader_row_for_future_cms_proposal=[ordered]@{
+                    kind=[string]$row.kind
+                    observed_at_utc=$at.text
+                    actor=[string]$row.actor
+                    role=[string]$row.role
+                    epoch_count=[int]$row.epoch_count
+                    intent_count=[int]$row.intent_count
+                    epoch_id=[string]$row.epoch_id
+                    intent_id=[string]$row.intent_id
+                    predecessor_series_id=[string]$row.predecessor_series_id
+                    expected_rpc=[string]$row.expected_rpc
+                    intent_rpc=[string]$row.intent_rpc
+                    source_sha256=[string]$row.source_sha256
+                    intent_source_sha256=[string]$row.intent_source_sha256
+                    fence_sha256=[string]$row.fence_sha256
+                    intent_fence_sha256=[string]$row.intent_fence_sha256
+                    caller_acl_sha256=[string]$row.caller_acl_sha256
+                    request_sha256=[string]$row.request_sha256
+                    ordinal=[int]$row.ordinal
+                    next_ordinal=[int]$row.next_ordinal
+                    intent_state=[string]$row.intent_state
+                    sealed=[bool]$row.sealed
+                    opened_at_utc=$opened.text
+                    intent_created_at_utc=$created.text
+                }
+                independent_tls_certificate_verified=$false
+                historical_cas_never_proven=$false
+                complete_cas_attempt_custody_proven=$false
+                originalhost_authenticated_here=$false
+                cloud_cas_authorized=$false
+                precommit_restore_authorized=$false
+                v3_paper_release_authorized=$false
+            }|ConvertTo-Json -Compress -Depth 4
+            $passed++
+        } elseif($PrecommitCloudInventory){
+            if($LASTEXITCODE -ne 0){throw 'V3_PRECOMMIT_READER_SQL_HOLD'}
+            $holdClass = 'CURRENT_JSON_DECODE'
+            $row=(($output|Out-String).Trim()|ConvertFrom-Json -ErrorAction Stop)
+            $holdClass = 'CURRENT_IDENTITY_OR_SCHEMA'
+            if($null -eq $row -or
+                [string]$row.kind -cne 'V3_CAS_READER_CURRENT_PRIVATE_AUDIT_SNAPSHOT_V1' -or
+                [string]$row.actor -cne 'v3_cas_audit_reader_actor' -or
+                [string]$row.role -cne 'v3_cas_audit_reader'){
+                throw 'V3_PRECOMMIT_READER_NONEMPTY_OR_UNVERIFIED_HOLD'
+            }
+            $holdClass = 'CURRENT_UTC_FORMAT'
+            $at=Read-V3ReaderUtcLiteral -RawJson (($output|Out-String).Trim()) -Name 'observed_at_utc'
+            $holdClass = 'CURRENT_UTC_FRESHNESS'
+            if(([datetimeoffset]::UtcNow-$at.utc).TotalSeconds -gt 90 -or
+                ([datetimeoffset]::UtcNow-$at.utc).TotalSeconds -lt -5){
+                throw 'V3_PRECOMMIT_READER_NONEMPTY_OR_UNVERIFIED_HOLD'
+            }
+            $holdClass = 'CURRENT_AUDIT_LEDGER_COUNTS'
+            if([string]$row.epochs -cne '0' -or
+                [string]$row.intents -cne '0'){
+                throw 'V3_PRECOMMIT_READER_NONEMPTY_OR_UNVERIFIED_HOLD'
+            }
+            $holdClass = 'CURRENT_READER_ROLE_ISOLATION'
+            if($row.writer_role_access -ne $false -or
+                $row.append_access -ne $false){
+                throw 'V3_PRECOMMIT_READER_NONEMPTY_OR_UNVERIFIED_HOLD'
+            }
+            $holdClass = 'CURRENT_NEGATIVE_AUTHORITY_FLAGS'
+            if($row.history_never_proven -ne $false -or
+                $row.restore_authorized -ne $false){
+                throw 'V3_PRECOMMIT_READER_NONEMPTY_OR_UNVERIFIED_HOLD'
+            }
+            [pscustomobject]@{
+                kind='V3_CAS_READER_CURRENT_PRIVATE_AUDIT_SNAPSHOT_V1'
+                status='AUTHENTICATED_READER_CURRENT_EMPTY_NOT_HISTORICAL_NEVER'
+                observed_at_utc=$at.text
+                epoch_count=0
+                intent_count=0
+                actor='v3_cas_audit_reader_actor'
+                role='v3_cas_audit_reader'
+                independent_tls_certificate_verified=$false
+                independent_attempt_history_complete=$false
+                historical_cas_never_proven=$false
+                public_old_only_series_verified_here=$false
+                native_rearm_authorized=$false
+                precommit_restore_authorized=$false
+                cloud_cas_authorized=$false
+                v3_paper_release_authorized=$false
+            }|ConvertTo-Json -Compress
+            if($ExportSignedPrecommitCloudInventory){
+              Save-V3SignedNotebookReaderSnapshot -RawJson (($output|Out-String).Trim()) -CertSha256 $ReviewedNotebookCertificateSha256 |
+               ConvertTo-Json -Compress -Depth 3
+            }
+            $passed++
+        } elseif ($LASTEXITCODE -eq 0 -and (($output | Out-String).Trim() -ceq 'PASS')) {
+            Write-Output "$($check.Name)_READONLY_SCOPE_PASS"
+            $passed++
+        } else {
+            Write-Output "$($check.Name)_READONLY_SCOPE_HOLD"
+        }
+    }
+    catch {
+        # Report only fixed coarse categories. No raw SQL/stdout/stderr,
+        # exception text, username, DPAPI material or other sensitive values.
+        Write-Output "$($check.Name)_READONLY_SCOPE_HOLD"
+        if($PrecommitCloudInventory){
+            Write-Output "READER_PRECOMMIT_HOLD_CLASS=$holdClass"
+        }
+        if($ForwardT0SignedCurrent){
+            Write-Output "READER_FORWARD_T0_HOLD_CLASS=$holdClass"
+        }
+        if($PreparedAbortSignedCurrent){
+            Write-Output "READER_PREPARED_ABORT_HOLD_CLASS=$holdClass"
+        }
+        if($IssuerPrestopSignedCurrent){Write-Output "READER_ISSUER_PRESTOP_HOLD_CLASS=$holdClass"}
+    }
+    finally {
+        Remove-Item Env:\PGPASSWORD -ErrorAction SilentlyContinue
+        if($decisionReaderMode){Remove-Item Env:\PGSSLROOTCERT -ErrorAction SilentlyContinue}
+        Remove-Variable secret,output -ErrorAction SilentlyContinue
+        if ($null -ne $plain) { [Array]::Clear($plain,0,$plain.Length) }
+    }
+}
+if($PrecommitCloudInventory -or $PostcommitDurableIntent -or $PrecommitRestoreCustody -or $ForwardT0SignedCurrent -or $PreparedAbortSignedCurrent -or $IssuerPrestopSignedCurrent -or $PaperReleaseSignedCurrent){
+ if($passed -ne 1){exit 1}
+ return
+}
+if ($passed -eq 2) {
+    Write-Output 'V3_STAGE3_TWO_ORIGINAL_READONLY_AUDIT_SESSIONS_PASS_NO_CAS'
+} else {
+    Write-Output 'V3_STAGE3_READONLY_AUDIT_HOLD'
+    exit 1
+}
+ -or
+                [string]$row.state -cne 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' -or
+                [string]$row.same_series_runtime_transition.kind -cne 'V3_SAME_SERIES_RUNTIME_TRANSITION_V1' -or
+                [string]$row.same_series_runtime_transition.series_id -cne [string]$paperPlan.series_id -or
+                [string]$row.same_series_runtime_transition.next.repo_sha -cne [string]$paperPlan.repo_sha -or
+                [string]$row.same_series_runtime_transition.next.bundle_sha256 -cne [string]$paperPlan.bundle_sha256 -or
+                [string]$row.same_series_runtime_transition.next.strategy_sha256 -cne [string]$paperPlan.strategy_sha256){
+              throw 'V3_PAPER_READER_SAME_SERIES_IDENTITY_HOLD'
+             }
+             foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+              $wireKey=if($key -ceq 'transition_sha256'){'runtime_transition_sha256'}else{'runtime_transition_'+$key}
+              if([string]$rb.$key -cnotmatch '^[a-f0-9]{64}
+             throw 'V3_PAPER_RELEASE_READER_STATE_OR_COMMIT_HOLD'
+            }
+            foreach($field in @('epoch_id','source_sha256','fence_sha256','caller_acl_sha256')){
+             if([string]$row.$field -cne [string]$epoch.$field){throw 'V3_PAPER_RELEASE_READER_EPOCH_DRIFT'}
+            }
+            if($row.state -ceq 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' -and
+               ([string]$row.successor_series_id -cne [string]$paperPlan.series_id -or
+                [string]$row.repo_sha -cne [string]$paperPlan.repo_sha -or
+                [string]$row.bundle_sha256 -cne [string]$paperPlan.bundle_sha256 -or
+                [string]$row.strategy_sha256 -cne [string]$paperPlan.strategy_sha256)){
+             throw 'V3_PAPER_RELEASE_READER_SUCCESSOR_DRIFT'
+            }
+            if($row.state -cin @('STOP_CONFIRMED_INTENT_COMMITTED','SEALED_INTENT_EXECUTOR_INHIBITED',
+               'SEALED_INTENT_INHIBIT_STOP_CONFIRMED','CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE')){
+             foreach($field in @('preinvoke_epoch_id','preinvoke_intent_id','preinvoke_request_sha256',
+              'preinvoke_source_sha256','preinvoke_fence_sha256','preinvoke_inhibit_receipt_sha256')){
+              if([string]$row.$field -cne [string]$paperPlan.cas_request.new_v3_config.$field){
+               throw 'V3_PAPER_RELEASE_READER_CAS_REQUEST_DRIFT'
+              }
+             }
+            }
+            $at=Read-V3ReaderUtcLiteral -RawJson $wire -Name 'observed_at_utc'
+            $age=([datetimeoffset]::UtcNow-$at.utc).TotalSeconds
+            if($age -lt 0 -or $age -gt 60){throw 'V3_PAPER_RELEASE_READER_STALE_HOLD'}
+            $row.observed_at_utc=$at.text
+            $row | Add-Member -NotePropertyName release_id -NotePropertyValue $PaperReleaseId
+            $row | Add-Member -NotePropertyName plan_sha256 -NotePropertyValue $planSha
+            $signed=Save-V3SignedNotebookReaderSnapshot ($row|ConvertTo-Json -Depth 6 -Compress) $ReviewedNotebookCertificateSha256
+            $signed | ConvertTo-Json -Compress
+            $passed++
+            continue
+        }
+        if($IssuerPrestopSignedCurrent){
+            if($LASTEXITCODE -ne 0){throw 'V3_ISSUER_PRESTOP_READER_SQL_HOLD'}
+            $holdClass='ISSUER_PRESTOP_READER_JSON_AND_PINS'
+            $wire=($output|Out-String).Trim()
+            if($wire.Length -lt 150 -or $wire.Length -gt 4096){throw 'V3_ISSUER_PRESTOP_WIRE_SIZE_HOLD'}
+            $row=$wire|ConvertFrom-Json -ErrorAction Stop
+            foreach($field in @('cloud_active_series_count','cloud_original_active_series_count')){
+                if($wire -cnotmatch ('"'+$field+'"\s*:\s*1(?=\s*[,}])')){
+                    throw 'V3_SIGNED_READER_PUBLIC_ORIGINAL_ONLY_HOLD'
+                }
+            }
+            if($wire -cnotmatch '"cloud_cas_rpc_count"\s*:\s*0(?=\s*[,}])' -or
+               $wire -cnotmatch '"cloud_executor_can_login"\s*:\s*false(?=\s*[,}])'){
+                throw 'V3_SIGNED_READER_PUBLIC_CAS_OR_LOGIN_HOLD'
+            }
+            $cloudAt=Read-V3ReaderUtcLiteral -RawJson $wire -Name 'cloud_observed_at_utc'
+            $cloudAge=([datetimeoffset]::UtcNow-$cloudAt.utc).TotalSeconds
+            if($cloudAge -lt -5 -or $cloudAge -gt 60){throw 'V3_SIGNED_READER_PUBLIC_STALE_HOLD'}
+
+            $fields=@('kind','observed_at_utc','actor','requested_role','epoch_id',
+              'source_sha256','original_fence_sha256','caller_acl_sha256',
+              'issuer_actor','inhibit_started_at_utc','state','native_stop_done',
+              'unknown_count','cas_or_paper_authorized',
+                'cloud_active_series_count','cloud_original_active_series_count',
+                'cloud_cas_rpc_count','cloud_executor_can_login','cloud_observed_at_utc')
+            $actual=@($row.PSObject.Properties.Name)
+            if($row -isnot [pscustomobject] -or $actual.Count -ne $fields.Count -or
+               @($actual|Where-Object {$_ -cnotin $fields}).Count -ne 0){
+                throw 'V3_ISSUER_PRESTOP_WIRE_FIELDS_HOLD'
+            }
+            foreach($field in $fields){
+                if(@([regex]::Matches($wire,('"'+[regex]::Escape($field)+'"\s*:'))).Count -ne 1){
+                    throw 'V3_ISSUER_PRESTOP_DUPLICATE_FIELD_HOLD'
+                }
+            }
+            $at=Read-V3ReaderUtcLiteral -RawJson $wire -Name 'observed_at_utc'
+            $age=([datetimeoffset]::UtcNow-$at.utc).TotalSeconds
+            if($age -lt -5 -or $age -gt 30 -or
+               [string]$row.kind -cne 'V3_CAS_ISSUER_COMMITTED_PRESTOP_READER_V1' -or
+               [string]$row.actor -cne 'v3_cas_audit_reader_actor' -or
+               [string]$row.requested_role -cne 'v3_cas_audit_reader' -or
+               [string]$row.issuer_actor -cne 'v3_cas_inhibit_issuer_actor' -or
+               [string]$row.state -cne 'INHIBITED' -or
+               [string]$row.epoch_id -cnotmatch '^V3CAS-AUDIT-[a-f0-9]{32}$' -or
+               [string]$row.source_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+               [string]$row.original_fence_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+               [string]$row.caller_acl_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+               $row.native_stop_done -ne $false -or
+               [string]$row.unknown_count -cne '0' -or
+               $row.cas_or_paper_authorized -ne $false){
+                throw 'V3_ISSUER_PRESTOP_NOT_INHIBITED_OR_STALE_HOLD'
+            }
+            $signed=Save-V3SignedNotebookReaderSnapshot -RawJson $wire -CertSha256 $ReviewedNotebookCertificateSha256
+            [pscustomobject]@{
+                kind='V3_NOTEBOOK_ISSUER_PRESTOP_READER_CMS_TRANSFER_V1'
+                status='SIGNED_COMMITTED_PRESTOP_INHIBIT_NOT_RELEASE'
+                local_directory=$signed.local_directory
+                receipt='reader.json';signature='reader.cms'
+                certificate_sha256=$signed.certificate_sha256
+                issuer_transaction_readback_signed=$true
+                continuous_unknown_custody_proven=$false
+                native_task_stop_authorized=$false
+                cas_or_paper_authorized=$false
+            }|ConvertTo-Json -Compress -Depth 3
+            $passed++
+        } elseif($PreparedAbortSignedCurrent){
+            if($LASTEXITCODE -ne 0){throw 'V3_PREPARED_ABORT_READER_SQL_HOLD'}
+            $holdClass='PREPARED_ABORT_READER_JSON_AND_ISSUER'
+            $wire=($output|Out-String).Trim()
+            if($wire.Length -lt 100 -or $wire.Length -gt 4096){
+                throw 'V3_PREPARED_ABORT_WIRE_SIZE_HOLD'
+            }
+            $row=$wire|ConvertFrom-Json -ErrorAction Stop
+            foreach($field in @('cloud_active_series_count','cloud_original_active_series_count')){
+                if($wire -cnotmatch ('"'+$field+'"\s*:\s*1(?=\s*[,}])')){
+                    throw 'V3_SIGNED_READER_PUBLIC_ORIGINAL_ONLY_HOLD'
+                }
+            }
+            if($wire -cnotmatch '"cloud_cas_rpc_count"\s*:\s*0(?=\s*[,}])' -or
+               $wire -cnotmatch '"cloud_executor_can_login"\s*:\s*false(?=\s*[,}])'){
+                throw 'V3_SIGNED_READER_PUBLIC_CAS_OR_LOGIN_HOLD'
+            }
+            $cloudAt=Read-V3ReaderUtcLiteral -RawJson $wire -Name 'cloud_observed_at_utc'
+            $cloudAge=([datetimeoffset]::UtcNow-$cloudAt.utc).TotalSeconds
+            if($cloudAge -lt -5 -or $cloudAge -gt 60){throw 'V3_SIGNED_READER_PUBLIC_STALE_HOLD'}
+
+            $fields=@('kind','epoch_id','source_sha256','prepared_fence_sha256',
+                'caller_acl_sha256','issuer_actor','receipt_sha256','state',
+                'created_at_utc','observed_at_utc',
+                'cloud_active_series_count','cloud_original_active_series_count',
+                'cloud_cas_rpc_count','cloud_executor_can_login','cloud_observed_at_utc')
+            $actual=@($row.PSObject.Properties.Name)
+            if($actual.Count -ne $fields.Count -or
+               @($actual|Where-Object {$_ -cnotin $fields}).Count -ne 0){
+                throw 'V3_PREPARED_ABORT_WIRE_FIELDS'
+            }
+            foreach($field in $fields){
+                if(@([regex]::Matches($wire,('"'+[regex]::Escape($field)+'"\s*:'))).Count -ne 1){
+                    throw 'V3_PREPARED_ABORT_WIRE_DUPLICATE'
+                }
+            }
+            $time=[regex]::Match($wire,'"observed_at_utc"\s*:\s*"(?<utc>[^"\\]*)"')
+            if(-not $time.Success -or [string]$time.Groups['utc'].Value -cnotmatch
+                '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$'){
+                throw 'V3_PREPARED_ABORT_WIRE_TIME'
+            }
+            $observed=[datetimeoffset]::ParseExact([string]$time.Groups['utc'].Value,
+                "yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'",
+                [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::AssumeUniversal)
+            $createdLiteral=[regex]::Match($wire,'"created_at_utc"\s*:\s*"(?<utc>[^"\\]*)"')
+            if(-not $createdLiteral.Success -or [string]$createdLiteral.Groups['utc'].Value -cnotmatch
+               '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$'){
+                throw 'V3_PREPARED_ABORT_CREATION_TIME_HOLD'
+            }
+            $created=[datetimeoffset]::ParseExact([string]$createdLiteral.Groups['utc'].Value,
+                "yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'",[Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::AssumeUniversal)
+            if($created -gt $observed){throw 'V3_PREPARED_ABORT_CREATION_AFTER_OBSERVATION'}
+            $age=([datetimeoffset]::UtcNow-$observed).TotalSeconds
+            if($age -lt -5 -or $age -gt 60 -or
+               [string]$row.kind -cne 'V3_CAS_PREPARED_FENCE_ABORT_READER_RECEIPT_V1' -or
+               [string]$row.epoch_id -cnotmatch '^V3CAS-AUDIT-[a-f0-9]{32}$' -or
+               [string]$row.source_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+               [string]$row.prepared_fence_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+               [string]$row.caller_acl_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+               [string]$row.receipt_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+               [string]$row.issuer_actor -cne 'v3_cas_inhibit_issuer_actor' -or
+               [string]$row.state -cne 'ABORT_RECORDED_NOT_RELEASED'){
+                throw 'V3_PREPARED_ABORT_INVALID_OR_STALE_ROW'
+            }
+            $holdClass='PREPARED_ABORT_LOCAL_SIGNED_READER_SNAPSHOT'
+            $signed=Save-V3SignedNotebookReaderSnapshot -RawJson $wire -CertSha256 $ReviewedNotebookCertificateSha256
+            [pscustomobject]@{
+                kind='V3_NOTEBOOK_PREPARED_ABORT_CMS_TRANSFER_V1'
+                status='SIGNED_CURRENT_ABORT_ROW_NOT_RUNTIME_RELEASE'
+                local_directory=$signed.local_directory
+                receipt='reader.json';signature='reader.cms'
+                certificate_sha256=$signed.certificate_sha256
+                cloud_reader_provenance_independently_accepted_here=$false
+                complete_unknown_history_proven=$false
+                marker_only_cancel_authorized=$false
+                native_task_change_authorized=$false
+                cas_or_paper_authorized=$false
+            }|ConvertTo-Json -Compress -Depth 3
+            $passed++
+        } elseif($ForwardT0SignedCurrent){
+            if($LASTEXITCODE -ne 0){throw 'V3_FORWARD_T0_SQL_HOLD'}
+            $holdClass='FORWARD_T0_CURRENT_JSON'
+            $wire=($output|Out-String).Trim()
+            if($wire.Length -lt 100 -or $wire.Length -gt 4096){
+                throw 'V3_FORWARD_T0_UNSAFE_WIRE_SIZE'
+            }
+            $row=$wire|ConvertFrom-Json -ErrorAction Stop
+            $fields=@('kind','observed_at_utc','actor','requested_role',
+                'active_series_count','original_active_series_count','epoch_count',
+                'intent_count','attempt_count','dispatch_unknown_count','inhibit_count',
+                'cas_rpc_count','executor_can_login','history_never_proven',
+                'complete_attempt_unknown_custody_authenticated','t0_authenticated',
+                'armed_marker_cancel_authorized','native_stop_restore_authorized',
+                'cas_or_v3_paper_authorized')
+            $actual=@($row.PSObject.Properties.Name)
+            if($actual.Count -ne $fields.Count -or
+               @($actual|Where-Object {$_ -cnotin $fields}).Count -ne 0){
+                throw 'V3_FORWARD_T0_FIELDS_INVALID'
+            }
+            foreach($field in $fields){
+                if(@([regex]::Matches($wire,('"'+[regex]::Escape($field)+'"\s*:'))).Count -ne 1){
+                    throw 'V3_FORWARD_T0_DUPLICATE_FIELD'
+                }
+            }
+            $holdClass='FORWARD_T0_IDENTITY_AND_FRESHNESS'
+            $at=Read-V3ReaderUtcLiteral -RawJson $wire -Name 'observed_at_utc'
+            $age=([datetimeoffset]::UtcNow-$at.utc).TotalSeconds
+            if([string]$row.kind -cne 'V3_CAS_FORWARD_T0_CURRENT_CATALOG_READONLY_V1' -or
+               [string]$row.actor -cne 'v3_cas_audit_reader_actor' -or
+               [string]$row.requested_role -cne 'v3_cas_audit_reader' -or
+               $age -lt -5 -or $age -gt 60){
+                throw 'V3_FORWARD_T0_ACTOR_OR_TIME_HOLD'
+            }
+            $holdClass='FORWARD_T0_CURRENT_DENIAL_POSTURE'
+            foreach($field in @('active_series_count','original_active_series_count')){
+                if($wire -cnotmatch ('"'+$field+'"\s*:\s*1(?=\s*[,}])')){
+                    throw 'V3_FORWARD_T0_OLD_ONLY_HOLD'
+                }
+            }
+            foreach($field in @('epoch_count','intent_count','attempt_count',
+              'dispatch_unknown_count','inhibit_count','cas_rpc_count')){
+                if($wire -cnotmatch ('"'+$field+'"\s*:\s*0(?=\s*[,}])')){
+                    throw 'V3_FORWARD_T0_NONZERO_OR_UNTYPED_HOLD'
+                }
+            }
+            foreach($field in @('executor_can_login','history_never_proven',
+              'complete_attempt_unknown_custody_authenticated','t0_authenticated',
+              'armed_marker_cancel_authorized','native_stop_restore_authorized',
+              'cas_or_v3_paper_authorized')){
+                if($wire -cnotmatch ('"'+$field+'"\s*:\s*false(?=\s*[,}])')){
+                    throw 'V3_FORWARD_T0_AUTHORITY_HOLD'
+                }
+            }
+            # Sign exactly the original genuine Reader query bytes. The
+            # certificate pin is an input from an independent reviewer, NOT
+            # an issuer authorization conferred by this code.
+            $holdClass='FORWARD_T0_LOCAL_CMS_SIGNATURE'
+            $signed=Save-V3SignedNotebookReaderSnapshot -RawJson $wire -CertSha256 $ReviewedNotebookCertificateSha256
+            [pscustomobject]@{
+                kind='V3_NOTEBOOK_FORWARD_T0_CURRENT_CMS_TRANSFER_V1'
+                status='SIGNED_CURRENT_ONLY_NOT_T0_AUTHORIZED'
+                local_directory=$signed.local_directory
+                receipt='reader.json';signature='reader.cms'
+                certificate_sha256=$signed.certificate_sha256
+                independent_signer_issuer_authorized=$false
+                originalhost_bound=$false
+                complete_attempt_unknown_custody_proven=$false
+                t0_authorized=$false
+                native_stop_restore_authorized=$false
+                armed_marker_cancel_authorized=$false
+                cas_or_v3_paper_authorized=$false
+            }|ConvertTo-Json -Compress -Depth 3
+            $passed++
+        } elseif($PrecommitRestoreCustody){
+            if($LASTEXITCODE -ne 0){throw 'V3_RESTORE_CUSTODY_SQL_HOLD'}
+            $wire=($output|Out-String).Trim()
+            $row=$wire|ConvertFrom-Json -ErrorAction Stop
+            $at=Read-V3ReaderUtcLiteral -RawJson $wire -Name 'observed_at_utc'
+            if([string]$row.kind -cne 'V3_NOTEBOOK_CURRENT_NO_CAS_CAPABILITY_CUSTODY_V1' -or
+               [string]$row.actor -cne 'v3_cas_audit_reader_actor' -or
+               [string]$row.role -cne 'v3_cas_audit_reader' -or
+               [string]$row.epochs -cne '0' -or
+               [string]$row.intents -cne '0' -or
+               [string]$row.installed_cas_rpc_count -cne '0' -or
+               $row.executor_login -ne $false -or
+               $row.operator_can_set_executor -ne $false -or
+               $row.reader_writer_set_role -ne $false -or
+               $row.reader_can_append -ne $false -or
+               $row.historical_cas_never_proven -ne $false -or
+               $row.restore_authorized -ne $false -or
+               ([datetimeoffset]::UtcNow-$at.utc).TotalSeconds -lt -5 -or
+               ([datetimeoffset]::UtcNow-$at.utc).TotalSeconds -gt 60){
+              throw 'V3_RESTORE_CUSTODY_CURRENT_DATABASE_NEGATIVE_GATE_HOLD'
+            }
+            # Caller-supplied fence SHA is bound in the CMS but not itself
+            # independently observed by the Notebook; host must re-read.
+            $row|Add-Member -NotePropertyName original_fence_sha256 -NotePropertyValue $ReviewedOriginalFenceSha256
+            $signed=$row|ConvertTo-Json -Compress -Depth 3
+            (Save-V3SignedNotebookReaderSnapshot -RawJson $signed -CertSha256 $ReviewedNotebookCertificateSha256)|ConvertTo-Json -Compress -Depth 3
+            $passed++
+        } elseif($PostcommitDurableIntent){
+            if($LASTEXITCODE -ne 0){throw 'V3_DURABLE_INTENT_READER_SQL_HOLD'}
+            $row=(($output|Out-String).Trim()|ConvertFrom-Json -ErrorAction Stop)
+            $wireJson=($output|Out-String).Trim()
+            $at=Read-V3ReaderUtcLiteral -RawJson $wireJson -Name 'observed_at_utc'
+            $opened=Read-V3ReaderUtcLiteral -RawJson $wireJson -Name 'opened_at_utc'
+            $created=Read-V3ReaderUtcLiteral -RawJson $wireJson -Name 'intent_created_at_utc'
+            if($null -eq $row -or
+                [string]$row.kind -cne 'V3_ORIGINAL_READER_DURABLE_PREINVOKE_INTENT_V1' -or
+                [string]$row.actor -cne 'v3_cas_audit_reader_actor' -or
+                [string]$row.role -cne 'v3_cas_audit_reader' -or
+                [string]$row.epoch_count -cne '1' -or
+                [string]$row.intent_count -cne '1' -or
+                [string]$row.ordinal -cne '1' -or
+                [string]$row.next_ordinal -cne '2' -or
+                [string]$row.intent_state -cne 'PREINVOKE_INTENT' -or
+                $row.sealed -ne $false -or
+                [string]$row.predecessor_series_id -cne 'PAPER-V2R4-20261009T110135Z' -or
+                [string]$row.expected_rpc -cne 'public.rotate_v2r4_to_v3_experimental_paper' -or
+                [string]$row.intent_rpc -cne [string]$row.expected_rpc -or
+                [string]$row.epoch_id -cnotmatch '^V3CAS-AUDIT-[a-f0-9]{32}$' -or
+                [string]$row.intent_id -cnotmatch '^[a-f0-9-]{36}$' -or
+                [string]$row.source_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+                [string]$row.fence_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+                [string]$row.caller_acl_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+                [string]$row.request_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+                [string]$row.intent_source_sha256 -cne [string]$row.source_sha256 -or
+                [string]$row.intent_fence_sha256 -cne [string]$row.fence_sha256 -or
+                $created.utc -lt $opened.utc -or $created.utc -gt $at.utc -or
+                ($at.utc-$created.utc).TotalSeconds -gt 300 -or
+                ([datetimeoffset]::UtcNow-$at.utc).TotalSeconds -gt 90 -or
+                ([datetimeoffset]::UtcNow-$at.utc).TotalSeconds -lt -5){
+                throw 'V3_DURABLE_INTENT_SINGLE_READER_HOLD'
+            }
+            [pscustomobject]@{
+                kind='V3_ORIGINAL_READER_DURABLE_PREINVOKE_INTENT_V1'
+                status='CURRENT_ONE_COMMITTED_PREINVOKE_INTENT_NOT_CAS_RELEASE'
+                observed_at_utc=$at.text
+                epoch_id=[string]$row.epoch_id
+                intent_id=[string]$row.intent_id
+                source_sha256=[string]$row.source_sha256
+                fence_sha256=[string]$row.fence_sha256
+                caller_acl_sha256=[string]$row.caller_acl_sha256
+                request_sha256=[string]$row.request_sha256
+                # The original authenticated PostgreSQL Reader projected only
+                # the original public audit fields, never a password or token.
+                # This claim alone is NOT an authenticated off-host receipt.
+                # A separately reviewed Python adapter checks exact shape,
+                # source/fence/request matches and reconstructs canonical
+                # unsigned CMS bytes before an independent signer is used.
+                original_reader_row_for_future_cms_proposal=[ordered]@{
+                    kind=[string]$row.kind
+                    observed_at_utc=$at.text
+                    actor=[string]$row.actor
+                    role=[string]$row.role
+                    epoch_count=[int]$row.epoch_count
+                    intent_count=[int]$row.intent_count
+                    epoch_id=[string]$row.epoch_id
+                    intent_id=[string]$row.intent_id
+                    predecessor_series_id=[string]$row.predecessor_series_id
+                    expected_rpc=[string]$row.expected_rpc
+                    intent_rpc=[string]$row.intent_rpc
+                    source_sha256=[string]$row.source_sha256
+                    intent_source_sha256=[string]$row.intent_source_sha256
+                    fence_sha256=[string]$row.fence_sha256
+                    intent_fence_sha256=[string]$row.intent_fence_sha256
+                    caller_acl_sha256=[string]$row.caller_acl_sha256
+                    request_sha256=[string]$row.request_sha256
+                    ordinal=[int]$row.ordinal
+                    next_ordinal=[int]$row.next_ordinal
+                    intent_state=[string]$row.intent_state
+                    sealed=[bool]$row.sealed
+                    opened_at_utc=$opened.text
+                    intent_created_at_utc=$created.text
+                }
+                independent_tls_certificate_verified=$false
+                historical_cas_never_proven=$false
+                complete_cas_attempt_custody_proven=$false
+                originalhost_authenticated_here=$false
+                cloud_cas_authorized=$false
+                precommit_restore_authorized=$false
+                v3_paper_release_authorized=$false
+            }|ConvertTo-Json -Compress -Depth 4
+            $passed++
+        } elseif($PrecommitCloudInventory){
+            if($LASTEXITCODE -ne 0){throw 'V3_PRECOMMIT_READER_SQL_HOLD'}
+            $holdClass = 'CURRENT_JSON_DECODE'
+            $row=(($output|Out-String).Trim()|ConvertFrom-Json -ErrorAction Stop)
+            $holdClass = 'CURRENT_IDENTITY_OR_SCHEMA'
+            if($null -eq $row -or
+                [string]$row.kind -cne 'V3_CAS_READER_CURRENT_PRIVATE_AUDIT_SNAPSHOT_V1' -or
+                [string]$row.actor -cne 'v3_cas_audit_reader_actor' -or
+                [string]$row.role -cne 'v3_cas_audit_reader'){
+                throw 'V3_PRECOMMIT_READER_NONEMPTY_OR_UNVERIFIED_HOLD'
+            }
+            $holdClass = 'CURRENT_UTC_FORMAT'
+            $at=Read-V3ReaderUtcLiteral -RawJson (($output|Out-String).Trim()) -Name 'observed_at_utc'
+            $holdClass = 'CURRENT_UTC_FRESHNESS'
+            if(([datetimeoffset]::UtcNow-$at.utc).TotalSeconds -gt 90 -or
+                ([datetimeoffset]::UtcNow-$at.utc).TotalSeconds -lt -5){
+                throw 'V3_PRECOMMIT_READER_NONEMPTY_OR_UNVERIFIED_HOLD'
+            }
+            $holdClass = 'CURRENT_AUDIT_LEDGER_COUNTS'
+            if([string]$row.epochs -cne '0' -or
+                [string]$row.intents -cne '0'){
+                throw 'V3_PRECOMMIT_READER_NONEMPTY_OR_UNVERIFIED_HOLD'
+            }
+            $holdClass = 'CURRENT_READER_ROLE_ISOLATION'
+            if($row.writer_role_access -ne $false -or
+                $row.append_access -ne $false){
+                throw 'V3_PRECOMMIT_READER_NONEMPTY_OR_UNVERIFIED_HOLD'
+            }
+            $holdClass = 'CURRENT_NEGATIVE_AUTHORITY_FLAGS'
+            if($row.history_never_proven -ne $false -or
+                $row.restore_authorized -ne $false){
+                throw 'V3_PRECOMMIT_READER_NONEMPTY_OR_UNVERIFIED_HOLD'
+            }
+            [pscustomobject]@{
+                kind='V3_CAS_READER_CURRENT_PRIVATE_AUDIT_SNAPSHOT_V1'
+                status='AUTHENTICATED_READER_CURRENT_EMPTY_NOT_HISTORICAL_NEVER'
+                observed_at_utc=$at.text
+                epoch_count=0
+                intent_count=0
+                actor='v3_cas_audit_reader_actor'
+                role='v3_cas_audit_reader'
+                independent_tls_certificate_verified=$false
+                independent_attempt_history_complete=$false
+                historical_cas_never_proven=$false
+                public_old_only_series_verified_here=$false
+                native_rearm_authorized=$false
+                precommit_restore_authorized=$false
+                cloud_cas_authorized=$false
+                v3_paper_release_authorized=$false
+            }|ConvertTo-Json -Compress
+            if($ExportSignedPrecommitCloudInventory){
+              Save-V3SignedNotebookReaderSnapshot -RawJson (($output|Out-String).Trim()) -CertSha256 $ReviewedNotebookCertificateSha256 |
+               ConvertTo-Json -Compress -Depth 3
+            }
+            $passed++
+        } elseif ($LASTEXITCODE -eq 0 -and (($output | Out-String).Trim() -ceq 'PASS')) {
+            Write-Output "$($check.Name)_READONLY_SCOPE_PASS"
+            $passed++
+        } else {
+            Write-Output "$($check.Name)_READONLY_SCOPE_HOLD"
+        }
+    }
+    catch {
+        # Report only fixed coarse categories. No raw SQL/stdout/stderr,
+        # exception text, username, DPAPI material or other sensitive values.
+        Write-Output "$($check.Name)_READONLY_SCOPE_HOLD"
+        if($PrecommitCloudInventory){
+            Write-Output "READER_PRECOMMIT_HOLD_CLASS=$holdClass"
+        }
+        if($ForwardT0SignedCurrent){
+            Write-Output "READER_FORWARD_T0_HOLD_CLASS=$holdClass"
+        }
+        if($PreparedAbortSignedCurrent){
+            Write-Output "READER_PREPARED_ABORT_HOLD_CLASS=$holdClass"
+        }
+        if($IssuerPrestopSignedCurrent){Write-Output "READER_ISSUER_PRESTOP_HOLD_CLASS=$holdClass"}
+    }
+    finally {
+        Remove-Item Env:\PGPASSWORD -ErrorAction SilentlyContinue
+        if($decisionReaderMode){Remove-Item Env:\PGSSLROOTCERT -ErrorAction SilentlyContinue}
+        Remove-Variable secret,output -ErrorAction SilentlyContinue
+        if ($null -ne $plain) { [Array]::Clear($plain,0,$plain.Length) }
+    }
+}
+if($PrecommitCloudInventory -or $PostcommitDurableIntent -or $PrecommitRestoreCustody -or $ForwardT0SignedCurrent -or $PreparedAbortSignedCurrent -or $IssuerPrestopSignedCurrent -or $PaperReleaseSignedCurrent){
+ if($passed -ne 1){exit 1}
+ return
+}
+if ($passed -eq 2) {
+    Write-Output 'V3_STAGE3_TWO_ORIGINAL_READONLY_AUDIT_SESSIONS_PASS_NO_CAS'
+} else {
+    Write-Output 'V3_STAGE3_READONLY_AUDIT_HOLD'
+    exit 1
+}
+ -or [string]$row.$wireKey -cne [string]$rb.$key){
+               throw 'V3_PAPER_READER_SAME_SERIES_AUDIT_BINDING_HOLD'
+              }
+             }
+             $expectedCasCommit=[string]$rb.historical_cas_commit
+            }elseif($row.PSObject.Properties['same_series_runtime_transition']){
+             throw 'V3_PAPER_READER_UNEXPECTED_RUNTIME_TRANSITION_HOLD'
+            }
             if([string]$row.kind -cne 'V3_PAPER_RELEASE_EPOCH_READER_V1' -or
-               [string]$row.release_commit -cne [string]$paperPlan.repo_sha -or
+               [string]$row.release_commit -cne $expectedCasCommit -or
                [string]$row.state -cnotin @('INSTALL_APPROVED_OLD_ONLY_NO_ATTEMPTS',
                  'PRESTOP_INHIBITED_OLD_ONLY_NO_ATTEMPTS','STOP_CONFIRMED_INTENT_COMMITTED',
                  'SEALED_INTENT_EXECUTOR_INHIBITED','SEALED_INTENT_INHIBIT_STOP_CONFIRMED',
