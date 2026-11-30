@@ -71,8 +71,8 @@ BEGIN
     OR old_id=new_id
  THEN RAISE EXCEPTION 'V3_SAME_SERIES_TRANSITION_HOLD'; END IF;
  FOREACH k IN ARRAY ARRAY['repo_sha','bundle_sha256','strategy_sha256','manifest_sha256'] LOOP
-  IF coalesce(old_id->>k,'') !~ CASE WHEN k='repo_sha' THEN '^[a-f0-9]{40}$' ELSE '^[a-f0-9]{64}$' END
-     OR coalesce(new_id->>k,'') !~ CASE WHEN k='repo_sha' THEN '^[a-f0-9]{40}$' ELSE '^[a-f0-9]{64}$' END
+  IF coalesce(old_id->>k,'') !~ (CASE WHEN k='repo_sha' THEN '^[a-f0-9]{40}$' ELSE '^[a-f0-9]{64}$' END)
+     OR coalesce(new_id->>k,'') !~ (CASE WHEN k='repo_sha' THEN '^[a-f0-9]{40}$' ELSE '^[a-f0-9]{64}$' END)
   THEN RAISE EXCEPTION 'V3_SAME_SERIES_RUNTIME_PIN_HOLD'; END IF;
  END LOOP;
  -- Sealed historical epoch is read-only under the existing audit ACL.
