@@ -1099,6 +1099,22 @@ function Get-V3RoutinePhaseRows([string]$Local,[string]$Commit,[string]$Id,[stri
  }
  return [pscustomobject]@{kind='V3_PAPER_SIGNED_PHASE_CHAIN_V1';release_commit=$Commit;release_id=$Id;series_id=$Series;phases=$phases}
 }
+# Only the already established exact PR816 forward-only recovery may use
+# the coordinated path without a running predecessor. The native original
+# guard, not this selector, authenticates the failed host evidence.
+function Get-V3RoutinePredecessorTaskState($Plan) {
+ if($null -ne $Plan.PSObject.Properties['previous_failed_activation']){
+  throw 'V3_ROUTINE_UNSUPPORTED_FAILED_PREDECESSOR_HOLD'
+ }
+ if($null -eq $Plan.PSObject.Properties['previous_failed_writer']){return 'Running'}
+ $failure=$Plan.previous_failed_writer
+ if($null -eq $failure -or
+    (@($failure.PSObject.Properties.Name|Sort-Object)-join '|') -cne 'heartbeat_sha256|kind|last_run_utc|last_task_result|readback_error_sha256' -or
+    [string]$failure.kind -cne 'V3_CLOUD_RELEASE_CLOCK_FAILED_PREDECESSOR_V1'){
+  throw 'V3_ROUTINE_UNSUPPORTED_FAILED_PREDECESSOR_HOLD'
+ }
+ return 'Ready'
+}
 function New-V3RoutineReleaseContext($Raw,[string]$PrePin,[string]$Commit,[string]$Id,[string]$Root,[string]$AdmissionPin,[string]$Share,[int]$Wait) {
  # All inputs are exact original bytes; Notebook re-derives successor
  # plans rather than signing arbitrary plans or bindings received over SMB.
@@ -1110,9 +1126,9 @@ function New-V3RoutineReleaseContext($Raw,[string]$PrePin,[string]$Commit,[strin
  $t=Read-V3ReleaseJson -ObjectScopedKeys $Raw.transition
  $old=Read-V3ReleaseJson -ObjectScopedKeys $Raw.oldplan
  $spec=Read-V3ReleaseJson -ObjectScopedKeys $Raw.oldspec
+ $null=Get-V3RoutinePredecessorTaskState $pre
  if([string]$pre.kind -cne 'V3_PAPER_SAME_SERIES_TRANSITION_PLAN_V1' -or
     [string]$pre.repo_sha -cne $Commit -or [string]$pre.series_id -cnotmatch '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$' -or
-    $pre.PSObject.Properties['previous_failed_activation'] -or $pre.PSObject.Properties['previous_failed_writer'] -or
     (Get-V3ReleaseSha256 $Raw.transition) -cne [string]$pre.transition_sha256 -or
     (Get-V3ReleaseSha256 $Raw.oldplan) -cne [string]$pre.previous_plan_sha256 -or
     (Get-V3ReleaseSha256 $Raw.oldapproval) -cne [string]$pre.previous_runtime_approval_sha256 -or
@@ -1169,6 +1185,12 @@ function Get-V3RoutineStop($C) {
  }
  foreach($key in @('transition_sha256','release_packet_sha256','previous_fence_sha256','previous_writer_action_sha256')){
   if([string]$s.$key -cne [string]$C.pre.$key){throw 'V3_ROUTINE_STOP_RECEIPT_BINDING_HOLD'}
+ }
+ $failed=(Get-V3RoutinePredecessorTaskState $C.pre) -ceq 'Ready'
+ $forward=($null -ne $s.PSObject.Properties['failed_writer_no_restart'] -and
+  $s.failed_writer_no_restart -is [bool] -and $s.failed_writer_no_restart)
+ if($failed -ne $forward -or $null -ne $s.PSObject.Properties['failed_activation_no_restart']){
+  throw 'V3_ROUTINE_STOP_FORWARD_ONLY_BINDING_HOLD'
  }
  $a=Assert-V3RoutinePriorPhaseSignature $C 'PaperSameSeriesStop' ([string]$s.stop_approval_sha256) 'V3_PAPER_SAME_SERIES_STOP'
  if([string]$a.bindings.plan_sha256 -cne $C.prepin){throw 'V3_ROUTINE_STOP_SIGNED_PLAN_HOLD'}
@@ -1511,7 +1533,8 @@ function Invoke-V3RoutineCoordinatedRelease([string]$Role,[string]$Root,[string]
    $old=Read-V3ReleaseJson -ObjectScopedKeys $raw.oldplan
    $oldRoot='C:\Users\ADMIN\Trading\Staging\V3Paper-INACTIVE-'+([string]$old.repo_sha).Substring(0,12)
    $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
-   $inputs=Get-V3PaperRoutineTaskInputs $task $oldRoot 'Running'
+   $state=Get-V3RoutinePredecessorTaskState $pre
+   $inputs=Get-V3PaperRoutineTaskInputs $task $oldRoot $state
    if([string]$inputs['expected-source-sha'] -cne [string]$old.repo_sha -or
       [string]$inputs['approval-json'] -cne [string]$old.runtime_bootstrap.approval_json){throw 'V3_ROUTINE_CURRENT_PREDECESSOR_REQUIRED'}
    $raw.oldspec=Read-V3SameSeriesTradingBytes $inputs['runtime-spec']
@@ -1528,7 +1551,11 @@ function Invoke-V3RoutineCoordinatedRelease([string]$Role,[string]$Root,[string]
    $oldSpec=Read-V3ReleaseJson -ObjectScopedKeys $raw.oldspec
    $oldReceipt=Read-V3PaperIndependentReceipt $oldContext $inputs['host-receipt'] $inputs['host-cms'] $c.oldauth.claims.bindings.host_receipt_sha256
    $null=Get-V3PaperRepeatedStart $oldContext $oldSpec $oldReceipt
-   $null=Assert-V3SameSeriesHost $oldContext $pre
+   $writer=Assert-V3SameSeriesHost $oldContext $pre -AlreadyFailed:($state -ceq 'Ready')
+   if($state -ceq 'Ready'){
+    $transition=Read-V3ReleaseJson -ObjectScopedKeys $raw.transition
+    Assert-V3SameSeriesFailedPredecessor $pre $transition $writer (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
+   }
    if(Test-Path -LiteralPath $c.local){throw 'V3_ROUTINE_LOCAL_RELEASE_NO_REPLAY'}
    foreach($suffix in @('.same-series.stop.attempted.json','.same-series.stop.completed.json','.cas.attempted.json','.cas.returned.json','.same-series.prepare.attempted.json','.activate.attempted.json','.same-series.restore.attempted.json')){
     if(Test-Path -LiteralPath ((Get-V3PaperStateBase $Id)+$suffix)){throw 'V3_ROUTINE_EXISTING_NATIVE_LATCH_NO_REPLAY'}
