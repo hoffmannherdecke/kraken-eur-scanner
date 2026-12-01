@@ -275,6 +275,7 @@ from paper_evaluator.v3_paper_minipc_selective_tick_v1 import (
     released_paper_first_scanner_model_once,
     released_paper_followup_tick_once,
     released_paper_cloud_ack_once,
+    _require_released_paper_cloud,
     _one_canary_owner,
 )
 
@@ -919,8 +920,14 @@ def dispatch_after_originalhost_and_cloud_readback(*,
         if now.tzinfo is None or now.utcoffset() is None or now < observed_host_stamp:
             raise ValueError("native release originalhost clock invalid after Cloud relay")
         if (now - observed_host_stamp).total_seconds() > 90:
-            # No stale approval accepted; the next cycle repeats ALL original
-            # host and Cloud read checks, not a partially authorized phase.
+            # No stale approval accepted. Even in this exceptional timing
+            # path an actual Cloud identity/permission violation must HOLD.
+            # Reuse the same gate on the already read reply; no second I/O.
+            _require_released_paper_cloud(
+                series_id=series_id, expected_repo_sha=phase_args["repo_sha"],
+                expected_bundle_sha256=phase_args["bundle_sha256"],
+                expected_strategy_sha256=phase_args["strategy_sha256"],
+                read_active_series=lambda _: reply, clock_now=lambda: now.isoformat())
             raise TransientCloudReadUnavailable("native release originalhost stale after Cloud relay")
         return reply
 
