@@ -219,6 +219,9 @@ function Invoke-V3PaperSignedPhaseChain {
     if($timer.Elapsed.TotalSeconds -ge $WaitSeconds){throw 'V3_CHAIN_INPUT_NOT_READY'}
     Start-Sleep -Milliseconds 500
    }
+   # Native execution can force-reload the shared module into its own scope.
+   # Restore the original reviewed exports locally before reading next input.
+   Import-Module (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Force -Scope Local
    $ready=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $row.ready_json 16384)
    if([string]$ready.release_id -cne [string]$Plan.release_id){throw 'V3_CHAIN_READY_RELEASE_HOLD'}
    # Retain exact input files through native dispatch. The existing
