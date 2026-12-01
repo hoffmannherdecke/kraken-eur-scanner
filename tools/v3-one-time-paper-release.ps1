@@ -514,7 +514,14 @@ function Assert-V3PaperProcesses([object]$Plan,[switch]$Absent) {
   }
   if([string]$process.Name -notmatch '^pythonw?\.exe$'){continue}
   $command=[string]$process.CommandLine
-  if([string]::IsNullOrWhiteSpace($command)){throw 'V3_PAPER_PROCESS_IDENTITY_HOLD'}
+  if([string]::IsNullOrWhiteSpace($command)){
+   # CIM can enumerate an exiting Python process whose command line has already
+   # disappeared. Accept only confirmed absence, never an unidentified live PID.
+   if(@(Get-CimInstance Win32_Process -Filter "ProcessId=$processId" -ErrorAction Stop).Count){
+    throw 'V3_PAPER_PROCESS_IDENTITY_HOLD'
+   }
+   continue
+  }
   if($commandHashes.ContainsKey((Get-V3ReleaseSha256 ([Text.Encoding]::UTF8.GetBytes($command))))){
    throw 'V3_PAPER_REPLACEMENT_INTAKE_PROCESS_HOLD'
   }

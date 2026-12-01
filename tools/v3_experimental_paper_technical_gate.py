@@ -1108,6 +1108,14 @@ _R7_SECOND_FAILED_ACTIVATION_RUNTIME = {
     "strategy_sha256": "0908ba94440556b1ba00dd3a06d6f595f605b8243d320c5d4a71ca8f08eadd84",
     "manifest_sha256": "491dcd39718589501bb7f887f8d6400fdb681ca14f8932057cc4020196260b44",
 }
+# PR812 committed ordinal 3 and published a signed-runtime HOLD heartbeat.
+_R7_THIRD_FAILED_ACTIVATION_PACKET_SHA256 = "e01ebbbce33d3b7b777e0bb24540649a2b4dea990f8ff1d5556bf024f60f1aaa"
+_R7_THIRD_FAILED_ACTIVATION_RUNTIME = {
+    "repo_sha": "bc022c6e1c60d1b15bc0059fb8afc3e4d677aa3b",
+    "bundle_sha256": "62521078472b32c7eb1c78b7d0b01fdbdff93fcdae209e8bc8efbaf0c3c61071",
+    "strategy_sha256": "ea40761bac479f4fd64bba9e401207081ff70228c5d3ba870668d9000b1fd749",
+    "manifest_sha256": "69574a52f5f3f5b652c280440347daf64d6eba4df747da7a30dd70558ea87928",
+}
 _R7_FAILED_ACTIVATION_ANCHOR = {
     "repo_sha": "46c5abbd6af16266c1229943db973dc9d6b2fb4f",
     "bundle_sha256": "e8fda73a022859a3f066ad43a2fc26b2711fa9aed25be7760666290ec82dc85d",
@@ -1148,7 +1156,9 @@ def _r7_failed_activation_parent(binding, series):
             and ((binding.get("previous") == _R7_FAILED_ACTIVATION_RUNTIME
                   and binding.get("previous_release_packet_sha256") == _R7_FAILED_ACTIVATION_PACKET_SHA256)
                  or (binding.get("previous") == _R7_SECOND_FAILED_ACTIVATION_RUNTIME
-                     and binding.get("previous_release_packet_sha256") == _R7_SECOND_FAILED_ACTIVATION_PACKET_SHA256)))
+                     and binding.get("previous_release_packet_sha256") == _R7_SECOND_FAILED_ACTIVATION_PACKET_SHA256)
+                 or (binding.get("previous") == _R7_THIRD_FAILED_ACTIVATION_RUNTIME
+                     and binding.get("previous_release_packet_sha256") == _R7_THIRD_FAILED_ACTIVATION_PACKET_SHA256)))
 
 
 def _retained_same_series_anchor(previous_packet, transition, series):
@@ -1170,7 +1180,12 @@ def _retained_same_series_anchor(previous_packet, transition, series):
             or prior_transition.get("series_id") != series
             or prior_transition.get("next") != transition["previous"]):
         return None
-    if actual == _R7_SECOND_FAILED_ACTIVATION_PACKET_SHA256:
+    if actual == _R7_THIRD_FAILED_ACTIVATION_PACKET_SHA256:
+        if (prior_transition.get("previous") != _R7_SECOND_FAILED_ACTIVATION_RUNTIME
+                or prior_transition.get("previous_release_packet_sha256")
+                != _R7_SECOND_FAILED_ACTIVATION_PACKET_SHA256):
+            return None
+    elif actual == _R7_SECOND_FAILED_ACTIVATION_PACKET_SHA256:
         if (prior_transition.get("previous") != _R7_FAILED_ACTIVATION_RUNTIME
                 or prior_transition.get("previous_release_packet_sha256")
                 != _R7_FAILED_ACTIVATION_PACKET_SHA256):
@@ -1457,7 +1472,8 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
             # The prior packet hash, original proof row and actual current delta
             # remain mandatory; no source or proof byte is rewritten.
             original_runtime = (_R7_FAILED_ACTIVATION_RUNTIME
-                                if previous == _R7_SECOND_FAILED_ACTIVATION_RUNTIME else previous)
+                                if previous in (_R7_SECOND_FAILED_ACTIVATION_RUNTIME,
+                                                _R7_THIRD_FAILED_ACTIVATION_RUNTIME) else previous)
             pins = (original_runtime["bundle_sha256"], original_runtime["strategy_sha256"])
         if pins is None or _evidence_content_error(name, data, expected_code_sha=pins[0],
                                                     expected_strategy_sha=pins[1], free_rule=True):
@@ -1469,10 +1485,12 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
         if not delta:
             return prefix + "runtime transition requires actual source delta"
         required_delta = (_R7_SECOND_RECOVERY_REQUIRED_DELTA
-                          if previous == _R7_SECOND_FAILED_ACTIVATION_RUNTIME
+                          if previous in (_R7_SECOND_FAILED_ACTIVATION_RUNTIME,
+                                          _R7_THIRD_FAILED_ACTIVATION_RUNTIME)
                           else _R7_RECOVERY_REQUIRED_DELTA)
         allowed_delta = (_R7_SECOND_RECOVERY_ALLOWED_DELTA
-                         if previous == _R7_SECOND_FAILED_ACTIVATION_RUNTIME
+                         if previous in (_R7_SECOND_FAILED_ACTIVATION_RUNTIME,
+                                          _R7_THIRD_FAILED_ACTIVATION_RUNTIME)
                          else _R7_RECOVERY_ALLOWED_DELTA)
         if recovery and (not required_delta.issubset(delta)
                 or not set(delta).issubset(allowed_delta)
