@@ -2,7 +2,7 @@
 # Default is local inventory only. No implicit installation, STOP, CAS or Paper.
 [CmdletBinding()]
 param(
- [ValidateSet('Inventory','PaperInventory','InstallCloud','InstallExpiredStage4Abort','ReadbackCloud','OriginalhostAbortRestore','OriginalhostReconcile','Stage4Epoch','PaperOpenEpoch','PaperSealEpoch','GateAAbort','GateAReadback','PaperPrepare','PaperStop','PaperCas','InstallPaperCas','PaperActivate','PaperRollback','PaperPostStopFenceArchive','PaperPostArchiveRestore','PaperHostReadback','PaperRuntimeBootstrap','PaperResume','PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperSameSeriesRestore','PaperSameSeriesChain','PaperRoutineRestart','PaperSignPositionParameters','PaperStagePositionParameters')][string]$Mode='Inventory',
+ [ValidateSet('Inventory','PaperInventory','InstallCloud','InstallExpiredStage4Abort','ReadbackCloud','OriginalhostAbortRestore','OriginalhostReconcile','Stage4Epoch','PaperOpenEpoch','PaperSealEpoch','GateAAbort','GateAReadback','PaperPrepare','PaperStop','PaperCas','InstallPaperCas','PaperActivate','PaperRollback','PaperPostStopFenceArchive','PaperPostArchiveRestore','PaperHostReadback','PaperRuntimeBootstrap','PaperResume','PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperSameSeriesRestore','PaperSameSeriesChain','PaperRoutineRestart','PaperSignPositionParameters','PaperStagePositionParameters','PaperRoutineUpdate','PaperRoutineUpdateNotebook')][string]$Mode='Inventory',
  [string]$PackageRoot=(Split-Path $PSScriptRoot -Parent),
  [string]$ApprovalJson='', [string]$ApprovalCms='', [string]$ExpectedReleaseCommit='',
  [string]$AuthorityAdmissionJson='', [string]$ExpectedAuthorityAdmissionSha256='',
@@ -21,7 +21,8 @@ param(
  [switch]$RequireFreshAftercare,
  [string]$ChainPlanJson='', [string]$ExpectedChainPlanSha256='',
  [ValidateRange(1,900)][int]$ChainWaitSeconds=600,
- [string]$ParameterUpdateJson='', [string]$ParameterPayloadJson='', [string]$ParameterOutputJson=''
+ [string]$ParameterUpdateJson='', [string]$ParameterPayloadJson='', [string]$ParameterOutputJson='',
+ [string]$RoutineReleaseId='', [string]$ExpectedPrecommitPlanSha256=''
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -199,7 +200,7 @@ function Get-V3PaperSignedChainPhases($Plan,[string]$Commit) {
 }
 function Invoke-V3PaperSignedPhaseChain {
  param($Plan,[string]$Commit,[string]$Root,[string]$Admission,[string]$AdmissionSha,
-  [Security.SecureString]$Password,[string]$Ca,[int]$WaitSeconds)
+  [Security.SecureString]$Password,[string]$Ca,[int]$WaitSeconds,$Coordinator=$null)
  $rows=@(Get-V3PaperSignedChainPhases $Plan $Commit)
  $scopes=@{PaperSameSeriesStop='V3_PAPER_SAME_SERIES_STOP';PaperSameSeriesRebind='V3_PAPER_SAME_SERIES_REBIND';
   PaperSameSeriesPrepareStart='V3_PAPER_SAME_SERIES_PREPARE_START';PaperActivate='V3_PAPER_ACTIVATE'}
@@ -212,6 +213,10 @@ function Invoke-V3PaperSignedPhaseChain {
   $phase=[string]$row.mode
   $leases=@()
   try{
+   if($null -ne $Coordinator){
+    Microsoft.PowerShell.Core\Import-Module -Name (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Force -Scope Local -ErrorAction Stop
+    Receive-V3RoutinePhase $Coordinator $row
+   }
    # The existing producing device publishes readiness only after all
    # independent reader/approval inputs and the phase plan are available.
    # Waiting is not a retry and never dispatches anything on timeout.
@@ -263,6 +268,7 @@ function Invoke-V3PaperSignedPhaseChain {
    }elseif($result.writer_started -ne $false){throw 'V3_CHAIN_UNEXPECTED_WRITER_HOLD'}
    if($phase -ceq 'PaperSameSeriesStop' -and $result.cloud_cas_performed -ne $false){throw 'V3_CHAIN_STOP_RESULT_HOLD'}
    if($phase -ceq 'PaperSameSeriesRebind' -and $result.retry_authorized -ne $false){throw 'V3_CHAIN_REBIND_RESULT_HOLD'}
+   if($null -ne $Coordinator){Publish-V3RoutineOriginalReceipt $Coordinator $phase $result}
    $completed+= $phase
    Write-Host ('V3_CHAIN_RETURNED '+$phase)
   }catch{
@@ -559,6 +565,33 @@ if($Mode -ceq 'PaperRoutineRestart'){
  return
 }
 
+if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook')){
+ if($RoutineReleaseId -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$' -or
+    $ExpectedPrecommitPlanSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+    $ExpectedAuthorityAdmissionSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+    $ExpectedReleaseCommit -cnotmatch '^[a-f0-9]{40}$' -or
+    $ApprovalJson -or $ApprovalCms -or $RuntimeSpecJson -or $HostReceiptJson -or $HostReceiptCms -or
+    $ChainPlanJson -or $ExpectedChainPlanSha256 -or $ReplaceExistingCas -or $RequireFreshAftercare){
+  throw 'V3_ROUTINE_EXACT_RELEASE_INPUTS_REQUIRED'
+ }
+ if($Mode -ceq 'PaperRoutineUpdate'){
+  if(-not $PaperPlanJson -or -not $AuthorityAdmissionJson -or $null -eq $PostgresPassword){throw 'V3_ROUTINE_ORIGINAL_HOST_INPUTS_REQUIRED'}
+  $role='MiniPC'
+ }else{
+  if($PaperPlanJson -or $AuthorityAdmissionJson -or $PostgresPassword){throw 'V3_ROUTINE_NOTEBOOK_INPUT_SCOPE_HOLD'}
+  $role='Notebook'
+ }
+ if([IO.Path]::GetFullPath($PSScriptRoot) -cne (Join-Path ([IO.Path]::GetFullPath($PackageRoot)) 'tools')){
+  throw 'V3_ROUTINE_OPERATOR_PACKAGE_HOLD'
+ }
+ . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
+ . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
+ Invoke-V3RoutineCoordinatedRelease $role $PackageRoot $ExpectedReleaseCommit $RoutineReleaseId $ExpectedPrecommitPlanSha256 `
+  $ExpectedAuthorityAdmissionSha256 $PaperPlanJson $AuthorityAdmissionJson $PostgresPassword $CaFile $ChainWaitSeconds |
+  ConvertTo-Json -Depth 24 -Compress
+ return
+}
+if($RoutineReleaseId -or $ExpectedPrecommitPlanSha256){throw 'V3_ROUTINE_INPUTS_OUTSIDE_MODE'}
 if($Mode -eq 'PaperSameSeriesChain'){
  if($ExpectedChainPlanSha256 -cnotmatch '^[a-f0-9]{64}$' -or -not $ChainPlanJson -or
     $ReplaceExistingCas -or $RequireFreshAftercare -or $ApprovalJson -or $ApprovalCms -or
