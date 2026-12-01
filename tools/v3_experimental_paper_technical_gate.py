@@ -1100,6 +1100,14 @@ _R7_FAILED_ACTIVATION_RUNTIME = {
     "strategy_sha256": "496cb269e98d218709e1faaf22a6843a6e330435298ec72256c2055fe86b0b92",
     "manifest_sha256": "6815fb8639c224b446c0c7aff6a24a5a4e3927b606efb8094eb12e97f37073a7",
 }
+# PR810 committed ordinal 2 and likewise never published a new heartbeat.
+_R7_SECOND_FAILED_ACTIVATION_PACKET_SHA256 = "064cca4adb6b6510bd06e688a7f7dbfb2e34401cab014572690d4d9cbc75a9a1"
+_R7_SECOND_FAILED_ACTIVATION_RUNTIME = {
+    "repo_sha": "283a544f99eccecc82cf481cdcdbdffe6a03498c",
+    "bundle_sha256": "91f4ca460613ac2be076bdd9eaa229c47c7feac0ec9eb209c54dc95aed6f0596",
+    "strategy_sha256": "0908ba94440556b1ba00dd3a06d6f595f605b8243d320c5d4a71ca8f08eadd84",
+    "manifest_sha256": "491dcd39718589501bb7f887f8d6400fdb681ca14f8932057cc4020196260b44",
+}
 _R7_FAILED_ACTIVATION_ANCHOR = {
     "repo_sha": "46c5abbd6af16266c1229943db973dc9d6b2fb4f",
     "bundle_sha256": "e8fda73a022859a3f066ad43a2fc26b2711fa9aed25be7760666290ec82dc85d",
@@ -1116,6 +1124,16 @@ _R7_RECOVERY_ALLOWED_DELTA = _R7_RECOVERY_REQUIRED_DELTA | {
     "tests/test_v3_experimental_paper_technical_gate.py",
     "tests/test_v3_one_time_paper_release.ps1",
 }
+_R7_SECOND_RECOVERY_REQUIRED_DELTA = frozenset({
+    "tools/v3-one-time-paper-release.ps1",
+    "tools/v3-one-time-paper-same-series.ps1",
+    "tools/v3_experimental_paper_technical_gate.py",
+})
+_R7_SECOND_RECOVERY_ALLOWED_DELTA = _R7_SECOND_RECOVERY_REQUIRED_DELTA | {
+    "tests/test_v3_paper_native_owner_launcher_v1.py",
+    "tests/test_v3_experimental_paper_technical_gate.py",
+    "tests/test_v3_one_time_paper_release.ps1",
+}
 _R7_RECOVERY_REGRESSION_MODULES = (
     "tests.test_v3_paper_native_owner_launcher_v1",
     "tests.test_v3_experimental_paper_technical_gate",
@@ -1127,8 +1145,10 @@ def _r7_failed_activation_parent(binding, series):
             and series == "PAPER-V3-20261124T140152Z"
             and binding.get("kind") == "V3_SAME_SERIES_RUNTIME_TRANSITION_V1"
             and binding.get("series_id") == series
-            and binding.get("previous") == _R7_FAILED_ACTIVATION_RUNTIME
-            and binding.get("previous_release_packet_sha256") == _R7_FAILED_ACTIVATION_PACKET_SHA256)
+            and ((binding.get("previous") == _R7_FAILED_ACTIVATION_RUNTIME
+                  and binding.get("previous_release_packet_sha256") == _R7_FAILED_ACTIVATION_PACKET_SHA256)
+                 or (binding.get("previous") == _R7_SECOND_FAILED_ACTIVATION_RUNTIME
+                     and binding.get("previous_release_packet_sha256") == _R7_SECOND_FAILED_ACTIVATION_PACKET_SHA256)))
 
 
 def _retained_same_series_anchor(previous_packet, transition, series):
@@ -1142,15 +1162,21 @@ def _retained_same_series_anchor(previous_packet, transition, series):
                 "PR699_PR700_EXACT_POSTCAS_REUSE_20261124_V1"):
         return transition["previous"]
     if (not _r7_failed_activation_parent(transition, series)
-            or actual != _R7_FAILED_ACTIVATION_PACKET_SHA256
             or "historical_proof_reuse" in previous_packet):
         return None
     prior_transition = previous_packet.get("same_series_runtime_transition")
     if (not isinstance(prior_transition, dict)
             or prior_transition.get("kind") != "V3_SAME_SERIES_RUNTIME_TRANSITION_V1"
             or prior_transition.get("series_id") != series
-            or prior_transition.get("next") != transition["previous"]
-            or prior_transition.get("previous") != _R7_FAILED_ACTIVATION_ANCHOR):
+            or prior_transition.get("next") != transition["previous"]):
+        return None
+    if actual == _R7_SECOND_FAILED_ACTIVATION_PACKET_SHA256:
+        if (prior_transition.get("previous") != _R7_FAILED_ACTIVATION_RUNTIME
+                or prior_transition.get("previous_release_packet_sha256")
+                != _R7_FAILED_ACTIVATION_PACKET_SHA256):
+            return None
+    elif (actual != _R7_FAILED_ACTIVATION_PACKET_SHA256
+          or prior_transition.get("previous") != _R7_FAILED_ACTIVATION_ANCHOR):
         return None
     return _R7_FAILED_ACTIVATION_ANCHOR
 
@@ -1430,7 +1456,9 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
             # PR808 already verified this exact envelope against its own runtime.
             # The prior packet hash, original proof row and actual current delta
             # remain mandatory; no source or proof byte is rewritten.
-            pins = (previous["bundle_sha256"], previous["strategy_sha256"])
+            original_runtime = (_R7_FAILED_ACTIVATION_RUNTIME
+                                if previous == _R7_SECOND_FAILED_ACTIVATION_RUNTIME else previous)
+            pins = (original_runtime["bundle_sha256"], original_runtime["strategy_sha256"])
         if pins is None or _evidence_content_error(name, data, expected_code_sha=pins[0],
                                                     expected_strategy_sha=pins[1], free_rule=True):
             return prefix + "original scoped provenance not verified against prior stage"
@@ -1440,10 +1468,16 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
                  if old_inventory.get(p) != new_inventory.get(p)}
         if not delta:
             return prefix + "runtime transition requires actual source delta"
-        if recovery and (not _R7_RECOVERY_REQUIRED_DELTA.issubset(delta)
-                or not set(delta).issubset(_R7_RECOVERY_ALLOWED_DELTA)
+        required_delta = (_R7_SECOND_RECOVERY_REQUIRED_DELTA
+                          if previous == _R7_SECOND_FAILED_ACTIVATION_RUNTIME
+                          else _R7_RECOVERY_REQUIRED_DELTA)
+        allowed_delta = (_R7_SECOND_RECOVERY_ALLOWED_DELTA
+                         if previous == _R7_SECOND_FAILED_ACTIVATION_RUNTIME
+                         else _R7_RECOVERY_ALLOWED_DELTA)
+        if recovery and (not required_delta.issubset(delta)
+                or not set(delta).issubset(allowed_delta)
                 or any(not delta[p]["previous_sha256"] or not delta[p]["next_sha256"]
-                       for p in _R7_RECOVERY_REQUIRED_DELTA)):
+                       for p in required_delta)):
             return prefix + "failed activation recovery is limited to the exact affected source scopes"
         delta_sha = digest(delta)
         regression = host["retained_scope_regressions"][name]

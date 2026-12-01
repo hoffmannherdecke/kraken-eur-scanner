@@ -248,11 +248,32 @@ function Assert-V3SameSeriesFailedActivation($Context,$Plan,$Transition,$Reader,
   $err=Read-V3ReleaseJson -ObjectScopedKeys $errRaw
   $h=Convert-V3SameSeriesFailureUtc $hb.checked_at_utc
   $e=Convert-V3SameSeriesFailureUtc $err.checked_at_utc
+  $ancestor=$Reader.same_series_runtime_transition.previous
+  $historicalIdentityMatches=(
+     [string]$hb.release_repo_sha -ceq [string]$ancestor.repo_sha -and
+     [string]$hb.runtime_bundle_sha256 -ceq [string]$ancestor.bundle_sha256 -and
+     [string]$hb.strategy_sha256 -ceq [string]$ancestor.strategy_sha256)
+  # If an intervening released writer also failed before any heartbeat, the
+  # previously CMS-bound plan and committed STOP receipt already attest the
+  # original historical bytes. Never count them as the new writer's health.
+  if(-not $historicalIdentityMatches -and $null -ne $a.PSObject.Properties['pre'] -and
+     $null -ne $a.PSObject.Properties['stop'] -and
+     $null -ne $a.pre.PSObject.Properties['previous_failed_activation'] -and
+     $null -ne $a.stop.PSObject.Properties['failed_activation_no_restart'] -and
+     $a.stop.failed_activation_no_restart -eq $true){
+   $priorFailure=$a.pre.previous_failed_activation
+   if($null -ne $priorFailure -and
+      [string]$priorFailure.kind -ceq 'V3_SAME_SERIES_FAILED_ACTIVATION_DISABLED_V1' -and
+      [string]$priorFailure.previous_release_id -cne [string]$failure.previous_release_id -and
+      [string]$priorFailure.heartbeat_sha256 -ceq [string]$failure.heartbeat_sha256 -and
+      [string]$priorFailure.readback_error_sha256 -ceq [string]$failure.readback_error_sha256){
+    $priorRun=Convert-V3SameSeriesFailureUtc $priorFailure.last_run_utc
+    $historicalIdentityMatches=($h -lt $priorRun -and $e -lt $priorRun -and $priorRun -lt $lastRun)
+   }
+  }
   if([string]$hb.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
      [string]$hb.series_id -cne [string]$Transition.series_id -or
-     [string]$hb.release_repo_sha -cne [string]$Reader.same_series_runtime_transition.previous.repo_sha -or
-     [string]$hb.runtime_bundle_sha256 -cne [string]$Reader.same_series_runtime_transition.previous.bundle_sha256 -or
-     [string]$hb.strategy_sha256 -cne [string]$Reader.same_series_runtime_transition.previous.strategy_sha256 -or
+     -not $historicalIdentityMatches -or
      $hb.paper_only -ne $true -or $hb.orders -ne $false -or $hb.real_money_actions -ne $false -or
      [string]$err.kind -cne 'V3_ORIGINALHOST_LOCAL_ERROR_V2' -or
      [string]$err.series_id -cne [string]$hb.series_id -or
