@@ -324,7 +324,7 @@ function Get-V3PaperRepeatedHealth([object]$Context,[object]$Runtime,[object]$Ac
   heartbeat_at_utc=$heartbeatAt.ToUniversalTime().ToString('o');supervisor_at_utc=$superAt.ToUniversalTime().ToString('o');
   runtime_approval_sha256=$Runtime.approval_sha256;paper_operational_claimed=$false}
 }
-function Assert-V3PaperTaskPins([object]$Plan,[switch]$AllowDisabledIntake,[switch]$AllowRunningWriter) {
+function Assert-V3PaperTaskPins([object]$Plan,[switch]$AllowDisabledIntake,[switch]$AllowRunningWriter,[switch]$ObserveAftercareRestart) {
  $names=@('CryptoMiniPC-V2R4PaperCandidates','CryptoMiniPC-V2R4PaperWait',
   'CryptoMiniPC-V2R4PaperLifecycle','CryptoMiniPC-V2R4PaperCloudSync','CryptoMiniPC-V3PaperSingleWriter')
  if(@($Plan.tasks).Count -ne 5 -or
@@ -348,7 +348,7 @@ function Assert-V3PaperTaskPins([object]$Plan,[switch]$AllowDisabledIntake,[swit
    }
   }
   if($row.name -cin @('CryptoMiniPC-V2R4PaperLifecycle','CryptoMiniPC-V2R4PaperCloudSync') -and
-     [string]$task.State -cne 'Running'){throw 'V3_PAPER_AFTERCARE_MUST_REMAIN_RUNNING'}
+     [string]$task.State -cne 'Running' -and -not $ObserveAftercareRestart){throw 'V3_PAPER_AFTERCARE_MUST_REMAIN_RUNNING'}
  }
 }
 # Historical completion freshness is not a second-writer safety proof.
@@ -395,6 +395,74 @@ function Test-V3PaperHistoricalAftercareDelayOnHost($Observed,[string]$Successor
   $sync=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v2r4-paper-cloud-sync-heartbeat.json' 131072)
   return (Test-V3PaperHistoricalAftercareDelay $life $sync $Successor ([datetimeoffset]::UtcNow))
  }catch{return $false}
+}
+
+# Read-only classification: never grants phase authority or changes a task.
+# A recent scheduler start after a valid prior healthy heartbeat establishes a
+# restart attempt. Only the full subsequent readback may establish recovery.
+function Get-V3PaperAftercareRestartDiagnostic($Observed,$Lifecycle,$CloudSync,[string]$Successor,[datetimeoffset]$Now) {
+ $out=[ordered]@{lifecycle='UNKNOWN';cloudsync='UNKNOWN'}
+ $roles=[ordered]@{lifecycle='CryptoMiniPC-V2R4PaperLifecycle';cloudsync='CryptoMiniPC-V2R4PaperCloudSync'}
+ $rows=@($Observed.physical_v2r4_paper_task_readback|Where-Object {$_.task_name -cin @($roles.Values)})
+ if($rows.Count -ne 2 -or (@($rows.task_name|Sort-Object)-join '|') -cne 'CryptoMiniPC-V2R4PaperCloudSync|CryptoMiniPC-V2R4PaperLifecycle'){return [pscustomobject]$out}
+ foreach($role in $roles.Keys){
+  try{
+   $row=@($rows|Where-Object {$_.task_name -ceq $roles[$role]})[0]
+   $hb=if($role -ceq 'lifecycle'){$Lifecycle}else{$CloudSync}
+   $out[$role]='IDENTITY_HOLD'
+   if($row.principal_is_system -ne $true -or $row.action_count -ne 1 -or
+      [string]$row.multiple_instances -cne 'IgnoreNew' -or
+      [string]$row.native_scheduler_xml_status -cne 'READ' -or
+      [string]$row.action_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+      $row.documented_script_basename_hint_matches -ne $true -or
+      ($role -ceq 'lifecycle' -and [string]$row.paper_task_mode -cne 'lifecycle')){continue}
+   $out[$role]='TASK_STATE_HOLD'
+   if([string]$row.state -cnotin @('Running','Ready','Queued')){continue}
+   $out[$role]='HEARTBEAT_HOLD'
+   if($null -eq $hb -or $hb.schema_version -ne 1 -or [string]$hb.status -cne 'HEALTHY' -or
+      $hb.paper_only -isnot [bool] -or -not $hb.paper_only -or
+      $hb.order_api -isnot [bool] -or $hb.order_api -or
+      $hb.real_money_actions -isnot [bool] -or $hb.real_money_actions){continue}
+   if($role -ceq 'lifecycle'){
+    if([string]$hb.kind -cne 'V2R4_PAPER_LIFECYCLE_HEARTBEAT_V1' -or
+       $null -eq $hb.errors -or @($hb.errors).Count -ne 0 -or
+       (@($hb.ran|Sort-Object)-join '|') -cne 'paper_followup.py|paper_position_tracker.py|recheck_reconciliation'){continue}
+   }else{
+    if([string]$hb.kind -cne 'V2R4_PAPER_CLOUD_SYNC_HEARTBEAT_V1' -or
+       [string]$hb.mode -cne 'CLOSED_ORIGINAL_AFTERCARE' -or
+       [string]$hb.series_id -cne 'PAPER-V2R4-20261009T110135Z' -or
+       [string]$hb.successor_series_id -cne $Successor){continue}
+   }
+   $out[$role]='TIME_HOLD'
+   $utcPattern='^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,7})?(?:Z|\+00:00)$'
+   if([string]$hb.checked_at_utc -cnotmatch $utcPattern -or [string]$row.last_run_utc -cnotmatch $utcPattern){continue}
+   $checked=[datetimeoffset]::Parse([string]$hb.checked_at_utc)
+   $started=[datetimeoffset]::Parse([string]$row.last_run_utc)
+   $age=($Now-$checked).TotalSeconds
+   $restartAge=($Now-$started).TotalSeconds
+   if($age -lt -30 -or $restartAge -lt 0){continue}
+   if($checked -lt $started){
+    # Do not accept the previous process's heartbeat as current health.
+    # A recent, exact-task restart attempt permits waiting only, not a phase.
+    $out[$role]='RESTART_EVIDENCE_EXPIRED'
+    if($restartAge -le 180 -and ($started-$checked).TotalSeconds -le 180 -and
+       [string]$row.heartbeat_status -ceq 'HEALTHY'){$out[$role]='RESTART_WAIT'}
+    continue
+   }
+   $out[$role]='TASK_STATE_HOLD'
+   if([string]$row.state -cne 'Running'){continue}
+   $out[$role]='HEARTBEAT_HOLD'
+   if($age -le 180 -and $row.heartbeat_fresh_for_role -eq $true){$out[$role]='READY'}
+   elseif($age -gt 180 -and $row.heartbeat_fresh_for_role -eq $false){$out[$role]='HISTORICAL_DELAY'}
+  }catch{$out[$role]='UNKNOWN'}
+ }
+ return [pscustomobject]$out
+}
+function Get-V3PaperAftercareRestartDiagnosticOnHost($Observed,[string]$Successor) {
+ $life=$null;$sync=$null
+ try{$life=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v2r4-paper-lifecycle-heartbeat.json' 131072)}catch{}
+ try{$sync=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v2r4-paper-cloud-sync-heartbeat.json' 131072)}catch{}
+ Get-V3PaperAftercareRestartDiagnostic $Observed $life $sync $Successor ([datetimeoffset]::UtcNow)
 }
 
 function Assert-V3PaperProcesses([object]$Plan,[switch]$Absent) {
@@ -1039,7 +1107,8 @@ function Invoke-V3OneTimePaperRelease {
  param([string]$Mode,[string]$PackageRoot,[string]$ApprovalJson,[string]$ApprovalCms,
  [string]$AuthorityAdmissionJson,[string]$ExpectedAuthorityAdmissionSha256,[string]$ExpectedReleaseCommit,
  [string]$PaperPlanJson,[string]$RuntimeSpecJson,[string]$HostReceiptJson,[string]$HostReceiptCms,
- [Security.SecureString]$PostgresPassword,[string]$CaFile,[switch]$ReplaceExistingCas)
+ [Security.SecureString]$PostgresPassword,[string]$CaFile,[switch]$ReplaceExistingCas,[switch]$RequireFreshAftercare)
+ if($RequireFreshAftercare -and $Mode -cne 'PaperHostReadback'){throw 'V3_PAPER_AFTERCARE_RECHECK_MODE_HOLD'}
  $scope=@{PaperOpenEpoch='CLOUD_STAGE4_EPOCH_OPEN';PaperSealEpoch='CLOUD_STAGE5_EPOCH_SEAL';PaperPrepare='V3_PAPER_PREPARE';PaperStop='V3_PAPER_STOP';PaperCas='V3_PAPER_CAS';InstallPaperCas='V3_PAPER_CAS_INSTALL';
   PaperActivate='V3_PAPER_ACTIVATE';PaperRollback='V3_PAPER_ROLLBACK';PaperPostStopFenceArchive='V3_PAPER_POSTSTOP_FENCE_ARCHIVE';PaperPostArchiveRestore='V3_PAPER_POSTARCHIVE_RESTORE';PaperHostReadback='V3_PAPER_RUNTIME';PaperRuntimeBootstrap='V3_PAPER_RUNTIME';PaperResume='V3_PAPER_RESUME';PaperSameSeriesStop='V3_PAPER_SAME_SERIES_STOP';PaperSameSeriesRebind='V3_PAPER_SAME_SERIES_REBIND';PaperSameSeriesPrepareStart='V3_PAPER_SAME_SERIES_PREPARE_START';PaperSameSeriesRestore='V3_PAPER_SAME_SERIES_PRECOMMIT_RESTORE'}[$Mode]
  if(-not $scope){throw 'V3_PAPER_UNKNOWN_MODE'}
@@ -1064,6 +1133,7 @@ function Invoke-V3OneTimePaperRelease {
    elseif($repeated){$scope='V3_PAPER_RUNTIME_REPEATED'}
    elseif($Mode -eq 'PaperRuntimeBootstrap'){throw 'V3_PAPER_RUNTIME_SCOPE_DRIFT'}
   }
+  if($RequireFreshAftercare -and -not $repeated){throw 'V3_PAPER_AFTERCARE_RECHECK_SCOPE_HOLD'}
   $auth=Assert-V3OneTimeReleaseAuthorization -Payload (Read-V3ReleaseLocalBytes $ApprovalJson) -Cms (Read-V3ReleaseLocalBytes $ApprovalCms 32768) `
    -ReviewedAuthorityCertificateSha256 $pin -Scope $scope -ExpectedReleaseCommit $ExpectedReleaseCommit -ExpectedArtifacts $inventory
   if($Mode -cin @('PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesRestore')){
@@ -1113,7 +1183,7 @@ function Invoke-V3OneTimePaperRelease {
       [string]$receipt.release_repo_sha -cne $ExpectedReleaseCommit){throw 'V3_PAPER_HOST_RECEIPT_KIND_HOLD'}
    Import-Module (Join-Path $PSScriptRoot 'v3-one-time-originalhost-release.psm1') -Force
    Import-Module (Join-Path $PSScriptRoot 'v3-one-time-release-authorization.psm1') -Scope Local
-   if($Mode -eq 'PaperHostReadback'){Assert-V3PaperTaskPins $plan -AllowDisabledIntake -AllowRunningWriter}
+   if($Mode -eq 'PaperHostReadback'){Assert-V3PaperTaskPins $plan -AllowDisabledIntake -AllowRunningWriter -ObserveAftercareRestart:$repeated}
    Assert-V3PaperProcesses $plan -Absent
    $null=Assert-V3PaperFence $ctx @('CLOUD_COMMITTED')
    if($repeated){Assert-V3PaperNoCompetingTasks}
@@ -1132,10 +1202,22 @@ function Invoke-V3OneTimePaperRelease {
    $observed=($wire -join "`n")|ConvertFrom-Json
    $local=$observed.physical_v3_postcas_local_inventory
    $aftercareReady=($local.protected_old_aftercare_running -eq $true)
+   $aftercareDiagnostic=$null
+   if($repeated){
+    # All signed task XML pins were checked above. A pre-restart heartbeat
+    # cannot authorize a phase, even if it is still within the old age limit.
+    $aftercareDiagnostic=Get-V3PaperAftercareRestartDiagnosticOnHost $observed ([string]$plan.series_id)
+    $aftercareReady=($aftercareReady -and $aftercareDiagnostic.lifecycle -ceq 'READY' -and
+     $aftercareDiagnostic.cloudsync -ceq 'READY')
+   }
    if($repeated -and -not $aftercareReady){
-    # This does not mark aftercare healthy. The existing supervisor/watchdog
-    # retains its own warning and recovery. No pre-CAS or initial release relaxation.
-    $aftercareReady=Test-V3PaperHistoricalAftercareDelayOnHost $observed ([string]$plan.series_id)
+    # Preserve the existing narrow historical-completion exception only for
+    # current task executions, never for a pending restart or a recovery recheck.
+    if(-not $RequireFreshAftercare -and
+       $aftercareDiagnostic.lifecycle -cin @('READY','HISTORICAL_DELAY') -and
+       $aftercareDiagnostic.cloudsync -cin @('READY','HISTORICAL_DELAY')){
+     $aftercareReady=Test-V3PaperHistoricalAftercareDelayOnHost $observed ([string]$plan.series_id)
+    }
    }
    # Preserve the original predicates; disclose only fixed failed check names.
    $failed=@()
@@ -1158,6 +1240,9 @@ function Invoke-V3OneTimePaperRelease {
     [Console]::Error.WriteLine('V3_NATIVE_GUARD_FAILURE_V1 '+([ordered]@{
      failed_checks=@($failed);read_failure=$readFailure;inventory_status=$inventoryStatus
     }|ConvertTo-Json -Compress))
+    if($repeated -and -not $aftercareReady -and $null -ne $aftercareDiagnostic){
+     [Console]::Error.WriteLine('V3_NATIVE_AFTERCARE_DIAGNOSTIC_V1 '+($aftercareDiagnostic|ConvertTo-Json -Compress))
+    }
     throw 'V3_PAPER_ACTUAL_NATIVE_TASK_PROCESS_SOURCE_HOLD'
    }
    # The existing supervisor observes the new fence on its own cadence.
