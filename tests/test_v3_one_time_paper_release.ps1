@@ -30,6 +30,7 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
 # Exact failed-runtime guard, using synthetic task/byte inputs only.
 # The historical digest is stubbed for this fixture; never physical evidence.
 & {
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
  $now=[datetimeoffset]::UtcNow
  $run=$now.AddMinutes(-10)
  $identity=[pscustomobject]@{
