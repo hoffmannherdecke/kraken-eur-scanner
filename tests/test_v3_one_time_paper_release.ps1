@@ -286,11 +286,21 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
  function Read-V3ReleaseLocalBytes { return ,[Text.Encoding]::UTF8.GetBytes($fixtureTaskXml) }
  function Get-CimInstance {
   param($ClassName,$Filter,$ErrorAction)
-  if($Filter){throw 'EXPECTED_SINGLE_UNFILTERED_INVENTORY'}
   if($inventoryFailure){throw 'SIMULATED_CIM_FAILURE'}
+  if($Filter){
+   if($Filter -cnotmatch '^ProcessId=([1-9][0-9]*)$'){throw 'UNEXPECTED_PID_RECHECK_FILTER'}
+   $pidValue=[int]$Matches[1]
+   $row=@($inventory|Where-Object {$_.ProcessId -eq $pidValue})
+   if($row.Count -ne 1 -or -not [string]::IsNullOrWhiteSpace([string]$row[0].CommandLine)){
+    throw 'UNEXPECTED_PID_RECHECK'
+   }
+   if(-not $recheckAbsent){$row}
+   return
+  }
   $inventory
  }
  $inventoryFailure=$false
+ $recheckAbsent=$false
  $inventory=@([pscustomobject]@{ProcessId=15336;CreationDate=$recent;Name='python.exe';CommandLine='python.exe unrelated.py'})
  Assert-V3PaperProcesses $plan -Absent
  $inventory[0].CreationDate=$old
@@ -306,6 +316,10 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
  Reject {Assert-V3PaperProcesses $plan -Absent} 'V3_PAPER_REPLACEMENT_INTAKE_PROCESS_HOLD'
  $inventory[0].CommandLine=$null
  Reject {Assert-V3PaperProcesses $plan -Absent} 'V3_PAPER_PROCESS_IDENTITY_HOLD'
+ # The exact unidentified PID must be confirmed absent before proceeding.
+ $recheckAbsent=$true
+ Assert-V3PaperProcesses $plan -Absent
+ $recheckAbsent=$false
  $inventory=@()
  Assert-V3PaperProcesses $plan -Absent
  $inventoryFailure=$true
