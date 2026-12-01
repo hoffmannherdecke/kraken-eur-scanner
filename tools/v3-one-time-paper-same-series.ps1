@@ -72,6 +72,19 @@ function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped,[switch]$Alr
 # predecessor. A historical HOLD is identity/evidence, never current health.
 # No fallback from normal STOP; all existing task/fence/process/CMS gates
 # remain in force. Only the exact failed instance in the signed plan qualifies.
+function Convert-V3SameSeriesFailureUtc($Value) {
+ # Windows PowerShell returns ISO strings; newer PowerShell may deserialize
+ # timezone-qualified JSON timestamps as DateTime. Neither admits a
+ # timezone-less value.
+ if($Value -is [datetimeoffset]){return $Value.ToUniversalTime()}
+ if($Value -is [datetime] -and $Value.Kind -ne [DateTimeKind]::Unspecified){
+  return ([datetimeoffset]$Value).ToUniversalTime()
+ }
+ if($Value -is [string] -and $Value -cmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,7})?(?:Z|\+00:00)$'){
+  return [datetimeoffset]::Parse($Value)
+ }
+ throw 'V3_REBIND_FAILED_PREDECESSOR_CHRONOLOGY_HOLD'
+}
 function Assert-V3SameSeriesFailedPredecessor($Plan,$Transition,$Writer,[byte[]]$HeartbeatBytes) {
  $failure=$Plan.previous_failed_writer
  if($null -eq $failure -or
@@ -79,14 +92,15 @@ function Assert-V3SameSeriesFailedPredecessor($Plan,$Transition,$Writer,[byte[]]
     [string]$failure.kind -cne 'V3_AFTERCARE_READY_FAILED_PREDECESSOR_V1' -or
     [string]$failure.heartbeat_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
     [string]$failure.readback_error_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
-    $failure.last_task_result -is [bool] -or $failure.last_task_result -ne 1 -or
-    [string]$failure.last_run_utc -cnotmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,7})?(?:Z|\+00:00)$'){
+    ($failure.last_task_result -isnot [int] -and $failure.last_task_result -isnot [long]) -or
+    $failure.last_task_result -ne 1){
   throw 'V3_REBIND_FAILED_PREDECESSOR_SIGNED_EVIDENCE_HOLD'
  }
+ $lastRun=Convert-V3SameSeriesFailureUtc $failure.last_run_utc
  $info=Get-ScheduledTaskInfo -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
  if($Writer.State -cne 'Ready' -or $Writer.Settings.Enabled -ne $true -or
     [long]$info.LastTaskResult -ne 1 -or
-    ([datetimeoffset]$info.LastRunTime).ToUniversalTime() -ne [datetimeoffset]::Parse([string]$failure.last_run_utc) -or
+    ([datetimeoffset]$info.LastRunTime).ToUniversalTime() -ne $lastRun -or
     @(Get-V3SameSeriesWriterProcesses).Count -ne 0){
   throw 'V3_REBIND_FAILED_PREDECESSOR_NOT_ABSENT_HOLD'
  }
@@ -129,13 +143,9 @@ function Assert-V3SameSeriesFailedPredecessor($Plan,$Transition,$Writer,[byte[]]
    throw 'V3_REBIND_FAILED_PREDECESSOR_CAUSE_OR_IDENTITY_HOLD'
   }
  }
- $utcPattern='^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,7})?(?:Z|\+00:00)$'
- if([string]$hb.checked_at_utc -cnotmatch $utcPattern -or [string]$err.checked_at_utc -cnotmatch $utcPattern){
-  throw 'V3_REBIND_FAILED_PREDECESSOR_CHRONOLOGY_HOLD'
- }
- $h=[datetimeoffset]::Parse([string]$hb.checked_at_utc)
- $e=[datetimeoffset]::Parse([string]$err.checked_at_utc)
- if($h -lt [datetimeoffset]::Parse([string]$failure.last_run_utc) -or $e -lt $h -or
+ $h=Convert-V3SameSeriesFailureUtc $hb.checked_at_utc
+ $e=Convert-V3SameSeriesFailureUtc $err.checked_at_utc
+ if($h -lt $lastRun -or $e -lt $h -or
     ($e-$h).TotalSeconds -gt 5 -or $e -gt $now){
   throw 'V3_REBIND_FAILED_PREDECESSOR_CHRONOLOGY_HOLD'
  }
