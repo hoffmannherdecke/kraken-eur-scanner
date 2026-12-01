@@ -1,6 +1,18 @@
 # Offline operator fault injection; never contacts a host, Cloud or task.
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
+# Bounded diagnostic for the existing offline CI check. No full job log
+# or runtime data is required to identify an unhandled fixture failure.
+trap {
+ if($env:GITHUB_ACTIONS -eq 'true'){
+  $line=[Math]::Max(1,[int]$_.InvocationInfo.ScriptLineNumber)
+  $message=([string]$_.Exception.Message) -replace '[\r\n]',' '
+  if($message.Length -gt 500){$message=$message.Substring(0,500)}
+  $message=$message.Replace('%','%25')
+  Write-Host ('::error file=tests/test_v3_one_time_paper_release.ps1,line='+$line+'::'+$message)
+ }
+ break
+}
 $root=Split-Path $PSScriptRoot -Parent
 Import-Module (Join-Path $root 'tools/v3-one-time-release-authorization.psm1') -Force
 . (Join-Path $root 'tools/v3-one-time-paper-release.ps1')
