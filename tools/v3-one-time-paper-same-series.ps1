@@ -381,6 +381,13 @@ function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transiti
   throw 'V3_REBIND_PROOF_DRIFT_HOLD'
  }
 }
+function Test-V3SameSeriesNormalStopHeartbeat($Heartbeat,[double]$AgeSeconds) {
+ # Reuse the exact protected-deferred cycle admitted by PR816/818. The
+ # original STOP identity, authority, fence and process checks still apply.
+ return ($AgeSeconds -ge -30 -and $AgeSeconds -le 180 -and
+  ([string]$Heartbeat.status -ceq 'HEALTHY' -or
+   ($AgeSeconds -ge 0 -and $AgeSeconds -le 90 -and (Test-V3PaperDeferredFollowupStartHeartbeat $Heartbeat))))
+}
 function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[string]$PlanJson,
  [string]$HostReceiptJson,[string]$HostReceiptCms,[hashtable]$Inventory,
  [Security.SecureString]$PostgresPassword,[string]$CaFile) {
@@ -473,7 +480,7 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
    $hb=Read-V3ReleaseJson -ObjectScopedKeys $hbRaw
    if($failedMode){Assert-V3SameSeriesFailedPredecessor $plan $t $writer $hbRaw}
    $hbAge=([datetimeoffset]::UtcNow-[datetimeoffset]::Parse([string]$hb.checked_at_utc)).TotalSeconds
-   if(-not $failedActivation -and ((-not $failedMode -and ($hbAge -lt -30 -or $hbAge -gt 180 -or [string]$hb.status -cne 'HEALTHY')) -or
+   if(-not $failedActivation -and ((-not $failedMode -and (-not (Test-V3SameSeriesNormalStopHeartbeat $hb $hbAge))) -or
       [string]$hb.series_id -cne [string]$t.series_id -or
       [string]$hb.release_repo_sha -cne [string]$t.previous.repo_sha -or
       [string]$hb.runtime_bundle_sha256 -cne [string]$t.previous.bundle_sha256 -or
