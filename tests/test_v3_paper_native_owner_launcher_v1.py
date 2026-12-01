@@ -2016,6 +2016,30 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         self.assertFalse(any(row[0] == "phase_effect" for row in trace))
         self.assertEqual(statuses[-1][0], "HOLD")
 
+    def test_readback_provider_passes_explicit_pinned_package_root_in_both_modes(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        args = SimpleNamespace(runtime_spec="spec", approval_json="approval",
+                               approval_cms="cms", admission_json="admission",
+                               admission_sha256="a"*64, expected_source_sha="b"*40,
+                               host_receipt="receipt", host_cms="reader")
+        expected_root = Path(launcher.__file__).absolute().parents[1]
+        with patch.object(launcher.subprocess, "run",
+                          return_value=SimpleNamespace(returncode=0, stdout="{}", stderr="")) as run:
+            for bootstrap, mode in ((True, "PaperRuntimeBootstrap"),
+                                    (False, "PaperHostReadback")):
+                with self.subTest(mode=mode):
+                    launcher.authenticated_originalhost_release_provider(
+                        args=args, repeated=True, bootstrap=bootstrap)
+                    command = run.call_args.args[0]
+                    self.assertEqual(command.count("-PackageRoot"), 1)
+                    self.assertEqual(command[command.index("-PackageRoot")+1],
+                                     str(expected_root))
+                    self.assertEqual(command[command.index("-File")+1],
+                                     str(expected_root / "tools/v3-one-time-release.ps1"))
+                    self.assertEqual(command[command.index("-Mode")+1], mode)
+            self.assertEqual(run.call_count, 2)
+
     def test_readback_provider_propagates_strict_switch_and_bounded_timeout(self):
         from types import SimpleNamespace
         args = SimpleNamespace(runtime_spec="spec", approval_json="approval",
