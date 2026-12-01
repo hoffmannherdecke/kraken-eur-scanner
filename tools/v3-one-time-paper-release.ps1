@@ -208,11 +208,15 @@ function Get-V3PaperRepeatedStart([object]$Context,[object]$Spec,[object]$CloudR
   throw 'V3_PAPER_RUNTIME_START_ORIGINAL_PROOF_HOLD'
  }
  Assert-V3PaperDeadline $Context
- return [ordered]@{
+ # Use a literal JSON null for an authenticated unbounded lease; an empty
+ # PowerShell statement result is not the wire representation of no expiry.
+ $lease=[ordered]@{
   scope=$auth.claims.scope;approval_sha256=$auth.approval_sha256
   not_before_utc=$auth.not_before.ToUniversalTime().ToString('o')
-  expires_at_utc=$(if(-not $unbounded){$auth.expires_at.ToUniversalTime().ToString('o')});runtime_spec=$Spec
+  expires_at_utc=$null;runtime_spec=$Spec
  }
+ if(-not $unbounded){$lease['expires_at_utc']=$auth.expires_at.ToUniversalTime().ToString('o')}
+ return $lease
 }
 function Get-V3PaperTaskActionSha256([object]$Action) {
  $bytes=[Text.Encoding]::UTF8.GetBytes([string]$Action.Execute+[char]0+[string]$Action.Arguments+[char]0+[string]$Action.WorkingDirectory)
