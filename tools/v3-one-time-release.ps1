@@ -276,7 +276,8 @@ function Invoke-V3PaperSignedPhaseChain {
   native_start_readback=$result;retry_authorized=$false;paper_operational_claimed=$false}
 }
 
-# Routine re-start of a previously healthy, cleanly exited, still enabled
+# Routine re-start of a previously healthy or exactly protected-deferred,
+# cleanly exited, still enabled
 # exact signed runtime. This is not initial activation or failed cutover
 # recovery. The existing native launcher revalidates current authorization,
 # host and Cloud before permitting any Paper work.
@@ -316,8 +317,8 @@ function Get-V3PaperRoutineTaskInputs($Task,[string]$Root,[ValidateSet('Ready','
 }
 function Assert-V3PaperRoutinePriorHealth($Heartbeat,$TaskInfo,$Context,[datetimeoffset]$Now) {
  $plan=$Context.plan;$auth=$Context.authorization
- # A clean exit and a prior HEALTHY heartbeat from that exact last run are
- # both required. Neither substitutes for the signed operating authority.
+ # A clean exit and a prior HEALTHY or exact protected-deferred heartbeat
+ # from that last run are both required. Neither substitutes for authority.
  if($null -eq $TaskInfo -or $null -eq $TaskInfo.LastTaskResult -or
     $TaskInfo.LastTaskResult -ne 0 -or $null -eq $TaskInfo.LastRunTime){
   throw 'V3_ROUTINE_UNEXPLAINED_EXIT_HOLD'
@@ -326,7 +327,7 @@ function Assert-V3PaperRoutinePriorHealth($Heartbeat,$TaskInfo,$Context,[datetim
  $at=[datetimeoffset]::Parse([string]$Heartbeat.checked_at_utc,[Globalization.CultureInfo]::InvariantCulture)
  if($last -lt $auth.not_before -or $at -lt $last -or $at -gt $Now -or
     [string]$Heartbeat.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
-    [string]$Heartbeat.status -cne 'HEALTHY' -or
+    ([string]$Heartbeat.status -cne 'HEALTHY' -and -not (Test-V3PaperDeferredFollowupStartHeartbeat $Heartbeat)) -or
     [string]$Heartbeat.series_id -cne [string]$plan.series_id -or
     [string]$Heartbeat.release_repo_sha -cne $Context.commit -or
     [string]$Heartbeat.runtime_bundle_sha256 -cne [string]$plan.bundle_sha256 -or
@@ -406,14 +407,20 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit) {
   Start-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop
   $deadline=$started.AddSeconds(150)
   do{
-   $health=Get-V3PaperRepeatedHealth $ctx $auth $action $started
-   if($null -ne $health){
-    return @{kind='V3_PAPER_ROUTINE_RESTART_READBACK_V1';release_commit=$commit;series_id=$plan.series_id;
-     native_health=$health;new_personal_signature=$false;cloud_rebind_performed=$false;paper_operational_claimed=$false}
-   }
+   # Same narrow protected-deferred classification as same-series activation.
+   # All live identity, fence, time and process checks remain in the shared
+   # readback. A restricted cycle is not a full Cloud operation proof.
+   $health=Get-V3PaperRepeatedHealth $ctx $auth $action $started -AllowDeferredFollowupStart
+   if($null -ne $health){break}
    Start-Sleep -Seconds 2
   }while([datetimeoffset]::UtcNow -lt $deadline)
-  throw 'V3_ROUTINE_POST_START_HEALTH_HOLD'
+  if($null -eq $health){
+   # Same final exact observation before destructive cleanup as PR816.
+   $health=Get-V3PaperRepeatedHealth $ctx $auth $action $started -AllowDeferredFollowupStart
+  }
+  if($null -eq $health){throw 'V3_ROUTINE_POST_START_HEALTH_HOLD'}
+  return @{kind='V3_PAPER_ROUTINE_RESTART_READBACK_V1';release_commit=$commit;series_id=$plan.series_id;
+   native_health=$health;new_personal_signature=$false;cloud_rebind_performed=$false;paper_operational_claimed=$false}
  }catch{
   if($attempted){
    # Preserve HOLD and never re-enable or replay a failed start. Do not

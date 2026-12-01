@@ -77,7 +77,7 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
    [IO.File]::WriteAllText((Join-Path $dir 'minipc-runtime-supervisor.json'),($sup|ConvertTo-Json -Compress -Depth 6))
   }
   Publish-Fixture
-  Need ($null -eq (Get-V3PaperRepeatedHealth $ctx $runtime $action $started)) 'ROUTINE_RESTART_POLICY_WEAKENED'
+  Need ($null -eq (Get-V3PaperRepeatedHealth $ctx $runtime $action $started)) 'DEFAULT_READBACK_POLICY_WEAKENED'
   $r=Get-V3PaperRepeatedHealth $ctx $runtime $action $started -AllowDeferredFollowupStart
   Need ($r.initial_start_deferred_followup -and -not $r.paper_operational_claimed) 'R7_EXACT_RESTRICTED_START_REJECTED'
   # The legacy classification is not a positive observation. The direct
@@ -1122,7 +1122,7 @@ try{
     $rows+=$row
    }
    function Get-V3PaperSignedChainPhases($Plan,[string]$Commit){return $rows}
-   $fixture=@{calls=@();fail='';badResult=''}
+   $fixture=@{calls=@();fail='';badResult='';deferred=$false}
    function Invoke-V3OneTimePaperRelease {
     param($Mode,$PackageRoot,$ExpectedReleaseCommit,$AuthorityAdmissionJson,$ExpectedAuthorityAdmissionSha256,
      $PaperPlanJson,$RuntimeSpecJson,$ApprovalJson,$ApprovalCms,$HostReceiptJson,$HostReceiptCms,$PostgresPassword,$CaFile)
@@ -1133,13 +1133,24 @@ try{
      'PaperSameSeriesStop'{return @{kind='V3_SAME_SERIES_STOP_RETURNED';writer_started=$false;cloud_cas_performed=$false}}
      'PaperSameSeriesRebind'{return @{kind='V3_SAME_SERIES_CAS_RETURNED_INDEPENDENT_READER_REQUIRED';writer_started=$false;retry_authorized=$false}}
      'PaperSameSeriesPrepareStart'{return @{kind='V3_SAME_SERIES_DISABLED_START_PREPARED_V1';writer_started=$false}}
-     'PaperActivate'{return @{kind='V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1';release_commit=$commit;series_id=$series;writer_pid=123}}
+     'PaperActivate'{
+      $out=@{kind='V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1';release_commit=$commit;series_id=$series;writer_pid=123;paper_operational_claimed=$false}
+      if($fixture.deferred){$out.writer_status='DEGRADED_SCANNER_INPUT';$out.initial_start_deferred_followup=$true}
+      return $out
+     }
     }
     throw 'FIXTURE_UNEXPECTED_PHASE'
    }
    $result=Invoke-V3PaperSignedPhaseChain $p $commit $root 'fixture' ('c'*64) $null '' 1
    Need (($fixture.calls -join '|') -ceq ($modes -join '|')) 'CHAIN_DISPATCH_ORDER'
    Need ($result.completed_phases.Count -eq 4 -and -not $result.paper_operational_claimed -and -not $result.retry_authorized) 'CHAIN_HEALTH_NOT_CLOUD_ACK'
+   $fixture.calls=@();$fixture.deferred=$true
+   $restricted=Invoke-V3PaperSignedPhaseChain $p $commit $root 'fixture' ('c'*64) $null '' 1
+   Need (($fixture.calls -join '|') -ceq ($modes -join '|')) 'CHAIN_RESTRICTED_START_REPLAY'
+   Need ($restricted.completed_phases.Count -eq 4 -and $restricted.native_start_readback.initial_start_deferred_followup -and
+    $restricted.native_start_readback.writer_status -ceq 'DEGRADED_SCANNER_INPUT' -and -not $restricted.paper_operational_claimed -and
+    -not $restricted.retry_authorized) 'CHAIN_RESTRICTED_START_MISCLASSIFIED'
+   $fixture.deferred=$false
    $fixture.calls=@();$fixture.fail='PaperSameSeriesRebind'
    Reject {Invoke-V3PaperSignedPhaseChain $p $commit $root 'fixture' ('c'*64) $null '' 1} 'V3_CHAIN_HOLD_NO_RETRY PaperSameSeriesRebind'
    Need (($fixture.calls -join '|') -ceq 'PaperSameSeriesStop|PaperSameSeriesRebind') 'CHAIN_DISPATCHED_AFTER_FAILURE'
@@ -1195,6 +1206,20 @@ try{
  $info.LastRunTime=$now.AddHours(-1)
  Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
  $info.LastRunTime=$now.AddDays(-1)
+ $hb.status='DEGRADED_SCANNER_INPUT'
+ $hb | Add-Member NoteProperty cycle_status 'FOLLOWUP_DEFERRED_MODEL_NOT_FINAL'
+ $hb | Add-Member NoteProperty operating_level 3
+ Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now
+ $info.LastTaskResult=267014
+ Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_UNEXPLAINED_EXIT_HOLD'
+ $info.LastTaskResult=0
+ $hb.operating_level=2
+ Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
+ $hb.operating_level=3;$hb.cycle_status='POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD'
+ Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
+ $hb.cycle_status='FOLLOWUP_DEFERRED_MODEL_NOT_FINAL';$hb.runtime_approval_sha256='e'*64
+ Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
+ $hb.runtime_approval_sha256=$approval
  $hb.status='HOLD_CLOUD_RECEIPT_ACK_VALUEERROR'
  Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
  $hb.status='HEALTHY';$hb.runtime_approval_sha256='e'*64
@@ -1224,6 +1249,11 @@ try{
  $routine=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-V3PaperRoutineRestart'},$true))
  Need ($routine.Count -eq 1) 'ROUTINE_RESTART_DISPATCH_NOT_UNIQUE'
  $source=$routine[0].Extent.Text
+ $readbacks=@($routine[0].FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Get-V3PaperRepeatedHealth'},$true))
+ Need ($readbacks.Count -eq 2) 'ROUTINE_FINAL_READBACK_REQUIRED'
+ foreach($readback in $readbacks){
+  Need ($readback.Extent.Text.Contains('-AllowDeferredFollowupStart')) 'ROUTINE_RESTRICTED_START_NOT_CLASSIFIED'
+ }
  Need ($source.Contains("Scope 'V3_PAPER_RUNTIME_UNTIL_REVOKED'") -and $source.Contains('Read-V3PaperIndependentReceipt') -and
        $source.Contains('Assert-V3PaperTaskPins') -and $source.Contains('Get-V3PaperRepeatedHealth') -and
        $source.Contains('Stop-V3SameSeriesFailedStart') -and -not $source.Contains('Enable-ScheduledTask') -and
