@@ -1031,7 +1031,8 @@ try{
      approval_json=$prefix+'.approval.json';approval_cms=$prefix+'.approval.cms';
      reader_json=$prefix+'.reader.json';reader_cms=$prefix+'.reader.cms';ready_json=$prefix+'.ready.json'}
     if($i -ge 2){$row.runtime_spec_json=$prefix+'.spec.json';[IO.File]::WriteAllText($row.runtime_spec_json,'{}')}
-    foreach($name in @('plan_json','approval_cms','reader_json','reader_cms')){[IO.File]::WriteAllText($row.$name,'{}')}
+    foreach($name in @('approval_cms','reader_json','reader_cms')){[IO.File]::WriteAllText($row.$name,'{}')}
+    [IO.File]::WriteAllText($row.plan_json,(@{repo_sha=$commit;series_id=$series}|ConvertTo-Json -Compress))
     [IO.File]::WriteAllText($row.approval_json,(@{release_id=$release;release_commit=$commit;scope=$scopes[$i]}|ConvertTo-Json -Compress))
     [IO.File]::WriteAllText($row.ready_json,(@{release_id=$release}|ConvertTo-Json -Compress))
     $rows+=$row
@@ -1065,6 +1066,11 @@ try{
    [IO.File]::WriteAllText($rows[1].approval_json,(@{release_id=('V3-ONETIME-'+('d'*32));release_commit=$commit;scope=$scopes[1]}|ConvertTo-Json -Compress))
    Reject {Invoke-V3PaperSignedPhaseChain $p $commit $root 'fixture' ('c'*64) $null '' 1} 'V3_CHAIN_APPROVAL_IDENTITY_HOLD'
    Need ($fixture.calls.Count -eq 1) 'CHAIN_DISPATCHED_WRONG_RELEASE'
+   [IO.File]::WriteAllText($rows[1].approval_json,(@{release_id=$release;release_commit=$commit;scope=$scopes[1]}|ConvertTo-Json -Compress))
+   $fixture.calls=@()
+   [IO.File]::WriteAllText($rows[1].plan_json,(@{repo_sha=$commit;series_id='PAPER-V3-20261125T140152Z'}|ConvertTo-Json -Compress))
+   Reject {Invoke-V3PaperSignedPhaseChain $p $commit $root 'fixture' ('c'*64) $null '' 1} 'V3_CHAIN_PHASE_PLAN_IDENTITY_HOLD'
+   Need ($fixture.calls.Count -eq 1) 'CHAIN_DISPATCHED_WRONG_SERIES'
    $fixture.calls=@()
    Remove-Item -LiteralPath $rows[0].ready_json
    Reject {Invoke-V3PaperSignedPhaseChain $p $commit $root 'fixture' ('c'*64) $null '' 1} 'V3_CHAIN_INPUT_NOT_READY'
