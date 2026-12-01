@@ -300,6 +300,9 @@ function Test-V3PaperDeferredFollowupStartHeartbeat([object]$Heartbeat) {
   ($Heartbeat.operating_level -is [int] -or $Heartbeat.operating_level -is [long]) -and
   $Heartbeat.operating_level -eq 3)
 }
+# Observation budget is deliberately separate from proof freshness and the
+# signed effectful authorization deadline. Never restart on timeout.
+function Get-V3PaperStartObservationSeconds {return 600}
 function Get-V3PaperRepeatedHealth([object]$Context,[object]$Runtime,[object]$Action,[datetimeoffset]$StartedAt,[switch]$AllowDeferredFollowupStart) {
  Assert-V3PaperDeadline $Context
  Assert-V3PaperNoCompetingTasks
@@ -1356,7 +1359,7 @@ function Stage-V3PaperPositionParameters($Context,[string]$Pin,[string]$Envelope
  # Execute the existing Python contract validator through the exact
  # retained-snapshot read-only entry before publishing any signed input.
  $python='C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe'
- if((Get-FileHash -LiteralPath $python -Algorithm SHA256 -ErrorAction Stop).Hash -ine '72b29481593c5da37c99248c82777fb56217ea7809b771bc760d0a9ecb179b'){throw 'V3_PARAMETER_VALIDATOR_PYTHON_PIN_HOLD'}
+ if((Get-FileHash -LiteralPath $python -Algorithm SHA256 -ErrorAction Stop).Hash -ine '72b29481593c5da37c99248c82777fbfb56217ea7809b771bc760d0a9ecb179b'){throw 'V3_PARAMETER_VALIDATOR_PYTHON_PIN_HOLD'}
  $launcher=Join-Path $PackageRoot 'paper_evaluator/v3_paper_minipc_native_launcher_v1.py'
  $wire=@(& $python -I -B $launcher --position-parameter-contract-readonly --expected-source-sha $Context.commit --proposed-v3-series $Context.plan.series_id --expected-strategy-sha $Context.plan.strategy_sha256 --parameter-envelope $EnvelopePath --expected-update-sha $update.update_sha256)
  if($LASTEXITCODE -ne 0 -or $wire.Count -ne 1 -or ([string]$wire[0]).Length -gt 2048){throw 'V3_PARAMETER_VALIDATOR_HOLD'}
@@ -1899,12 +1902,13 @@ function Invoke-V3OneTimePaperRelease {
    Assert-V3PaperDeadline $runtimeContext
    $startedAt=[datetimeoffset]::UtcNow
    Start-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop
-   $deadline=$startedAt.AddSeconds(150)
+   $startObservation=[Diagnostics.Stopwatch]::StartNew()
+   $observationSeconds=Get-V3PaperStartObservationSeconds
    do{
     $health=Get-V3PaperRepeatedHealth $ctx $runtime $v3.Actions[0] $startedAt -AllowDeferredFollowupStart:$sameSeriesActivation
     if($null -ne $health){return $health}
     Start-Sleep -Seconds 2
-   }while([datetimeoffset]::UtcNow -lt $deadline)
+   }while($startObservation.Elapsed.TotalSeconds -lt $observationSeconds)
    # Check the final live observation once before a destructive stop.
    # The fourth start emitted its last valid restricted cycle at +147s.
    # This does not retry the start, extend authority or bypass any guard.

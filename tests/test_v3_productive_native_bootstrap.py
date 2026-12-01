@@ -178,6 +178,53 @@ class RepeatedPaperTests(unittest.TestCase):
         self.assertTrue(all(beat["expires_at_utc"] is None for beat in self.heartbeats))
         self.assertEqual(json.loads(self.heartbeat.read_text())["status"], "HOLD")
 
+    def test_readonly_timeout_budget_recovers_again_after_successful_cycle(self):
+        self.spec["kind"] = native.UNBOUNDED_SPEC
+        self.lease.update(scope=native.UNBOUNDED_SCOPE, runtime_spec=self.spec.copy(),
+                          expires_at_utc=None)
+        attempted = 0
+
+        def observe(**kwargs):
+            return {"kind": "V3_PAPER_RUNTIME_BOOTSTRAP_V1" if kwargs["bootstrap"] else "live",
+                    "runtime_lease": self.lease}
+
+        def dispatch(**kwargs):
+            nonlocal attempted
+            kwargs["originalhost_release_readback"]()
+            if kwargs.get("position_sweep") is True:
+                attempted += 1
+                if attempted in (1, 2, 4, 5, 6, 7, 8, 9):
+                    raise native._OriginalhostReadbackHold("POWERSHELL_TIMEOUT")
+                self.phases.append("protected")
+                return {"position_checks_complete": True, "new_intake_allowed_before_recheck": True,
+                        "positions": []}
+            self.phases.append(kwargs["phase"])
+            return {"status": "NO_UNSYNCED_V3_RECEIPTS"}
+
+        def pause(seconds):
+            self.heartbeats.append(json.loads(self.heartbeat.read_text()))
+            self.now += timedelta(seconds=seconds)
+            self.write_scanner_heartbeat()
+
+        with patch.object(native, "ORIGINALHOST_TRADING_ROOT", str(self.root)), \
+             patch.object(native, "_originalhost_wall_clock_utc", side_effect=lambda: self.now), \
+             patch.object(native, "authenticated_originalhost_release_provider", side_effect=observe), \
+             patch.object(native, "dispatch_from_original_windows_one_shot", side_effect=dispatch), \
+             patch.object(native, "prepare_next_scanner_input", return_value=None), \
+             patch.object(native.time, "sleep", side_effect=pause):
+            with self.assertRaises(native._OriginalhostReadbackHold):
+                native._run_repeated_paper(args=None, spec=self.spec,
+                    params={"journal": self.journal, "capture_dir": self.capture_dir, "ack_file": self.ack_file},
+                    packet={"primary_decision_route": native.FREE_RULE_ROUTE,
+                            "bounded_research_scope": {"max_observation_days": None, "max_candidates": None}},
+                    token="offline")
+        self.assertEqual(attempted, 9)
+        self.assertEqual(self.phases, ["protected", "CLOUD_RECEIPT_ACK"])
+        self.assertTrue(any(beat["status"] == "DEGRADED_AUTHORITY_READ" for beat in self.heartbeats))
+        self.assertTrue(any(beat["status"] == "HEALTHY" for beat in self.heartbeats))
+        self.assertEqual(json.loads(self.heartbeat.read_text())["status"], "HOLD")
+        self.assertFalse(list(self.state.glob("v3-paper-readback-timeout-*.attempted")))
+
     def test_multiple_cycles_expiry_and_restart_use_one_owner(self):
         def observe(**kwargs):
             if not kwargs["bootstrap"]:

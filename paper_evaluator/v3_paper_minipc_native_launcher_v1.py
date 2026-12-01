@@ -2469,6 +2469,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     current_phase = "BOOTSTRAP"
     owner_retry_at = None
     owner_retry_attempt = 0
+    readback_timeout_attempt = 0
     native_guard_retry_attempt = 0
     aftercare_retry_attempt = 0
     aftercare_retry_deadline = None
@@ -2763,6 +2764,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # Only a successfully completed, freshly authorized cycle
                     # resets the consecutive temporary-failure backoff.
                     owner_retry_attempt = 0
+                    readback_timeout_attempt = 0
                     native_guard_retry_attempt = 0
                     aftercare_retry_attempt = 0
                     aftercare_retry_deadline = None
@@ -2815,22 +2817,20 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         # after backoff; no cached authority or phase dispatch here.
                         continue
                     if exc.detail["category"] == "POWERSHELL_TIMEOUT":
-                        # A timed-out readback child is terminated by subprocess.run.
-                        # Spend one attempt for this signed lease before retrying.
-                        timeout_attempt = state / (
-                            "v3-paper-readback-timeout-" + approval_sha + ".attempted"
-                        )
-                        try:
-                            with timeout_attempt.open("xb") as receipt:
-                                receipt.write(b"PaperHostReadback timeout\n")
-                                receipt.flush()
-                                os.fsync(receipt.fileno())
-                        except OSError:
-                            raise exc from None
-                        persist_readback_failure(exc)
-                        publish("DEGRADED_AUTHORITY_READ", "WAITING_TO_RECHECK_HOST_READBACK",
-                                failure_detail=exc.detail)
-                        pause()
+                        # subprocess.run has terminated the timed-out READ-ONLY
+                        # child. Each new attempt repeats full signed authority,
+                        # host and Cloud checks. Bound consecutive failures, not
+                        # the lifetime of an until-revoked authorization.
+                        if readback_timeout_attempt >= 5:
+                            raise
+                        delay = (5, 15, 30, 60, 120)[readback_timeout_attempt]
+                        readback_timeout_attempt += 1
+                        owner_retry_at = now + timedelta(seconds=delay)
+                        owner_wait_cycle = "WAITING_TO_RECHECK_HOST_READBACK"
+                        owner_wait_detail = exc.detail
+                        persist_readback_failure(exc, owner_retry_at)
+                        publish("DEGRADED_AUTHORITY_READ", owner_wait_cycle,
+                                failure_detail=owner_wait_detail)
                         continue
                     owner_retry_at = _owner_http_retry_at(
                         exc, _originalhost_wall_clock_utc(), owner_retry_attempt)
