@@ -27,6 +27,77 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
  $null=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root $file),[ref]$t,[ref]$e)
  Need ($e.Count -eq 0) 'PAPER_PARSE_FAILURE'
 }
+# The observed fourth R7 startup completed the protected deferred-followup
+# cycle. Exercise the actual readback and supervisor classifier together,
+# not a second production start. All task/CIM/receipt IO is disposable.
+& {
+ $dir=Join-Path ([IO.Path]::GetTempPath()) ('r7-deferred-'+[guid]::NewGuid().ToString('N'))
+ [void][IO.Directory]::CreateDirectory($dir)
+ try{
+  $now=[datetimeoffset]::UtcNow
+  $started=$now.AddSeconds(-120)
+  $plan=[pscustomobject]@{series_id='PAPER-V3-20261124T140152Z';bundle_sha256=('b'*64);strategy_sha256=('c'*64)}
+  $ctx=[pscustomobject]@{plan=$plan;commit=('a'*40);authorization=[pscustomobject]@{expires_at=$null}}
+  $runtime=[pscustomobject]@{approval_sha256=('d'*64);expires_at=$null}
+  $action=[pscustomobject]@{Execute='fixture-python';Arguments='fixture arguments';WorkingDirectory=$dir}
+  $fixture=@{identity=$true;state='Running'}
+  function Assert-V3PaperNoCompetingTasks {}
+  function Assert-V3PaperProcesses {}
+  function Assert-V3PaperFence {}
+  function Get-V3PaperFencePath {Join-Path $dir 'fence.json'}
+  function Get-ScheduledTask {param($TaskName,$TaskPath,$ErrorAction)
+   return [pscustomobject]@{TaskName=$TaskName;State=$fixture.state;Actions=@($action)}
+  }
+  function Get-V3PaperNativeWriterIdentity {if($fixture.identity){return @{worker_pid=8524;launcher_pid=8523}}}
+  function Read-V3ReleaseLocalBytes {param($Path,$MaxBytes);return ,([IO.File]::ReadAllBytes($Path))}
+  $hb=[pscustomobject]@{kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1';status='DEGRADED_SCANNER_INPUT';
+   cycle_status='FOLLOWUP_DEFERRED_MODEL_NOT_FINAL';operating_level=3;checked_at_utc=$now.AddSeconds(-1).ToString('o');
+   series_id=$plan.series_id;release_repo_sha=$ctx.commit;runtime_bundle_sha256=$plan.bundle_sha256;
+   strategy_sha256=$plan.strategy_sha256;runtime_approval_sha256=$runtime.approval_sha256;pid=8524;
+   expires_at_utc=$null;paper_only=$true;orders=$false;real_money_actions=$false}
+  $marker=[pscustomobject]@{proposed_successor_series_id=$plan.series_id;successor_task_name='CryptoMiniPC-V3PaperSingleWriter';
+   proposed_v3_repo_sha=$ctx.commit;proposed_v3_bundle_sha256=$plan.bundle_sha256;proposed_v3_strategy_sha256=$plan.strategy_sha256;
+   paper_only=$true;orders_enabled=$false;real_money_actions=$false}
+  $t=$null;$e=$null
+  $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'tools/minipc-runtime-supervisor.ps1'),[ref]$t,[ref]$e)
+  Need ($e.Count -eq 0) 'R7_SUPERVISOR_PARSE_HOLD'
+  $fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+   $n.Name -ceq 'Get-V3PaperSuccessorReadOnlyObservation'},$true)
+  Need ($null -ne $fn) 'R7_SUPERVISOR_FUNCTION_MISSING'
+  . ([scriptblock]::Create($fn.Extent.Text))
+  $task=Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter'
+  $observation=Get-V3PaperSuccessorReadOnlyObservation -FenceMode 'CLOUD_COMMITTED' -Marker $marker -NativeTask $task -Heartbeat $hb -ObservedUtc $now.UtcDateTime
+  Need ($observation.status -ceq 'LOCAL_TASK_AND_DEGRADED_SCANNER_HEARTBEAT_MATCH_NOT_RELEASE_PROOF' -and
+   $observation.v3_auto_restart_authorized -eq $false -and $observation.independent_cloud_or_host_proof_verified -eq $false) 'R7_RESTRICTED_SUPERVISOR_CLASSIFICATION_HOLD'
+  $sup=[pscustomobject]@{kind='MINIPC_RUNTIME_SUPERVISOR_V1';status='WARNING';error=$null;
+   checked_at_utc=$now.ToString('o');v3_paper_old_intake_fence=[pscustomobject]@{mode='CLOUD_COMMITTED';marker_present=$true};
+   v3_paper_successor_readonly=$observation}
+  function Publish-Fixture {
+   [IO.File]::WriteAllText((Join-Path $dir 'v3-paper-single-writer-heartbeat.json'),($hb|ConvertTo-Json -Compress))
+   [IO.File]::WriteAllText((Join-Path $dir 'minipc-runtime-supervisor.json'),($sup|ConvertTo-Json -Compress -Depth 6))
+  }
+  Publish-Fixture
+  Need ($null -eq (Get-V3PaperRepeatedHealth $ctx $runtime $action $started)) 'ROUTINE_RESTART_POLICY_WEAKENED'
+  $r=Get-V3PaperRepeatedHealth $ctx $runtime $action $started -AllowDeferredFollowupStart
+  Need ($r.initial_start_deferred_followup -and -not $r.paper_operational_claimed) 'R7_EXACT_RESTRICTED_START_REJECTED'
+  # The legacy classification is not a positive observation. The direct
+  # current exact task/heartbeat/fence/identity checks must still all pass.
+  $sup.v3_paper_successor_readonly.status='HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN'
+  Publish-Fixture
+  $r=Get-V3PaperRepeatedHealth $ctx $runtime $action $started -AllowDeferredFollowupStart
+  Need ($r.initial_start_deferred_followup -and $r.legacy_supervisor_classification_replaced_by_exact_current_readback) 'R7_INSTALLED_LEGACY_SUPERVISOR_BLOCKED_EXACT_START'
+  $fixture.identity=$false
+  Need ($null -eq (Get-V3PaperRepeatedHealth $ctx $runtime $action $started -AllowDeferredFollowupStart)) 'R7_UNKNOWN_WRITER_ACCEPTED'
+  $fixture.identity=$true
+  $hb.cycle_status='POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD';Publish-Fixture
+  Need ($null -eq (Get-V3PaperRepeatedHealth $ctx $runtime $action $started -AllowDeferredFollowupStart)) 'R7_UNPROTECTED_CYCLE_ACCEPTED'
+  $hb.cycle_status='FOLLOWUP_DEFERRED_MODEL_NOT_FINAL';$hb.release_repo_sha=('f'*40);Publish-Fixture
+  Need ($null -eq (Get-V3PaperRepeatedHealth $ctx $runtime $action $started -AllowDeferredFollowupStart)) 'R7_FOREIGN_HEARTBEAT_ACCEPTED'
+  $hb.release_repo_sha=$ctx.commit;$sup.v3_paper_successor_readonly.status='HOLD_NATIVE_SUCCESSOR_TASK_NOT_RUNNING';Publish-Fixture
+  Need ($null -eq (Get-V3PaperRepeatedHealth $ctx $runtime $action $started -AllowDeferredFollowupStart)) 'R7_OTHER_SUPERVISOR_HOLD_ACCEPTED'
+  Write-Output 'V3_R7_PROTECTED_DEFERRED_START_AND_SUPERVISOR_PASS'
+ }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
+}
 # Windows venv topology: one proxy and its exact heartbeat worker, not two
 # independent native Writers. Exercise actual shared identity function and
 # same-series STOP admission with disposable in-memory inputs only.
