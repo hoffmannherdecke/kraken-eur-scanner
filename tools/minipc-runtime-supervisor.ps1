@@ -252,6 +252,15 @@ function Get-V3PaperSuccessorReadOnlyObservation(
           ($Heartbeat.operating_level -is [int] -or $Heartbeat.operating_level -is [long]) -and
           $Heartbeat.operating_level -eq 3){
         $status='LOCAL_TASK_AND_DEGRADED_AUTHORITY_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'
+      }elseif($Heartbeat.status -ceq 'DEGRADED_SCANNER_INPUT' -and
+          $null -ne $Heartbeat.PSObject.Properties['cycle_status'] -and
+          [string]$Heartbeat.cycle_status -ceq 'FOLLOWUP_DEFERRED_MODEL_NOT_FINAL' -and
+          $null -ne $Heartbeat.PSObject.Properties['operating_level'] -and
+          ($Heartbeat.operating_level -is [int] -or $Heartbeat.operating_level -is [long]) -and
+          $Heartbeat.operating_level -eq 3){
+        # Exact identity and timestamp checks above still apply. This is
+        # restricted operation, not a fully healthy or independently released writer.
+        $status='LOCAL_TASK_AND_DEGRADED_SCANNER_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'
       }elseif($Heartbeat.status -ceq 'HEALTHY'){
         $status='LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'
       }else{$status='HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN'}
