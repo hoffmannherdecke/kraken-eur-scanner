@@ -168,6 +168,7 @@ class WriterControlFlow(unittest.TestCase):
                 time=SimpleNamespace(sleep=sleep, monotonic=lambda: elapsed[0]),
                 _originalhost_wall_clock_utc=clock, _check_runtime_deadline=check_deadline,
                 authenticated_originalhost_release_provider=auth,
+                _runtime_position_parameter_selection=lambda *args, **kwargs: dict(status='BASELINE',contract=None,hold_intake=False,version=0,update_sha256=None),
                 _one_canary_owner=lambda state: contextlib.nullcontext(),
                 dispatch_from_original_windows_one_shot=dispatch,
                 position_inventory=lambda *a: {"seen": {"existing-paper-candidate"}, "research_pending": set(pending),

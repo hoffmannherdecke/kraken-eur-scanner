@@ -357,3 +357,116 @@ class OriginalScannerTests(unittest.TestCase):
                                  {"pit": "fixture"})
                 self.assertIsNone(scanner.prepare_next_scanner_input(**args))
                 fetch.assert_called_once()
+
+
+class SignedPositionParameterChannelTests(unittest.TestCase):
+    """Actual parameter selection with disposable data and verified-readback fixtures."""
+    def setUp(self):
+        import base64
+        import hashlib
+        self.base64, self.hashlib = base64, hashlib
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.state = Path(temp.name)
+        self.now = datetime(2026, 12, 1, 18, 30, tzinfo=timezone.utc)
+        self.release = "V3-ONETIME-" + "a"*32
+        self.approval = "d"*64
+        self.spec = dict(series_id="PAPER-V3-20261124T140152Z", repo_sha="a"*40, strategy_sha256="b"*64)
+        self.directory = self.state/(self.release+".position-parameters")
+        self.directory.mkdir()
+        self.head = self.directory/"head.json"
+        self.head.write_text(json.dumps(dict(kind="V3_PAPER_POSITION_PARAMETER_HEAD_V1",
+            runtime_approval_sha256=self.approval, version=0, update_sha256=None,
+            accepted_at_utc=None, existing_policy_migrations={})))
+        self.contract = dict(kind="V3_POSITION_EXECUTION_CONTRACT_V1", series_id=self.spec["series_id"],
+            strategy_fingerprint_sha256=self.spec["strategy_sha256"],
+            explicit_owner_strategy_decision="APPROVED_PAPER_EXIT_PARAMETERS_AND_BUDGET",
+            owner_strategy_decision_sha256="1"*64, economic_evidence_sha256="2"*64,
+            budget_source_sha256="3"*64, initial_budget_eur=800,
+            effective_from_utc=(self.now-timedelta(minutes=2)).isoformat(),
+            existing_positions_policy="APPROVED_EXIT_RULES_FROM_CUTOVER",
+            exit_policy=dict(break_even_r=1, atr_period=14, momentum_period=12, momentum_band_atr=1,
+                atr_multiples=dict(RISING=3,RANGE=2,FALLING=1), time_review_minutes=180,
+                partial_r=2, partial_fraction=.25, min_partial_eur=5),
+            stage2_policy=dict(max_price_over_trigger_pct=.5,max_position_loss_eur=5))
+        self.inventory = dict(conflicts={}, acked_without_local=set(), pending_trade_event_ids=set(),
+            positions={"existing":dict(fill={"known_at_utc":(self.now-timedelta(hours=1)).isoformat()},
+                                       last_transition_at=self.now-timedelta(minutes=10),
+                                       protection_policy_sha256="e"*64,stop=1.5)})
+        self.params = dict(journal=self.state/"journal", ack_file=self.state/"ack.json")
+
+    def payload(self, version=1, previous=None, contract=None):
+        value = dict(kind="V3_PAPER_POSITION_PARAMETER_UPDATE_V1", version=version,
+            previous_update_sha256=previous, release_id=self.release,
+            release_commit=self.spec["repo_sha"], runtime_approval_sha256=self.approval,
+            series_id=self.spec["series_id"], strategy_fingerprint_sha256=self.spec["strategy_sha256"],
+            contract=contract)
+        raw=json.dumps(value,sort_keys=True,separators=(",",":")).encode()
+        encoded=self.base64.b64encode(raw).decode()
+        digest=self.hashlib.sha256(raw).hexdigest()
+        envelope=dict(kind="V3_PAPER_POSITION_PARAMETER_CMS_V1",payload_base64=encoded,
+                      cms_base64="OFFLINE_FIXTURE_NO_AUTHORITY")
+        (self.directory/f"{version:08d}.json").write_text(json.dumps(envelope))
+        return encoded,digest
+
+    def channel(self, pending=None, active=None):
+        h=json.loads(self.head.read_bytes())
+        return dict(kind="V3_PAPER_POSITION_PARAMETER_READBACK_V1",status="READY",
+            release_id=self.release,version=h["version"],update_sha256=h["update_sha256"],
+            accepted_at_utc=h["accepted_at_utc"],existing_policy_migrations=h["existing_policy_migrations"],
+            head_sha256=self.hashlib.sha256(self.head.read_bytes()).hexdigest(),
+            active_payload_base64=active,
+            pending_payload_base64=pending[0] if pending else None,
+            pending_update_sha256=pending[1] if pending else None)
+
+    def select(self,channel,accept):
+        with patch.object(native,"position_inventory",return_value=self.inventory):
+            return native._runtime_position_parameter_selection(channel,spec=self.spec,params=self.params,
+                packet={},approval_sha=self.approval,state=self.state,accept_pending=accept,now=self.now)
+
+    def test_signed_parameters_activate_only_at_protection_boundary(self):
+        pending=self.payload(contract=self.contract)
+        self.assertEqual(self.select(self.channel(),False)["status"],"BASELINE")
+        self.assertTrue(self.select(self.channel(pending),False)["hold_intake"])
+        self.assertEqual(json.loads(self.head.read_bytes())["version"],0)
+        selection=self.select(self.channel(pending),True)
+        self.assertEqual(selection["status"],"ACTIVE")
+        self.assertEqual(selection["version"],1)
+        self.assertEqual(selection["contract"]["existing_policy_migrations"],{"existing":"e"*64})
+        self.assertEqual(selection["contract"]["effective_from_utc"],self.now.isoformat())
+        self.assertEqual(self.inventory["positions"]["existing"]["stop"],1.5)
+        self.assertEqual(self.select(self.channel(active=pending[0]),False),selection)
+        self.assertTrue((self.directory/"00000001.json").exists())
+        disable=self.payload(2,pending[1],None)
+        disabled=self.select(self.channel(disable,active=pending[0]),True)
+        self.assertEqual(disabled["status"],"ACTIVE_PROTECTION_ONLY")
+        self.assertTrue(disabled["hold_intake"])
+        self.assertIsNone(disabled["contract"])
+        self.assertTrue((self.directory/"00000001.json").exists())
+
+    def test_unknown_or_conflicting_parameter_evidence_holds_only_optional_policy(self):
+        pending=self.payload(contract=self.contract)
+        bad=self.channel(pending);bad["pending_update_sha256"]="9"*64
+        self.assertTrue(self.select(bad,True)["hold_intake"])
+        self.assertIsNone(self.select(None,True)["contract"])
+        self.inventory["pending_trade_event_ids"]={"unacked"}
+        self.assertTrue(self.select(self.channel(pending),True)["hold_intake"])
+        self.inventory["pending_trade_event_ids"]=set()
+        self.contract["existing_policy_migrations"]={"existing":"f"*64}
+        conflict=self.payload(contract=self.contract)
+        self.assertTrue(self.select(self.channel(conflict),True)["hold_intake"])
+        self.assertEqual(json.loads(self.head.read_bytes())["version"],0)
+
+    def test_exact_existing_validator_and_cutover_stage2_guard(self):
+        pending=self.payload(contract=self.contract)
+        result=native.validate_parameter_contract_readonly(self.directory/"00000001.json",
+            pending[1],self.spec["series_id"],self.spec["strategy_sha256"],self.spec["repo_sha"])
+        self.assertEqual(result["kind"],"V3_PAPER_POSITION_PARAMETER_CONTRACT_READONLY_PASS_V1")
+        self.assertFalse(result["paper_authorized"])
+        from paper_evaluator import v3_paper_position_protection_v1 as protection
+        contract={**self.contract,"effective_from_utc":self.now.isoformat()}
+        inv={"positions":{"at-cutover":{"fill":{"known_at_utc":self.now.isoformat()},
+                                       "protection_policy_sha256":None,"trigger":2.0}}}
+        exits,stages=protection.execution_policies(inv,contract,self.now.isoformat())
+        self.assertIn("at-cutover",exits)
+        self.assertEqual(stages,{})

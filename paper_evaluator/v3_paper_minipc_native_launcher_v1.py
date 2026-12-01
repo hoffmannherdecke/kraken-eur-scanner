@@ -9,6 +9,7 @@ remain inert. Source/CI completion never attests physical activation.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -176,10 +177,19 @@ def load_native_runtime_snapshot(*, repo_sha: str, proposed_series_id: str):
 
 def _runtime_identity_readonly_bootstrap() -> int:
     parser = argparse.ArgumentParser(description="Measure inactive V3 executable bytes only")
-    parser.add_argument("--runtime-identity-readonly", action="store_true", required=True)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--runtime-identity-readonly", action="store_true")
+    modes.add_argument("--position-parameter-contract-readonly", action="store_true")
     parser.add_argument("--expected-source-sha", required=True)
     parser.add_argument("--proposed-v3-series", required=True)
+    parser.add_argument("--expected-strategy-sha")
+    parser.add_argument("--parameter-envelope")
+    parser.add_argument("--expected-update-sha")
     args = parser.parse_args()
+    parameter_inputs = (args.expected_strategy_sha, args.parameter_envelope, args.expected_update_sha)
+    if (args.position_parameter_contract_readonly and not all(parameter_inputs)
+            or args.runtime_identity_readonly and any(parameter_inputs)):
+        parser.error("exact mode-specific read-only inputs required")
     # Measurement process is deliberately incapable of external side effects.
     # Python audit hooks are not an authorization boundary for production.
     def readonly_audit(event, values):
@@ -192,13 +202,21 @@ def _runtime_identity_readonly_bootstrap() -> int:
                     or isinstance(flags, int) and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC)):
                 raise PermissionError("runtime measurement forbids file writes")
     sys.addaudithook(readonly_audit)
-    _, proposal = load_native_runtime_snapshot(
+    native, proposal = load_native_runtime_snapshot(
         repo_sha=args.expected_source_sha, proposed_series_id=args.proposed_v3_series)
-    print(json.dumps(proposal, sort_keys=True))
+    if args.position_parameter_contract_readonly:
+        if proposal["strategy_fingerprint_sha256"] != args.expected_strategy_sha:
+            raise ValueError("parameter validator requires exact compiled strategy identity")
+        result = native.validate_parameter_contract_readonly(
+            Path(args.parameter_envelope), args.expected_update_sha,
+            args.proposed_v3_series, args.expected_strategy_sha, args.expected_source_sha)
+        print(json.dumps(result, sort_keys=True))
+    else:
+        print(json.dumps(proposal, sort_keys=True))
     return 0
 
 
-if __name__ == "__main__" and "--runtime-identity-readonly" in sys.argv:
+if __name__ == "__main__" and any(flag in sys.argv for flag in ("--runtime-identity-readonly", "--position-parameter-contract-readonly")):
     raise SystemExit(_runtime_identity_readonly_bootstrap())
 
 
@@ -765,6 +783,23 @@ def dispatch_after_native_release_readback(*,
     # Only the already authenticated and exact SHA-bound release packet may
     # carry the separate Owner-approved budget and strategy decision.
     contract=release_packet.get("position_execution_contract")
+    parameter_selection = report.get("position_parameter_selection")
+    parameter_hold = False
+    if "position_parameter_channel" in report or parameter_selection is not None:
+        if runtime_lease.get("scope") != UNBOUNDED_SCOPE or release_packet.get("primary_decision_route") != FREE_RULE_ROUTE:
+            raise ValueError("parameter update requires existing exact unbounded free-rule authority")
+        if phase != "CLOUD_RECEIPT_ACK":
+            if not isinstance(parameter_selection, dict) or set(parameter_selection) != {
+                    "status", "contract", "hold_intake", "version", "update_sha256"}:
+                contract, parameter_hold = None, True
+            else:
+                contract = parameter_selection["contract"]
+                parameter_hold = parameter_selection["hold_intake"] is not False
+            if parameter_hold and phase == "FIRST_SCANNER_MODEL_P4":
+                return {"status": "FIRST_SCANNER_POSITION_BUDGET_HOLD",
+                        "position_parameter_status": "HOLD_NEW_INTAKE",
+                        "model_http_calls": 0, "orders": False, "paper_writer_active": False,
+                        "real_money_actions": False}
     if runtime_lease and release_packet.get("primary_decision_route")==FREE_RULE_ROUTE:
         # The authenticated, exact SHA-bound release uses the same adjustable
         # owner-configured Paper budget as the App, read within the native lock.
@@ -785,7 +820,11 @@ def dispatch_after_native_release_readback(*,
         if phase=="FIRST_SCANNER_MODEL_P4" or (
                 phase=="FOLLOWUP_6H24H72H" and phase_args.get("position_sweep") is True):
             phase_args["position_execution_contract"]=contract
-    return dispatch_one_owned_paper_phase(**phase_args)
+    result = dispatch_one_owned_paper_phase(**phase_args)
+    if parameter_hold and phase == "FOLLOWUP_6H24H72H" and phase_args.get("position_sweep") is True:
+        result = {**result, "new_intake_allowed_before_recheck": False,
+                  "position_parameter_status": "HOLD_NEW_INTAKE"}
+    return result
 
 
 def dispatch_after_originalhost_and_cloud_readback(*,
@@ -2167,6 +2206,207 @@ def _scanner_candidate_capture(directory: Path, series_id: str, candidate_id: st
     return directory / (identity + ".scanner")
 
 
+
+def _parameter_utc(value):
+    if not isinstance(value, str) or len(value) > 40:
+        raise ValueError("parameter time")
+    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if stamp.utcoffset() != timedelta(0):
+        raise ValueError("parameter UTC required")
+    return stamp
+
+
+def _decode_parameter_payload(encoded, digest, *, series_id, strategy_sha, repo_sha,
+                              release_id=None, approval_sha=None, version=None):
+    """Parse bytes whose CMS is authenticated by the existing native provider.
+
+    This parser does not grant signature authority. The notebook signs the
+    exact economic contract; the native PowerShell operator independently
+    verifies that CMS against the current admitted release certificate.
+    """
+    from paper_evaluator.v3_paper_position_protection_v1 import validate_position_execution_contract
+    if (not isinstance(encoded, str) or len(encoded) > 24000
+            or not isinstance(digest, str) or FILE_SHA.fullmatch(digest) is None):
+        raise ValueError("parameter payload bounds")
+    raw = base64.b64decode(encoded, validate=True)
+    if not 0 < len(raw) <= 18000 or hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("parameter payload hash")
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate parameter field")
+            result[key] = value
+        return result
+    payload = json.loads(raw, object_pairs_hook=unique,
+                         parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite parameter")))
+    fields = {"contract", "kind", "previous_update_sha256", "release_commit", "release_id",
+              "runtime_approval_sha256", "series_id", "strategy_fingerprint_sha256", "version"}
+    if (not isinstance(payload, dict) or set(payload) != fields
+            or payload["kind"] != "V3_PAPER_POSITION_PARAMETER_UPDATE_V1"
+            or payload["series_id"] != series_id or payload["strategy_fingerprint_sha256"] != strategy_sha
+            or payload["release_commit"] != repo_sha
+            or not isinstance(payload["release_id"], str)
+            or re.fullmatch(r"V3-ONETIME-[a-f0-9]{32}", payload["release_id"]) is None
+            or not isinstance(payload["runtime_approval_sha256"], str)
+            or FILE_SHA.fullmatch(payload["runtime_approval_sha256"]) is None
+            or release_id is not None and payload["release_id"] != release_id
+            or approval_sha is not None and payload["runtime_approval_sha256"] != approval_sha
+            or type(payload["version"]) is not int or not 1 <= payload["version"] <= 99999999
+            or version is not None and payload["version"] != version
+            or payload["version"] == 1 and payload["previous_update_sha256"] is not None
+            or payload["version"] > 1 and (not isinstance(payload["previous_update_sha256"], str)
+                                         or FILE_SHA.fullmatch(payload["previous_update_sha256"]) is None)):
+        raise ValueError("parameter release/version binding")
+    contract = validate_position_execution_contract(payload["contract"], series_id, strategy_sha)
+    if contract is not None:
+        _parameter_utc(contract["effective_from_utc"])
+    return payload, contract
+
+
+def validate_parameter_contract_readonly(path, digest, series_id, strategy_sha, repo_sha):
+    """Existing isolated snapshot/contract validation; no signature or trade authority."""
+    envelope = _bounded_release_json(path)
+    if set(envelope) != {"kind", "payload_base64", "cms_base64"} or envelope["kind"] != "V3_PAPER_POSITION_PARAMETER_CMS_V1":
+        raise ValueError("parameter envelope schema")
+    payload, _ = _decode_parameter_payload(envelope["payload_base64"], digest,
+        series_id=series_id, strategy_sha=strategy_sha, repo_sha=repo_sha)
+    return {"kind": "V3_PAPER_POSITION_PARAMETER_CONTRACT_READONLY_PASS_V1",
+            "update_sha256": digest, "version": payload["version"], "paper_authorized": False}
+
+
+def _resolved_parameter_contract(contract, accepted_at, migrations, series_id, strategy_sha):
+    """Actual cutover is never earlier than the signed requested cutover.
+
+    Existing positions/raised stops remain original journal facts. Only the
+    technical migration map is derived from those facts, never a new value,
+    candidate, budget, or strategy decision.
+    """
+    from paper_evaluator.v3_paper_position_protection_v1 import validate_position_execution_contract
+    if not isinstance(migrations, dict) or len(migrations) > 100 or any(
+            not isinstance(cid, str) or re.fullmatch(r"[A-Za-z0-9_./-]{1,150}", cid) is None
+            or not isinstance(digest, str) or FILE_SHA.fullmatch(digest) is None
+            for cid, digest in migrations.items()):
+        raise ValueError("parameter migration map")
+    if contract is None:
+        if migrations:
+            raise ValueError("protection-only cannot have migrations")
+        return None
+    if accepted_at < _parameter_utc(contract["effective_from_utc"]):
+        raise ValueError("parameter effective time precedes signed request")
+    resolved = dict(contract)
+    resolved["effective_from_utc"] = accepted_at.isoformat()
+    signed = resolved.pop("existing_policy_migrations", {})
+    if any(cid in signed and signed[cid] != old for cid, old in migrations.items()):
+        raise ValueError("derived migration contradicts exact signed map")
+    if migrations:
+        resolved["existing_policy_migrations"] = migrations
+    return validate_position_execution_contract(resolved, series_id, strategy_sha)
+
+
+def _parameter_migrations(contract, inventory, accepted_at):
+    if inventory["conflicts"] or inventory["acked_without_local"] or inventory["pending_trade_event_ids"]:
+        raise ValueError("parameter cutover requires reconciled original position inventory")
+    migrations = {}
+    for cid, pos in inventory["positions"].items():
+        if (_parameter_utc(pos["fill"]["known_at_utc"]) > accepted_at
+                or pos["last_transition_at"] > accepted_at):
+            raise ValueError("parameter cutover would backdate existing position")
+        if contract is None or contract["existing_positions_policy"] != "APPROVED_EXIT_RULES_FROM_CUTOVER":
+            continue
+        old = pos.get("protection_policy_sha256")
+        new = hashlib.sha256(json.dumps({**contract["exit_policy"], "candidate_id": cid},
+            sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+        if old is not None and old != new:
+            migrations[cid] = old
+    return migrations
+
+
+def _runtime_position_parameter_selection(channel, *, spec, params, packet, approval_sha,
+                                          state, accept_pending, now):
+    """Called exclusively by the original repeated writer under its lifetime lock.
+
+    No optional decision or new exposure when the parameter channel is
+    unverified/pending. Hard stops and ACKs still use the existing paths.
+    Only a protection-sweep boundary may commit a newer signed version.
+    """
+    def hold(status="HOLD_PARAMETER_EVIDENCE"):
+        return {"status": status, "contract": None, "hold_intake": True, "version": None, "update_sha256": None}
+    try:
+        if (not isinstance(channel, dict) or channel.get("kind") != "V3_PAPER_POSITION_PARAMETER_READBACK_V1"
+                or channel.get("status") != "READY"):
+            return hold()
+        release_id = channel["release_id"]
+        version = channel["version"]
+        digest = channel["update_sha256"]
+        if (not isinstance(release_id, str) or re.fullmatch(r"V3-ONETIME-[a-f0-9]{32}", release_id) is None
+                or type(version) is not int or not 0 <= version <= 99999999
+                or FILE_SHA.fullmatch(str(channel["head_sha256"])) is None
+                or FILE_SHA.fullmatch(str(approval_sha)) is None):
+            return hold()
+        binding = dict(series_id=spec["series_id"], strategy_sha=spec["strategy_sha256"],
+                       repo_sha=spec["repo_sha"], release_id=release_id, approval_sha=approval_sha)
+        if version == 0:
+            if (digest is not None or channel["accepted_at_utc"] is not None
+                    or channel["active_payload_base64"] is not None or channel["existing_policy_migrations"] != {}):
+                return hold()
+            contract = packet.get("position_execution_contract")
+        else:
+            _, signed = _decode_parameter_payload(channel["active_payload_base64"], digest,
+                                                   version=version, **binding)
+            at = _parameter_utc(channel["accepted_at_utc"])
+            if at > now:
+                return hold()
+            contract = _resolved_parameter_contract(signed, at, channel["existing_policy_migrations"],
+                                                    spec["series_id"], spec["strategy_sha256"])
+        pending = channel["pending_payload_base64"]
+        if pending is None:
+            if channel["pending_update_sha256"] is not None:
+                return hold()
+            return {"status": "BASELINE" if version == 0 else ("ACTIVE_PROTECTION_ONLY" if contract is None else "ACTIVE"),
+                    "contract": contract, "hold_intake": version > 0 and contract is None,
+                    "version": version, "update_sha256": digest}
+        if not accept_pending:
+            return hold("HOLD_PARAMETER_PENDING_SWEEP")
+        pending_sha = channel["pending_update_sha256"]
+        payload, proposed = _decode_parameter_payload(pending, pending_sha, **binding)
+        if payload["version"] <= version or payload["version"] - version > 16:
+            return hold()
+        if payload["version"] == version + 1 and payload["previous_update_sha256"] != digest:
+            return hold()
+        if proposed is not None and _parameter_utc(proposed["effective_from_utc"]) > now:
+            return hold("HOLD_PARAMETER_NOT_BEFORE")
+        inventory = position_inventory(params["journal"], spec["series_id"], params["ack_file"])
+        migrations = _parameter_migrations(proposed, inventory, now)
+        contract = _resolved_parameter_contract(proposed, now, migrations, spec["series_id"], spec["strategy_sha256"])
+        directory = state / (release_id + ".position-parameters")
+        head = directory / "head.json"
+        # Verify exact original head and staged immutable bytes immediately
+        # before the one atomic pointer update. Only this lifetime-lock
+        # owner writes head.json; the admin transport can only append inputs.
+        _bounded_release_json(head)
+        if hashlib.sha256(head.read_bytes()).hexdigest() != channel["head_sha256"]:
+            return hold()
+        staged = directory / f'{payload["version"]:08d}.json'
+        wire = _bounded_release_json(staged)
+        if wire.get("kind") != "V3_PAPER_POSITION_PARAMETER_CMS_V1" or wire.get("payload_base64") != pending:
+            return hold()
+        if (directory / f'{payload["version"]+1:08d}.json').exists():
+            return hold("HOLD_PARAMETER_PENDING_SWEEP")
+        head_value = {"kind": "V3_PAPER_POSITION_PARAMETER_HEAD_V1",
+                      "runtime_approval_sha256": approval_sha, "version": payload["version"],
+                      "update_sha256": pending_sha, "accepted_at_utc": now.isoformat(),
+                      "existing_policy_migrations": migrations}
+        if len(json.dumps(head_value, allow_nan=False).encode()) > 16384:
+            return hold()
+        _replace_json(head, head_value)
+        return {"status": "ACTIVE_PROTECTION_ONLY" if contract is None else "ACTIVE",
+                "contract": contract, "hold_intake": contract is None,
+                "version": payload["version"], "update_sha256": pending_sha}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RuntimeError):
+        return hold()
+
+
 def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     """One existing Windows Task process, repeatedly using its locked phases."""
     if packet.get("primary_decision_route") != FREE_RULE_ROUTE:
@@ -2206,6 +2446,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     aftercare_recheck_pending = False
     owner_wait_cycle = "WAITING_FOR_OWNER_RATE_LIMIT_RESET"
     owner_wait_detail = None
+    parameter_selection = None
 
     def authorize(*, bootstrap=False):
         nonlocal deadline, approval_sha, aftercare_recheck_pending
@@ -2283,6 +2524,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             "runtime_approval_sha256": approval_sha, "pid": os.getpid(),
             "expires_at_utc": deadline.isoformat() if deadline else None,
             **({"runtime_scope": UNBOUNDED_SCOPE} if unbounded else {}),
+            **({"position_parameter_status": parameter_selection["status"],
+                "position_parameter_version": parameter_selection["version"],
+                "position_parameter_update_sha256": parameter_selection["update_sha256"]}
+               if parameter_selection is not None else {}),
             "paper_only": True, "orders": False, "real_money_actions": False,
         })
 
@@ -2302,12 +2547,25 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             pass
 
     def run_phase(phase, candidate=None, preflight=None, readback=authorize, *, position_sweep=False):
-        nonlocal current_phase
+        nonlocal current_phase, parameter_selection
         current_phase = phase
         if deadline is not None:
             _check_runtime_deadline(deadline)
+
+        def phase_readback():
+            nonlocal parameter_selection
+            report = readback()
+            if unbounded and phase != "CLOUD_RECEIPT_ACK":
+                parameter_selection = _runtime_position_parameter_selection(
+                    report.get("position_parameter_channel"), spec=spec, params=params,
+                    packet=packet, approval_sha=report["runtime_lease"]["approval_sha256"],
+                    state=state, accept_pending=position_sweep,
+                    now=_originalhost_wall_clock_utc())
+                report = {**report, "position_parameter_selection": parameter_selection}
+            return report
+
         return dispatch_from_original_windows_one_shot(
-            originalhost_release_readback=readback,
+            originalhost_release_readback=phase_readback,
             release_root=Path(spec["release_root"]), release_packet=packet,
             original_cloud_relay_token=token, candidate=candidate,
             preflight=preflight, **{**params, "phase": phase,
