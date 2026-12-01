@@ -4,13 +4,111 @@ import contextlib
 import hashlib
 import io
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from paper_evaluator import v3_paper_minipc_native_launcher_v1 as launcher
+
+
+class SharedCloudClockGuardTests(unittest.TestCase):
+    """Deterministic clock-only regressions; no network, task or journal writes."""
+
+    def setUp(self):
+        from paper_evaluator import v3_paper_minipc_selective_tick_v1 as tick
+        self.tick = tick
+        self.base = datetime(2026, 12, 1, 19, 53, 14, tzinfo=timezone.utc)
+        self.elapsed = 0.0
+        self.sid = "PAPER-V3-20261124T140152Z"
+        self.repo, self.bundle, self.strategy = "a"*40, "b"*64, "c"*64
+        self.row = {"series_id": self.sid, "status": "active",
+                    "strategy_revision": tick.REVISION,
+                    "config": {"series_id": self.sid,
+                               "strategy_revision": tick.REVISION,
+                               "release_repo_sha": self.repo,
+                               "runtime_bundle_fingerprint_sha256": self.bundle,
+                               "strategy_fingerprint_sha256": self.strategy,
+                               "paper_only": True, "real_money_actions_enabled": False,
+                               "automatic_activation_allowed": False,
+                               "physical_v2r4_writer_fence_verified": True,
+                               "supervisor_old_intake_rearm_blocked": True,
+                               "old_followup_owner_preserved": True,
+                               "independent_six_e2e_proofs_verified": True}}
+
+    def advance(self, seconds):
+        self.elapsed += seconds
+
+    def invoke(self, lead, clock=None):
+        self.row["observed_at_utc"] = (self.base+timedelta(seconds=lead)).isoformat()
+        with patch.object(self.tick.time, "monotonic", side_effect=lambda: self.elapsed), \
+             patch.object(self.tick.time, "sleep", side_effect=self.advance):
+            return self.tick._require_released_paper_cloud(
+                series_id=self.sid, expected_repo_sha=self.repo,
+                expected_bundle_sha256=self.bundle,
+                expected_strategy_sha256=self.strategy,
+                read_active_series=lambda sid: self.row,
+                clock_now=clock or (lambda: (self.base+timedelta(seconds=self.elapsed)).isoformat()))
+
+    def test_submillisecond_future_converges_on_actual_clock(self):
+        self.assertIs(self.invoke(0.000374), self.row)
+        self.assertGreaterEqual(self.elapsed, 0.000374)
+
+    def test_bounded_wait_handles_larger_future_skew(self):
+        self.assertIs(self.invoke(14.5), self.row)
+        self.assertLessEqual(self.elapsed, 15)
+
+    def test_future_outside_inline_wait_defers_but_never_authorizes(self):
+        with self.assertRaises(self.tick.CloudReleaseClockDeferred) as caught:
+            self.invoke(60)
+        self.assertEqual(caught.exception.detail["condition"],
+                         "CLOUD_TIMESTAMP_FUTURE_RECHECK_REQUIRED")
+        self.assertTrue(caught.exception.detail["retryable"])
+
+    def test_excessive_future_stays_hard_hold(self):
+        with self.assertRaises(self.tick.CloudReleaseGuardError) as caught:
+            self.invoke(60.001)
+        self.assertEqual(caught.exception.detail["condition"],
+                         "CLOUD_TIMESTAMP_FUTURE_OUTSIDE_RECOVERY")
+
+    def test_freshness_boundary_unchanged(self):
+        self.assertIs(self.invoke(-90), self.row)
+        with self.assertRaises(self.tick.CloudReleaseGuardError) as caught:
+            self.invoke(-90.000001)
+        self.assertEqual(caught.exception.detail["condition"], "CLOUD_TIMESTAMP_STALE")
+
+    def test_foreign_or_unsafe_identity_never_clock_deferred(self):
+        for field, value, code in (
+                ("release_repo_sha", "f"*40, "REPO_SHA_MISMATCH"),
+                ("real_money_actions_enabled", True, "REAL_MONEY_FORBIDDEN"),
+                ("paper_only", 1, "PAPER_ONLY_REQUIRED")):
+            with self.subTest(field=field):
+                old = self.row["config"][field]
+                self.row["config"][field] = value
+                try:
+                    with self.assertRaises(self.tick.CloudReleaseGuardError) as caught:
+                        self.invoke(1)
+                    self.assertEqual(caught.exception.detail["condition"], code)
+                    self.assertEqual(self.elapsed, 0)
+                finally:
+                    self.row["config"][field] = old
+
+    def test_frozen_host_clock_cannot_exhaust_monotonic_wait(self):
+        with self.assertRaises(self.tick.CloudReleaseClockDeferred):
+            self.invoke(1, clock=lambda: self.base.isoformat())
+        self.assertLessEqual(self.elapsed, 15)
+
+    def test_host_authority_recheck_failure_is_not_swallowed(self):
+        def clock():
+            if self.elapsed:
+                raise self.tick.CloudReleaseClockDeferred(
+                    "ORIGINALHOST_TIMESTAMP_STALE_RECHECK_REQUIRED")
+            return self.base.isoformat()
+        with self.assertRaises(self.tick.CloudReleaseClockDeferred) as caught:
+            self.invoke(1, clock=clock)
+        self.assertEqual(caught.exception.detail["condition"],
+                         "ORIGINALHOST_TIMESTAMP_STALE_RECHECK_REQUIRED")
 
 
 class SingleNativeOwnerLauncherTests(unittest.TestCase):

@@ -26,6 +26,33 @@ from tools.strategy_successor_gate import ROOT, GATE_FILE, validate_learning_gat
 class R7FailedActivationLineageTests(unittest.TestCase):
     """Synthetic unit contracts, never physical or release evidence."""
 
+    def test_exact_fifth_runtime_recovery_is_not_generic_prior_proof_reuse(self):
+        g = technical_gate
+        binding = {"kind": "V3_SAME_SERIES_RUNTIME_TRANSITION_V1",
+                   "series_id": "PAPER-V3-20261124T140152Z",
+                   "previous": copy.deepcopy(g._R7_FIFTH_FAILED_RUNTIME),
+                   "previous_release_packet_sha256": g._R7_FIFTH_FAILED_RUNTIME_PACKET_SHA256}
+        self.assertTrue(g._r7_failed_activation_parent(binding, binding["series_id"]))
+        foreign = copy.deepcopy(binding)
+        foreign["previous"]["repo_sha"] = "0"*40
+        self.assertFalse(g._r7_failed_activation_parent(foreign, binding["series_id"]))
+        foreign = copy.deepcopy(binding)
+        foreign["previous_release_packet_sha256"] = "0"*64
+        self.assertFalse(g._r7_failed_activation_parent(foreign, binding["series_id"]))
+        prior = {"same_series_runtime_transition": {
+            "kind": binding["kind"], "series_id": binding["series_id"],
+            "previous": g._R7_FOURTH_FAILED_ACTIVATION_RUNTIME,
+            "next": g._R7_FIFTH_FAILED_RUNTIME,
+            "previous_release_packet_sha256": g._R7_FOURTH_FAILED_ACTIVATION_PACKET_SHA256}}
+        digest = hashlib.sha256(json.dumps(prior, sort_keys=True, separators=(",", ":"),
+                                           allow_nan=False).encode()).hexdigest()
+        binding["previous_release_packet_sha256"] = digest
+        with patch.object(g, "_R7_FIFTH_FAILED_RUNTIME_PACKET_SHA256", digest):
+            self.assertEqual(g._retained_same_series_anchor(prior, binding, binding["series_id"]),
+                             g._R7_FAILED_ACTIVATION_ANCHOR)
+        self.assertIn("paper_evaluator/v3_paper_minipc_selective_tick_v1.py",
+                      g._R7_FIFTH_RECOVERY_REQUIRED_DELTA)
+
     def setUp(self):
         self.series = "PAPER-V3-20261124T140152Z"
         self.prior = {

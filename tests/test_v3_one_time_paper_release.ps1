@@ -27,6 +27,64 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
  $null=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root $file),[ref]$t,[ref]$e)
  Need ($e.Count -eq 0) 'PAPER_PARSE_FAILURE'
 }
+# Exact failed-runtime guard, using synthetic task/byte inputs only.
+# The historical digest is stubbed for this fixture; never physical evidence.
+& {
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ $now=[datetimeoffset]::UtcNow
+ $run=$now.AddMinutes(-10)
+ $identity=[pscustomobject]@{
+  repo_sha='13f25a0d765381c702c81760d69b66087fec7267'
+  bundle_sha256='b973200a45fb209e6c1146d8bff1ea9253cda2fa1ef5419c50dfb21fe67b0ea5'
+  strategy_sha256='8c34368c75597d3af6eb63f0cc582f72c04f8080212653e21a376678f79e913d'
+  manifest_sha256='a8059e163083cfb4cc1cfbe685493705993e2d212591fd14546a08950e03f769'
+ }
+ $transition=[pscustomobject]@{series_id='PAPER-V3-20261124T140152Z';previous=$identity;
+  previous_release_packet_sha256='9355fa911b0a4010ab1689f5c80786f1b5d5c8355ae42270fcf1a8038b68e0dc'}
+ $oldErrorPin='5c72e97df5428677f445511f801c3547a1aca14233bc9d61c8504ed2d2ef8083'
+ $approval='c7729950b6e76c56aa39e39f36db9d242e2be7bd57f7d1ca45e3c769d90b16d6'
+ $hb=[pscustomobject]@{kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1';status='HOLD';
+  cycle_status='HOLD_CLOUD_RECEIPT_ACK_VALUEERROR';operating_level=4;pid=12345;
+  series_id=$transition.series_id;release_repo_sha=$identity.repo_sha;runtime_bundle_sha256=$identity.bundle_sha256;
+  strategy_sha256=$identity.strategy_sha256;runtime_approval_sha256=$approval;runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';
+  expires_at_utc=$null;paper_only=$true;orders=$false;real_money_actions=$false;checked_at_utc=$now.AddMinutes(-1).ToString('o');
+  failure_site=[pscustomobject]@{file='v3_paper_minipc_selective_tick_v1.py';function='_require_released_paper_cloud';line=537}}
+ $err=[pscustomobject]@{kind='V3_ORIGINALHOST_LOCAL_ERROR_V2';series_id=$transition.series_id;
+  runtime_approval_sha256='7cb94ebf9ae2ba555b522352a5436631914f9ecc1be554aa1cf7bcc58c91e20d';
+  checked_at_utc=$run.AddMinutes(-1).ToString('o');failure=[pscustomobject]@{reported_code='V3_PAPER_PROCESS_IDENTITY_HOLD'}}
+ $errRaw=[Text.Encoding]::UTF8.GetBytes(($err|ConvertTo-Json -Compress -Depth 4))
+ $hbRaw=[Text.Encoding]::UTF8.GetBytes(($hb|ConvertTo-Json -Compress -Depth 4))
+ $fixture=@{workers=0;lastResult=1}
+ function Get-ScheduledTaskInfo {param($TaskPath,$TaskName,$ErrorAction)
+  return [pscustomobject]@{LastTaskResult=$fixture.lastResult;LastRunTime=$run.UtcDateTime}}
+ function Get-V3SameSeriesWriterProcesses {if($fixture.workers){return @{ProcessId=12345}}}
+ function Read-V3ReleaseLocalBytes {param($Path,$MaxBytes) return ,$errRaw}
+ function Get-V3ReleaseSha256 {param([byte[]]$Bytes)
+  if([Convert]::ToBase64String($Bytes) -ceq [Convert]::ToBase64String($errRaw)){return $oldErrorPin}
+  $sha=[Security.Cryptography.SHA256]::Create()
+  try{return ([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}
+ }
+ $failure=[pscustomobject]@{kind='V3_CLOUD_RELEASE_CLOCK_FAILED_PREDECESSOR_V1';
+  heartbeat_sha256=(Get-V3ReleaseSha256 $hbRaw);readback_error_sha256=$oldErrorPin;
+  last_run_utc=$run.ToString('o');last_task_result=1}
+ $plan=[pscustomobject]@{previous_failed_writer=$failure;
+  previous_plan_sha256='979b529e0fe4c2dd7cc0943a2d6b9aa5f227b60d74d5a4cbeb1df9c9c6f1ea81';
+  previous_runtime_approval_sha256=$approval}
+ $writer=[pscustomobject]@{State='Ready';Settings=[pscustomobject]@{Enabled=$true}}
+ Assert-V3SameSeriesFailedPredecessor $plan $transition $writer $hbRaw
+ $writer.State='Disabled';$writer.Settings.Enabled=$false
+ Assert-V3SameSeriesFailedPredecessor $plan $transition $writer $hbRaw -Stopped
+ Reject {Invoke-V3SameSeriesPrecommitRestore $null $plan $transition $null '' '' ''} 'V3_REBIND_FAILED_ACTIVATION_FORWARD_ONLY_HOLD'
+ $writer.State='Ready';$writer.Settings.Enabled=$true
+ $fixture.workers=1
+ Reject {Assert-V3SameSeriesFailedPredecessor $plan $transition $writer $hbRaw} 'V3_REBIND_FAILED_PREDECESSOR_NOT_ABSENT_HOLD'
+ $fixture.workers=0
+ $hb.failure_site.line=538
+ $hbRaw=[Text.Encoding]::UTF8.GetBytes(($hb|ConvertTo-Json -Compress -Depth 4))
+ $failure.heartbeat_sha256=Get-V3ReleaseSha256 $hbRaw
+ Reject {Assert-V3SameSeriesFailedPredecessor $plan $transition $writer $hbRaw} 'V3_REBIND_CLOUD_CLOCK_FAILED_PREDECESSOR_IDENTITY_HOLD'
+ Write-Output 'V3_R7_CLOUD_CLOCK_FAILED_PREDECESSOR_FORWARD_ONLY_PASS'
+}
 # The observed fourth R7 startup completed the protected deferred-followup
 # cycle. Exercise the actual readback and supervisor classifier together,
 # not a second production start. All task/CIM/receipt IO is disposable.
@@ -1363,6 +1421,27 @@ try{
   $signatures['PaperSameSeriesStop']=[pscustomobject]@{sha=$stop.stop_approval_sha256;scope='V3_PAPER_SAME_SERIES_STOP';bindings=[pscustomobject]@{plan_sha256=$c.prepin}}
   $rb=Get-V3RoutinePhaseData $c 'PaperSameSeriesRebind'
   Need ($rb.bindings.stop_receipt_sha256 -ceq $stopSha) 'ROUTINE_REBIND_NOT_BOUND_TO_ORIGINAL_STOP'
+
+  Need ((Get-V3RoutinePredecessorTaskState $pre) -ceq 'Running') 'ROUTINE_NORMAL_PREDECESSOR_CHANGED'
+  $pre|Add-Member NoteProperty previous_failed_writer ([pscustomobject]@{
+   kind='V3_CLOUD_RELEASE_CLOCK_FAILED_PREDECESSOR_V1';heartbeat_sha256=('1'*64);
+   last_run_utc='2026-12-01T19:00:00Z';last_task_result=1;readback_error_sha256=('2'*64)})
+  Need ((Get-V3RoutinePredecessorTaskState $pre) -ceq 'Ready') 'ROUTINE_FORWARD_ONLY_RECOVERY_NOT_SELECTED'
+  Reject {Get-V3RoutineStop $c} 'V3_ROUTINE_STOP_FORWARD_ONLY_BINDING_HOLD'
+  $stop['failed_writer_no_restart']=$true
+  [IO.File]::WriteAllBytes((Join-Path $dir 'stop.completed.json'),(ConvertTo-V3RoutineBytes $stop))
+  $failedStop=Get-V3RoutineStop $c
+  Need ($failedStop.value.failed_writer_no_restart -and $failedStop.sha -cne $stopSha) 'ROUTINE_FORWARD_ONLY_RECEIPT_NOT_BOUND'
+  $pre.previous_failed_writer.kind='GENERIC_HOLD'
+  Reject {Get-V3RoutinePredecessorTaskState $pre} 'V3_ROUTINE_UNSUPPORTED_FAILED_PREDECESSOR_HOLD'
+  $pre.PSObject.Properties.Remove('previous_failed_writer')
+  Reject {Get-V3RoutineStop $c} 'V3_ROUTINE_STOP_FORWARD_ONLY_BINDING_HOLD'
+  $pre|Add-Member NoteProperty previous_failed_activation ([pscustomobject]@{kind='OTHER_FAILURE'})
+  Reject {Get-V3RoutinePredecessorTaskState $pre} 'V3_ROUTINE_UNSUPPORTED_FAILED_PREDECESSOR_HOLD'
+  $pre.PSObject.Properties.Remove('previous_failed_activation')
+  $stop.Remove('failed_writer_no_restart')
+  [IO.File]::WriteAllBytes((Join-Path $dir 'stop.completed.json'),$stopBytes)
+  Need ((Get-V3RoutineStop $c).sha -ceq $stopSha) 'ROUTINE_NORMAL_STOP_BINDING_CHANGED'
   $cas=[ordered]@{kind='V3_SAME_SERIES_RUNTIME_REBIND_V1';series_id=$series;epoch_id=$old.cas_epoch.epoch_id;
    approval_sha256=('e'*64);stop_receipt_sha256=$stopSha;transition_sha256=$pre.transition_sha256;
    release_packet_sha256=$pre.release_packet_sha256;previous=$transition.previous;next=$transition.next}
@@ -1431,4 +1510,18 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
   Need (-not (Test-V3RoutineOwnerReadTransient $kind 0)) 'ROUTINE_UNSAFE_NETWORK_RETRY'
  }
  Write-Output 'V3_COORDINATED_TIMING_OFFLINE_PASS'
+}
+
+
+# The standard stage must contain the complete existing same-series pair,
+# including its immutable SQL bytes. Do not repair a staged manifest by hand.
+& {
+ $stageSource=[IO.File]::ReadAllText((Join-Path $root 'tools/stage-minipc-v3-paper-inactive.ps1'))
+ $inventoryMatch=[regex]::Match($stageSource,'(?ms)^\$operatorSource=@\(\s*(.*?)^\)')
+ Need $inventoryMatch.Success 'V3_STANDARD_STAGE_OPERATOR_INVENTORY_MISSING'
+ foreach($path in @('tools/v3-one-time-paper-same-series.ps1','supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql')){
+  Need ($inventoryMatch.Groups[1].Value.Contains("'"+$path+"'") -and (Test-Path -LiteralPath (Join-Path $root $path) -PathType Leaf)) 'V3_STANDARD_STAGE_SAME_SERIES_PAIR_MISSING'
+ }
+ Need ($stageSource.Contains('+ $operatorSource')) 'V3_STANDARD_STAGE_REQUIRED_INVENTORY_CHANGED'
+ Write-Output 'V3_STANDARD_STAGE_SAME_SERIES_PAIR_PASS'
 }
