@@ -1126,6 +1126,15 @@ _R7_FOURTH_FAILED_ACTIVATION_RUNTIME = {
     "strategy_sha256": "3c8ed4b4591d357f3a4b2de17fd9fef7db75d086f8b16c13687c3eb50970a732",
     "manifest_sha256": "5667455424b7e231840c689d462eb17d3caa8b0bc09aeb6c02b86af2f9d71fa8",
 }
+# Exact PR816 signed runtime, committed ordinal 5. It passed technical
+# startup and later terminated in the shared Cloud release guard.
+_R7_FIFTH_FAILED_RUNTIME_PACKET_SHA256 = "9355fa911b0a4010ab1689f5c80786f1b5d5c8355ae42270fcf1a8038b68e0dc"
+_R7_FIFTH_FAILED_RUNTIME = {
+    "repo_sha": "13f25a0d765381c702c81760d69b66087fec7267",
+    "bundle_sha256": "b973200a45fb209e6c1146d8bff1ea9253cda2fa1ef5419c50dfb21fe67b0ea5",
+    "strategy_sha256": "8c34368c75597d3af6eb63f0cc582f72c04f8080212653e21a376678f79e913d",
+    "manifest_sha256": "a8059e163083cfb4cc1cfbe685493705993e2d212591fd14546a08950e03f769",
+}
 _R7_FAILED_ACTIVATION_ANCHOR = {
     "repo_sha": "46c5abbd6af16266c1229943db973dc9d6b2fb4f",
     "bundle_sha256": "e8fda73a022859a3f066ad43a2fc26b2711fa9aed25be7760666290ec82dc85d",
@@ -1159,6 +1168,18 @@ _R7_FOURTH_RECOVERY_ALLOWED_DELTA = _R7_SECOND_RECOVERY_ALLOWED_DELTA | {
     "tools/v3-one-time-release.ps1",
     "tools/minipc-runtime-supervisor.ps1",
 }
+_R7_FIFTH_RECOVERY_REQUIRED_DELTA = _R7_RECOVERY_REQUIRED_DELTA | {
+    "paper_evaluator/v3_paper_minipc_selective_tick_v1.py",
+}
+# PR817/818 were already merged on main before the clock repair. Preserve
+# their existing signed parameter/restart gates; no new parameter approval.
+_R7_FIFTH_RECOVERY_ALLOWED_DELTA = _R7_RECOVERY_ALLOWED_DELTA | _R7_FIFTH_RECOVERY_REQUIRED_DELTA | {
+    "paper_evaluator/v3_paper_position_protection_v1.py",
+    "tools/v3-one-time-paper-release.ps1",
+    "tools/v3-one-time-release.ps1",
+    "tests/test_v3_owner_read_resilience_v1.py",
+    "tests/test_v3_productive_native_bootstrap.py",
+}
 _R7_RECOVERY_REGRESSION_MODULES = (
     "tests.test_v3_paper_native_owner_launcher_v1",
     "tests.test_v3_experimental_paper_technical_gate",
@@ -1177,7 +1198,9 @@ def _r7_failed_activation_parent(binding, series):
                  or (binding.get("previous") == _R7_THIRD_FAILED_ACTIVATION_RUNTIME
                      and binding.get("previous_release_packet_sha256") == _R7_THIRD_FAILED_ACTIVATION_PACKET_SHA256)
                  or (binding.get("previous") == _R7_FOURTH_FAILED_ACTIVATION_RUNTIME
-                     and binding.get("previous_release_packet_sha256") == _R7_FOURTH_FAILED_ACTIVATION_PACKET_SHA256)))
+                     and binding.get("previous_release_packet_sha256") == _R7_FOURTH_FAILED_ACTIVATION_PACKET_SHA256)
+                 or (binding.get("previous") == _R7_FIFTH_FAILED_RUNTIME
+                     and binding.get("previous_release_packet_sha256") == _R7_FIFTH_FAILED_RUNTIME_PACKET_SHA256)))
 
 
 def _retained_same_series_anchor(previous_packet, transition, series):
@@ -1199,7 +1222,12 @@ def _retained_same_series_anchor(previous_packet, transition, series):
             or prior_transition.get("series_id") != series
             or prior_transition.get("next") != transition["previous"]):
         return None
-    if actual == _R7_FOURTH_FAILED_ACTIVATION_PACKET_SHA256:
+    if actual == _R7_FIFTH_FAILED_RUNTIME_PACKET_SHA256:
+        if (prior_transition.get("previous") != _R7_FOURTH_FAILED_ACTIVATION_RUNTIME
+                or prior_transition.get("previous_release_packet_sha256")
+                != _R7_FOURTH_FAILED_ACTIVATION_PACKET_SHA256):
+            return None
+    elif actual == _R7_FOURTH_FAILED_ACTIVATION_PACKET_SHA256:
         if (prior_transition.get("previous") != _R7_THIRD_FAILED_ACTIVATION_RUNTIME
                 or prior_transition.get("previous_release_packet_sha256")
                 != _R7_THIRD_FAILED_ACTIVATION_PACKET_SHA256):
@@ -1498,7 +1526,8 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
             original_runtime = (_R7_FAILED_ACTIVATION_RUNTIME
                                 if previous in (_R7_SECOND_FAILED_ACTIVATION_RUNTIME,
                                                 _R7_THIRD_FAILED_ACTIVATION_RUNTIME,
-                                                _R7_FOURTH_FAILED_ACTIVATION_RUNTIME) else previous)
+                                                _R7_FOURTH_FAILED_ACTIVATION_RUNTIME,
+                                                _R7_FIFTH_FAILED_RUNTIME) else previous)
             pins = (original_runtime["bundle_sha256"], original_runtime["strategy_sha256"])
         if pins is None or _evidence_content_error(name, data, expected_code_sha=pins[0],
                                                     expected_strategy_sha=pins[1], free_rule=True):
@@ -1520,6 +1549,9 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
         if previous == _R7_FOURTH_FAILED_ACTIVATION_RUNTIME:
             required_delta = _R7_FOURTH_RECOVERY_REQUIRED_DELTA
             allowed_delta = _R7_FOURTH_RECOVERY_ALLOWED_DELTA
+        if previous == _R7_FIFTH_FAILED_RUNTIME:
+            required_delta = _R7_FIFTH_RECOVERY_REQUIRED_DELTA
+            allowed_delta = _R7_FIFTH_RECOVERY_ALLOWED_DELTA
         if recovery and (not required_delta.issubset(delta)
                 or not set(delta).issubset(allowed_delta)
                 or any(not delta[p]["previous_sha256"] or not delta[p]["next_sha256"]
