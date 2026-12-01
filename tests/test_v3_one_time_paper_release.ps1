@@ -963,3 +963,102 @@ try{
        $release.Contains('Assert-V3PaperFence $ctx')) 'R7_RECOVERY_FULL_GUARD_SEAM_MISSING'
  Write-Output 'V3_R7_AFTERCARE_RESTART_CLASSIFICATION_OFFLINE_PASS'
 }
+
+
+# Routine chain tests load just the two new functions, never the entrypoint.
+# No live task, credential, Cloud connection or signed authority is exercised.
+& {
+ $tokens=$null;$errors=$null
+ $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'tools/v3-one-time-release.ps1'),[ref]$tokens,[ref]$errors)
+ Need ($errors.Count -eq 0) 'CHAIN_PARSE_FAILURE'
+ foreach($name in @('Get-V3PaperSignedChainPhases','Invoke-V3PaperSignedPhaseChain')){
+  $definition=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true))
+  Need ($definition.Count -eq 1) 'CHAIN_FUNCTION_NOT_UNIQUE'
+  . ([scriptblock]::Create($definition[0].Extent.Text))
+ }
+ $commit='a'*40
+ $release='V3-ONETIME-'+('b'*32)
+ $series='PAPER-V3-20261124T140152Z'
+ $modes=@('PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperActivate')
+ $p=[pscustomobject]@{kind='V3_PAPER_SIGNED_PHASE_CHAIN_V1';release_commit=$commit;release_id=$release;series_id=$series;phases=@()}
+ foreach($mode in $modes){
+  $prefix='C:\Users\ADMIN\Trading\State\fixture-'+$mode
+  $spec=if($mode -cin @('PaperSameSeriesPrepareStart','PaperActivate')){$prefix+'.spec.json'}else{''}
+  $p.phases+= [pscustomobject]@{mode=$mode;plan_json=$prefix+'.plan.json';runtime_spec_json=$spec;
+   approval_json=$prefix+'.approval.json';approval_cms=$prefix+'.approval.cms';
+   reader_json=$prefix+'.reader.json';reader_cms=$prefix+'.reader.cms';ready_json=$prefix+'.ready.json'}
+ }
+ if($env:OS -ceq 'Windows_NT'){
+  Need (@(Get-V3PaperSignedChainPhases $p $commit).Count -eq 4) 'CHAIN_FULL_SEQUENCE_REJECTED'
+  $all=$p.phases;$p.phases=@($all[1],$all[2],$all[3])
+  Need (@(Get-V3PaperSignedChainPhases $p $commit).Count -eq 3) 'CHAIN_SUFFIX_REJECTED'
+  $p.phases=@($all[1],$all[3])
+  Reject {Get-V3PaperSignedChainPhases $p $commit} 'V3_CHAIN_PHASE_ORDER_OR_FIELDS_HOLD'
+  $p.phases=$all
+  $saved=$all[3].approval_json;$all[3].approval_json='C:\Users\ADMIN\Trading\..\outside.json'
+  Reject {Get-V3PaperSignedChainPhases $p $commit} 'V3_CHAIN_LOCAL_PATH_HOLD'
+  $all[3].approval_json=$saved
+  $saved=$all[3].ready_json;$all[3].ready_json=$all[2].ready_json
+  Reject {Get-V3PaperSignedChainPhases $p $commit} 'V3_CHAIN_READY_ALIAS_HOLD'
+  $all[3].ready_json=$saved
+ }else{
+  $p.phases=@($p.phases[0],$p.phases[3])
+  Reject {Get-V3PaperSignedChainPhases $p $commit} 'V3_CHAIN_PHASE_ORDER_OR_FIELDS_HOLD'
+ }
+ # Exercise actual sequencing with local disposable files and a mocked
+ # already-existing native operator. These fixtures convey no authority.
+ & {
+  $dir=Join-Path ([IO.Path]::GetTempPath()) ('v3-chain-test-'+[guid]::NewGuid().ToString('N'))
+  $null=New-Item -ItemType Directory -Path $dir
+  try{
+   $scopes=@('V3_PAPER_SAME_SERIES_STOP','V3_PAPER_SAME_SERIES_REBIND','V3_PAPER_SAME_SERIES_PREPARE_START','V3_PAPER_ACTIVATE')
+   $rows=@()
+   for($i=0;$i -lt $modes.Count;$i++){
+    $prefix=Join-Path $dir ([string]$i)
+    $row=[pscustomobject]@{mode=$modes[$i];plan_json=$prefix+'.plan.json';runtime_spec_json='';
+     approval_json=$prefix+'.approval.json';approval_cms=$prefix+'.approval.cms';
+     reader_json=$prefix+'.reader.json';reader_cms=$prefix+'.reader.cms';ready_json=$prefix+'.ready.json'}
+    if($i -ge 2){$row.runtime_spec_json=$prefix+'.spec.json';[IO.File]::WriteAllText($row.runtime_spec_json,'{}')}
+    foreach($name in @('plan_json','approval_cms','reader_json','reader_cms')){[IO.File]::WriteAllText($row.$name,'{}')}
+    [IO.File]::WriteAllText($row.approval_json,(@{release_id=$release;release_commit=$commit;scope=$scopes[$i]}|ConvertTo-Json -Compress))
+    [IO.File]::WriteAllText($row.ready_json,(@{release_id=$release}|ConvertTo-Json -Compress))
+    $rows+=$row
+   }
+   function Get-V3PaperSignedChainPhases($Plan,[string]$Commit){return $rows}
+   function Read-V3ReleaseLocalBytes([string]$Path,[int]$MaxBytes=65536){return ,([IO.File]::ReadAllBytes($Path))}
+   $fixture=@{calls=@();fail='';badResult=''}
+   function Invoke-V3OneTimePaperRelease {
+    param($Mode,$PackageRoot,$ExpectedReleaseCommit,$AuthorityAdmissionJson,$ExpectedAuthorityAdmissionSha256,
+     $PaperPlanJson,$RuntimeSpecJson,$ApprovalJson,$ApprovalCms,$HostReceiptJson,$HostReceiptCms,$PostgresPassword,$CaFile)
+    $fixture.calls+= $Mode
+    if($Mode -ceq $fixture.fail){throw 'FIXTURE_NATIVE_ERROR'}
+    if($Mode -ceq $fixture.badResult){return @{kind='WRONG_KIND'}}
+    switch($Mode){
+     'PaperSameSeriesStop'{return @{kind='V3_SAME_SERIES_STOP_RETURNED';writer_started=$false;cloud_cas_performed=$false}}
+     'PaperSameSeriesRebind'{return @{kind='V3_SAME_SERIES_CAS_RETURNED_INDEPENDENT_READER_REQUIRED';writer_started=$false;retry_authorized=$false}}
+     'PaperSameSeriesPrepareStart'{return @{kind='V3_SAME_SERIES_DISABLED_START_PREPARED_V1';writer_started=$false}}
+     'PaperActivate'{return @{kind='V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1';release_commit=$commit;series_id=$series;writer_pid=123}}
+    }
+    throw 'FIXTURE_UNEXPECTED_PHASE'
+   }
+   $result=Invoke-V3PaperSignedPhaseChain $p $commit 'fixture' 'fixture' ('c'*64) $null '' 1
+   Need (($fixture.calls -join '|') -ceq ($modes -join '|')) 'CHAIN_DISPATCH_ORDER'
+   Need ($result.completed_phases.Count -eq 4 -and -not $result.paper_operational_claimed -and -not $result.retry_authorized) 'CHAIN_HEALTH_NOT_CLOUD_ACK'
+   $fixture.calls=@();$fixture.fail='PaperSameSeriesRebind'
+   Reject {Invoke-V3PaperSignedPhaseChain $p $commit 'fixture' 'fixture' ('c'*64) $null '' 1} 'V3_CHAIN_HOLD_NO_RETRY PaperSameSeriesRebind'
+   Need (($fixture.calls -join '|') -ceq 'PaperSameSeriesStop|PaperSameSeriesRebind') 'CHAIN_DISPATCHED_AFTER_FAILURE'
+   $fixture.calls=@();$fixture.fail='';$fixture.badResult='PaperSameSeriesPrepareStart'
+   Reject {Invoke-V3PaperSignedPhaseChain $p $commit 'fixture' 'fixture' ('c'*64) $null '' 1} 'V3_CHAIN_NATIVE_RESULT_HOLD'
+   Need ($fixture.calls.Count -eq 3) 'CHAIN_ACTIVATED_AFTER_BAD_PREPARE'
+   $fixture.calls=@();$fixture.badResult=''
+   [IO.File]::WriteAllText($rows[1].approval_json,(@{release_id=('V3-ONETIME-'+('d'*32));release_commit=$commit;scope=$scopes[1]}|ConvertTo-Json -Compress))
+   Reject {Invoke-V3PaperSignedPhaseChain $p $commit 'fixture' 'fixture' ('c'*64) $null '' 1} 'V3_CHAIN_APPROVAL_IDENTITY_HOLD'
+   Need ($fixture.calls.Count -eq 1) 'CHAIN_DISPATCHED_WRONG_RELEASE'
+   $fixture.calls=@()
+   Remove-Item -LiteralPath $rows[0].ready_json
+   Reject {Invoke-V3PaperSignedPhaseChain $p $commit 'fixture' 'fixture' ('c'*64) $null '' 1} 'V3_CHAIN_INPUT_NOT_READY'
+   Need ($fixture.calls.Count -eq 0) 'CHAIN_DISPATCHED_WITHOUT_READY_INPUT'
+  }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
+ }
+ Write-Output 'V3_PAPER_SIGNED_PHASE_CHAIN_OFFLINE_PASS'
+}
