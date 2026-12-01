@@ -1159,3 +1159,27 @@ try{
        -not $source.Contains('Set-ScheduledTask') -and -not $source.Contains('Invoke-V3PaperSameSeriesRebind')) 'ROUTINE_RESTART_CHANGED_RELEASE_AUTHORITY'
  Write-Output 'V3_PAPER_ROUTINE_RESTART_OFFLINE_PASS'
 }
+
+# Parameter-only approval is bound to the exact runtime and forward version.
+& {
+ $ctx=[pscustomobject]@{commit=('a'*40);plan=[pscustomobject]@{series_id='PAPER-V3-20261124T140152Z';strategy_sha256=('b'*64)};
+  authorization=[pscustomobject]@{approval_sha256=('c'*64);claims=[pscustomobject]@{release_id=('V3-ONETIME-'+('d'*32));scope='V3_PAPER_RUNTIME_UNTIL_REVOKED'}}}
+ $p=[pscustomobject]@{kind='V3_PAPER_POSITION_PARAMETER_UPDATE_V1';release_id=$ctx.authorization.claims.release_id;
+  runtime_approval_sha256=$ctx.authorization.approval_sha256;release_commit=$ctx.commit;series_id=$ctx.plan.series_id;
+  strategy_fingerprint_sha256=$ctx.plan.strategy_sha256;version=1;previous_update_sha256=$null;contract=$null}
+ Assert-V3PaperParameterPayload $p $ctx
+ $p.version=2
+ Reject {Assert-V3PaperParameterPayload $p $ctx} 'V3_PARAMETER_SIGNED_RUNTIME_OR_VERSION_HOLD'
+ $p.previous_update_sha256=('e'*64)
+ Assert-V3PaperParameterPayload $p $ctx
+ $p.runtime_approval_sha256=('f'*64)
+ Reject {Assert-V3PaperParameterPayload $p $ctx} 'V3_PARAMETER_SIGNED_RUNTIME_OR_VERSION_HOLD'
+ $p.runtime_approval_sha256=$ctx.authorization.approval_sha256
+ $p.contract=[pscustomobject]@{kind='V3_POSITION_EXECUTION_CONTRACT_V1';series_id=$p.series_id;
+  strategy_fingerprint_sha256=$p.strategy_fingerprint_sha256;explicit_owner_strategy_decision='NOT_APPROVED';
+  owner_strategy_decision_sha256=('1'*64);economic_evidence_sha256=('2'*64)}
+ Reject {Assert-V3PaperParameterPayload $p $ctx} 'V3_PARAMETER_CONTRACT_APPROVAL_HOLD'
+ $p.contract.explicit_owner_strategy_decision='APPROVED_PAPER_EXIT_PARAMETERS_AND_BUDGET'
+ Assert-V3PaperParameterPayload $p $ctx
+ Write-Output 'V3_PAPER_PARAMETER_PAYLOAD_OFFLINE_PASS'
+}
