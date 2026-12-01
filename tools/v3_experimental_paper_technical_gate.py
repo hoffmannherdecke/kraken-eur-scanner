@@ -1090,6 +1090,71 @@ def _evidence_content_error(
 
 
 # BEGIN PR692 ORIGINAL PROOF REUSE
+# The accepted PR808 packet is an immutable, independently validated
+# same-series predecessor, not another PR699/700 historical packet.
+# Admit only this measured failed activation and its exact original lineage.
+_R7_FAILED_ACTIVATION_PACKET_SHA256 = "dcace4a7c55282cbe3dc92132b48dd440d4e6b98805635d92a4151c99c88c9d6"
+_R7_FAILED_ACTIVATION_RUNTIME = {
+    "repo_sha": "9e961939b75bc886e6919e747489280dc0f92d68",
+    "bundle_sha256": "1d79594077ea4de86bdd28ca60715c9b83bccfd016f23ad82debe45d5f9db0ab",
+    "strategy_sha256": "496cb269e98d218709e1faaf22a6843a6e330435298ec72256c2055fe86b0b92",
+    "manifest_sha256": "6815fb8639c224b446c0c7aff6a24a5a4e3927b606efb8094eb12e97f37073a7",
+}
+_R7_FAILED_ACTIVATION_ANCHOR = {
+    "repo_sha": "46c5abbd6af16266c1229943db973dc9d6b2fb4f",
+    "bundle_sha256": "e8fda73a022859a3f066ad43a2fc26b2711fa9aed25be7760666290ec82dc85d",
+    "strategy_sha256": "35059691d501518f7bffd0b357b3f8a401731b02b906d1a76cc6a404f1c95fcd",
+    "manifest_sha256": "609258d3f97386b462560e2cfe5eb06d66f20794884e2fa76f1133fc8e7b17b3",
+}
+_R7_RECOVERY_REQUIRED_DELTA = frozenset({
+    "paper_evaluator/v3_paper_minipc_native_launcher_v1.py",
+    "tools/v3-one-time-paper-same-series.ps1",
+    "tools/v3_experimental_paper_technical_gate.py",
+})
+_R7_RECOVERY_ALLOWED_DELTA = _R7_RECOVERY_REQUIRED_DELTA | {
+    "tests/test_v3_paper_native_owner_launcher_v1.py",
+    "tests/test_v3_experimental_paper_technical_gate.py",
+    "tests/test_v3_one_time_paper_release.ps1",
+}
+_R7_RECOVERY_REGRESSION_MODULES = (
+    "tests.test_v3_paper_native_owner_launcher_v1",
+    "tests.test_v3_experimental_paper_technical_gate",
+)
+
+
+def _r7_failed_activation_parent(binding, series):
+    return (isinstance(binding, dict)
+            and series == "PAPER-V3-20261124T140152Z"
+            and binding.get("kind") == "V3_SAME_SERIES_RUNTIME_TRANSITION_V1"
+            and binding.get("series_id") == series
+            and binding.get("previous") == _R7_FAILED_ACTIVATION_RUNTIME
+            and binding.get("previous_release_packet_sha256") == _R7_FAILED_ACTIVATION_PACKET_SHA256)
+
+
+def _retained_same_series_anchor(previous_packet, transition, series):
+    """Select the original proof anchor without relabelling a prior packet."""
+    actual = hashlib.sha256(json.dumps(previous_packet, sort_keys=True,
+        separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+    if actual != transition.get("previous_release_packet_sha256"):
+        return None
+    if ("same_series_runtime_transition" not in previous_packet
+            and previous_packet.get("historical_proof_reuse") ==
+                "PR699_PR700_EXACT_POSTCAS_REUSE_20261124_V1"):
+        return transition["previous"]
+    if (not _r7_failed_activation_parent(transition, series)
+            or actual != _R7_FAILED_ACTIVATION_PACKET_SHA256
+            or "historical_proof_reuse" in previous_packet):
+        return None
+    prior_transition = previous_packet.get("same_series_runtime_transition")
+    if (not isinstance(prior_transition, dict)
+            or prior_transition.get("kind") != "V3_SAME_SERIES_RUNTIME_TRANSITION_V1"
+            or prior_transition.get("series_id") != series
+            or prior_transition.get("next") != transition["previous"]
+            or prior_transition.get("previous") != _R7_FAILED_ACTIVATION_ANCHOR):
+        return None
+    return _R7_FAILED_ACTIVATION_ANCHOR
+
+
 def _same_series_runtime_transition_error(
         name: str, data: bytes, packet: dict[str, Any],
         postcas_runtime_series: str | None) -> str | None:
@@ -1185,9 +1250,11 @@ def _same_series_runtime_transition_error(
             "old_supervisor_intake_rearm_fence_tested",
             "unknown_python_worker_blocks_unclassified",
             "partial_restore_keeps_fence_until_actual_worker_ack",
-            "compatible_rollback_runtime_tested",
             "original_positions_journal_and_ack_preserved_tested",
-        )
+        ) + (("failed_activation_forward_only_hold_tested",
+              "failed_activation_restore_rejected_before_cloud_commit_tested")
+             if _r7_failed_activation_parent(binding, postcas_runtime_series)
+             else ("compatible_rollback_runtime_tested",))
         cloud_checks = (
             "single_active_unique_index_present",
             "expected_runtime_identity_cas_dry_run_passed",
@@ -1260,10 +1327,14 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
     """
     prefix = name + " retained same-series scope: "
     try:
-        if (name not in _SAME_SERIES_RETAINED_ORIGINALS
+        recovery = _r7_failed_activation_parent(packet.get("same_series_runtime_transition"), series)
+        original_sha = hashlib.sha256(data).hexdigest()
+        if ((name not in _SAME_SERIES_RETAINED_ORIGINALS
+                and (not recovery or name not in PROOFS or name == "V3_SINGLE_WRITER_FENCE_CLOUD_CAS_DRYRUN"))
                 or packet.get("primary_decision_route") != FREE_RULE_ROUTE
                 or "historical_proof_reuse" in packet
-                or hashlib.sha256(data).hexdigest() != _SAME_SERIES_RETAINED_ORIGINALS[name]):
+                or (name in _SAME_SERIES_RETAINED_ORIGINALS
+                    and original_sha != _SAME_SERIES_RETAINED_ORIGINALS[name])):
             return prefix + "exact original envelope and separate current transition required"
 
         def bounded(path, limit, base):
@@ -1301,8 +1372,8 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
         review = originals["WORK"]["original_record"]
         previous_packet = json.loads(bounded(
             research / "same-series-previous-release-packet.json", 65536, research))
-        if (digest(previous_packet) != transition["previous_release_packet_sha256"]
-                or previous_packet.get("historical_proof_reuse") != "PR699_PR700_EXACT_POSTCAS_REUSE_20261124_V1"
+        anchor = _retained_same_series_anchor(previous_packet, transition, series)
+        if (anchor is None
                 or previous_packet.get("primary_decision_route") != FREE_RULE_ROUTE
                 or previous_packet.get("code_fingerprint_sha256") != previous["bundle_sha256"]
                 or previous_packet.get("strategy_fingerprint_sha256") != previous["strategy_sha256"]
@@ -1346,7 +1417,20 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
         if hashlib.sha256(bounded(old_gate, 524288, old_stage)).hexdigest() != old_inventory.get(
                 "tools/v3_experimental_paper_technical_gate.py"):
             return prefix + "prior actual validator bytes mismatch"
-        pins = _pr692_original_proof_pins(pr699=True, postcas_reuse=True, stage_root=old_stage)
+        if name in _SAME_SERIES_RETAINED_ORIGINALS:
+            anchor_stage = stage.parent / ("V3Paper-INACTIVE-" + anchor["repo_sha"][:12])
+            if anchor_stage != old_stage:
+                anchor_inventory = inventory(anchor_stage, anchor)
+                anchor_gate = anchor_stage / "tools/v3_experimental_paper_technical_gate.py"
+                if hashlib.sha256(bounded(anchor_gate, 524288, anchor_stage)).hexdigest() != anchor_inventory.get(
+                        "tools/v3_experimental_paper_technical_gate.py"):
+                    return prefix + "original anchor validator bytes mismatch"
+            pins = _pr692_original_proof_pins(pr699=True, postcas_reuse=True, stage_root=anchor_stage)
+        else:
+            # PR808 already verified this exact envelope against its own runtime.
+            # The prior packet hash, original proof row and actual current delta
+            # remain mandatory; no source or proof byte is rewritten.
+            pins = (previous["bundle_sha256"], previous["strategy_sha256"])
         if pins is None or _evidence_content_error(name, data, expected_code_sha=pins[0],
                                                     expected_strategy_sha=pins[1], free_rule=True):
             return prefix + "original scoped provenance not verified against prior stage"
@@ -1356,12 +1440,17 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
                  if old_inventory.get(p) != new_inventory.get(p)}
         if not delta:
             return prefix + "runtime transition requires actual source delta"
+        if recovery and (not _R7_RECOVERY_REQUIRED_DELTA.issubset(delta)
+                or not set(delta).issubset(_R7_RECOVERY_ALLOWED_DELTA)
+                or any(not delta[p]["previous_sha256"] or not delta[p]["next_sha256"]
+                       for p in _R7_RECOVERY_REQUIRED_DELTA)):
+            return prefix + "failed activation recovery is limited to the exact affected source scopes"
         delta_sha = digest(delta)
         regression = host["retained_scope_regressions"][name]
-        modules = _SAME_SERIES_RETAINED_MODULES[name]
+        modules = (_R7_RECOVERY_REGRESSION_MODULES if recovery else _SAME_SERIES_RETAINED_MODULES[name])
         if (regression.get("kind") != "V3_RETAINED_SCOPE_TARGETED_REGRESSION_V1"
                 or regression.get("proof_id") != name
-                or regression.get("original_envelope_sha256") != _SAME_SERIES_RETAINED_ORIGINALS[name]
+                or regression.get("original_envelope_sha256") != original_sha
                 or regression.get("next_runtime") != successor
                 or regression.get("source_delta_sha256") != delta_sha
                 or regression.get("test_modules") != list(modules)
@@ -1397,7 +1486,7 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
         dispositions = scoped["changed_files"]
         if (scoped.get("kind") != "V3_SAME_SERIES_RETAINED_ORIGINAL_SCOPE_V1"
                 or scoped.get("proof_id") != name
-                or scoped.get("original_envelope_sha256") != _SAME_SERIES_RETAINED_ORIGINALS[name]
+                or scoped.get("original_envelope_sha256") != original_sha
                 or scoped.get("previous_release_packet_sha256") != transition["previous_release_packet_sha256"]
                 or scoped.get("next_runtime") != successor
                 or scoped.get("source_delta_sha256") != delta_sha
@@ -1917,8 +2006,9 @@ def validate_experimental_paper_packet(root: Path, revision: str,
             content_error = _same_series_runtime_transition_error(
                 name, data, packet, postcas_runtime_series)
         elif (content_error and "same_series_runtime_transition" in packet
-                and name in _SAME_SERIES_RETAINED_ORIGINALS
-                and digest == _SAME_SERIES_RETAINED_ORIGINALS[name]):
+                and ((name in _SAME_SERIES_RETAINED_ORIGINALS
+                      and digest == _SAME_SERIES_RETAINED_ORIGINALS[name])
+                     or _r7_failed_activation_parent(packet["same_series_runtime_transition"], postcas_runtime_series))):
             content_error = _same_series_retained_scope_error(
                 root, name, data, packet, postcas_runtime_series, by_id)
         elif content_error and retained_pins and retained.get(name) == digest:
