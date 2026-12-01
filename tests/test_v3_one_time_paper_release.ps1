@@ -1037,7 +1037,6 @@ try{
     $rows+=$row
    }
    function Get-V3PaperSignedChainPhases($Plan,[string]$Commit){return $rows}
-   function Read-V3ReleaseLocalBytes([string]$Path,[int]$MaxBytes=65536){return ,([IO.File]::ReadAllBytes($Path))}
    $fixture=@{calls=@();fail='';badResult=''}
    function Invoke-V3OneTimePaperRelease {
     param($Mode,$PackageRoot,$ExpectedReleaseCommit,$AuthorityAdmissionJson,$ExpectedAuthorityAdmissionSha256,
@@ -1053,22 +1052,22 @@ try{
     }
     throw 'FIXTURE_UNEXPECTED_PHASE'
    }
-   $result=Invoke-V3PaperSignedPhaseChain $p $commit 'fixture' 'fixture' ('c'*64) $null '' 1
+   $result=Invoke-V3PaperSignedPhaseChain $p $commit $root 'fixture' ('c'*64) $null '' 1
    Need (($fixture.calls -join '|') -ceq ($modes -join '|')) 'CHAIN_DISPATCH_ORDER'
    Need ($result.completed_phases.Count -eq 4 -and -not $result.paper_operational_claimed -and -not $result.retry_authorized) 'CHAIN_HEALTH_NOT_CLOUD_ACK'
    $fixture.calls=@();$fixture.fail='PaperSameSeriesRebind'
-   Reject {Invoke-V3PaperSignedPhaseChain $p $commit 'fixture' 'fixture' ('c'*64) $null '' 1} 'V3_CHAIN_HOLD_NO_RETRY PaperSameSeriesRebind'
+   Reject {Invoke-V3PaperSignedPhaseChain $p $commit $root 'fixture' ('c'*64) $null '' 1} 'V3_CHAIN_HOLD_NO_RETRY PaperSameSeriesRebind'
    Need (($fixture.calls -join '|') -ceq 'PaperSameSeriesStop|PaperSameSeriesRebind') 'CHAIN_DISPATCHED_AFTER_FAILURE'
    $fixture.calls=@();$fixture.fail='';$fixture.badResult='PaperSameSeriesPrepareStart'
-   Reject {Invoke-V3PaperSignedPhaseChain $p $commit 'fixture' 'fixture' ('c'*64) $null '' 1} 'V3_CHAIN_NATIVE_RESULT_HOLD'
+   Reject {Invoke-V3PaperSignedPhaseChain $p $commit $root 'fixture' ('c'*64) $null '' 1} 'V3_CHAIN_NATIVE_RESULT_HOLD'
    Need ($fixture.calls.Count -eq 3) 'CHAIN_ACTIVATED_AFTER_BAD_PREPARE'
    $fixture.calls=@();$fixture.badResult=''
    [IO.File]::WriteAllText($rows[1].approval_json,(@{release_id=('V3-ONETIME-'+('d'*32));release_commit=$commit;scope=$scopes[1]}|ConvertTo-Json -Compress))
-   Reject {Invoke-V3PaperSignedPhaseChain $p $commit 'fixture' 'fixture' ('c'*64) $null '' 1} 'V3_CHAIN_APPROVAL_IDENTITY_HOLD'
+   Reject {Invoke-V3PaperSignedPhaseChain $p $commit $root 'fixture' ('c'*64) $null '' 1} 'V3_CHAIN_APPROVAL_IDENTITY_HOLD'
    Need ($fixture.calls.Count -eq 1) 'CHAIN_DISPATCHED_WRONG_RELEASE'
    $fixture.calls=@()
    Remove-Item -LiteralPath $rows[0].ready_json
-   Reject {Invoke-V3PaperSignedPhaseChain $p $commit 'fixture' 'fixture' ('c'*64) $null '' 1} 'V3_CHAIN_INPUT_NOT_READY'
+   Reject {Invoke-V3PaperSignedPhaseChain $p $commit $root 'fixture' ('c'*64) $null '' 1} 'V3_CHAIN_INPUT_NOT_READY'
    Need ($fixture.calls.Count -eq 0) 'CHAIN_DISPATCHED_WITHOUT_READY_INPUT'
   }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
  }
