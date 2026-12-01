@@ -221,8 +221,14 @@ function Invoke-V3PaperSignedPhaseChain {
    }
    # Native execution can force-reload the shared module into its own scope.
    # Restore the original reviewed exports locally before reading next input.
-   Import-Module (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Force -Scope Local
-   $ready=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $row.ready_json 16384)
+   $modulePath=Join-Path $Root 'tools/v3-one-time-release-authorization.psm1'
+   $module=@(Microsoft.PowerShell.Core\Import-Module -Name $modulePath -Force -Scope Local -PassThru -ErrorAction Stop |
+    Where-Object {$_.Path -ieq [IO.Path]::GetFullPath($modulePath)})
+   if($module.Count -ne 1){throw 'V3_CHAIN_AUTHORIZATION_MODULE_HOLD'}
+   $readBytes=$module[0].ExportedCommands['Read-V3ReleaseLocalBytes']
+   $readJson=$module[0].ExportedCommands['Read-V3ReleaseJson']
+   if($null -eq $readBytes -or $null -eq $readJson){throw 'V3_CHAIN_AUTHORIZATION_EXPORT_HOLD'}
+   $ready=& $readJson -ObjectScopedKeys (& $readBytes $row.ready_json 16384)
    if([string]$ready.release_id -cne [string]$Plan.release_id){throw 'V3_CHAIN_READY_RELEASE_HOLD'}
    # Retain exact input files through native dispatch. The existing
    # native operator still independently verifies CMS, inventory, reader,
@@ -230,13 +236,16 @@ function Invoke-V3PaperSignedPhaseChain {
    $inputs=@($row.approval_json,$row.approval_cms,$row.reader_json,$row.reader_cms,$row.plan_json)
    if($row.runtime_spec_json){$inputs+=$row.runtime_spec_json}
    foreach($file in $inputs){
-    $null=Read-V3ReleaseLocalBytes $file
+    $null=& $readBytes $file
     $leases+= [IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
    }
-   $header=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes $row.approval_json)
+   $header=& $readJson (& $readBytes $row.approval_json)
    if([string]$header.release_id -cne [string]$Plan.release_id -or
       [string]$header.release_commit -cne $Commit -or
       [string]$header.scope -cne $scopes[$phase]){throw 'V3_CHAIN_APPROVAL_IDENTITY_HOLD'}
+   $phasePlan=& $readJson -ObjectScopedKeys (& $readBytes $row.plan_json)
+   if([string]$phasePlan.series_id -cne [string]$Plan.series_id -or
+      [string]$phasePlan.repo_sha -cne $Commit){throw 'V3_CHAIN_PHASE_PLAN_IDENTITY_HOLD'}
    $params=@{Mode=$phase;PackageRoot=$Root;ExpectedReleaseCommit=$Commit;
     AuthorityAdmissionJson=$Admission;ExpectedAuthorityAdmissionSha256=$AdmissionSha;
     PaperPlanJson=[string]$row.plan_json;RuntimeSpecJson=[string]$row.runtime_spec_json;
