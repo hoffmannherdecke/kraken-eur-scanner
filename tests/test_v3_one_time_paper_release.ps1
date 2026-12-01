@@ -739,3 +739,74 @@ try{
   [IO.File]::Exists((Join-Path $tmp 'fence.json.test.rollback'))) 'CONFIRMED_WORKERS_NOT_ARCHIVED'
  Write-Output 'V3_PAPER_RELEASE_OFFLINE_CMS_SQL_LATCH_RESUME_ROLLBACK_PASS'
 }finally{Remove-Item $tmp -Recurse -Force;$cert.Dispose();$rsa.Dispose()}
+
+# R7 aftercare restart classification: offline, no Task, Cloud or host mutation.
+& {
+ $now=[datetimeoffset]::Parse('2026-12-01T07:45:00Z')
+ $series='PAPER-V3-20261124T140152Z'
+ function R7Role([string]$name,[string]$mode,[int]$startAge,[bool]$fresh=$true,[string]$state='Running'){
+  [pscustomobject]@{task_name=$name;state=$state;principal_is_system=$true;action_count=1;
+   multiple_instances='IgnoreNew';native_scheduler_xml_status='READ';action_sha256=('a'*64);
+   documented_script_basename_hint_matches=$true;paper_task_mode=$mode;
+   last_run_utc=$now.AddSeconds(-$startAge).ToString('o');heartbeat_status='HEALTHY';
+   heartbeat_fresh_for_role=$fresh}
+ }
+ function R7Life([int]$age){
+  [pscustomobject]@{schema_version=1;kind='V2R4_PAPER_LIFECYCLE_HEARTBEAT_V1';status='HEALTHY';
+   paper_only=$true;order_api=$false;real_money_actions=$false;checked_at_utc=$now.AddSeconds(-$age).ToString('o');
+   errors=@();ran=@('paper_followup.py','paper_position_tracker.py','recheck_reconciliation')}
+ }
+ function R7Sync([int]$age){
+  [pscustomobject]@{schema_version=1;kind='V2R4_PAPER_CLOUD_SYNC_HEARTBEAT_V1';status='HEALTHY';
+   paper_only=$true;order_api=$false;real_money_actions=$false;checked_at_utc=$now.AddSeconds(-$age).ToString('o');
+   mode='CLOSED_ORIGINAL_AFTERCARE';series_id='PAPER-V2R4-20261009T110135Z';successor_series_id=$series}
+ }
+ $l=R7Role 'CryptoMiniPC-V2R4PaperLifecycle' 'lifecycle' 92 $false 'Ready'
+ $c=R7Role 'CryptoMiniPC-V2R4PaperCloudSync' 'UNREAD' 210
+ $observed=[pscustomobject]@{physical_v2r4_paper_task_readback=@($l,$c)}
+ $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 125) (R7Sync 40) $series $now
+ Need ($d.lifecycle -ceq 'RESTART_WAIT' -and $d.cloudsync -ceq 'READY') 'R7_LIFECYCLE_RESTART_NOT_ISOLATED'
+ $l.state='Running';$l.heartbeat_fresh_for_role=$true
+ $c.last_run_utc=$now.AddSeconds(-45).ToString('o');$c.heartbeat_fresh_for_role=$false
+ $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 10) (R7Sync 60) $series $now
+ Need ($d.lifecycle -ceq 'READY' -and $d.cloudsync -ceq 'RESTART_WAIT') 'R7_STAGGERED_CLOUDSYNC_RESTART_NOT_ISOLATED'
+ $c.heartbeat_fresh_for_role=$true
+ $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 10) (R7Sync 20) $series $now
+ Need ($d.lifecycle -ceq 'READY' -and $d.cloudsync -ceq 'READY') 'R7_FRESH_AFTERCARE_NOT_RECOGNIZED'
+ # Previous execution heartbeat is not current, even if its age is below 180 seconds.
+ $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 125) (R7Sync 20) $series $now
+ Need ($d.lifecycle -ceq 'RESTART_WAIT') 'R7_PRE_RESTART_HEARTBEAT_TREATED_AS_CURRENT'
+ $l.last_run_utc=$now.AddSeconds(-181).ToString('o');$l.heartbeat_fresh_for_role=$false
+ $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 200) (R7Sync 20) $series $now
+ Need ($d.lifecycle -ceq 'RESTART_EVIDENCE_EXPIRED') 'R7_UNBOUNDED_RESTART_ACCEPTED'
+ $l.last_run_utc=$now.AddSeconds(-900).ToString('o')
+ $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 200) (R7Sync 20) $series $now
+ Need ($d.lifecycle -ceq 'HISTORICAL_DELAY') 'R7_HISTORICAL_CURRENT_EXECUTION_CLASSIFICATION_LOST'
+ $l.last_run_utc=$now.AddSeconds(-92).ToString('o')
+ foreach($bad in @('principal','xml','mode','disabled','missing','orders','series','future','old')){
+  $l=R7Role 'CryptoMiniPC-V2R4PaperLifecycle' 'lifecycle' 92 $false 'Ready'
+  $c=R7Role 'CryptoMiniPC-V2R4PaperCloudSync' 'UNREAD' 210
+  $observed.physical_v2r4_paper_task_readback=@($l,$c)
+  $life=R7Life 125;$sync=R7Sync 40
+  switch($bad){
+   principal{$l.principal_is_system=$false}
+   xml{$l.native_scheduler_xml_status='UNREAD'}
+   mode{$l.paper_task_mode='candidates'}
+   disabled{$l.state='Disabled'}
+   missing{$life=$null}
+   orders{$life.order_api=$true}
+   series{$sync.successor_series_id='PAPER-V3-20990101T000000Z'}
+   future{$l.last_run_utc=$now.AddSeconds(1).ToString('o')}
+   old{$life.checked_at_utc=$now.AddSeconds(-400).ToString('o')}
+  }
+  $d=Get-V3PaperAftercareRestartDiagnostic $observed $life $sync $series $now
+  Need ($d.lifecycle -cnotin @('READY','RESTART_WAIT','HISTORICAL_DELAY') -or
+        $d.cloudsync -cnotin @('READY','RESTART_WAIT','HISTORICAL_DELAY')) ('R7_UNKNOWN_OR_SECURITY_FAILURE_CLASSIFIED_TRANSIENT_'+$bad)
+ }
+ $release=(Get-Command Invoke-V3OneTimePaperRelease).ScriptBlock.ToString()
+ Need ($release.Contains('-ObserveAftercareRestart:$repeated') -and
+       $release.Contains('-not $RequireFreshAftercare') -and
+       $release.Contains('V3_NATIVE_AFTERCARE_DIAGNOSTIC_V1') -and
+       $release.Contains('Assert-V3PaperFence $ctx')) 'R7_RECOVERY_FULL_GUARD_SEAM_MISSING'
+ Write-Output 'V3_R7_AFTERCARE_RESTART_CLASSIFICATION_OFFLINE_PASS'
+}

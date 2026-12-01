@@ -310,7 +310,7 @@ foreach($name in @(
    $record.state=[string]$oldTask.State
    $oldInfo=$oldTask | Get-ScheduledTaskInfo -ErrorAction Stop
    $record.last_run_utc=$oldInfo.LastRunTime.ToUniversalTime().ToString('o')
-   $record.last_task_result=[int]$oldInfo.LastTaskResult
+   $record.last_task_result=[long]$oldInfo.LastTaskResult
    $record.principal_is_system=([string]$oldTask.Principal.UserId -in @('SYSTEM','NT AUTHORITY\SYSTEM','S-1-5-18'))
    $record.restart_count=[int]$oldTask.Settings.RestartCount
    $record.restart_interval=[string]$oldTask.Settings.RestartInterval

@@ -17,10 +17,12 @@ param(
  [string]$CoordinatedHandoffNonce='',
  [string]$PaperPlanJson='', [string]$RuntimeSpecJson='',
  [string]$HostReceiptJson='', [string]$HostReceiptCms='',
- [switch]$ReplaceExistingCas
+ [switch]$ReplaceExistingCas,
+ [switch]$RequireFreshAftercare
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
+if($RequireFreshAftercare -and $Mode -cne 'PaperHostReadback'){throw 'V3_PAPER_AFTERCARE_RECHECK_MODE_HOLD'}
 Import-Module (Join-Path $PSScriptRoot 'v3-one-time-release-authorization.psm1') -Force
 
 function Assert-V3OriginalInteractiveOwner {
@@ -161,7 +163,7 @@ if($Mode -in @('PaperOpenEpoch','PaperSealEpoch','PaperPrepare','PaperStop','Pap
  Invoke-V3OneTimePaperRelease -Mode $Mode -PackageRoot $PackageRoot -ApprovalJson $ApprovalJson -ApprovalCms $ApprovalCms `
   -AuthorityAdmissionJson $AuthorityAdmissionJson -ExpectedAuthorityAdmissionSha256 $ExpectedAuthorityAdmissionSha256 `
   -ExpectedReleaseCommit $ExpectedReleaseCommit -PaperPlanJson $PaperPlanJson -RuntimeSpecJson $RuntimeSpecJson `
-  -HostReceiptJson $HostReceiptJson -HostReceiptCms $HostReceiptCms -PostgresPassword $PostgresPassword -CaFile $CaFile -ReplaceExistingCas:$ReplaceExistingCas |
+  -HostReceiptJson $HostReceiptJson -HostReceiptCms $HostReceiptCms -PostgresPassword $PostgresPassword -CaFile $CaFile -ReplaceExistingCas:$ReplaceExistingCas -RequireFreshAftercare:$RequireFreshAftercare |
   ConvertTo-Json -Depth 24 -Compress
  }catch{
   if($Mode -in @('PaperHostReadback','PaperRuntimeBootstrap')){

@@ -1858,3 +1858,177 @@ class CompiledRuntimeSnapshotTests(unittest.TestCase):
         for decision in (None, {}, {'decision': 'PROPOSED_NOT_ISSUED'}):
             with self.assertRaisesRegex(ValueError, 'issuance'):
                 launcher.validate_successor_series_assignment(decision, **args)
+
+
+class R7AftercareRestartRecoveryTests(unittest.TestCase):
+    """Actual existing repeated-loop recovery, with offline authority/phase boundaries."""
+
+    @staticmethod
+    def failure(lifecycle="RESTART_WAIT", cloudsync="READY", checks=None):
+        exc = launcher._OriginalhostReadbackHold(
+            "POWERSHELL_REPORTED_FIXED_CODE",
+            reported_code="V3_PAPER_ACTUAL_NATIVE_TASK_PROCESS_SOURCE_HOLD",
+            returncode=1)
+        guard = dict(failed_checks=checks or ["AFTERCARE_READY"],
+                     read_failure=None, inventory_status="COMPLETE")
+        diag = dict(lifecycle=lifecycle, cloudsync=cloudsync)
+        exc.native_diagnostics = launcher._originalhost_native_diagnostics(
+            "V3_NATIVE_GUARD_FAILURE_V1 " + json.dumps(guard) + "\n"
+            "V3_NATIVE_AFTERCARE_DIAGNOSTIC_V1 " + json.dumps(diag))
+        return exc
+
+    def test_strict_marker_only_and_bounded_attempts(self):
+        from datetime import timedelta
+        now = datetime(2026, 12, 1, 7, 45, tzinfo=timezone.utc)
+        for i, delay in enumerate((5, 15, 30, 45)):
+            self.assertEqual(launcher._aftercare_guard_retry_at(self.failure(), now, i),
+                             now + timedelta(seconds=delay))
+        for bad in (
+                self.failure("UNKNOWN"), self.failure("HEARTBEAT_HOLD"),
+                self.failure("RESTART_EVIDENCE_EXPIRED"),
+                self.failure("READY", "READY"),
+                self.failure("HISTORICAL_DELAY", "RESTART_WAIT"),
+                self.failure(checks=["AFTERCARE_READY", "TASK_ACTION_PIN"])):
+            self.assertIsNone(launcher._aftercare_guard_retry_at(bad, now, 0))
+        self.assertIsNone(launcher._aftercare_guard_retry_at(self.failure(), now, 4))
+        duplicate = launcher._originalhost_native_diagnostics(
+            'V3_NATIVE_AFTERCARE_DIAGNOSTIC_V1 {"lifecycle":"RESTART_WAIT","cloudsync":"READY"}\n'
+            'V3_NATIVE_AFTERCARE_DIAGNOSTIC_V1 {"lifecycle":"READY","cloudsync":"READY"}')
+        self.assertNotIn("aftercare_diagnostic", duplicate)
+        malformed = launcher._originalhost_native_diagnostics(
+            'V3_NATIVE_AFTERCARE_DIAGNOSTIC_V1 {"lifecycle":"RESTART_WAIT","cloudsync":"READY","extra":true}')
+        self.assertNotIn("aftercare_diagnostic", malformed)
+
+    def exercise_loop(self, outcomes, expect_effect=False):
+        from datetime import timedelta
+        class StopAfterProof(BaseException):
+            pass
+        clock = [0.0]
+        trace, statuses, calls = [], [], []
+        now = datetime(2026, 12, 1, 7, 45, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root = Path(tmp)
+            capture = root / "capture"
+            capture.mkdir()
+            journal = root / "journal"
+            journal.mkdir()
+            spec = dict(kind=launcher.UNBOUNDED_SPEC,
+                        series_id="PAPER-V3-20261124T140152Z",
+                        repo_sha="a"*40, bundle_sha256="b"*64,
+                        strategy_sha256="c"*64, release_root=str(root))
+            params = dict(journal=journal, capture_dir=capture,
+                          ack_file=root/"ack.json")
+            packet = dict(primary_decision_route=launcher.FREE_RULE_ROUTE,
+                          bounded_research_scope=dict(max_observation_days=None,
+                                                      max_candidates=None))
+            lease = dict(scope=launcher.UNBOUNDED_SCOPE, runtime_spec=spec,
+                         approval_sha256="d"*64, not_before_utc=now.isoformat(),
+                         expires_at_utc=None)
+
+            def provider(*, args, repeated=False, bootstrap=False,
+                         require_fresh_aftercare=False, recovery_timeout=None):
+                self.assertTrue(repeated)
+                if bootstrap:
+                    self.assertFalse(require_fresh_aftercare)
+                    return dict(kind="V3_PAPER_RUNTIME_BOOTSTRAP_V1",
+                                runtime_lease=lease)
+                calls.append((require_fresh_aftercare, recovery_timeout))
+                trace.append(("readback", require_fresh_aftercare, clock[0]))
+                i = len(calls)-1
+                self.assertLess(i, len(outcomes), "unbounded or unexpected readback")
+                outcome = outcomes[i]
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                if outcome == "late":
+                    clock[0] += 181
+                return dict(kind="V3_NATIVE_ONE_OWNER_POST_CAS_ORIGINALHOST_READBACK_V1",
+                            runtime_lease=lease)
+
+            def inventory(*unused):
+                trace.append(("inventory", clock[0]))
+                return dict(seen=set(), research_pending=set(), positions=[],
+                            conflicts=[], pending_trade_event_ids=[],
+                            acked_without_local=[])
+
+            def dispatch(**kwargs):
+                kwargs["originalhost_release_readback"]()
+                trace.append(("phase_effect", clock[0]))
+                raise StopAfterProof()
+
+            def publish(path, payload):
+                if payload.get("kind") == "V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1":
+                    statuses.append((payload["status"], payload.get("cycle_status")))
+
+            for name, value in (
+                    ("ORIGINALHOST_TRADING_ROOT", str(root)),
+                    ("_one_canary_owner", lambda *_: contextlib.nullcontext()),
+                    ("_originalhost_wall_clock_utc", lambda: now+timedelta(seconds=clock[0])),
+                    ("authenticated_originalhost_release_provider", provider),
+                    ("position_inventory", inventory),
+                    ("dispatch_from_original_windows_one_shot", dispatch),
+                    ("_replace_json", publish)):
+                stack.enter_context(patch.object(launcher, name, value))
+            stack.enter_context(patch.object(launcher.time, "monotonic", lambda: clock[0]))
+            stack.enter_context(patch.object(launcher.time, "sleep",
+                                            lambda seconds: clock.__setitem__(0, clock[0]+seconds)))
+            expected = StopAfterProof if expect_effect else launcher._OriginalhostReadbackHold
+            with self.assertRaises(expected):
+                launcher._run_repeated_paper(args=object(), spec=spec,
+                                             params=params, packet=packet, token="fixture")
+        return trace, statuses, calls, clock[0]
+
+    def test_staggered_restarts_require_full_fresh_readback_before_effect(self):
+        trace, statuses, calls, elapsed = self.exercise_loop(
+            [self.failure(), self.failure("READY", "RESTART_WAIT"), "ok", "ok"],
+            expect_effect=True)
+        self.assertEqual([x[0] for x in calls], [False, True, True, True])
+        self.assertTrue(all(0 < x[1] <= 180 for x in calls[1:3]))
+        self.assertIsNone(calls[3][1])
+        self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
+        self.assertEqual(sum(row[0] == "inventory" for row in trace), 2)
+        self.assertIn(("DEGRADED_AUTHORITY_READ", "WAITING_FOR_AFTERCARE_RESTART_RECOVERY"), statuses)
+        self.assertEqual(elapsed, 20)
+
+    def test_persistent_restart_exhausts_attempts_and_keeps_hold(self):
+        trace, statuses, calls, elapsed = self.exercise_loop([self.failure() for _ in range(5)])
+        self.assertEqual(len(calls), 5)
+        self.assertLessEqual(elapsed, 180)
+        self.assertFalse(any(row[0] == "phase_effect" for row in trace))
+        self.assertEqual(statuses[-1][0], "HOLD")
+
+    def test_security_violation_during_wait_cannot_switch_recovery_path(self):
+        trace, statuses, calls, _ = self.exercise_loop(
+            [self.failure(), self.failure(checks=["AFTERCARE_READY", "TASK_ACTION_PIN"])])
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(any(row[0] == "phase_effect" for row in trace))
+        self.assertEqual(statuses[-1][0], "HOLD")
+
+    def test_unknown_evidence_is_immediate_hold(self):
+        trace, statuses, calls, elapsed = self.exercise_loop([self.failure("UNKNOWN")])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(elapsed, 0)
+        self.assertFalse(any(row[0] == "phase_effect" for row in trace))
+        self.assertEqual(statuses[-1][0], "HOLD")
+
+    def test_late_success_after_recovery_window_never_dispatches(self):
+        trace, statuses, calls, _ = self.exercise_loop([self.failure(), "late"])
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(any(row[0] == "phase_effect" for row in trace))
+        self.assertEqual(statuses[-1][0], "HOLD")
+
+    def test_readback_provider_propagates_strict_switch_and_bounded_timeout(self):
+        from types import SimpleNamespace
+        args = SimpleNamespace(runtime_spec="spec", approval_json="approval",
+                               approval_cms="cms", admission_json="admission",
+                               admission_sha256="a"*64, expected_source_sha="b"*40,
+                               host_receipt="receipt", host_cms="reader")
+        with patch.object(launcher.subprocess, "run",
+                          return_value=SimpleNamespace(returncode=0, stdout="{}", stderr="")) as run:
+            launcher.authenticated_originalhost_release_provider(
+                args=args, repeated=True, require_fresh_aftercare=True, recovery_timeout=19)
+            self.assertIn("-RequireFreshAftercare", run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs["timeout"], 19)
+            with self.assertRaises(ValueError):
+                launcher.authenticated_originalhost_release_provider(
+                    args=args, repeated=True, bootstrap=True, require_fresh_aftercare=True)
+            self.assertEqual(run.call_count, 1)

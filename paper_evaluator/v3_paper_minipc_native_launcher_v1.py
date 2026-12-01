@@ -1933,6 +1933,7 @@ def _originalhost_native_diagnostics(stderr):
         "V3_NATIVE_ERROR_V2 ": "native_error",
         "V3_OWNER_HTTP_FAILURE_V1 ": "owner_http_failure",
         "V3_NATIVE_GUARD_FAILURE_V1 ": "native_guard_failure",
+        "V3_NATIVE_AFTERCARE_DIAGNOSTIC_V1 ": "aftercare_diagnostic",
     }
     for prefix, key in schemas.items():
         lines = [line[len(prefix):] for line in stderr.splitlines() if line.startswith(prefix)]
@@ -1965,6 +1966,13 @@ def _originalhost_native_diagnostics(stderr):
                     or len(set(failed)) != len(failed)
                     or obj["read_failure"] not in (None, "CIM_TIMEOUT", "CIM_RPC_BUSY", "CIM_OTHER")
                     or obj["inventory_status"] not in ("COMPLETE", "UNREADABLE")):
+                continue
+        elif key == "aftercare_diagnostic":
+            allowed = {"READY", "RESTART_WAIT", "HISTORICAL_DELAY", "UNKNOWN",
+                       "IDENTITY_HOLD", "TASK_STATE_HOLD", "HEARTBEAT_HOLD",
+                       "TIME_HOLD", "RESTART_EVIDENCE_EXPIRED"}
+            if (set(obj) != {"lifecycle", "cloudsync"}
+                    or not all(isinstance(v, str) and v in allowed for v in obj.values())):
                 continue
         else:
             if (set(obj) != {"status", "remaining", "reset_epoch", "retry_after_sec", "web_status"}
@@ -2024,7 +2032,31 @@ def _native_guard_retry_at(exc, now, attempt):
     return now + timedelta(seconds=(5, 10, 20)[attempt])
 
 
-def authenticated_originalhost_release_provider(*, args, repeated=False, bootstrap=False) -> dict[str, Any]:
+def _aftercare_guard_retry_at(exc, now, attempt):
+    """Retry only an isolated, evidenced restart attempt; never authorize a phase."""
+    if (type(exc) is not _OriginalhostReadbackHold
+            or exc.detail.get("category") != "POWERSHELL_REPORTED_FIXED_CODE"
+            or exc.detail.get("reported_code") != "V3_PAPER_ACTUAL_NATIVE_TASK_PROCESS_SOURCE_HOLD"
+            or exc.detail.get("returncode") != 1 or type(attempt) is not int
+            or not 0 <= attempt < 4):
+        return None
+    native = getattr(exc, "native_diagnostics", {})
+    guard = native.get("native_guard_failure")
+    diag = native.get("aftercare_diagnostic")
+    if ("owner_http_failure" in native or not isinstance(guard, dict)
+            or guard.get("inventory_status") != "COMPLETE"
+            or guard.get("failed_checks") != ["AFTERCARE_READY"]
+            or guard.get("read_failure") is not None
+            or not isinstance(diag, dict) or set(diag) != {"lifecycle", "cloudsync"}
+            or not all(v in ("READY", "RESTART_WAIT") for v in diag.values())
+            or "RESTART_WAIT" not in diag.values()):
+        return None
+    return now + timedelta(seconds=(5, 15, 30, 45)[attempt])
+
+
+def authenticated_originalhost_release_provider(*, args, repeated=False, bootstrap=False,
+                                                require_fresh_aftercare=False,
+                                                recovery_timeout=None) -> dict[str, Any]:
     """Authenticate the signed operating scope and independent Cloud receipt.
 
     Bootstrap returns a lease without claiming a running Task. The live mode
@@ -2040,9 +2072,18 @@ def authenticated_originalhost_release_provider(*, args, repeated=False, bootstr
                "-ExpectedAuthorityAdmissionSha256", args.admission_sha256,
                "-ExpectedReleaseCommit", args.expected_source_sha,
                "-HostReceiptJson", args.host_receipt, "-HostReceiptCms", args.host_cms]
+    timeout = 145 if repeated else 60
+    if require_fresh_aftercare:
+        if not repeated or bootstrap:
+            raise ValueError("strict aftercare recheck is only for repeated host readback")
+        command.append("-RequireFreshAftercare")
+    if recovery_timeout is not None:
+        if not require_fresh_aftercare or not 0 < recovery_timeout <= 180:
+            raise ValueError("invalid bounded aftercare readback timeout")
+        timeout = min(timeout, recovery_timeout)
     try:
         result = subprocess.run(command, capture_output=True, text=True,
-                                timeout=145 if repeated else 60, check=False)
+                                timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         raise _OriginalhostReadbackHold("POWERSHELL_TIMEOUT") from None
     except OSError:
@@ -2159,12 +2200,24 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     owner_retry_at = None
     owner_retry_attempt = 0
     native_guard_retry_attempt = 0
+    aftercare_retry_attempt = 0
+    aftercare_retry_deadline = None
+    aftercare_recheck_pending = False
     owner_wait_cycle = "WAITING_FOR_OWNER_RATE_LIMIT_RESET"
     owner_wait_detail = None
 
     def authorize(*, bootstrap=False):
-        nonlocal deadline, approval_sha
-        report = authenticated_originalhost_release_provider(args=args, repeated=True, bootstrap=bootstrap)
+        nonlocal deadline, approval_sha, aftercare_recheck_pending
+        options = {}
+        if aftercare_retry_deadline is not None and not bootstrap:
+            options["require_fresh_aftercare"] = True
+            if aftercare_recheck_pending:
+                remaining = aftercare_retry_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _OriginalhostReadbackHold("AFTERCARE_RECOVERY_WINDOW_EXHAUSTED")
+                options["recovery_timeout"] = remaining
+        report = authenticated_originalhost_release_provider(
+            args=args, repeated=True, bootstrap=bootstrap, **options)
         if bootstrap and report.get("kind") != "V3_PAPER_RUNTIME_BOOTSTRAP_V1":
             raise ValueError("authenticated V3 Paper startup authority required")
         lease = report.get("runtime_lease")
@@ -2186,6 +2239,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         if unbounded and approval_sha is not None and approval_sha != lease["approval_sha256"]:
             raise ValueError("unbounded Paper approval changed during this writer session")
         approval_sha = lease["approval_sha256"]
+        if aftercare_recheck_pending:
+            if time.monotonic() >= aftercare_retry_deadline:
+                raise _OriginalhostReadbackHold("AFTERCARE_RECOVERY_WINDOW_EXHAUSTED")
+            aftercare_recheck_pending = False
         return report
 
     def pause(until=None):
@@ -2267,6 +2324,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             while True:
                 _check_runtime_deadline(deadline)
                 moment = _originalhost_wall_clock_utc()
+                if aftercare_recheck_pending and time.monotonic() >= aftercare_retry_deadline:
+                    raise _OriginalhostReadbackHold("AFTERCARE_RECOVERY_WINDOW_EXHAUSTED")
                 if owner_retry_at is not None:
                     # Refresh before the bounded wait and before a potentially slow
                     # readback. No phase or authority request during the backoff.
@@ -2277,6 +2336,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         continue
                 owner_retry_at = None
                 try:
+                    if aftercare_recheck_pending:
+                        # No phase, candidate capture or journal operation before
+                        # a new full signed readback with both aftercare roles fresh.
+                        authorize()
                     # Protection inventory is independent of 6/24/72h finals.
                     # No trade write is made by this read-only lifetime-lock fold;
                     # the real sweep below still enters the original native and
@@ -2413,6 +2476,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # resets the consecutive temporary-failure backoff.
                     owner_retry_attempt = 0
                     native_guard_retry_attempt = 0
+                    aftercare_retry_attempt = 0
+                    aftercare_retry_deadline = None
+                    aftercare_recheck_pending = False
                     owner_wait_detail = None
                 except TransientCloudReadUnavailable:
                     _check_runtime_deadline(deadline)
@@ -2422,6 +2488,27 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     publish("DEGRADED_CLOUD_ACK", "WAITING_TO_RECONCILE_PAPER_RECEIPTS")
                 except _OriginalhostReadbackHold as exc:
                     _check_runtime_deadline(deadline)
+                    now = _originalhost_wall_clock_utc()
+                    aftercare_retry_at = _aftercare_guard_retry_at(exc, now, aftercare_retry_attempt)
+                    if aftercare_retry_at is not None:
+                        if aftercare_retry_deadline is None:
+                            aftercare_retry_deadline = time.monotonic() + 180
+                        if time.monotonic() + (aftercare_retry_at - now).total_seconds() >= aftercare_retry_deadline:
+                            raise
+                        aftercare_retry_attempt += 1
+                        aftercare_recheck_pending = True
+                        owner_retry_at = aftercare_retry_at
+                        owner_wait_cycle = "WAITING_FOR_AFTERCARE_RESTART_RECOVERY"
+                        owner_wait_detail = exc.detail
+                        persist_readback_failure(exc, owner_retry_at)
+                        publish("DEGRADED_AUTHORITY_READ", owner_wait_cycle,
+                                failure_detail=owner_wait_detail)
+                        continue
+                    if aftercare_retry_deadline is not None:
+                        # A new security/identity/authority/unknown failure or
+                        # exhausted aftercare attempts must never switch to a
+                        # less restrictive recovery path in this episode.
+                        raise
                     native_retry_at = _native_guard_retry_at(
                         exc, _originalhost_wall_clock_utc(), native_guard_retry_attempt)
                     if native_retry_at is not None:
