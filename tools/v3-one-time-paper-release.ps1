@@ -300,6 +300,9 @@ function Test-V3PaperDeferredFollowupStartHeartbeat([object]$Heartbeat) {
   ($Heartbeat.operating_level -is [int] -or $Heartbeat.operating_level -is [long]) -and
   $Heartbeat.operating_level -eq 3)
 }
+# Observation budget is deliberately separate from proof freshness and the
+# signed effectful authorization deadline. Never restart on timeout.
+function Get-V3PaperStartObservationSeconds {return 600}
 function Get-V3PaperRepeatedHealth([object]$Context,[object]$Runtime,[object]$Action,[datetimeoffset]$StartedAt,[switch]$AllowDeferredFollowupStart) {
  Assert-V3PaperDeadline $Context
  Assert-V3PaperNoCompetingTasks
@@ -1899,12 +1902,13 @@ function Invoke-V3OneTimePaperRelease {
    Assert-V3PaperDeadline $runtimeContext
    $startedAt=[datetimeoffset]::UtcNow
    Start-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop
-   $deadline=$startedAt.AddSeconds(150)
+   $startObservation=[Diagnostics.Stopwatch]::StartNew()
+   $observationSeconds=Get-V3PaperStartObservationSeconds
    do{
     $health=Get-V3PaperRepeatedHealth $ctx $runtime $v3.Actions[0] $startedAt -AllowDeferredFollowupStart:$sameSeriesActivation
     if($null -ne $health){return $health}
     Start-Sleep -Seconds 2
-   }while([datetimeoffset]::UtcNow -lt $deadline)
+   }while($startObservation.Elapsed.TotalSeconds -lt $observationSeconds)
    # Check the final live observation once before a destructive stop.
    # The fourth start emitted its last valid restricted cycle at +147s.
    # This does not retry the start, extend authority or bypass any guard.
