@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any,Callable
 from contextlib import contextmanager
 import os
+import time
 from paper_evaluator import evaluate
 from paper_evaluator.v3_paper_minipc_one_candidate_v1 import (
     REVISION,one_candidate,preflight_budget,_RELEASED_MODEL_NATIVE_OWNER,
@@ -39,7 +40,7 @@ from paper_evaluator.v3_second_leg_policy_candidate_v1 import (
     canonical_second_leg_episode,prepare_original_owner_reentry_child,
 )
 from paper_evaluator.v3_paper_cloud_receipt_sync_v1 import (
-    sync_once, _RELEASED_CLOUD_SYNC_NATIVE_OWNER,
+    sync_once, _RELEASED_CLOUD_SYNC_NATIVE_OWNER, TransientCloudReadUnavailable,
 )
 
 from paper_evaluator.v3_paper_position_protection_v1 import (
@@ -488,6 +489,29 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
 _RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK=object()
 
 
+# Never accept a future or stale observation. Let actual UTC catch up
+# within a bounded monotonic budget, or defer the entire read-only guard.
+_CLOUD_MAX_AGE_SECONDS = 90
+_CLOUD_RECOVERABLE_FUTURE_SECONDS = 60
+_CLOUD_WAIT_SECONDS = 15
+
+
+class CloudReleaseGuardError(ValueError):
+    """Fixed condition code, never raw Cloud data or credential material."""
+    def __init__(self, condition):
+        self.detail = {"kind": "V3_CLOUD_RELEASE_CHECK_FAILURE_V1",
+                       "condition": condition, "retryable": False}
+        super().__init__("non-CANARY Paper release source mismatch or stale: " + condition)
+
+
+class CloudReleaseClockDeferred(TransientCloudReadUnavailable):
+    """No phase was authorized; retry only via the existing full read path."""
+    def __init__(self, condition):
+        self.detail = {"kind": "V3_CLOUD_RELEASE_CHECK_FAILURE_V1",
+                       "condition": condition, "retryable": True}
+        super().__init__("non-CANARY Paper release source mismatch or stale: " + condition)
+
+
 def _require_released_paper_cloud(*,series_id:str,
         expected_repo_sha:str,expected_bundle_sha256:str,
         expected_strategy_sha256:str,
@@ -506,36 +530,60 @@ def _require_released_paper_cloud(*,series_id:str,
                            (expected_bundle_sha256,r"[0-9a-f]{64}"),
                            (expected_strategy_sha256,r"[0-9a-f]{64}")))
             or not callable(read_active_series)):
-        raise ValueError("exact release-pinned non-CANARY Paper identity required")
+        raise CloudReleaseGuardError("EXPECTED_RELEASE_IDENTITY_INVALID")
 
     original=read_active_series(series_id)
     if not isinstance(original,dict):
-        raise ValueError("independent live Paper-series readback absent")
+        raise CloudReleaseGuardError("ACTIVE_SERIES_RESPONSE_ABSENT")
+    config=original.get("config")
+    if not isinstance(config,dict):
+        raise CloudReleaseGuardError("ACTIVE_SERIES_CONFIG_INVALID")
+    # Identity and all security flags precede time classification.
+    checks=(
+        ("SERIES_ID_MISMATCH", original.get("series_id")==series_id),
+        ("SERIES_NOT_ACTIVE", original.get("status")=="active"),
+        ("SERIES_REVISION_MISMATCH", original.get("strategy_revision")==REVISION),
+        ("CONFIG_SERIES_ID_MISMATCH", config.get("series_id")==series_id),
+        ("CONFIG_REVISION_MISMATCH", config.get("strategy_revision")==REVISION),
+        ("REPO_SHA_MISMATCH", config.get("release_repo_sha")==expected_repo_sha),
+        ("BUNDLE_SHA_MISMATCH", config.get("runtime_bundle_fingerprint_sha256")==expected_bundle_sha256),
+        ("STRATEGY_SHA_MISMATCH", config.get("strategy_fingerprint_sha256")==expected_strategy_sha256),
+        ("PAPER_ONLY_REQUIRED", config.get("paper_only") is True),
+        ("REAL_MONEY_FORBIDDEN", config.get("real_money_actions_enabled") is False),
+        ("AUTOMATIC_ACTIVATION_FORBIDDEN", config.get("automatic_activation_allowed") is False),
+        ("PHYSICAL_FENCE_REQUIRED", config.get("physical_v2r4_writer_fence_verified") is True),
+        ("SUPERVISOR_FENCE_REQUIRED", config.get("supervisor_old_intake_rearm_blocked") is True),
+        ("OLD_AFTERCARE_REQUIRED", config.get("old_followup_owner_preserved") is True),
+        ("SIX_RELEASE_PROOFS_REQUIRED", config.get("independent_six_e2e_proofs_verified") is True),
+    )
+    for condition, ok in checks:
+        if not ok:
+            raise CloudReleaseGuardError(condition)
     try:
         observed=clock(original["observed_at_utc"])
-        now=clock(clock_now())
-        config=original["config"]
-    except (KeyError,ValueError,TypeError,AttributeError) as exc:
-        raise ValueError("invalid active Paper-series source/clock") from exc
-    if (observed>now or (now-observed).total_seconds()>90
-            or not isinstance(config,dict)
-            or original.get("series_id")!=series_id
-            or original.get("status")!="active"
-            or original.get("strategy_revision")!=REVISION
-            or config.get("series_id")!=series_id
-            or config.get("strategy_revision")!=REVISION
-            or config.get("release_repo_sha")!=expected_repo_sha
-            or config.get("runtime_bundle_fingerprint_sha256")!=expected_bundle_sha256
-            or config.get("strategy_fingerprint_sha256")!=expected_strategy_sha256
-            or config.get("paper_only") is not True
-            or config.get("real_money_actions_enabled") is not False
-            or config.get("automatic_activation_allowed") is not False
-            or config.get("physical_v2r4_writer_fence_verified") is not True
-            or config.get("supervisor_old_intake_rearm_blocked") is not True
-            or config.get("old_followup_owner_preserved") is not True
-            or config.get("independent_six_e2e_proofs_verified") is not True):
-        raise ValueError("non-CANARY Paper release source mismatch or stale")
-    return original
+    except (KeyError,ValueError,TypeError,AttributeError,OverflowError) as exc:
+        raise CloudReleaseGuardError("CLOUD_TIMESTAMP_INVALID") from exc
+
+    deadline=time.monotonic()+_CLOUD_WAIT_SECONDS
+    while True:
+        # The production callback rechecks actual UTC, host freshness and
+        # signed authority on each sample, including after any wait.
+        stamp=clock_now()
+        try:
+            now=clock(stamp)
+        except (ValueError,TypeError,AttributeError,OverflowError) as exc:
+            raise CloudReleaseGuardError("HOST_TIMESTAMP_INVALID") from exc
+        age=(now-observed).total_seconds()
+        if age>_CLOUD_MAX_AGE_SECONDS:
+            raise CloudReleaseGuardError("CLOUD_TIMESTAMP_STALE")
+        if age>=0:
+            return original
+        if -age>_CLOUD_RECOVERABLE_FUTURE_SECONDS:
+            raise CloudReleaseGuardError("CLOUD_TIMESTAMP_FUTURE_OUTSIDE_RECOVERY")
+        remaining=deadline-time.monotonic()
+        if remaining<=0 or -age>remaining:
+            raise CloudReleaseClockDeferred("CLOUD_TIMESTAMP_FUTURE_RECHECK_REQUIRED")
+        time.sleep(min(remaining,max(0.01,-age)))
 
 
 
@@ -715,6 +763,7 @@ def released_paper_first_scanner_model_once(*,preflight:dict[str,Any],
         read_active_series:Callable[[str],dict[str,Any]],
         approval:dict[str,Any],model_key:str,
         clock_now:Callable[[],str]=utc_now,
+        cloud_clock_now:Callable[[],str]|None=None,
         capture:Callable=capture_public_1m,
         acquire:Callable|None=None,model_client:Callable|None=None,
         existing_context:dict[str,Any]|None=None)->dict[str,Any]:
@@ -764,7 +813,7 @@ def released_paper_first_scanner_model_once(*,preflight:dict[str,Any],
             series_id=series_id,expected_repo_sha=expected_repo_sha,
             expected_bundle_sha256=expected_bundle_sha256,
             expected_strategy_sha256=expected_strategy_sha256,
-            read_active_series=read_active_series,clock_now=clock_now)
+            read_active_series=read_active_series,clock_now=cloud_clock_now or clock_now)
         if candidate_receipts(journal,series_id,candidate["candidate_id"]):
             return {"status":"FIRST_SCANNER_ALREADY_JOURNALED_NO_MODEL_RETRY",
                     "model_http_calls":0,"orders":False,
@@ -834,6 +883,7 @@ def released_paper_first_scanner_rule_once(*,preflight:dict[str,Any],
         expected_strategy_sha256:str,
         read_active_series:Callable[[str],dict[str,Any]],
         clock_now:Callable[[],str]=utc_now,
+        cloud_clock_now:Callable[[],str]|None=None,
         capture:Callable=capture_public_1m,
         acquire:Callable|None=None,
         existing_context:dict[str,Any]|None=None,
@@ -878,7 +928,7 @@ def released_paper_first_scanner_rule_once(*,preflight:dict[str,Any],
             series_id=series_id,expected_repo_sha=expected_repo_sha,
             expected_bundle_sha256=expected_bundle_sha256,
             expected_strategy_sha256=expected_strategy_sha256,
-            read_active_series=read_active_series,clock_now=clock_now)
+            read_active_series=read_active_series,clock_now=cloud_clock_now or clock_now)
         if require_shared_paper_budget or position_budget_contract is not None:
             from paper_evaluator.v3_paper_position_protection_v1 import (
                 validate_position_execution_contract,scout_budget_status,shared_paper_budget)
@@ -965,6 +1015,7 @@ def released_paper_positive_catalyst_model_once(*,
         approval:dict[str,Any],model_key:str,
         existing_context:dict[str,Any],
         clock_now:Callable[[],str]=utc_now,
+        cloud_clock_now:Callable[[],str]|None=None,
         acquire:Callable|None=None,model_client:Callable|None=None,
         authenticated_owner_packet:dict[str,Any]|None=None,
         trusted_owner_hmac_keys:dict[str,dict[str,bytes]]|None=None)->dict[str,Any]:
@@ -1045,7 +1096,7 @@ def released_paper_positive_catalyst_model_once(*,
             series_id=series_id,expected_repo_sha=expected_repo_sha,
             expected_bundle_sha256=expected_bundle_sha256,
             expected_strategy_sha256=expected_strategy_sha256,
-            read_active_series=read_active_series,clock_now=clock_now)
+            read_active_series=read_active_series,clock_now=cloud_clock_now or clock_now)
         if candidate_receipts(journal,series_id,candidate["candidate_id"]):
             return {"status":"POSITIVE_SOURCE_ALREADY_JOURNALED_NO_MODEL_RETRY",
                     "model_http_attempts_reserved":0,"orders":False}
@@ -1093,6 +1144,7 @@ def released_paper_reentry_child_model_once(*,
         read_active_series:Callable[[str],dict[str,Any]],
         approval:dict[str,Any],model_key:str,
         clock_now:Callable[[],str]=utc_now,
+        cloud_clock_now:Callable[[],str]|None=None,
         acquire:Callable|None=None,model_client:Callable|None=None,
         existing_context:dict[str,Any]|None=None)->dict[str,Any]:
     """One original native-owner P1 child, same full model/P4/Paper writer.
@@ -1124,7 +1176,7 @@ def released_paper_reentry_child_model_once(*,
             series_id=series_id,expected_repo_sha=expected_repo_sha,
             expected_bundle_sha256=expected_bundle_sha256,
             expected_strategy_sha256=expected_strategy_sha256,
-            read_active_series=read_active_series,clock_now=clock_now)
+            read_active_series=read_active_series,clock_now=cloud_clock_now or clock_now)
         if candidate_receipts(journal,series_id,child["candidate_id"]):
             return {"status":"P1_CHILD_ALREADY_JOURNALED_NO_MODEL_RETRY",
                     "model_http_calls":0,"paper_entry_receipt_verified_local":False,
@@ -1200,6 +1252,7 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
         expected_strategy_sha256:str,
         read_active_series:Callable[[str],dict[str,Any]],
         clock_now:Callable[[],str]=utc_now,
+        cloud_clock_now:Callable[[],str]|None=None,
         capture:Callable=capture_public_1m,
         fetch:Callable=fetch_public_entry_evidence,
         ticker:Callable=evaluate.kraken_ticker,position_sweep:bool=False,
@@ -1226,7 +1279,7 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
             series_id=series_id,expected_repo_sha=expected_repo_sha,
             expected_bundle_sha256=expected_bundle_sha256,
             expected_strategy_sha256=expected_strategy_sha256,
-            read_active_series=read_active_series,clock_now=clock_now)
+            read_active_series=read_active_series,clock_now=cloud_clock_now or clock_now)
         if position_sweep:
             from paper_evaluator.v3_paper_position_protection_v1 import validate_position_execution_contract,shared_paper_budget
             contract=validate_position_execution_contract(execution_contract,series_id,expected_strategy_sha256)
@@ -1282,6 +1335,7 @@ def released_paper_cloud_ack_once(*,series_id:str,journal:Path,ack_file:Path,
         expected_strategy_sha256:str,
         read_active_series:Callable[[str],dict[str,Any]],
         clock_now:Callable[[],str]=utc_now,
+        cloud_clock_now:Callable[[],str]|None=None,
         cloud_post:Callable|None=None)->dict[str,Any]:
     """One released non-CANARY V3 Paper journal ACK through ONE native owner.
 
@@ -1309,7 +1363,7 @@ def released_paper_cloud_ack_once(*,series_id:str,journal:Path,ack_file:Path,
             series_id=series_id,expected_repo_sha=expected_repo_sha,
             expected_bundle_sha256=expected_bundle_sha256,
             expected_strategy_sha256=expected_strategy_sha256,
-            read_active_series=read_active_series,clock_now=clock_now)
+            read_active_series=read_active_series,clock_now=cloud_clock_now or clock_now)
         outcome=sync_once(
             journal=journal,series_id=series_id,ack_file=ack_file,
             token=token,post=cloud_post,
