@@ -28,7 +28,8 @@ function Read-V3SameSeriesTradingBytes([string]$Path,[int]$Limit=65536) {
 function Get-V3SameSeriesWriterProcesses {
  Get-V3PaperNativeWriterProcesses
 }
-function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped) {
+function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped,[switch]$AlreadyFailed) {
+ if($Stopped -and $AlreadyFailed){throw 'V3_REBIND_STOP_MODE_HOLD'}
  Assert-V3PaperTaskPins $OldContext.plan -AllowDisabledIntake -AllowRunningWriter:(-not $Stopped)
  Assert-V3PaperProcesses $OldContext.plan -Absent
  Assert-V3PaperNoCompetingTasks
@@ -52,6 +53,11 @@ function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped) {
   if($writer.State -cne 'Disabled' -or $writer.Settings.Enabled -ne $false -or $workers.Count){
    throw 'V3_REBIND_STOP_NOT_CONFIRMED_HOLD'
   }
+ }elseif($AlreadyFailed){
+  if($writer.State -cne 'Ready' -or $writer.Settings.Enabled -ne $true -or
+     @(Get-V3SameSeriesWriterProcesses).Count -ne 0){
+   throw 'V3_REBIND_FAILED_PREDECESSOR_NOT_ABSENT_HOLD'
+  }
  }else{
   if($writer.State -cne 'Running' -or $writer.Settings.Enabled -ne $true){
    throw 'V3_REBIND_RUNNING_WRITER_IDENTITY_HOLD'
@@ -62,6 +68,92 @@ function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped) {
  }
  return $writer
 }
+# Explicit signed exception for an already terminated AFTERCARE_READY-only
+# predecessor. A historical HOLD is identity/evidence, never current health.
+# No fallback from normal STOP; all existing task/fence/process/CMS gates
+# remain in force. Only the exact failed instance in the signed plan qualifies.
+function Convert-V3SameSeriesFailureUtc($Value) {
+ # Windows PowerShell returns ISO strings; newer PowerShell may deserialize
+ # timezone-qualified JSON timestamps as DateTime. Neither admits a
+ # timezone-less value.
+ if($Value -is [datetimeoffset]){return $Value.ToUniversalTime()}
+ if($Value -is [datetime] -and $Value.Kind -ne [DateTimeKind]::Unspecified){
+  return ([datetimeoffset]$Value).ToUniversalTime()
+ }
+ if($Value -is [string] -and $Value -cmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,7})?(?:Z|\+00:00)$'){
+  return [datetimeoffset]::Parse($Value)
+ }
+ throw 'V3_REBIND_FAILED_PREDECESSOR_CHRONOLOGY_HOLD'
+}
+function Assert-V3SameSeriesFailedPredecessor($Plan,$Transition,$Writer,[byte[]]$HeartbeatBytes) {
+ $failure=$Plan.previous_failed_writer
+ if($null -eq $failure -or
+    (@($failure.PSObject.Properties.Name|Sort-Object)-join '|') -cne 'heartbeat_sha256|kind|last_run_utc|last_task_result|readback_error_sha256' -or
+    [string]$failure.kind -cne 'V3_AFTERCARE_READY_FAILED_PREDECESSOR_V1' -or
+    [string]$failure.heartbeat_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+    [string]$failure.readback_error_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+    ($failure.last_task_result -isnot [int] -and $failure.last_task_result -isnot [long]) -or
+    $failure.last_task_result -ne 1){
+  throw 'V3_REBIND_FAILED_PREDECESSOR_SIGNED_EVIDENCE_HOLD'
+ }
+ $lastRun=Convert-V3SameSeriesFailureUtc $failure.last_run_utc
+ $info=Get-ScheduledTaskInfo -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
+ if($Writer.State -cne 'Ready' -or $Writer.Settings.Enabled -ne $true -or
+    [long]$info.LastTaskResult -ne 1 -or
+    ([datetimeoffset]$info.LastRunTime).ToUniversalTime() -ne $lastRun -or
+    @(Get-V3SameSeriesWriterProcesses).Count -ne 0){
+  throw 'V3_REBIND_FAILED_PREDECESSOR_NOT_ABSENT_HOLD'
+ }
+ $errorBytes=Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-originalhost-readback-error.json'
+ if((Get-V3ReleaseSha256 $HeartbeatBytes) -cne [string]$failure.heartbeat_sha256 -or
+    (Get-V3ReleaseSha256 $errorBytes) -cne [string]$failure.readback_error_sha256){
+  throw 'V3_REBIND_FAILED_PREDECESSOR_RECEIPT_DRIFT_HOLD'
+ }
+ $hb=Read-V3ReleaseJson -ObjectScopedKeys $HeartbeatBytes
+ $err=Read-V3ReleaseJson -ObjectScopedKeys $errorBytes
+ $now=[datetimeoffset]::UtcNow
+ $guard=$err.native.native_guard_failure
+ $code='V3_PAPER_ACTUAL_NATIVE_TASK_PROCESS_SOURCE_HOLD'
+ if([string]$hb.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
+    [string]$hb.status -cne 'HOLD' -or [string]$hb.cycle_status -cne 'HOLD_FOLLOWUP_6H24H72H_VALUEERROR' -or
+    [int]$hb.pid -le 0 -or
+    [string]$hb.series_id -cne [string]$Transition.series_id -or
+    [string]$hb.release_repo_sha -cne [string]$Transition.previous.repo_sha -or
+    [string]$hb.runtime_bundle_sha256 -cne [string]$Transition.previous.bundle_sha256 -or
+    [string]$hb.strategy_sha256 -cne [string]$Transition.previous.strategy_sha256 -or
+    [string]$hb.runtime_approval_sha256 -cne [string]$Plan.previous_runtime_approval_sha256 -or
+    [string]$hb.runtime_scope -cne 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -or $null -ne $hb.expires_at_utc -or
+    $hb.paper_only -isnot [bool] -or -not $hb.paper_only -or
+    $hb.orders -isnot [bool] -or $hb.orders -or
+    $hb.real_money_actions -isnot [bool] -or $hb.real_money_actions -or
+    [string]$err.kind -cne 'V3_ORIGINALHOST_LOCAL_ERROR_V2' -or
+    [int]$err.pid -ne [int]$hb.pid -or
+    [string]$err.series_id -cne [string]$hb.series_id -or
+    [string]$err.runtime_bundle_sha256 -cne [string]$hb.runtime_bundle_sha256 -or
+    [string]$err.runtime_approval_sha256 -cne [string]$hb.runtime_approval_sha256 -or
+    [string]$err.phase -cne 'FOLLOWUP_6H24H72H' -or $null -ne $err.retry_at_utc -or
+    [string]$guard.inventory_status -cne 'COMPLETE' -or $null -ne $guard.read_failure -or
+    @($guard.failed_checks).Count -ne 1 -or [string]$guard.failed_checks[0] -cne 'AFTERCARE_READY'){
+  throw 'V3_REBIND_FAILED_PREDECESSOR_CAUSE_OR_IDENTITY_HOLD'
+ }
+ foreach($detail in @($hb.failure_detail,$err.failure)){
+  if([string]$detail.kind -cne 'ORIGINALHOST_READBACK_FAILURE_V1' -or
+     [string]$detail.category -cne 'POWERSHELL_REPORTED_FIXED_CODE' -or
+     [string]$detail.reported_code -cne $code -or $detail.returncode -ne 1){
+   throw 'V3_REBIND_FAILED_PREDECESSOR_CAUSE_OR_IDENTITY_HOLD'
+  }
+ }
+ $h=Convert-V3SameSeriesFailureUtc $hb.checked_at_utc
+ $e=Convert-V3SameSeriesFailureUtc $err.checked_at_utc
+ if($h -lt $lastRun -or $e -lt $h -or
+    ($e-$h).TotalSeconds -gt 5 -or $e -gt $now){
+  throw 'V3_REBIND_FAILED_PREDECESSOR_CHRONOLOGY_HOLD'
+ }
+ if(@(Get-V3SameSeriesWriterProcesses).Count -ne 0){
+  throw 'V3_REBIND_FAILED_PREDECESSOR_NOT_ABSENT_HOLD'
+ }
+}
+
 function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transition,[hashtable]$Inventory) {
  $gate='tools/v3_experimental_paper_technical_gate.py'
  $newFiles=Read-V3SameSeriesStage $PackageRoot $Transition.next
@@ -179,10 +271,13 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
   if([IO.File]::Exists($base+'.same-series.restore.attempted.json')){throw 'V3_REBIND_RESTORE_ATTEMPTED_NO_RETRY'}
   if($Mode -ceq 'PaperSameSeriesStop'){
    if([IO.File]::Exists($casLatch)){throw 'V3_REBIND_CAS_ALREADY_ATTEMPTED_HOLD'}
-   $writer=Assert-V3SameSeriesHost $ctx $plan
-   $hb=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
+   $failedMode=$null -ne $plan.PSObject.Properties['previous_failed_writer']
+   $writer=Assert-V3SameSeriesHost $ctx $plan -AlreadyFailed:$failedMode
+   $hbRaw=Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json'
+   $hb=Read-V3ReleaseJson -ObjectScopedKeys $hbRaw
+   if($failedMode){Assert-V3SameSeriesFailedPredecessor $plan $t $writer $hbRaw}
    $hbAge=([datetimeoffset]::UtcNow-[datetimeoffset]::Parse([string]$hb.checked_at_utc)).TotalSeconds
-   if($hbAge -lt -30 -or $hbAge -gt 180 -or [string]$hb.status -cne 'HEALTHY' -or
+   if((-not $failedMode -and ($hbAge -lt -30 -or $hbAge -gt 180 -or [string]$hb.status -cne 'HEALTHY')) -or
       [string]$hb.series_id -cne [string]$t.series_id -or
       [string]$hb.release_repo_sha -cne [string]$t.previous.repo_sha -or
       [string]$hb.runtime_bundle_sha256 -cne [string]$t.previous.bundle_sha256 -or
@@ -192,6 +287,10 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
       $hb.paper_only -ne $true -or $hb.orders -ne $false -or $hb.real_money_actions -ne $false){
     throw 'V3_REBIND_PREVIOUS_HEARTBEAT_HOLD'
    }
+   if($failedMode){
+    $writer=Assert-V3SameSeriesHost $ctx $plan -AlreadyFailed
+    Assert-V3SameSeriesFailedPredecessor $plan $t $writer (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
+   }
    Assert-V3PaperDeadline $ctx
    if(([datetimeoffset]::UtcNow-[datetimeoffset]::Parse([string]$reader.observed_at_utc)).TotalSeconds -gt 90){
     throw 'V3_REBIND_READER_STALE_BEFORE_STOP_HOLD'
@@ -200,7 +299,10 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
     approval_sha256=$Auth.approval_sha256;transition_sha256=$plan.transition_sha256;
     release_packet_sha256=$plan.release_packet_sha256}
    Disable-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop|Out-Null
-   Stop-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
+   if(-not $failedMode -or @(Get-V3SameSeriesWriterProcesses).Count -gt 0 -or
+      (Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter').State -ceq 'Running'){
+    Stop-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
+   }
    $until=[datetimeoffset]::UtcNow.AddSeconds(40)
    do{
     $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'

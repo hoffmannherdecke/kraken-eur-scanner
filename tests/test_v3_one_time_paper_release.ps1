@@ -83,9 +83,14 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
  function Assert-V3PaperFence {}
  $fenceBytes=[Text.Encoding]::UTF8.GetBytes('fixture fence')
  $heartbeatBytes=[Text.Encoding]::UTF8.GetBytes((@{pid=16204;checked_at_utc=$now.ToString('o')}|ConvertTo-Json -Compress))
+ $readbackBytes=$null
  function Read-V3ReleaseLocalBytes {
   param($Path,$MaxBytes)
   if($Path -ceq 'fixture-fence'){return ,$fenceBytes}
+  if($Path -like '*v3-paper-originalhost-readback-error.json'){
+   Need ($null -ne $readbackBytes) 'UNEXPECTED_READBACK_ERROR_READ'
+   return ,$readbackBytes
+  }
   Need ($Path -like '*v3-paper-single-writer-heartbeat.json') 'UNEXPECTED_HOST_READ'
   return ,$heartbeatBytes
  }
@@ -111,6 +116,65 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
  $fixture.rows=@()
  $null=Assert-V3SameSeriesHost $ctx $plan -Stopped
  Write-Output 'V3_PINNED_VENV_WRITER_CHAIN_AND_ZERO_PROCESS_STOP_PASS'
+
+ # Exact failed predecessor is admitted only by the explicit signed plan
+ # branch, with a matching persisted failure and no live writer process.
+ $fixture.state='Ready';$fixture.enabled=$true;$fixture.rows=@()
+ $fixture.lastRun=[datetime]::UtcNow.AddHours(-2)
+ $fixture.lastResult=1
+ function Get-ScheduledTaskInfo {
+  param($TaskPath,$TaskName,$ErrorAction)
+  Need ($TaskPath -ceq '\' -and $TaskName -ceq 'CryptoMiniPC-V3PaperSingleWriter') 'UNEXPECTED_TASK_INFO'
+  return @{LastRunTime=$fixture.lastRun;LastTaskResult=$fixture.lastResult}
+ }
+ Reject {Assert-V3SameSeriesHost $ctx $plan} 'V3_REBIND_RUNNING_WRITER_IDENTITY_HOLD'
+ Reject {Assert-V3SameSeriesHost $ctx $plan -Stopped -AlreadyFailed} 'V3_REBIND_STOP_MODE_HOLD'
+ $writer=Assert-V3SameSeriesHost $ctx $plan -AlreadyFailed
+ $fixture.rows=@($parent)
+ Reject {Assert-V3SameSeriesHost $ctx $plan -AlreadyFailed} 'V3_REBIND_FAILED_PREDECESSOR_NOT_ABSENT_HOLD'
+ $fixture.rows=@()
+ $series='PAPER-V3-20261124T140152Z'
+ $t=[pscustomobject]@{series_id=$series;previous=[pscustomobject]@{repo_sha=('a'*40);bundle_sha256=('b'*64);strategy_sha256=('c'*64)}}
+ $plan|Add-Member -NotePropertyName previous_runtime_approval_sha256 -NotePropertyValue ('d'*64)
+ $failureDetail=@{kind='ORIGINALHOST_READBACK_FAILURE_V1';category='POWERSHELL_REPORTED_FIXED_CODE';
+  reported_code='V3_PAPER_ACTUAL_NATIVE_TASK_PROCESS_SOURCE_HOLD';returncode=1}
+ $failedAt=[datetimeoffset]::UtcNow.AddHours(-1)
+ $heartbeat=@{kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1';status='HOLD';cycle_status='HOLD_FOLLOWUP_6H24H72H_VALUEERROR';
+  pid=16204;series_id=$series;release_repo_sha=$t.previous.repo_sha;
+  runtime_bundle_sha256=$t.previous.bundle_sha256;strategy_sha256=$t.previous.strategy_sha256;
+  runtime_approval_sha256=$plan.previous_runtime_approval_sha256;runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';
+  expires_at_utc=$null;paper_only=$true;orders=$false;real_money_actions=$false;
+  checked_at_utc=$failedAt.ToString('o');failure_detail=$failureDetail}
+ $err=@{kind='V3_ORIGINALHOST_LOCAL_ERROR_V2';pid=16204;series_id=$series;
+  runtime_bundle_sha256=$t.previous.bundle_sha256;runtime_approval_sha256=$plan.previous_runtime_approval_sha256;
+  phase='FOLLOWUP_6H24H72H';retry_at_utc=$null;checked_at_utc=$failedAt.AddMilliseconds(5).ToString('o');
+  failure=$failureDetail;native=@{native_guard_failure=@{inventory_status='COMPLETE';read_failure=$null;failed_checks=@('AFTERCARE_READY')}}}
+ $heartbeatBytes=[Text.Encoding]::UTF8.GetBytes(($heartbeat|ConvertTo-Json -Depth 10 -Compress))
+ $readbackBytes=[Text.Encoding]::UTF8.GetBytes(($err|ConvertTo-Json -Depth 10 -Compress))
+ $signedFailure=[pscustomobject]@{kind='V3_AFTERCARE_READY_FAILED_PREDECESSOR_V1';
+  heartbeat_sha256=(Get-V3ReleaseSha256 $heartbeatBytes);readback_error_sha256=(Get-V3ReleaseSha256 $readbackBytes);
+  last_task_result=1;last_run_utc=$fixture.lastRun.ToString('o')}
+ $plan|Add-Member -NotePropertyName previous_failed_writer -NotePropertyValue $signedFailure
+ Assert-V3SameSeriesFailedPredecessor $plan $t $writer $heartbeatBytes
+ $fixture.lastResult=0
+ Reject {Assert-V3SameSeriesFailedPredecessor $plan $t $writer $heartbeatBytes} 'V3_REBIND_FAILED_PREDECESSOR_NOT_ABSENT_HOLD'
+ $fixture.lastResult=1
+ $fixture.rows=@($child)
+ Reject {Assert-V3SameSeriesFailedPredecessor $plan $t $writer $heartbeatBytes} 'V3_REBIND_FAILED_PREDECESSOR_NOT_ABSENT_HOLD'
+ $fixture.rows=@()
+ $pin=$signedFailure.heartbeat_sha256;$signedFailure.heartbeat_sha256=('0'*64)
+ Reject {Assert-V3SameSeriesFailedPredecessor $plan $t $writer $heartbeatBytes} 'V3_REBIND_FAILED_PREDECESSOR_RECEIPT_DRIFT_HOLD'
+ $signedFailure.heartbeat_sha256=$pin
+ $err.native.native_guard_failure.failed_checks=@('AFTERCARE_READY','UNKNOWN_WORKER')
+ $readbackBytes=[Text.Encoding]::UTF8.GetBytes(($err|ConvertTo-Json -Depth 10 -Compress))
+ $signedFailure.readback_error_sha256=Get-V3ReleaseSha256 $readbackBytes
+ Reject {Assert-V3SameSeriesFailedPredecessor $plan $t $writer $heartbeatBytes} 'V3_REBIND_FAILED_PREDECESSOR_CAUSE_OR_IDENTITY_HOLD'
+ $err.native.native_guard_failure.failed_checks=@('AFTERCARE_READY')
+ $err.checked_at_utc=$failedAt.AddSeconds(6).ToString('o')
+ $readbackBytes=[Text.Encoding]::UTF8.GetBytes(($err|ConvertTo-Json -Depth 10 -Compress))
+ $signedFailure.readback_error_sha256=Get-V3ReleaseSha256 $readbackBytes
+ Reject {Assert-V3SameSeriesFailedPredecessor $plan $t $writer $heartbeatBytes} 'V3_REBIND_FAILED_PREDECESSOR_CHRONOLOGY_HOLD'
+ Write-Output 'V3_SIGNED_ALREADY_FAILED_PREDECESSOR_GUARDS_PASS'
 }
 # Original process identity and replacement detection use the same inventory.
 & {
