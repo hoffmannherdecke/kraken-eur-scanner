@@ -2,7 +2,7 @@
 # Default is local inventory only. No implicit installation, STOP, CAS or Paper.
 [CmdletBinding()]
 param(
- [ValidateSet('Inventory','PaperInventory','InstallCloud','InstallExpiredStage4Abort','ReadbackCloud','OriginalhostAbortRestore','OriginalhostReconcile','Stage4Epoch','PaperOpenEpoch','PaperSealEpoch','GateAAbort','GateAReadback','PaperPrepare','PaperStop','PaperCas','InstallPaperCas','PaperActivate','PaperRollback','PaperPostStopFenceArchive','PaperPostArchiveRestore','PaperHostReadback','PaperRuntimeBootstrap','PaperResume','PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperSameSeriesRestore','PaperSameSeriesChain')][string]$Mode='Inventory',
+ [ValidateSet('Inventory','PaperInventory','InstallCloud','InstallExpiredStage4Abort','ReadbackCloud','OriginalhostAbortRestore','OriginalhostReconcile','Stage4Epoch','PaperOpenEpoch','PaperSealEpoch','GateAAbort','GateAReadback','PaperPrepare','PaperStop','PaperCas','InstallPaperCas','PaperActivate','PaperRollback','PaperPostStopFenceArchive','PaperPostArchiveRestore','PaperHostReadback','PaperRuntimeBootstrap','PaperResume','PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperSameSeriesRestore','PaperSameSeriesChain','PaperRoutineRestart')][string]$Mode='Inventory',
  [string]$PackageRoot=(Split-Path $PSScriptRoot -Parent),
  [string]$ApprovalJson='', [string]$ApprovalCms='', [string]$ExpectedReleaseCommit='',
  [string]$AuthorityAdmissionJson='', [string]$ExpectedAuthorityAdmissionSha256='',
@@ -274,6 +274,169 @@ function Invoke-V3PaperSignedPhaseChain {
   release_commit=$Commit;series_id=$Plan.series_id;completed_phases=$completed;
   native_start_readback=$result;retry_authorized=$false;paper_operational_claimed=$false}
 }
+
+# Routine re-start of a previously healthy, cleanly exited, still enabled
+# exact signed runtime. This is not initial activation or failed cutover
+# recovery. The existing native launcher revalidates current authorization,
+# host and Cloud before permitting any Paper work.
+function Get-V3PaperRoutineTaskInputs($Task,[string]$Root) {
+ if([string]$Task.TaskName -cne 'CryptoMiniPC-V3PaperSingleWriter' -or
+    [string]$Task.TaskPath -cne '\' -or [string]$Task.State -cne 'Ready' -or
+    $Task.Settings.Enabled -ne $true -or @($Task.Actions).Count -ne 1 -or
+    [string]$Task.Principal.UserId -notin @('SYSTEM','NT AUTHORITY\SYSTEM','S-1-5-18') -or
+    [string]$Task.Settings.MultipleInstances -cne 'IgnoreNew' -or
+    $Task.Settings.RestartCount -ne 0 -or [string]$Task.Settings.ExecutionTimeLimit -cne 'PT0S'){
+  throw 'V3_ROUTINE_ENABLED_IDLE_TASK_REQUIRED'
+ }
+ $action=$Task.Actions[0]
+ if([string]$action.Execute -ine 'C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe' -or
+    [string]$action.WorkingDirectory -cne $Root){throw 'V3_ROUTINE_NATIVE_ACTION_HOLD'}
+ $prefix=Get-V3PaperNativeActionPrefix $Root
+ $keys=@('runtime-spec','approval-json','approval-cms','admission-json','admission-sha256','expected-source-sha','host-receipt','host-cms')
+ $pattern='\A'+[regex]::Escape($prefix)
+ foreach($key in $keys){$pattern+=' --'+[regex]::Escape($key)+' "([^"\r\n]+)"'}
+ $match=[regex]::Match([string]$action.Arguments,$pattern+'\z')
+ if(-not $match.Success){throw 'V3_ROUTINE_NATIVE_ARGUMENTS_HOLD'}
+ $out=@{}
+ for($i=0;$i -lt $keys.Count;$i++){
+  $key=$keys[$i];$value=$match.Groups[$i+1].Value
+  if($key -eq 'expected-source-sha'){
+   if($value -cnotmatch '^[a-f0-9]{40}$'){throw 'V3_ROUTINE_SOURCE_PIN_HOLD'}
+  }elseif($key -eq 'admission-sha256'){
+   if($value -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_ROUTINE_ADMISSION_PIN_HOLD'}
+  }elseif(-not $value.StartsWith('C:\Users\ADMIN\Trading\',[StringComparison]::OrdinalIgnoreCase) -or
+          $value -cne [IO.Path]::GetFullPath($value) -or $value.IndexOf(':',2) -ge 0 -or
+          $value.IndexOfAny([char[]]@('*','?','"')) -ge 0){
+   throw 'V3_ROUTINE_LOCAL_PATH_HOLD'
+  }
+  $out[$key]=$value
+ }
+ return $out
+}
+function Assert-V3PaperRoutinePriorHealth($Heartbeat,$TaskInfo,$Context,[datetimeoffset]$Now) {
+ $plan=$Context.plan;$auth=$Context.authorization
+ # A clean exit and a prior HEALTHY heartbeat from that exact last run are
+ # both required. Neither substitutes for the signed operating authority.
+ if($null -eq $TaskInfo -or $null -eq $TaskInfo.LastTaskResult -or
+    $TaskInfo.LastTaskResult -ne 0 -or $null -eq $TaskInfo.LastRunTime){
+  throw 'V3_ROUTINE_UNEXPLAINED_EXIT_HOLD'
+ }
+ $last=[datetimeoffset]$TaskInfo.LastRunTime
+ $at=[datetimeoffset]::Parse([string]$Heartbeat.checked_at_utc,[Globalization.CultureInfo]::InvariantCulture)
+ if($last -lt $auth.not_before -or $at -lt $last -or $at -gt $Now -or
+    [string]$Heartbeat.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
+    [string]$Heartbeat.status -cne 'HEALTHY' -or
+    [string]$Heartbeat.series_id -cne [string]$plan.series_id -or
+    [string]$Heartbeat.release_repo_sha -cne $Context.commit -or
+    [string]$Heartbeat.runtime_bundle_sha256 -cne [string]$plan.bundle_sha256 -or
+    [string]$Heartbeat.strategy_sha256 -cne [string]$plan.strategy_sha256 -or
+    [string]$Heartbeat.runtime_approval_sha256 -cne $auth.approval_sha256 -or
+    $null -ne $Heartbeat.expires_at_utc -or [int]$Heartbeat.pid -le 0 -or
+    $Heartbeat.paper_only -isnot [bool] -or -not $Heartbeat.paper_only -or
+    $Heartbeat.orders -isnot [bool] -or $Heartbeat.orders -or
+    $Heartbeat.real_money_actions -isnot [bool] -or $Heartbeat.real_money_actions){
+  throw 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
+ }
+}
+function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit) {
+ Assert-V3OriginalInteractiveOwner
+ $mutex=[Threading.Mutex]::new($false,'Global\V3Pr661OriginalhostOneShotOperator')
+ $held=$false;$leases=$null;$attempted=$false
+ try{
+  try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{throw 'V3_ROUTINE_ABANDONED_OPERATOR_HOLD'}
+  if(-not $held){throw 'V3_ROUTINE_CONCURRENT_OPERATOR_HOLD'}
+  $task=Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop
+  $inputs=Get-V3PaperRoutineTaskInputs $task $Root
+  $commit=$inputs['expected-source-sha']
+  if($ExpectedCommit -and $ExpectedCommit -cne $commit){throw 'V3_ROUTINE_EXPECTED_SOURCE_HOLD'}
+  Assert-V3PaperOriginalHost 'PaperSameSeriesRebind' $Root $commit
+  if([IO.Path]::GetFullPath($PSScriptRoot) -cne (Join-Path $Root 'tools')){throw 'V3_ROUTINE_OPERATOR_PACKAGE_HOLD'}
+  $inventory=Get-V3PaperReleaseInventory $Root
+  if(-not $inventory.ContainsKey('tools/v3-one-time-paper-same-series.ps1')){throw 'V3_ROUTINE_SIGNED_ARTIFACTS_REQUIRED'}
+  $leases=Open-V3ReleasePackageReadLease $Root $inventory
+  $pin=Assert-V3ReleaseAuthorityAdmission (Read-V3ReleaseLocalBytes $inputs['admission-json']) $inputs['admission-sha256'] $commit
+  $auth=Assert-V3OneTimeReleaseAuthorization -Payload (Read-V3ReleaseLocalBytes $inputs['approval-json']) -Cms (Read-V3ReleaseLocalBytes $inputs['approval-cms'] 32768) -ReviewedAuthorityCertificateSha256 $pin -Scope 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -ExpectedReleaseCommit $commit -ExpectedArtifacts $inventory
+  $b=$auth.claims.bindings
+  if($null -ne $auth.expires_at -or [string]$b.reader_certificate_sha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_ROUTINE_UNBOUNDED_AUTHORITY_REQUIRED'}
+  $spec=Read-V3PaperPinnedJson $inputs['runtime-spec'] $b.runtime_spec_sha256
+  $plan=Read-V3PaperPinnedJson $spec.paper_plan $b.plan_sha256
+  Assert-V3PaperRuntimeSpec $spec $plan
+  if([string]$spec.kind -cne 'V3_NATIVE_UNBOUNDED_PAPER_RUNTIME_SPEC_V1' -or
+     [string]$plan.kind -cne 'V3_ONE_TIME_PAPER_RELEASE_PLAN_V1' -or
+     [string]$plan.repo_sha -cne $commit){throw 'V3_ROUTINE_RUNTIME_IDENTITY_HOLD'}
+  $ctx=[pscustomobject]@{authorization=$auth;commit=$commit;plan=$plan;fence=(Get-V3PaperFencePath)}
+  $receipt=Read-V3PaperIndependentReceipt $ctx $inputs['host-receipt'] $inputs['host-cms'] $b.host_receipt_sha256
+  $null=Get-V3PaperRepeatedStart $ctx $spec $receipt
+  $activation=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes ((Get-V3PaperStateBase $auth.claims.release_id)+'.activate.attempted.json'))
+  if([string]$activation.runtime_approval_sha256 -cne $auth.approval_sha256 -or
+     [string]$activation.post_cas_receipt_sha256 -cne [string]$b.host_receipt_sha256){throw 'V3_ROUTINE_ORIGINAL_ACTIVATION_BINDING_HOLD'}
+  $action=$task.Actions[0]
+  $actionHash=Get-V3PaperTaskActionSha256 $action
+  if($actionHash -cne [string]$b.start_authority.native_task_action_sha256 -or
+     [string]$b.start_authority.native_task_launcher_file_sha256 -cne $inventory['paper_evaluator/v3_paper_minipc_native_launcher_v1.py'] -or
+     [string]$action.Arguments -cne (Get-V3PaperNativeActionArguments $plan $Root $inputs['runtime-spec'] $inputs['admission-sha256'] $commit)){
+   throw 'V3_ROUTINE_SIGNED_ACTION_HOLD'
+  }
+  Import-Module (Join-Path $Root 'tools/v3-one-time-originalhost-release.psm1') -Force
+  Import-Module (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Scope Local
+  . (Join-Path $Root 'tools/v3-one-time-paper-same-series.ps1')
+  Assert-V3PaperTaskPins $plan -AllowDisabledIntake -AllowRunningWriter
+  Assert-V3PaperProcesses $plan -Absent
+  Assert-V3PaperNoCompetingTasks
+  $fence=Assert-V3PaperFence $ctx @('CLOUD_COMMITTED')
+  if([string]$fence.successor_task_name -cne 'CryptoMiniPC-V3PaperSingleWriter'){throw 'V3_ROUTINE_FENCE_TASK_HOLD'}
+  foreach($name in @('CryptoMiniPC-V2R4PaperCandidates','CryptoMiniPC-V2R4PaperWait')){
+   if([string](Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction Stop).State -cne 'Disabled'){throw 'V3_ROUTINE_OLD_INTAKE_HOLD'}
+  }
+  $heartbeat=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes (Join-Path (Split-Path $ctx.fence -Parent) 'v3-paper-single-writer-heartbeat.json'))
+  Assert-V3PaperRoutinePriorHealth $heartbeat (Get-ScheduledTaskInfo -TaskName $task.TaskName -TaskPath '\' -ErrorAction Stop) $ctx ([datetimeoffset]::UtcNow)
+  $observed=(@(& (Join-Path $Root 'tools/check-minipc-v3-physical-writer-readiness.ps1') -TradingRoot 'C:\Users\ADMIN\Trading') -join "`n")|ConvertFrom-Json -ErrorAction Stop
+  $aftercare=Get-V3PaperAftercareRestartDiagnosticOnHost $observed ([string]$plan.series_id)
+  if($aftercare.lifecycle -cne 'READY' -or $aftercare.cloudsync -cne 'READY'){throw 'V3_ROUTINE_AFTERCARE_HOLD'}
+  # Reconfirm the exact enabled idle task and absence of native workers.
+  $task=Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop
+  $null=Get-V3PaperRoutineTaskInputs $task $Root
+  if((Get-V3PaperTaskActionSha256 $task.Actions[0]) -cne $actionHash -or @(Get-V3PaperNativeWriterProcesses).Count){throw 'V3_ROUTINE_WRITER_DRIFT_HOLD'}
+  $null=Assert-V3PaperFence $ctx @('CLOUD_COMMITTED')
+  Assert-V3PaperNoCompetingTasks
+  Assert-V3PaperDeadline $ctx
+  $started=[datetimeoffset]::UtcNow
+  $attempted=$true
+  Start-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop
+  $deadline=$started.AddSeconds(150)
+  do{
+   $health=Get-V3PaperRepeatedHealth $ctx $auth $action $started
+   if($null -ne $health){
+    return @{kind='V3_PAPER_ROUTINE_RESTART_READBACK_V1';release_commit=$commit;series_id=$plan.series_id;
+     native_health=$health;new_personal_signature=$false;cloud_rebind_performed=$false;paper_operational_claimed=$false}
+   }
+   Start-Sleep -Seconds 2
+  }while([datetimeoffset]::UtcNow -lt $deadline)
+  throw 'V3_ROUTINE_POST_START_HEALTH_HOLD'
+ }catch{
+  if($attempted){
+   # Preserve HOLD and never re-enable or replay a failed start. Do not
+   # operate on a task whose definition changed outside the existing mutex.
+   $current=Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop
+   if(@($current.Actions).Count -ne 1 -or (Get-V3PaperTaskActionSha256 $current.Actions[0]) -cne $actionHash){throw 'V3_ROUTINE_POST_START_ACTION_DRIFT_HOLD'}
+   Stop-V3SameSeriesFailedStart
+  }
+  throw
+ }finally{
+  if($null -ne $leases){foreach($lease in $leases){$lease.Dispose()}}
+  if($held){$mutex.ReleaseMutex()}
+  $mutex.Dispose()
+ }
+}
+if($Mode -ceq 'PaperRoutineRestart'){
+ if($ApprovalJson -or $ApprovalCms -or $PaperPlanJson -or $RuntimeSpecJson -or $HostReceiptJson -or $HostReceiptCms -or
+    $AuthorityAdmissionJson -or $ExpectedAuthorityAdmissionSha256 -or $ChainPlanJson -or $ExpectedChainPlanSha256 -or
+    $PostgresPassword -or $CaFile -or $ReplaceExistingCas -or $RequireFreshAftercare){throw 'V3_ROUTINE_EXISTING_SIGNED_TASK_INPUTS_ONLY'}
+ . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
+ Invoke-V3PaperRoutineRestart $PackageRoot $ExpectedReleaseCommit | ConvertTo-Json -Depth 24 -Compress
+ return
+}
+
 if($Mode -eq 'PaperSameSeriesChain'){
  if($ExpectedChainPlanSha256 -cnotmatch '^[a-f0-9]{64}$' -or -not $ChainPlanJson -or
     $ReplaceExistingCas -or $RequireFreshAftercare -or $ApprovalJson -or $ApprovalCms -or

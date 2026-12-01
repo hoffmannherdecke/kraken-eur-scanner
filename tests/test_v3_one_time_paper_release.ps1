@@ -1092,3 +1092,70 @@ try{
  }
  Write-Output 'V3_PAPER_SIGNED_PHASE_CHAIN_OFFLINE_PASS'
 }
+
+
+# Routine restart is deliberately distinct from failed activation recovery.
+# Load the actual source guards only; no task, CMS signer or Cloud is invoked.
+& {
+ $t=$null;$e=$null
+ $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'tools/v3-one-time-release.ps1'),[ref]$t,[ref]$e)
+ Need ($e.Count -eq 0) 'ROUTINE_RESTART_PARSE_FAILURE'
+ foreach($name in @('Get-V3PaperRoutineTaskInputs','Assert-V3PaperRoutinePriorHealth')){
+  $definition=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true))
+  Need ($definition.Count -eq 1) 'ROUTINE_RESTART_FUNCTION_NOT_UNIQUE'
+  . ([scriptblock]::Create($definition[0].Extent.Text))
+ }
+ $commit='a'*40
+ $bundle='b'*64
+ $strategy='c'*64
+ $approval='d'*64
+ $series='PAPER-V3-20261124T140152Z'
+ $now=[datetimeoffset]::UtcNow
+ $ctx=[pscustomobject]@{commit=$commit;plan=[pscustomobject]@{series_id=$series;bundle_sha256=$bundle;strategy_sha256=$strategy};
+  authorization=[pscustomobject]@{not_before=$now.AddDays(-2);approval_sha256=$approval}}
+ $info=[pscustomobject]@{LastTaskResult=0;LastRunTime=$now.AddDays(-1)}
+ $hb=[pscustomobject]@{kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1';status='HEALTHY';series_id=$series;
+  release_repo_sha=$commit;runtime_bundle_sha256=$bundle;strategy_sha256=$strategy;runtime_approval_sha256=$approval;
+  checked_at_utc=$now.AddHours(-2).ToString('o');expires_at_utc=$null;pid=123;paper_only=$true;orders=$false;real_money_actions=$false}
+ Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now
+ $info.LastTaskResult=1
+ Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_UNEXPLAINED_EXIT_HOLD'
+ $info.LastTaskResult=0
+ $info.LastRunTime=$now.AddHours(-1)
+ Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
+ $info.LastRunTime=$now.AddDays(-1)
+ $hb.status='HOLD_CLOUD_RECEIPT_ACK_VALUEERROR'
+ Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
+ $hb.status='HEALTHY';$hb.runtime_approval_sha256='e'*64
+ Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
+ $hb.runtime_approval_sha256=$approval;$hb.real_money_actions=$true
+ Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
+ $hb.real_money_actions=$false;$hb.expires_at_utc=$now.AddDays(1).ToString('o')
+ Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
+ if($env:OS -ceq 'Windows_NT'){
+  $stage='C:\Users\ADMIN\Trading\Staging\V3Paper-INACTIVE-'+$commit.Substring(0,12)
+  $p='C:\Users\ADMIN\Trading\State\fixture'
+  $argsText=(Get-V3PaperNativeActionPrefix $stage)+' --runtime-spec "'+$p+'.spec.json" --approval-json "'+$p+'.approval.json" --approval-cms "'+$p+'.approval.cms" --admission-json "'+$p+'.admission.json" --admission-sha256 "'+('f'*64)+'" --expected-source-sha "'+$commit+'" --host-receipt "'+$p+'.reader.json" --host-cms "'+$p+'.reader.cms"'
+  $task=[pscustomobject]@{TaskName='CryptoMiniPC-V3PaperSingleWriter';TaskPath='\';State='Ready';
+   Settings=[pscustomobject]@{Enabled=$true;MultipleInstances='IgnoreNew';RestartCount=0;ExecutionTimeLimit='PT0S'};
+   Principal=[pscustomobject]@{UserId='SYSTEM'};Actions=@([pscustomobject]@{Execute='C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe';WorkingDirectory=$stage;Arguments=$argsText})}
+  $inputPins=Get-V3PaperRoutineTaskInputs $task $stage
+  Need ($inputPins['expected-source-sha'] -ceq $commit -and $inputPins['runtime-spec'] -ceq ($p+'.spec.json')) 'ROUTINE_TASK_INPUT_BINDING'
+  $task.State='Disabled'
+  Reject {Get-V3PaperRoutineTaskInputs $task $stage} 'V3_ROUTINE_ENABLED_IDLE_TASK_REQUIRED'
+  $task.State='Ready';$task.Settings.Enabled=$false
+  Reject {Get-V3PaperRoutineTaskInputs $task $stage} 'V3_ROUTINE_ENABLED_IDLE_TASK_REQUIRED'
+  $task.Settings.Enabled=$true;$task.Actions[0].Arguments=$argsText+' --unexpected "yes"'
+  Reject {Get-V3PaperRoutineTaskInputs $task $stage} 'V3_ROUTINE_NATIVE_ARGUMENTS_HOLD'
+  $task.Actions[0].Arguments=$argsText.Replace($p+'.spec.json','C:\Users\ADMIN\Trading\..\outside.json')
+  Reject {Get-V3PaperRoutineTaskInputs $task $stage} 'V3_ROUTINE_LOCAL_PATH_HOLD'
+ }
+ $routine=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-V3PaperRoutineRestart'},$true))
+ Need ($routine.Count -eq 1) 'ROUTINE_RESTART_DISPATCH_NOT_UNIQUE'
+ $source=$routine[0].Extent.Text
+ Need ($source.Contains("Scope 'V3_PAPER_RUNTIME_UNTIL_REVOKED'") -and $source.Contains('Read-V3PaperIndependentReceipt') -and
+       $source.Contains('Assert-V3PaperTaskPins') -and $source.Contains('Get-V3PaperRepeatedHealth') -and
+       $source.Contains('Stop-V3SameSeriesFailedStart') -and -not $source.Contains('Enable-ScheduledTask') -and
+       -not $source.Contains('Set-ScheduledTask') -and -not $source.Contains('Invoke-V3PaperSameSeriesRebind')) 'ROUTINE_RESTART_CHANGED_RELEASE_AUTHORITY'
+ Write-Output 'V3_PAPER_ROUTINE_RESTART_OFFLINE_PASS'
+}
