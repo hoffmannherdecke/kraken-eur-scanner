@@ -1182,10 +1182,37 @@ function Get-V3RoutineOwnerDecision($C,$Prepared) {
   previous_maintenance_receipt_sha256=[string]$old.maintenance_receipt_sha256;existing_maintenance_continuity_accepted=$true;
   paper_only=$true;real_money_actions=$false}
 }
+# The owner comment read is side-effect-free. Retry only proven temporary
+# transport/server failures; credentials, TLS, redirects and identity failures
+# remain fail closed. No retry of any signature or native phase dispatch.
+function Test-V3RoutineOwnerReadTransient([string]$WebStatus,[int]$HttpStatus) {
+ if($HttpStatus -ne 0){return ($HttpStatus -in @(408,429,500,502,503,504))}
+ return ($WebStatus -cin @('NameResolutionFailure','ConnectFailure','ReceiveFailure','SendFailure','ConnectionClosed','KeepAliveFailure','Timeout','ProxyNameResolutionFailure'))
+}
+function Read-V3RoutineOwnerComment([string]$Url) {
+ for($attempt=0;$attempt -lt 4;$attempt++){
+  try{return Invoke-RestMethod -Uri $Url -Method Get -TimeoutSec 30 -MaximumRedirection 0 -Headers @{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}}
+  catch [Net.WebException] {
+   $e=$_.Exception;$status=0
+   if($null -ne $e.Response){$status=[int]$e.Response.StatusCode}
+   if($attempt -ge 3 -or -not (Test-V3RoutineOwnerReadTransient ([string]$e.Status) $status)){throw}
+   $delay=@(5,15,30)[$attempt]
+   if($status -eq 429 -and $null -ne $e.Response){
+    $retry=[int]0
+    if([int]::TryParse([string]$e.Response.Headers['Retry-After'],[ref]$retry) -and $retry -gt 0){
+     if($retry -gt 300){throw}
+     $delay=[Math]::Max($delay,$retry)
+    }else{throw}
+   }
+   Start-Sleep -Seconds $delay
+  }
+ }
+ throw 'V3_ROUTINE_OWNER_READ_RETRY_EXHAUSTED'
+}
 function Assert-V3RoutineOwnerDecision([string]$Id,$Expected) {
  if($Id -cnotmatch '^[1-9][0-9]{0,18}$'){throw 'V3_ROUTINE_EXACT_OWNER_COMMENT_REQUIRED'}
  $url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+$Id
- $o=Invoke-RestMethod -Uri $url -Method Get -TimeoutSec 10 -MaximumRedirection 0 -Headers @{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
+ $o=Read-V3RoutineOwnerComment $url
  if([string]$o.id -cne $Id -or [string]$o.user.login -cne 'hoffmannherdecke' -or [string]$o.user.id -cne '331995561' -or
     [string]$o.issue_url -cne 'https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/99'){
   throw 'V3_ROUTINE_EXACT_OWNER_IDENTITY_HOLD'

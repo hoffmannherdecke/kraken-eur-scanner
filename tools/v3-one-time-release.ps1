@@ -20,7 +20,7 @@ param(
  [switch]$ReplaceExistingCas,
  [switch]$RequireFreshAftercare,
  [string]$ChainPlanJson='', [string]$ExpectedChainPlanSha256='',
- [ValidateRange(1,900)][int]$ChainWaitSeconds=600,
+ [ValidateRange(1,3600)][int]$ChainWaitSeconds=1800,
  [string]$ParameterUpdateJson='', [string]$ParameterPayloadJson='', [string]$ParameterOutputJson='',
  [string]$RoutineReleaseId='', [string]$ExpectedPrecommitPlanSha256=''
 )
@@ -411,7 +411,8 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit) {
   $started=[datetimeoffset]::UtcNow
   $attempted=$true
   Start-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop
-  $deadline=$started.AddSeconds(150)
+  $startObservation=[Diagnostics.Stopwatch]::StartNew()
+  $observationSeconds=Get-V3PaperStartObservationSeconds
   do{
    # Same narrow protected-deferred classification as same-series activation.
    # All live identity, fence, time and process checks remain in the shared
@@ -419,7 +420,7 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit) {
    $health=Get-V3PaperRepeatedHealth $ctx $auth $action $started -AllowDeferredFollowupStart
    if($null -ne $health){break}
    Start-Sleep -Seconds 2
-  }while([datetimeoffset]::UtcNow -lt $deadline)
+  }while($startObservation.Elapsed.TotalSeconds -lt $observationSeconds)
   if($null -eq $health){
    # Same final exact observation before destructive cleanup as PR816.
    $health=Get-V3PaperRepeatedHealth $ctx $auth $action $started -AllowDeferredFollowupStart

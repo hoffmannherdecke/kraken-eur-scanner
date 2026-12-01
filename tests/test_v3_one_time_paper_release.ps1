@@ -1405,3 +1405,30 @@ $source=[IO.File]::ReadAllText((Join-Path $root 'tools/v3-one-time-paper-release
 # Avoid PowerShell interpolation in a regex of the source variable.
 $match=[regex]::Match($source,'(?m)^ if\(\(Get-FileHash -LiteralPath \$python -Algorithm SHA256 -ErrorAction Stop\).Hash -ine ''([a-f0-9]+)''\)\{throw ''V3_PARAMETER_VALIDATOR_PYTHON_PIN_HOLD''\}')
 Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c82777fbfb56217ea7809b771bc760d0a9ecb179b') 'PARAMETER_VALIDATOR_NATIVE_INTERPRETER_PIN_DRIFT'
+
+
+# Observation time is intentionally distinct from the 90-second live proof
+# and 15-minute signed effectful authorization. Both start paths reuse it.
+& {
+ . (Join-Path $root 'tools/v3-one-time-paper-release.ps1')
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ Need ((Get-V3PaperStartObservationSeconds) -eq 600) 'V3_START_OBSERVATION_BUDGET_HOLD'
+ foreach($path in @('tools/v3-one-time-release.ps1','tools/v3-one-time-paper-release.ps1')){
+  $raw=[IO.File]::ReadAllText((Join-Path $root $path))
+  Need ($raw.Contains('$observationSeconds=Get-V3PaperStartObservationSeconds') -and
+   $raw.Contains('$startObservation.Elapsed.TotalSeconds -lt $observationSeconds')) 'V3_START_OBSERVATION_DIVERGED'
+ }
+ foreach($status in @(408,429,500,502,503,504)){
+  Need (Test-V3RoutineOwnerReadTransient 'ProtocolError' $status) 'ROUTINE_TRANSIENT_HTTP_NOT_RECOVERABLE'
+ }
+ foreach($status in @(301,401,403,404,409)){
+  Need (-not (Test-V3RoutineOwnerReadTransient 'ProtocolError' $status)) 'ROUTINE_UNSAFE_HTTP_RETRY'
+ }
+ foreach($kind in @('Timeout','ConnectFailure','NameResolutionFailure')){
+  Need (Test-V3RoutineOwnerReadTransient $kind 0) 'ROUTINE_TRANSIENT_NETWORK_NOT_RECOVERABLE'
+ }
+ foreach($kind in @('TrustFailure','SecureChannelFailure','Other','RequestCanceled')){
+  Need (-not (Test-V3RoutineOwnerReadTransient $kind 0)) 'ROUTINE_UNSAFE_NETWORK_RETRY'
+ }
+ Write-Output 'V3_COORDINATED_TIMING_OFFLINE_PASS'
+}
