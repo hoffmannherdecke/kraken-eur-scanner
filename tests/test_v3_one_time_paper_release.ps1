@@ -1321,6 +1321,7 @@ try{
 # The historical CMS validation is isolated in the fixture; no host, key
 # store, GitHub or Cloud is contacted.
 & {
+ Microsoft.PowerShell.Core\Import-Module -Name (Join-Path $root 'tools/v3-one-time-release-authorization.psm1') -Force -Scope Local -ErrorAction Stop
  . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
  $dir=Join-Path ([IO.Path]::GetTempPath()) ('routine-handoff-'+[guid]::NewGuid().ToString('N'))
  [void][IO.Directory]::CreateDirectory($dir)
