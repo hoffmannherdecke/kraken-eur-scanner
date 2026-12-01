@@ -112,7 +112,16 @@ class PhysicalReadinessPolicyTests(unittest.TestCase):
         # hash/identity comparison. Keep the command ban for every other
         # token; never exempt an invocation or an arbitrary path.
         if "function Read-V3PostCasCimProcess(" in s:
-            self.assertEqual(hashlib.sha256(SCRIPT.read_bytes()).hexdigest(),
+            raw = SCRIPT.read_bytes()
+            # R7 permits only the exact uint32 scheduler result widening
+            # beyond the PR793 pinned reader. The executable-literal and
+            # forbidden-effect checks below still inspect current source.
+            widened = b"$record.last_task_result=[long]$oldInfo.LastTaskResult"
+            if widened in raw:
+                self.assertEqual(raw.count(widened), 1)
+                raw = raw.replace(widened,
+                    b"$record.last_task_result=[int]$oldInfo.LastTaskResult", 1)
+            self.assertEqual(hashlib.sha256(raw).hexdigest(),
                              "596306defa076402aaad1a9e52c0af5b9420185ce3a0bcecdfc9e038229c9260")
             for literal in (
                 r"$venv = 'C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe'",
