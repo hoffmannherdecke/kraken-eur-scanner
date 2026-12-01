@@ -176,6 +176,95 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
  Reject {Assert-V3SameSeriesFailedPredecessor $plan $t $writer $heartbeatBytes} 'V3_REBIND_FAILED_PREDECESSOR_CHRONOLOGY_HOLD'
  Write-Output 'V3_SIGNED_ALREADY_FAILED_PREDECESSOR_GUARDS_PASS'
 }
+
+# Exact already-disabled failed activation: exercise the real new guard
+# with local in-memory receipts and explicitly mocked external boundaries.
+# No production task, HTTP, credentials, or Cloud mutation is involved.
+& {
+ trap {
+  # Only synthetic CI fixtures. Emit a bounded actionable annotation.
+  $message=($_.Exception.Message -replace '[\r\n]',' ')
+  if($message.Length -gt 300){$message=$message.Substring(0,300)}
+  Write-Output ('::error title=R7 forward-only fixture::'+$message)
+  throw
+ }
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ function Bytes($v){return ,([Text.Encoding]::UTF8.GetBytes(($v|ConvertTo-Json -Depth 20 -Compress)))}
+ $now=[datetimeoffset]::UtcNow
+ $lastRun=$now.AddMinutes(-5)
+ $priorId='V3-ONETIME-'+('a'*32)
+ $nextId='V3-ONETIME-'+('b'*32)
+ $series='PAPER-V3-20261124T140152Z'
+ $anchorIdentity=[pscustomobject]@{repo_sha=('1'*40);bundle_sha256=('2'*64);strategy_sha256=('3'*64);manifest_sha256=('4'*64)}
+ $priorIdentity=[pscustomobject]@{repo_sha=('5'*40);bundle_sha256=('6'*64);strategy_sha256=('7'*64);manifest_sha256=('8'*64)}
+ $rb=[pscustomobject]@{historical_cas_commit=('1'*40);transition_sha256=('9'*64);approval_sha256=('a'*64);stop_receipt_sha256=('b'*64);release_packet_sha256=('c'*64)}
+ $old=[pscustomobject]@{repo_sha=$priorIdentity.repo_sha;runtime_bootstrap=[pscustomobject]@{admission_json='/fixture/admission';approval_json='/fixture/approval';approval_cms='/fixture/approval.cms';host_receipt='/fixture/reader';host_cms='/fixture/reader.cms'};same_series_runtime_transition_binding=$rb}
+ $reader=[pscustomobject]@{runtime_transition_sha256=$rb.transition_sha256;runtime_transition_approval_sha256=$rb.approval_sha256;runtime_transition_stop_receipt_sha256=$rb.stop_receipt_sha256;runtime_transition_release_packet_sha256=$rb.release_packet_sha256;same_series_runtime_transition=[pscustomobject]@{previous=$anchorIdentity;next=$priorIdentity}}
+ $t=[pscustomobject]@{series_id=$series;previous=$priorIdentity;previous_release_packet_sha256=$rb.release_packet_sha256}
+ $ctx=[pscustomobject]@{plan=$old;fence='fixture-fence';authorization=[pscustomobject]@{claims=[pscustomobject]@{release_id=$nextId}}}
+ $plan=[pscustomobject]@{previous_plan_path='/fixture/plan';previous_plan_sha256=('d'*64);previous_admission_sha256=('e'*64);previous_runtime_spec_sha256=('f'*64);previous_runtime_spec_path='/fixture/spec';previous_runtime_approval_sha256=''}
+ $spec=[pscustomobject]@{kind='V3_NATIVE_UNBOUNDED_PAPER_RUNTIME_SPEC_V1';paper_plan=$plan.previous_plan_path}
+ $writer=[pscustomobject]@{State='Disabled';Settings=[pscustomobject]@{Enabled=$false}}
+ $fx=@{result=1;lastRun=$lastRun;processes=@();preparedCalls=0;authorityCalls=0;activationWrite=$lastRun.AddSeconds(-2)}
+ $approvalRaw=Bytes @{fixture='prior-approval'}
+ $plan.previous_runtime_approval_sha256=Get-V3ReleaseSha256 $approvalRaw
+ $runtime=[pscustomobject]@{approval_sha256=$plan.previous_runtime_approval_sha256;claims=[pscustomobject]@{release_id=$priorId;bindings=[pscustomobject]@{plan_sha256=$plan.previous_plan_sha256;runtime_spec_sha256=$plan.previous_runtime_spec_sha256;same_series_prepared_receipt_sha256=('0'*64);host_receipt_sha256=('1'*64)}}}
+ $activationRaw=Bytes @{approval_sha256=('2'*64);runtime_approval_sha256=$runtime.approval_sha256;post_cas_receipt_sha256=$runtime.claims.bindings.host_receipt_sha256}
+ $hb=[ordered]@{kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1';series_id=$series;release_repo_sha=$anchorIdentity.repo_sha;runtime_bundle_sha256=$anchorIdentity.bundle_sha256;strategy_sha256=$anchorIdentity.strategy_sha256;paper_only=$true;orders=$false;real_money_actions=$false;runtime_approval_sha256=('3'*64);checked_at_utc=$lastRun.AddHours(-2).ToString('o')}
+ $err=[ordered]@{kind='V3_ORIGINALHOST_LOCAL_ERROR_V2';series_id=$series;runtime_bundle_sha256=$hb.runtime_bundle_sha256;runtime_approval_sha256=$hb.runtime_approval_sha256;checked_at_utc=$lastRun.AddHours(-2).AddSeconds(1).ToString('o')}
+ $priorBase='/fixture/prior'
+ $hbPath='C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json'
+ $errPath='C:\Users\ADMIN\Trading\State\v3-paper-originalhost-readback-error.json'
+ $fixtureBytes=@{'/fixture/admission'=(Bytes @{fixture='admission'});'/fixture/approval'=$approvalRaw;'/fixture/approval.cms'=(Bytes @{fixture='cms'});'/fixture/reader'=(Bytes @{fixture='reader'});'/fixture/reader.cms'=(Bytes @{fixture='reader-cms'})}
+ $fixtureBytes[$priorBase+'.activate.attempted.json']=$activationRaw
+ $fixtureBytes[$hbPath]=Bytes $hb;$fixtureBytes[$errPath]=Bytes $err
+ $failure=[pscustomobject]@{kind='V3_SAME_SERIES_FAILED_ACTIVATION_DISABLED_V1';previous_release_id=$priorId;activation_sha256=(Get-V3ReleaseSha256 $activationRaw);prepared_sha256=$runtime.claims.bindings.same_series_prepared_receipt_sha256;heartbeat_sha256=(Get-V3ReleaseSha256 $fixtureBytes[$hbPath]);readback_error_sha256=(Get-V3ReleaseSha256 $fixtureBytes[$errPath]);last_run_utc=$lastRun.ToString('o');last_task_result=1}
+ $plan|Add-Member -NotePropertyName previous_failed_activation -NotePropertyValue $failure
+ function Get-ScheduledTaskInfo {param($TaskPath,$TaskName,$ErrorAction) return @{LastRunTime=$fx.lastRun.UtcDateTime;LastTaskResult=$fx.result}}
+ function Get-V3SameSeriesWriterProcesses {return $fx.processes}
+ function Read-V3ReleaseLocalBytes {param($Path,$MaxBytes) if(-not $fixtureBytes.ContainsKey([string]$Path)){throw 'UNEXPECTED_FIXTURE_READ'};return ,([byte[]]$fixtureBytes[[string]$Path])}
+ function Read-V3SameSeriesTradingBytes {param($Path,$Limit) return ,(Read-V3ReleaseLocalBytes $Path $Limit)}
+ function Get-V3PaperReleaseInventory {param($PackageRoot) return @{'tools/v3-one-time-release.ps1'=('4'*64)}}
+ function Read-V3SameSeriesStage {param($Root,$Identity) return @{'tools/v3-one-time-release.ps1'=('4'*64)}}
+ function Open-V3ReleasePackageReadLease {param($PackageRoot,$Inventory) return @()}
+ function Assert-V3ReleaseAuthorityAdmission {param($Bytes,$ExpectedSha256,$ReleaseCommit) $fx.authorityCalls++;return ('5'*64)}
+ function Assert-V3OneTimeReleaseAuthorization {param($Payload,$Cms,$ReviewedAuthorityCertificateSha256,$Scope,$ExpectedReleaseCommit,$ExpectedArtifacts) Need ($Scope -ceq 'V3_PAPER_RUNTIME_UNTIL_REVOKED') 'WRONG_PRIOR_SCOPE';return $runtime}
+ function Read-V3PaperPinnedJson {param($Path,$ExpectedSha256) return $spec}
+ function Assert-V3PaperRuntimeSpec {param($Spec,$Plan)}
+ function Read-V3PaperIndependentReceipt {param($Context,$Json,$Cms,$ExpectedSha256) return @{kind='fixture'}}
+ function Get-V3PaperRepeatedStart {param($Context,$Spec,$CloudReceipt) return @{}}
+ function Assert-V3SameSeriesActivationPrepared {param($Context,$Reader) $fx.preparedCalls++;return @{base=$priorBase}}
+ function Get-Item {param($LiteralPath) return @{LastWriteTimeUtc=$fx.activationWrite.UtcDateTime}}
+ function Start-ScheduledTask {throw 'UNEXPECTED_START'}
+ function Enable-ScheduledTask {throw 'UNEXPECTED_ENABLE'}
+ function Disable-ScheduledTask {throw 'UNEXPECTED_DISABLE'}
+ function Stop-ScheduledTask {throw 'UNEXPECTED_STOP'}
+ $package=Join-Path $root 'fixture-stage'
+ Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $package $writer
+ Need ($fx.authorityCalls -eq 1 -and $fx.preparedCalls -eq 1) 'PRIOR_AUTHORITY_OR_PREPARE_NOT_CHECKED'
+ $fx.result=0
+ Reject {Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $package $writer} 'V3_REBIND_FAILED_ACTIVATION_NOT_ABSENT_HOLD'
+ $fx.result=1;$fx.processes=@(1)
+ Reject {Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $package $writer} 'V3_REBIND_FAILED_ACTIVATION_NOT_ABSENT_HOLD'
+ $fx.processes=@();$writer.Settings.Enabled=$true
+ Reject {Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $package $writer} 'V3_REBIND_FAILED_ACTIVATION_NOT_ABSENT_HOLD'
+ $writer.Settings.Enabled=$false
+ $pin=$reader.runtime_transition_sha256;$reader.runtime_transition_sha256=('0'*64)
+ Reject {Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $package $writer} 'V3_REBIND_FAILED_ACTIVATION_PREVIOUS_CAS_HOLD'
+ $reader.runtime_transition_sha256=$pin
+ $pin=$failure.activation_sha256;$failure.activation_sha256=('0'*64)
+ Reject {Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $package $writer} 'V3_REBIND_FAILED_ACTIVATION_LATCH_HOLD'
+ $failure.activation_sha256=$pin
+ $hb.checked_at_utc=$lastRun.AddSeconds(1).ToString('o')
+ $fixtureBytes[$hbPath]=Bytes $hb;$failure.heartbeat_sha256=Get-V3ReleaseSha256 $fixtureBytes[$hbPath]
+ Reject {Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $package $writer} 'V3_REBIND_FAILED_ACTIVATION_HISTORICAL_RECEIPT_HOLD'
+ $failure.previous_release_id=$nextId
+ Reject {Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $package $writer} 'V3_REBIND_FAILED_ACTIVATION_SIGNED_EVIDENCE_HOLD'
+ $failure.previous_release_id=$priorId
+ Reject {Invoke-V3SameSeriesPrecommitRestore $ctx $plan $t $reader $package '/fixture/new' ('0'*64)} 'V3_REBIND_FAILED_ACTIVATION_FORWARD_ONLY_HOLD'
+ Write-Output 'V3_SIGNED_DISABLED_FAILED_ACTIVATION_FORWARD_ONLY_GUARDS_PASS'
+}
+
 # Original process identity and replacement detection use the same inventory.
 & {
  $old=[datetime]::new(2026,11,23,15,53,45,[DateTimeKind]::Utc)

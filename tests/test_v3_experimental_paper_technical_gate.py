@@ -23,6 +23,93 @@ from tools.v3_experimental_paper_technical_gate import (
 from tools.strategy_successor_gate import ROOT, GATE_FILE, validate_learning_gate
 
 
+class R7FailedActivationLineageTests(unittest.TestCase):
+    """Synthetic unit contracts, never physical or release evidence."""
+
+    def setUp(self):
+        self.series = "PAPER-V3-20261124T140152Z"
+        self.prior = {
+            "same_series_runtime_transition": {
+                "kind": "V3_SAME_SERIES_RUNTIME_TRANSITION_V1",
+                "series_id": self.series,
+                "previous": copy.deepcopy(technical_gate._R7_FAILED_ACTIVATION_ANCHOR),
+                "next": copy.deepcopy(technical_gate._R7_FAILED_ACTIVATION_RUNTIME),
+                "previous_release_packet_sha256": "a" * 64,
+                "rollback_bundle_sha256": "b" * 64,
+            },
+            "paper_only": True,
+        }
+        self.pin = self.digest(self.prior)
+        self.binding = {
+            "kind": "V3_SAME_SERIES_RUNTIME_TRANSITION_V1",
+            "series_id": self.series,
+            "previous": copy.deepcopy(technical_gate._R7_FAILED_ACTIVATION_RUNTIME),
+            "previous_release_packet_sha256": self.pin,
+        }
+
+    @staticmethod
+    def digest(packet):
+        return hashlib.sha256(json.dumps(packet, sort_keys=True,
+            separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+
+    def test_exact_prior_same_series_packet_selects_original_anchor(self):
+        with patch.object(technical_gate, "_R7_FAILED_ACTIVATION_PACKET_SHA256", self.pin):
+            self.assertTrue(technical_gate._r7_failed_activation_parent(self.binding, self.series))
+            self.assertEqual(technical_gate._retained_same_series_anchor(
+                self.prior, self.binding, self.series),
+                technical_gate._R7_FAILED_ACTIVATION_ANCHOR)
+
+    def test_wrong_packet_digest_series_or_identity_cannot_inherit(self):
+        with patch.object(technical_gate, "_R7_FAILED_ACTIVATION_PACKET_SHA256", self.pin):
+            changed = copy.deepcopy(self.prior)
+            changed["paper_only"] = False
+            self.assertIsNone(technical_gate._retained_same_series_anchor(
+                changed, self.binding, self.series))
+            self.assertIsNone(technical_gate._retained_same_series_anchor(
+                self.prior, self.binding, "PAPER-V3-20261125T140152Z"))
+            changed_binding = copy.deepcopy(self.binding)
+            changed_binding["previous"]["repo_sha"] = "0" * 40
+            self.assertIsNone(technical_gate._retained_same_series_anchor(
+                self.prior, changed_binding, self.series))
+
+    def test_even_hash_bound_packet_cannot_break_original_anchor(self):
+        for changed in ("previous", "next"):
+            with self.subTest(changed=changed):
+                packet = copy.deepcopy(self.prior)
+                packet["same_series_runtime_transition"][changed]["manifest_sha256"] = "0" * 64
+                pin = self.digest(packet)
+                binding = dict(self.binding, previous_release_packet_sha256=pin)
+                with patch.object(technical_gate, "_R7_FAILED_ACTIVATION_PACKET_SHA256", pin):
+                    self.assertIsNone(technical_gate._retained_same_series_anchor(
+                        packet, binding, self.series))
+
+    def test_historical_marker_cannot_alias_a_same_series_parent(self):
+        packet = copy.deepcopy(self.prior)
+        packet["historical_proof_reuse"] = "PR699_PR700_EXACT_POSTCAS_REUSE_20261124_V1"
+        pin = self.digest(packet)
+        binding = dict(self.binding, previous_release_packet_sha256=pin)
+        with patch.object(technical_gate, "_R7_FAILED_ACTIVATION_PACKET_SHA256", pin):
+            self.assertIsNone(technical_gate._retained_same_series_anchor(
+                packet, binding, self.series))
+
+    def test_original_first_rebind_anchor_is_unchanged(self):
+        packet = {"historical_proof_reuse": "PR699_PR700_EXACT_POSTCAS_REUSE_20261124_V1"}
+        binding = dict(self.binding, previous=technical_gate._R7_FAILED_ACTIVATION_ANCHOR,
+                       previous_release_packet_sha256=self.digest(packet))
+        self.assertEqual(technical_gate._retained_same_series_anchor(packet, binding, self.series),
+                         technical_gate._R7_FAILED_ACTIVATION_ANCHOR)
+
+    def test_recovery_delta_does_not_admit_strategy_or_cloud_changes(self):
+        allowed = technical_gate._R7_RECOVERY_ALLOWED_DELTA
+        self.assertEqual(technical_gate._R7_RECOVERY_REQUIRED_DELTA, {
+            "paper_evaluator/v3_paper_minipc_native_launcher_v1.py",
+            "tools/v3-one-time-paper-same-series.ps1",
+            "tools/v3_experimental_paper_technical_gate.py",
+        })
+        self.assertNotIn("paper_evaluator/v3_paper_position_protection_v1.py", allowed)
+        self.assertNotIn("supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql", allowed)
+
+
 def fixture(root:Path)->dict:
     items=[]
     for key in sorted(PROOFS):
