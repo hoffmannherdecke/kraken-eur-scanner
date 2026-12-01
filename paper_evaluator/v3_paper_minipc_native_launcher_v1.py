@@ -2066,6 +2066,7 @@ def authenticated_originalhost_release_provider(*, args, repeated=False, bootstr
                "-ExecutionPolicy", "Bypass", "-File",
                str(Path(__file__).absolute().parents[1] / "tools/v3-one-time-release.ps1"),
                "-Mode", "PaperRuntimeBootstrap" if bootstrap else "PaperHostReadback",
+               "-PackageRoot", str(Path(__file__).absolute().parents[1]),
                "-RuntimeSpecJson", args.runtime_spec,
                "-ApprovalJson", args.approval_json, "-ApprovalCms", args.approval_cms,
                "-AuthorityAdmissionJson", args.admission_json,
