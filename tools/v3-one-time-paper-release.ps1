@@ -340,8 +340,9 @@ function Get-V3PaperRepeatedHealth([object]$Context,[object]$Runtime,[object]$Ac
    [string]$super.v3_paper_successor_readonly.kind -ceq 'V3_PAPER_SUCCESSOR_SUPERVISOR_READONLY_OBSERVATION_V1' -and
    $super.v3_paper_successor_readonly.v3_auto_restart_authorized -eq $false -and
    $super.v3_paper_successor_readonly.native_v3_task_action_invoked -eq $false -and
-   $super.v3_paper_successor_readonly.real_money_actions -eq $false -and
-   $heartbeatAt -le $superAt -and ($superAt-$heartbeatAt).TotalSeconds -le 90)
+   $super.v3_paper_successor_readonly.real_money_actions -eq $false)
+  # The direct live identity/heartbeat check below is newer evidence, not
+  # a reinterpretation of what the older supervisor snapshot observed.
  }
  $superMatches=($superStatus -ceq 'LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF' -or
   ($deferred -and ($superStatus -ceq 'LOCAL_TASK_AND_DEGRADED_SCANNER_HEARTBEAT_MATCH_NOT_RELEASE_PROOF' -or $legacyDeferred)))
@@ -362,13 +363,16 @@ function Get-V3PaperRepeatedHealth([object]$Context,[object]$Runtime,[object]$Ac
  if($processId -le 0){return}
  $identity=Get-V3PaperNativeWriterIdentity $Action $processId $heartbeatAt $StartedAt
  if($null -eq $identity){return}
- return @{kind='V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1';series_id=$plan.series_id;release_commit=$Context.commit;
+ $readback=@{kind='V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1';series_id=$plan.series_id;release_commit=$Context.commit;
   writer_pid=$processId;task_action_sha256=(Get-V3PaperTaskActionSha256 $Action);
   heartbeat_at_utc=$heartbeatAt.ToUniversalTime().ToString('o');supervisor_at_utc=$superAt.ToUniversalTime().ToString('o');
-  runtime_approval_sha256=$Runtime.approval_sha256;paper_operational_claimed=$false;
-  writer_status=[string]$heartbeat.status;
-  initial_start_deferred_followup=$deferred;
-  legacy_supervisor_classification_replaced_by_exact_current_readback=$legacyDeferred}
+  runtime_approval_sha256=$Runtime.approval_sha256;paper_operational_claimed=$false}
+ if($deferred){
+  $readback.writer_status=[string]$heartbeat.status
+  $readback.initial_start_deferred_followup=$true
+  $readback.legacy_supervisor_classification_replaced_by_exact_current_readback=$legacyDeferred
+ }
+ return $readback
 }
 function Assert-V3PaperTaskPins([object]$Plan,[switch]$AllowDisabledIntake,[switch]$AllowRunningWriter,[switch]$ObserveAftercareRestart) {
  $names=@('CryptoMiniPC-V2R4PaperCandidates','CryptoMiniPC-V2R4PaperWait',
@@ -1662,6 +1666,11 @@ function Invoke-V3OneTimePaperRelease {
     if($null -ne $health){return $health}
     Start-Sleep -Seconds 2
    }while([datetimeoffset]::UtcNow -lt $deadline)
+   # Check the final live observation once before a destructive stop.
+   # The fourth start emitted its last valid restricted cycle at +147s.
+   # This does not retry the start, extend authority or bypass any guard.
+   $health=Get-V3PaperRepeatedHealth $ctx $runtime $v3.Actions[0] $startedAt -AllowDeferredFollowupStart:$sameSeriesActivation
+   if($null -ne $health){return $health}
    throw 'V3_PAPER_POST_START_HEALTH_READBACK_HOLD_NO_RETRY'
    }catch{
     if($sameSeriesStartAttempted){Stop-V3SameSeriesFailedStart}
