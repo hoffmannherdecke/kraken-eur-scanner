@@ -275,7 +275,6 @@ from paper_evaluator.v3_paper_minipc_selective_tick_v1 import (
     released_paper_first_scanner_model_once,
     released_paper_followup_tick_once,
     released_paper_cloud_ack_once,
-    _require_released_paper_cloud,
     _one_canary_owner,
 )
 
@@ -828,26 +827,6 @@ def dispatch_after_native_release_readback(*,
     return result
 
 
-def _wait_for_current_cloud_observation(reply, now):
-    """Wait for a slightly ahead Cloud clock, never authorize a future sample.
-
-    The caller rechecks its actual host proof AFTER this wait. The shared
-    locked Cloud gate still checks all identity fields and the 90s age.
-    """
-    stamp = reply.get("observed_at_utc") if isinstance(reply, dict) else None
-    if isinstance(stamp, str):
-        try:
-            observed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-        except (ValueError, OverflowError):
-            return now
-        if observed.utcoffset() is not None and now.utcoffset() is not None:
-            ahead = (observed - now).total_seconds()
-            if 0 < ahead <= 30:
-                time.sleep(min(30.0, ahead + 0.05))
-                return _originalhost_wall_clock_utc()
-    return now
-
-
 def dispatch_after_originalhost_and_cloud_readback(*,
         originalhost_readback: Callable[[], dict[str, Any]] | None = None,
         release_root: Path | None = None,
@@ -916,19 +895,10 @@ def dispatch_after_originalhost_and_cloud_readback(*,
         # clock principle is applied at the *actual* native phase boundary,
         # where a slow response could otherwise outlive the prior 90s host
         # approval while leaving the worker Cloud sample fresh.
-        now = _wait_for_current_cloud_observation(reply, _originalhost_wall_clock_utc())
-        if now.tzinfo is None or now.utcoffset() is None or now < observed_host_stamp:
-            raise ValueError("native release originalhost clock invalid after Cloud relay")
-        if (now - observed_host_stamp).total_seconds() > 90:
-            # No stale approval accepted. Even in this exceptional timing
-            # path an actual Cloud identity/permission violation must HOLD.
-            # Reuse the same gate on the already read reply; no second I/O.
-            _require_released_paper_cloud(
-                series_id=series_id, expected_repo_sha=phase_args["repo_sha"],
-                expected_bundle_sha256=phase_args["bundle_sha256"],
-                expected_strategy_sha256=phase_args["strategy_sha256"],
-                read_active_series=lambda _: reply, clock_now=lambda: now.isoformat())
-            raise TransientCloudReadUnavailable("native release originalhost stale after Cloud relay")
+        now = _originalhost_wall_clock_utc()
+        if (now.tzinfo is None or now.utcoffset() is None
+                or not 0 <= (now - observed_host_stamp).total_seconds() <= 90):
+            raise ValueError("native release originalhost stale after Cloud relay")
         return reply
 
     # Only the original Cloud ACK worker receives its existing relay token.
