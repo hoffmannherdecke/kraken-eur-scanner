@@ -381,6 +381,13 @@ function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transiti
   throw 'V3_REBIND_PROOF_DRIFT_HOLD'
  }
 }
+function Test-V3SameSeriesNormalStopHeartbeat($Heartbeat,[double]$AgeSeconds) {
+ # Reuse the exact protected-deferred cycle admitted by PR816/818. The
+ # original STOP identity, authority, fence and process checks still apply.
+ return ($AgeSeconds -ge -30 -and $AgeSeconds -le 180 -and
+  ([string]$Heartbeat.status -ceq 'HEALTHY' -or
+   ($AgeSeconds -ge 0 -and $AgeSeconds -le 90 -and (Test-V3PaperDeferredFollowupStartHeartbeat $Heartbeat))))
+}
 function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[string]$PlanJson,
  [string]$HostReceiptJson,[string]$HostReceiptCms,[hashtable]$Inventory,
  [Security.SecureString]$PostgresPassword,[string]$CaFile) {
@@ -473,7 +480,7 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
    $hb=Read-V3ReleaseJson -ObjectScopedKeys $hbRaw
    if($failedMode){Assert-V3SameSeriesFailedPredecessor $plan $t $writer $hbRaw}
    $hbAge=([datetimeoffset]::UtcNow-[datetimeoffset]::Parse([string]$hb.checked_at_utc)).TotalSeconds
-   if(-not $failedActivation -and ((-not $failedMode -and ($hbAge -lt -30 -or $hbAge -gt 180 -or [string]$hb.status -cne 'HEALTHY')) -or
+   if(-not $failedActivation -and ((-not $failedMode -and (-not (Test-V3SameSeriesNormalStopHeartbeat $hb $hbAge))) -or
       [string]$hb.series_id -cne [string]$t.series_id -or
       [string]$hb.release_repo_sha -cne [string]$t.previous.repo_sha -or
       [string]$hb.runtime_bundle_sha256 -cne [string]$t.previous.bundle_sha256 -or
@@ -936,4 +943,535 @@ function Invoke-V3SameSeriesPrecommitRestore($Context,$Plan,$Transition,$Reader,
    throw
   }
  }finally{foreach($stream in $leases){$stream.Dispose()}}
+}
+
+
+# Routine release coordination: foreground only, existing Mistral transport.
+# The shared directory is NOT authority. All effects still run exclusively
+# through the exact CMS-bound native phase operator.
+function Get-V3RoutineHandoffDirectory([string]$Role,[string]$Id) {
+ if($Id -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$' -or
+    $env:OS -cne 'Windows_NT' -or -not [Environment]::UserInteractive -or
+    $env:GITHUB_ACTIONS -eq 'true' -or $PSVersionTable.PSEdition -cne 'Desktop'){
+  throw 'V3_ROUTINE_HANDOFF_ORIGINAL_INTERACTIVE_WINDOWS_REQUIRED'
+ }
+ if($Role -ceq 'MiniPC'){
+  Assert-V3OriginalInteractiveOwner
+  $mapping=@(Get-SmbShare -Name 'Mistral_450' -ErrorAction Stop)
+  if($mapping.Count -ne 1 -or [string]$mapping[0].Path -cnotmatch '^[A-Za-z]:\\'){throw 'V3_ROUTINE_EXISTING_MISTRAL_MAPPING_HOLD'}
+  $base=Join-Path ([string]$mapping[0].Path) 'V3-PR682-Authority-Handoff'
+ }elseif($Role -ceq 'Notebook'){
+  if($env:COMPUTERNAME -ieq 'MINI-PC'){throw 'V3_ROUTINE_INDEPENDENT_NOTEBOOK_REQUIRED'}
+  $mapping=@(Get-PSDrive -Name M -PSProvider FileSystem -ErrorAction Stop)
+  if($mapping.Count -ne 1 -or ([string]$mapping[0].DisplayRoot).TrimEnd('\') -notin @('\\192.168.178.179\Mistral_450','\\MINI-PC\Mistral_450')){
+   throw 'V3_ROUTINE_EXISTING_MISTRAL_MAPPING_HOLD'
+  }
+  $base='M:\V3-PR682-Authority-Handoff'
+ }else{throw 'V3_ROUTINE_ROLE_HOLD'}
+ $item=Get-Item -LiteralPath $base -Force -ErrorAction Stop
+ if(-not $item.PSIsContainer -or [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+  throw 'V3_ROUTINE_HANDOFF_BASE_HOLD'
+ }
+ return (Join-Path $base $Id)
+}
+function ConvertTo-V3RoutineBytes($Object) {
+ return ,([Text.UTF8Encoding]::new($false,$true).GetBytes(($Object|ConvertTo-Json -Depth 24 -Compress)))
+}
+function Write-V3RoutineNewBytes([string]$Path,[byte[]]$Bytes) {
+ if($Bytes.Length -lt 1 -or $Bytes.Length -gt 1048576){throw 'V3_ROUTINE_HANDOFF_SIZE_HOLD'}
+ $parent=Split-Path $Path -Parent
+ $item=Get-Item -LiteralPath $parent -Force -ErrorAction Stop
+ if(-not $item.PSIsContainer -or [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+  throw 'V3_ROUTINE_HANDOFF_PARENT_HOLD'
+ }
+ $tmp=Join-Path $parent ([guid]::NewGuid().ToString('N')+'.tmp')
+ try{
+  $stream=[IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+  try{$stream.Write($Bytes,0,$Bytes.Length);$stream.Flush($true)}finally{$stream.Dispose()}
+  [IO.File]::Move($tmp,$Path)
+ }finally{if([IO.File]::Exists($tmp)){[IO.File]::Delete($tmp)}}
+}
+function Read-V3RoutineSharedBytes([string]$Dir,[string]$Name,[int]$Max=65536,[string]$Pin='') {
+ if($Name -cnotmatch '^[a-zA-Z0-9.-]{1,90}$' -or $Name.Contains('..')){throw 'V3_ROUTINE_HANDOFF_NAME_HOLD'}
+ $folder=Get-Item -LiteralPath $Dir -Force -ErrorAction Stop
+ $file=Get-Item -LiteralPath (Join-Path $Dir $Name) -Force -ErrorAction Stop
+ if(-not $folder.PSIsContainer -or $file.PSIsContainer -or
+    [bool](($folder.Attributes -bor $file.Attributes) -band [IO.FileAttributes]::ReparsePoint)){
+  throw 'V3_ROUTINE_HANDOFF_PATH_HOLD'
+ }
+ $s=[IO.File]::Open($file.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+ try{
+  if($s.Length -lt 1 -or $s.Length -gt $Max){throw 'V3_ROUTINE_HANDOFF_SIZE_HOLD'}
+  $b=New-Object byte[] ([int]$s.Length)
+  $n=0;while($n -lt $b.Length){$k=$s.Read($b,$n,$b.Length-$n);if($k -le 0){throw 'V3_ROUTINE_HANDOFF_SHORT_READ'};$n+=$k}
+ }finally{$s.Dispose()}
+ if($Pin -and ($Pin -cnotmatch '^[a-f0-9]{64}$' -or (Get-V3ReleaseSha256 $b) -cne $Pin)){throw 'V3_ROUTINE_HANDOFF_DIGEST_HOLD'}
+ return ,$b
+}
+function Wait-V3RoutineMarker([string]$Dir,[string]$Name,[int]$Seconds) {
+ $watch=[Diagnostics.Stopwatch]::StartNew()
+ do{
+  foreach($hold in @('minipc.hold.json','notebook.hold.json')){
+   if([IO.File]::Exists((Join-Path $Dir $hold)) -or (Test-Path -LiteralPath (Join-Path $Dir $hold))){throw 'V3_ROUTINE_PEER_HOLD_NO_REPLAY'}
+  }
+  if(Test-Path -LiteralPath (Join-Path $Dir $Name) -PathType Leaf){
+   return (Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $Dir $Name 16384))
+  }
+  Start-Sleep -Milliseconds 500
+ }while($watch.Elapsed.TotalSeconds -lt $Seconds)
+ throw 'V3_ROUTINE_HANDOFF_TIMEOUT_NO_REPLAY'
+}
+function Set-V3RoutineField($Object,[string]$Name,$Value) {
+ $Object|Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
+}
+function Get-V3RoutinePhaseRows([string]$Local,[string]$Commit,[string]$Id,[string]$Series) {
+ $phases=@()
+ foreach($mode in @('PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperActivate')){
+  $prefix=Join-Path $Local $mode
+  $plan=Join-Path $Local 'precommit.json';$spec=''
+  if($mode -ceq 'PaperSameSeriesPrepareStart'){$plan=Join-Path $Local 'prepare-plan.json';$spec=Join-Path $Local 'runtime-spec.json'}
+  if($mode -ceq 'PaperActivate'){$plan=Join-Path $Local 'runtime-plan.json';$spec=Join-Path $Local 'runtime-spec.json'}
+  $reader=$prefix+'.reader.json';$cms=$prefix+'.reader.cms'
+  if($mode -ceq 'PaperActivate'){$reader=Join-Path $Local 'postcas-reader.json';$cms=Join-Path $Local 'postcas-reader.cms'}
+  $phases+= [pscustomobject]@{mode=$mode;plan_json=$plan;runtime_spec_json=$spec;approval_json=$prefix+'.approval.json';
+   approval_cms=$prefix+'.approval.cms';reader_json=$reader;reader_cms=$cms;ready_json=$prefix+'.ready.json'}
+ }
+ return [pscustomobject]@{kind='V3_PAPER_SIGNED_PHASE_CHAIN_V1';release_commit=$Commit;release_id=$Id;series_id=$Series;phases=$phases}
+}
+function New-V3RoutineReleaseContext($Raw,[string]$PrePin,[string]$Commit,[string]$Id,[string]$Root,[string]$AdmissionPin,[string]$Share,[int]$Wait) {
+ # All inputs are exact original bytes; Notebook re-derives successor
+ # plans rather than signing arbitrary plans or bindings received over SMB.
+ if($PrePin -cnotmatch '^[a-f0-9]{64}$' -or $Commit -cnotmatch '^[a-f0-9]{40}$' -or
+    $Id -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$' -or (Get-V3ReleaseSha256 $Raw.pre) -cne $PrePin){
+  throw 'V3_ROUTINE_PRECOMMIT_PIN_HOLD'
+ }
+ $pre=Read-V3ReleaseJson -ObjectScopedKeys $Raw.pre
+ $t=Read-V3ReleaseJson -ObjectScopedKeys $Raw.transition
+ $old=Read-V3ReleaseJson -ObjectScopedKeys $Raw.oldplan
+ $spec=Read-V3ReleaseJson -ObjectScopedKeys $Raw.oldspec
+ if([string]$pre.kind -cne 'V3_PAPER_SAME_SERIES_TRANSITION_PLAN_V1' -or
+    [string]$pre.repo_sha -cne $Commit -or [string]$pre.series_id -cnotmatch '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$' -or
+    $pre.PSObject.Properties['previous_failed_activation'] -or $pre.PSObject.Properties['previous_failed_writer'] -or
+    (Get-V3ReleaseSha256 $Raw.transition) -cne [string]$pre.transition_sha256 -or
+    (Get-V3ReleaseSha256 $Raw.oldplan) -cne [string]$pre.previous_plan_sha256 -or
+    (Get-V3ReleaseSha256 $Raw.oldapproval) -cne [string]$pre.previous_runtime_approval_sha256 -or
+    [string]$t.kind -cne 'V3_SAME_SERIES_RUNTIME_TRANSITION_V1' -or [string]$t.series_id -cne [string]$pre.series_id -or
+    [string]$t.next.repo_sha -cne $Commit -or [string]$old.series_id -cne [string]$pre.series_id){
+  throw 'V3_ROUTINE_PREVIOUS_OR_SUCCESSOR_IDENTITY_HOLD'
+ }
+ foreach($key in @('repo_sha','bundle_sha256','strategy_sha256')){
+  if([string]$old.$key -cne [string]$t.previous.$key){throw 'V3_ROUTINE_OLD_PLAN_IDENTITY_HOLD'}
+ }
+ $pin=Assert-V3ReleaseAuthorityAdmission $Raw.admission $AdmissionPin $Commit
+ # Only the existing same authority may carry forward original maintenance.
+ # A changed certificate follows the separately reviewed existing release path.
+ $oldHeader=Read-V3ReleaseJson $Raw.oldapproval
+ $oldInventory=@{}
+ foreach($field in $oldHeader.artifacts.PSObject.Properties){$oldInventory[$field.Name]=[string]$field.Value}
+ $oldAuth=Assert-V3OneTimeReleaseAuthorization -Payload $Raw.oldapproval -Cms $Raw.oldcms -ReviewedAuthorityCertificateSha256 $pin -Scope 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -ExpectedReleaseCommit $old.repo_sha -ExpectedArtifacts $oldInventory
+ if([string]$oldAuth.claims.bindings.plan_sha256 -cne [string]$pre.previous_plan_sha256 -or
+    [string]$oldAuth.claims.bindings.runtime_spec_sha256 -cne (Get-V3ReleaseSha256 $Raw.oldspec) -or
+    [string]$oldAuth.claims.bindings.reader_certificate_sha256 -cnotmatch '^[a-f0-9]{64}$'){
+  throw 'V3_ROUTINE_OLD_SIGNED_SPEC_HOLD'
+ }
+ Assert-V3PaperRuntimeSpec $spec $old
+ if([string]$spec.kind -cne 'V3_NATIVE_UNBOUNDED_PAPER_RUNTIME_SPEC_V1'){throw 'V3_ROUTINE_OLD_RUNTIME_SCOPE_HOLD'}
+ $manifest=Read-V3SameSeriesStage $Root $t.next
+ $inventory=Get-V3PaperReleaseInventory $Root
+ foreach($rel in $inventory.Keys){if(-not $manifest.ContainsKey($rel) -or $manifest[$rel] -cne $inventory[$rel]){throw 'V3_ROUTINE_NEW_SIGNED_INVENTORY_HOLD'}}
+ $local='C:\Users\ADMIN\Trading\Staging\V3Routine-'+$Id
+ $stage='C:\Users\ADMIN\Trading\Staging\V3Paper-INACTIVE-'+$Commit.Substring(0,12)
+ return [pscustomobject]@{id=$Id;commit=$Commit;series=[string]$pre.series_id;pre=$pre;prepin=$PrePin;transition=$t;
+  raw=$Raw;old=$old;oldauth=$oldAuth;pin=$pin;readerpin=[string]$oldAuth.claims.bindings.reader_certificate_sha256;
+  inventory=$inventory;local=$local;stage=$stage;share=$Share;wait=$Wait;admissionpin=$AdmissionPin;
+  chain=(Get-V3RoutinePhaseRows $local $Commit $Id $pre.series_id)}
+}
+function Assert-V3RoutinePriorPhaseSignature($C,[string]$Mode,[string]$ExpectedSha,[string]$Scope) {
+ if($ExpectedSha -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_ROUTINE_PRIOR_PHASE_PIN_HOLD'}
+ $raw=Read-V3RoutineSharedBytes $C.share ($Mode+'.approval.json') 65536 $ExpectedSha
+ $cms=Read-V3RoutineSharedBytes $C.share ($Mode+'.approval.cms') 32768
+ Assert-V3ReleaseCms $raw $cms $C.pin
+ $a=Read-V3ReleaseJson $raw
+ if([string]$a.release_id -cne $C.id -or [string]$a.release_commit -cne $C.commit -or
+    [string]$a.scope -cne $Scope){throw 'V3_ROUTINE_PRIOR_PHASE_SCOPE_HOLD'}
+ # A completed phase's CMS is historical provenance, not renewed authority.
+ return $a
+}
+function Get-V3RoutineStop($C) {
+ $bytes=Read-V3RoutineSharedBytes $C.share 'stop.completed.json'
+ $s=Read-V3ReleaseJson -ObjectScopedKeys $bytes
+ if([string]$s.kind -cne 'V3_SAME_SERIES_STOP_ORIGINALHOST_V1' -or [string]$s.state -cne 'DISABLED_NO_WRITER_PROCESS' -or
+    [string]$s.release_id -cne $C.id -or [string]$s.series_id -cne $C.series -or
+    [string]$s.stop_approval_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+    $s.cloud_cas_performed -ne $false -or $s.writer_started -ne $false -or $s.real_money_actions -ne $false){
+  throw 'V3_ROUTINE_STOP_RECEIPT_HOLD'
+ }
+ foreach($key in @('transition_sha256','release_packet_sha256','previous_fence_sha256','previous_writer_action_sha256')){
+  if([string]$s.$key -cne [string]$C.pre.$key){throw 'V3_ROUTINE_STOP_RECEIPT_BINDING_HOLD'}
+ }
+ $a=Assert-V3RoutinePriorPhaseSignature $C 'PaperSameSeriesStop' ([string]$s.stop_approval_sha256) 'V3_PAPER_SAME_SERIES_STOP'
+ if([string]$a.bindings.plan_sha256 -cne $C.prepin){throw 'V3_ROUTINE_STOP_SIGNED_PLAN_HOLD'}
+ return [pscustomobject]@{value=$s;sha=(Get-V3ReleaseSha256 $bytes)}
+}
+function Get-V3RoutinePostcommit($C) {
+ $stop=Get-V3RoutineStop $C
+ $cas=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $C.share 'cas.returned.json')
+ if([string]$cas.kind -cne 'V3_SAME_SERIES_RUNTIME_REBIND_V1' -or [string]$cas.series_id -cne $C.series -or
+    [string]$cas.epoch_id -cne [string]$C.old.cas_epoch.epoch_id -or [string]$cas.approval_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+    [string]$cas.stop_receipt_sha256 -cne $stop.sha -or [string]$cas.transition_sha256 -cne [string]$C.pre.transition_sha256 -or
+    [string]$cas.release_packet_sha256 -cne [string]$C.pre.release_packet_sha256){throw 'V3_ROUTINE_CAS_RECEIPT_HOLD'}
+ foreach($side in @('previous','next')){foreach($key in @('repo_sha','bundle_sha256','strategy_sha256','manifest_sha256')){
+  if([string]$cas.$side.$key -cne [string]$C.transition.$side.$key){throw 'V3_ROUTINE_CAS_RECEIPT_IDENTITY_HOLD'}
+ }}
+ $a=Assert-V3RoutinePriorPhaseSignature $C 'PaperSameSeriesRebind' ([string]$cas.approval_sha256) 'V3_PAPER_SAME_SERIES_REBIND'
+ if([string]$a.bindings.plan_sha256 -cne $C.prepin -or [string]$a.bindings.stop_receipt_sha256 -cne $stop.sha){throw 'V3_ROUTINE_CAS_SIGNED_BINDING_HOLD'}
+ $rb=[ordered]@{historical_cas_commit=[string]$C.pre.historical_cas_commit;transition_sha256=[string]$cas.transition_sha256;
+  approval_sha256=[string]$cas.approval_sha256;stop_receipt_sha256=$stop.sha;release_packet_sha256=[string]$cas.release_packet_sha256}
+ $p=Read-V3ReleaseJson -ObjectScopedKeys $C.raw.oldplan
+ $s=Read-V3ReleaseJson -ObjectScopedKeys $C.raw.oldspec
+ foreach($key in @('repo_sha','bundle_sha256','strategy_sha256')){
+  Set-V3RoutineField $p $key ([string]$C.transition.next.$key)
+  Set-V3RoutineField $s $key ([string]$C.transition.next.$key)
+ }
+ Set-V3RoutineField $p 'same_series_runtime_transition_binding' ([pscustomobject]$rb)
+ Set-V3RoutineField $p 'same_series_precommit_plan_path' (Join-Path $C.local 'precommit.json')
+ Set-V3RoutineField $p 'runtime_bootstrap' ([pscustomobject][ordered]@{
+  approval_json=(Join-Path $C.local 'runtime-approval.json');approval_cms=(Join-Path $C.local 'runtime-approval.cms');
+  admission_json=(Join-Path $C.local 'authority-admission.json');host_receipt=(Join-Path $C.local 'postcas-reader.json');
+  host_cms=(Join-Path $C.local 'postcas-reader.cms')})
+ Set-V3RoutineField $s 'release_root' (Split-Path ([string]$C.pre.release_packet_path) -Parent)
+ Set-V3RoutineField $s 'release_packet' ([string]$C.pre.release_packet_path)
+ Set-V3RoutineField $s 'paper_plan' (Join-Path $C.local 'runtime-plan.json')
+ Assert-V3PaperRuntimeSpec $s $p
+ return [pscustomobject]@{plan=$p;spec=$s;binding=$rb;planbytes=(ConvertTo-V3RoutineBytes $p);specbytes=(ConvertTo-V3RoutineBytes $s)}
+}
+function Get-V3RoutinePrepared($C,$Post) {
+ $raw=Read-V3RoutineSharedBytes $C.share 'prepared.completed.json'
+ $p=Read-V3ReleaseJson -ObjectScopedKeys $raw
+ if([string]$p.kind -cne 'V3_SAME_SERIES_DISABLED_START_PREPARED_V1' -or [string]$p.release_id -cne $C.id -or
+    [string]$p.series_id -cne $C.series -or [string]$p.repo_sha -cne $C.commit -or
+    [string]$p.bundle_sha256 -cne [string]$C.transition.next.bundle_sha256 -or
+    [string]$p.strategy_sha256 -cne [string]$C.transition.next.strategy_sha256 -or
+    [string]$p.runtime_spec_sha256 -cne (Get-V3ReleaseSha256 $Post.specbytes) -or
+    [string]$p.disabled_writer_xml_path -cne ((Get-V3PaperStateBase $C.id)+'.same-series.v3-disabled.xml') -or
+    [string]$p.disabled_writer_xml_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+    [string]$p.native_task_action_sha256 -cnotmatch '^[a-f0-9]{64}$' -or $p.writer_started -ne $false -or $p.real_money_actions -ne $false){
+  throw 'V3_ROUTINE_PREPARED_RECEIPT_HOLD'
+ }
+ foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+  if([string]$p.$key -cne [string]$Post.binding[$key]){throw 'V3_ROUTINE_PREPARED_CAS_BINDING_HOLD'}
+ }
+ $a=Assert-V3RoutinePriorPhaseSignature $C 'PaperSameSeriesPrepareStart' ([string]$p.preparation_approval_sha256) 'V3_PAPER_SAME_SERIES_PREPARE_START'
+ if([string]$a.bindings.plan_sha256 -cne (Get-V3ReleaseSha256 $Post.planbytes) -or
+    [string]$a.bindings.runtime_spec_sha256 -cne [string]$p.runtime_spec_sha256 -or
+    [string]$a.bindings.expected_native_task_action_sha256 -cne [string]$p.native_task_action_sha256){
+  throw 'V3_ROUTINE_PREPARED_SIGNED_BINDING_HOLD'
+ }
+ $writer=@($Post.plan.tasks|Where-Object {$_.name -ceq 'CryptoMiniPC-V3PaperSingleWriter'})
+ if($writer.Count -ne 1){throw 'V3_ROUTINE_WRITER_PLAN_ROW_HOLD'}
+ Set-V3RoutineField $writer[0] 'xml_path' ([string]$p.disabled_writer_xml_path)
+ Set-V3RoutineField $writer[0] 'xml_sha256' ([string]$p.disabled_writer_xml_sha256)
+ return [pscustomobject]@{receipt=$p;sha=(Get-V3ReleaseSha256 $raw);planbytes=(ConvertTo-V3RoutineBytes $Post.plan)}
+}
+function Get-V3RoutineOwnerDecision($C,$Prepared) {
+ $old=$C.oldauth.claims.bindings.start_authority
+ return [ordered]@{kind='V3_R7_SAME_SERIES_START_OWNER_DECISION_V1';decision='ISSUED_FOR_EXACT_RUNTIME_RELEASE';
+  successor_series_id=$C.series;repo_sha=$C.commit;code_fingerprint_sha256=[string]$C.transition.next.bundle_sha256;
+  strategy_fingerprint_sha256=[string]$C.transition.next.strategy_sha256;approved_six_proof_release_packet_sha256=[string]$C.pre.release_packet_sha256;
+  prepared_receipt_sha256=$Prepared.sha;runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';expires_at_utc=$null;
+  previous_maintenance_receipt_sha256=[string]$old.maintenance_receipt_sha256;existing_maintenance_continuity_accepted=$true;
+  paper_only=$true;real_money_actions=$false}
+}
+function Assert-V3RoutineOwnerDecision([string]$Id,$Expected) {
+ if($Id -cnotmatch '^[1-9][0-9]{0,18}$'){throw 'V3_ROUTINE_EXACT_OWNER_COMMENT_REQUIRED'}
+ $url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+$Id
+ $o=Invoke-RestMethod -Uri $url -Method Get -TimeoutSec 10 -MaximumRedirection 0 -Headers @{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
+ if([string]$o.id -cne $Id -or [string]$o.user.login -cne 'hoffmannherdecke' -or [string]$o.user.id -cne '331995561' -or
+    [string]$o.issue_url -cne 'https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/99'){
+  throw 'V3_ROUTINE_EXACT_OWNER_IDENTITY_HOLD'
+ }
+ $a=Read-V3ReleaseJson -ObjectScopedKeys ([Text.UTF8Encoding]::new($false,$true).GetBytes([string]$o.body))
+ if(@($a.PSObject.Properties).Count -ne $Expected.Count){throw 'V3_ROUTINE_OWNER_FIELDS_HOLD'}
+ foreach($k in $Expected.Keys){
+  $q=$a.PSObject.Properties[$k];$v=$Expected[$k]
+  if($null -eq $q -or ($null -eq $v -and $null -ne $q.Value) -or
+     ($v -is [bool] -and ($q.Value -isnot [bool] -or $q.Value -ne $v)) -or
+     ($null -ne $v -and $v -isnot [bool] -and [string]$q.Value -cne [string]$v)){throw 'V3_ROUTINE_OWNER_VALUE_HOLD'}
+ }
+ return ('https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-'+$Id)
+}
+function Get-V3RoutineStartAuthority($C,$Prepared,[string]$Ref,[string]$AckPin) {
+ $old=$C.oldauth.claims.bindings.start_authority
+ $out=[ordered]@{native_task_action_sha256=[string]$Prepared.receipt.native_task_action_sha256;
+  native_task_launcher_file_sha256=$C.inventory['paper_evaluator/v3_paper_minipc_native_launcher_v1.py'];
+  approved_six_proof_release_packet_sha256=[string]$C.pre.release_packet_sha256;
+  runtime_release_packet_file_sha256=[string]$C.pre.release_packet_file_sha256;six_external_original_e2e_proofs_approved=$true;
+  successor_series_assignment=[ordered]@{release_owner='https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99';
+   decision='ISSUED_FOR_EXACT_RUNTIME_RELEASE';independent_decision_reference=$Ref;successor_series_id=$C.series;
+   repo_sha=$C.commit;code_fingerprint_sha256=[string]$C.transition.next.bundle_sha256;strategy_fingerprint_sha256=[string]$C.transition.next.strategy_sha256};
+  maintenance_release_repo_sha=$C.commit;maintenance_receipt_kind='V3_EXISTING_MINIPC_MAINTENANCE_ORIGINALHOST_ACK_V1';
+  maintenance_receipt_sha256=$AckPin;maintenance_completed_at_utc=$old.maintenance_completed_at_utc;paper_only=$true;real_money_actions=$false}
+ foreach($key in @('maintenance_cpu_bios_boot_thermal_originalhost_pass','maintenance_windows_drivers_reboots_originalhost_pass',
+  'maintenance_scripts_originalhost_source_ack_pass','maintenance_v2r4_restart_and_aftercare_originalhost_pass')){
+  if($old.$key -isnot [bool] -or -not $old.$key){throw 'V3_ROUTINE_ORIGINAL_MAINTENANCE_HOLD'}
+  $out[$key]=$old.$key
+ }
+ return $out
+}
+function New-V3RoutineCms($C,[string]$Scope,$Bindings,$Cert) {
+ $now=[datetime]::UtcNow;$end=$null
+ if($Scope -cne 'V3_PAPER_RUNTIME_UNTIL_REVOKED'){$end=$now.AddMinutes(14).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")}
+ $raw=ConvertTo-V3RoutineBytes ([ordered]@{kind='V3_ONE_TIME_RELEASE_AUTHORIZATION_V1';release_id=$C.id;scope=$Scope;
+  base_commit='5b1789e349b157d06d3109c5f0ff10d95154bf81';release_commit=$C.commit;
+  not_before_utc=$now.AddSeconds(-5).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'");expires_at_utc=$end;
+  project_ref='nlgzjmqgwueojlyqmoru';computer_name='MINI-PC';trading_root='C:\Users\ADMIN\Trading';
+  artifacts=$C.inventory;bindings=$Bindings})
+ $signed=[Security.Cryptography.Pkcs.SignedCms]::new([Security.Cryptography.Pkcs.ContentInfo]::new($raw),$true)
+ $signer=[Security.Cryptography.Pkcs.CmsSigner]::new([Security.Cryptography.Pkcs.SubjectIdentifierType]::IssuerAndSerialNumber,$Cert)
+ $signer.DigestAlgorithm=[Security.Cryptography.Oid]::new('2.16.840.1.101.3.4.2.1')
+ $signer.IncludeOption=[Security.Cryptography.X509Certificates.X509IncludeOption]::EndCertOnly
+ $signed.ComputeSignature($signer,$false)
+ $cms=$signed.Encode()
+ $null=Assert-V3OneTimeReleaseAuthorization -Payload $raw -Cms $cms -ReviewedAuthorityCertificateSha256 $C.pin -Scope $Scope -ExpectedReleaseCommit $C.commit -ExpectedArtifacts $C.inventory
+ return [pscustomobject]@{raw=$raw;cms=$cms}
+}
+function Get-V3RoutinePhaseData($C,[string]$Mode) {
+ $bindings=[ordered]@{plan_sha256=$C.prepin;reader_certificate_sha256=$C.readerpin}
+ $planbytes=$C.raw.pre;$readbytes=$C.raw.oldplan;$post=$null;$prepared=$null
+ $scopes=@{PaperSameSeriesStop='V3_PAPER_SAME_SERIES_STOP';PaperSameSeriesRebind='V3_PAPER_SAME_SERIES_REBIND';
+  PaperSameSeriesPrepareStart='V3_PAPER_SAME_SERIES_PREPARE_START';PaperActivate='V3_PAPER_ACTIVATE'}
+ if($Mode -ceq 'PaperSameSeriesRebind'){$bindings['stop_receipt_sha256']=(Get-V3RoutineStop $C).sha}
+ if($Mode -cin @('PaperSameSeriesPrepareStart','PaperActivate')){
+  $post=Get-V3RoutinePostcommit $C;$planbytes=$post.planbytes;$readbytes=$planbytes
+  $bindings['same_series_runtime_transition_binding']=[pscustomobject]$post.binding
+  $bindings['same_series_precommit_plan_sha256']=$C.prepin
+  $bindings['runtime_spec_sha256']=Get-V3ReleaseSha256 $post.specbytes
+  if($Mode -ceq 'PaperActivate'){
+   $prepared=Get-V3RoutinePrepared $C $post;$planbytes=$prepared.planbytes;$readbytes=$planbytes
+   $bindings['same_series_prepared_receipt_sha256']=$prepared.sha
+  }
+  $bindings['plan_sha256']=Get-V3ReleaseSha256 $planbytes
+ }
+ return [pscustomobject]@{scope=$scopes[$Mode];bindings=$bindings;planbytes=$planbytes;readbytes=$readbytes;post=$post;prepared=$prepared}
+}
+function Publish-V3RoutineOriginalReceipt($C,[string]$Mode,$Result) {
+ $name=switch($Mode){
+  'PaperSameSeriesStop'{'stop.completed.json'}
+  'PaperSameSeriesRebind'{'cas.returned.json'}
+  'PaperSameSeriesPrepareStart'{'prepared.completed.json'}
+  'PaperActivate'{'activation.completed.json'}
+ }
+ if($Mode -ceq 'PaperActivate'){
+  $bytes=ConvertTo-V3RoutineBytes $Result
+ }else{
+  $suffix=switch($Mode){'PaperSameSeriesStop'{'.same-series.stop.completed.json'};'PaperSameSeriesRebind'{'.cas.returned.json'};'PaperSameSeriesPrepareStart'{'.same-series.prepare.completed.json'}}
+  $bytes=Read-V3ReleaseLocalBytes ((Get-V3PaperStateBase $C.id)+$suffix)
+  if($Mode -ceq 'PaperSameSeriesStop' -and (Get-V3ReleaseSha256 $bytes) -cne [string]$Result.stop_receipt_sha256){throw 'V3_ROUTINE_ORIGINAL_STOP_RESULT_HOLD'}
+  if($Mode -ceq 'PaperSameSeriesPrepareStart' -and (Get-V3ReleaseSha256 $bytes) -cne [string]$Result.receipt_sha256){throw 'V3_ROUTINE_ORIGINAL_PREPARE_RESULT_HOLD'}
+ }
+ Write-V3RoutineNewBytes (Join-Path $C.share $name) $bytes
+}
+function Receive-V3RoutinePhase($C,$Row) {
+ $mode=[string]$Row.mode;$data=Get-V3RoutinePhaseData $C $mode
+ if($mode -ceq 'PaperSameSeriesPrepareStart'){
+  Write-V3RoutineNewBytes $Row.plan_json $data.planbytes
+  Write-V3RoutineNewBytes $Row.runtime_spec_json $data.post.specbytes
+  $args=Get-V3PaperNativeActionArguments $data.post.plan $C.stage $Row.runtime_spec_json $C.admissionpin $C.commit -PrepareDisabledAction
+  $action=[pscustomobject]@{Execute='C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe';Arguments=$args;WorkingDirectory=$C.stage}
+  $data.bindings['expected_native_task_action_sha256']=Get-V3PaperTaskActionSha256 $action
+ }
+ if($mode -ceq 'PaperActivate'){
+  Write-V3RoutineNewBytes $Row.plan_json $data.planbytes
+  $owner=Wait-V3RoutineMarker $C.share 'owner.ready.json' $C.wait
+  if([string]$owner.release_id -cne $C.id){throw 'V3_ROUTINE_OWNER_MARKER_HOLD'}
+  $ref=Assert-V3RoutineOwnerDecision ([string]$owner.comment_id) (Get-V3RoutineOwnerDecision $C $data.prepared)
+  # This is a new current-source ACK of the retained original maintenance,
+  # not a newly invented BIOS, reboot or historical proof.
+  $task=Assert-V3SameSeriesWriterDisabled
+  $p=$data.prepared.receipt
+  $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'))
+  if((Get-V3ReleaseSha256 $xml) -cne [string]$p.disabled_writer_xml_sha256 -or
+     (Get-V3PaperTaskActionSha256 $task.Actions[0]) -cne [string]$p.native_task_action_sha256 -or
+     (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Get-V3PaperFencePath))) -cne [string]$p.fence_sha256){throw 'V3_ROUTINE_PREPARED_ORIGINAL_DRIFT_HOLD'}
+  foreach($name in @('CryptoMiniPC-V2R4PaperLifecycle','CryptoMiniPC-V2R4PaperCloudSync')){
+   if((Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction Stop).State -cne 'Running'){throw 'V3_ROUTINE_AFTERCARE_HOLD'}
+  }
+  $old=$C.oldauth.claims.bindings.start_authority
+  $original=[ordered]@{};foreach($field in $old.PSObject.Properties){if($field.Name -like 'maintenance_*'){$original[$field.Name]=$field.Value}}
+  $ack=ConvertTo-V3RoutineBytes ([ordered]@{kind='V3_EXISTING_MINIPC_MAINTENANCE_ORIGINALHOST_ACK_V1';scope='R7_RETAINED_MAINTENANCE_AND_CURRENT_SOURCE_ACK';
+   computer_name='MINI-PC';release_repo_sha=$C.commit;original_maintenance_receipt_sha256=[string]$old.maintenance_receipt_sha256;
+   original_runtime_approval_sha256=$C.oldauth.approval_sha256;original_runtime_approval_cms_sha256=(Get-V3ReleaseSha256 $C.raw.oldcms);
+   original_signed_maintenance_claims=$original;owner_decision_reference=$ref;source_manifest_sha256=[string]$C.transition.next.manifest_sha256;
+   prepared_receipt_sha256=$data.prepared.sha;native_task_action_sha256=[string]$p.native_task_action_sha256;
+   disabled_writer_xml_sha256=[string]$p.disabled_writer_xml_sha256;committed_fence_sha256=[string]$p.fence_sha256;
+   lifecycle_running=$true;cloudsync_running=$true;maintenance_reperformed=$false;historical_maintenance_bytes_relabelled=$false;
+   old_runtime_restarted=$false;real_money_actions=$false;observed_at_utc=[datetimeoffset]::UtcNow.ToString('o')})
+  Write-V3RoutineNewBytes (Join-Path $C.local 'maintenance-r7-existing-ack.json') $ack
+  Write-V3RoutineNewBytes (Join-Path $C.share 'maintenance-r7-existing-ack.json') $ack
+  $data|Add-Member NoteProperty startauthority (Get-V3RoutineStartAuthority $C $data.prepared $ref (Get-V3ReleaseSha256 $ack))
+ }
+ $request=[ordered]@{release_id=$C.id;release_commit=$C.commit;mode=$mode;plan_sha256=$data.bindings.plan_sha256;
+  action_sha256=$null;maintenance_sha256=$null}
+ if($mode -ceq 'PaperSameSeriesPrepareStart'){$request.action_sha256=$data.bindings.expected_native_task_action_sha256}
+ if($mode -ceq 'PaperActivate'){$request.maintenance_sha256=$data.startauthority.maintenance_receipt_sha256}
+ Write-V3RoutineNewBytes (Join-Path $C.share ($mode+'.request.json')) (ConvertTo-V3RoutineBytes $request)
+ $marker=Wait-V3RoutineMarker $C.share ($mode+'.ready.json') $C.wait
+ if([string]$marker.release_id -cne $C.id -or [string]$marker.mode -cne $mode){throw 'V3_ROUTINE_SIGNED_MARKER_HOLD'}
+ $files=[ordered]@{'approval.json'=$Row.approval_json;'approval.cms'=$Row.approval_cms;'reader.json'=$Row.reader_json;'reader.cms'=$Row.reader_cms}
+ if($mode -ceq 'PaperActivate'){$files['runtime-approval.json']=Join-Path $C.local 'runtime-approval.json';$files['runtime-approval.cms']=Join-Path $C.local 'runtime-approval.cms'}
+ foreach($name in $files.Keys){
+  $pin=[string]$marker.files.$name
+  if($pin -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_ROUTINE_SIGNED_FILE_PIN_HOLD'}
+  Write-V3RoutineNewBytes $files[$name] (Read-V3RoutineSharedBytes $C.share ($mode+'.'+$name) 65536 $pin)
+ }
+ # The original native dispatcher rechecks all CMS, freshness, original
+ # latches, plan and scope. No copied receipt can substitute for it.
+ Write-V3RoutineNewBytes $Row.ready_json (ConvertTo-V3RoutineBytes @{release_id=$C.id})
+}
+function Invoke-V3RoutineNotebook($C,[string]$Root,[string]$Ca) {
+ Add-Type -AssemblyName System.Security -ErrorAction Stop
+ $certs=@(Get-ChildItem Cert:\CurrentUser\My -ErrorAction Stop|Where-Object {$_.HasPrivateKey -and (Get-V3ReleaseSha256 $_.RawData) -ceq $C.pin})
+ if($certs.Count -ne 1){throw 'V3_ROUTINE_NOTEBOOK_EXISTING_KEY_REQUIRED'}
+ $actor=Join-Path $env:LOCALAPPDATA 'V3CasAuditActors'
+ $dir=Join-Path $actor ('Routine-'+$C.id)
+ if(-not (Test-Path -LiteralPath $actor -PathType Container) -or (Test-Path -LiteralPath $dir)){throw 'V3_ROUTINE_NOTEBOOK_CUSTODY_OR_REPLAY_HOLD'}
+ [void](New-Item -ItemType Directory -Path $dir -ErrorAction Stop)
+ Write-Host ('PAPER only: '+$C.series+' / '+$C.commit+' / exact precommit '+$C.prepin)
+ if((Read-Host 'Persoenliche Freigabe STOP, gleichseriengebundene Cloud-Neubindung und deaktivierte Vorbereitung? JA') -cne 'JA'){
+  throw 'V3_ROUTINE_PERSONAL_APPROVAL_REQUIRED'
+ }
+ $readerPath=Join-Path $Root 'tools/v3-notebook-cas-audit-original-readonly-witness-INACTIVE.ps1'
+ foreach($row in $C.chain.phases){
+  $mode=[string]$row.mode
+  if($mode -ceq 'PaperActivate'){
+   $null=Wait-V3RoutineMarker $C.share 'prepare.completed.json' $C.wait
+   $data=Get-V3RoutinePhaseData $C $mode
+   Write-Host 'Exakten folgenden Startentscheid als persoenlichen Kommentar in Issue 99 veroeffentlichen:'
+   Write-Host ((Get-V3RoutineOwnerDecision $C $data.prepared)|ConvertTo-Json -Depth 6)
+   $id=(Read-Host 'Kommentar-ID oder Link zur ausdruecklichen finalen Aktivierung UND Dauerbetriebsfreigabe').Trim()
+   if($id -cmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-([1-9][0-9]{0,18})$'){$id=$Matches[1]}
+   $ref=Assert-V3RoutineOwnerDecision $id (Get-V3RoutineOwnerDecision $C $data.prepared)
+   Write-V3RoutineNewBytes (Join-Path $C.share 'owner.ready.json') (ConvertTo-V3RoutineBytes @{release_id=$C.id;comment_id=$id})
+  }
+  $request=Wait-V3RoutineMarker $C.share ($mode+'.request.json') $C.wait
+  $data=Get-V3RoutinePhaseData $C $mode
+  if([string]$request.release_id -cne $C.id -or [string]$request.release_commit -cne $C.commit -or
+     [string]$request.mode -cne $mode -or [string]$request.plan_sha256 -cne [string]$data.bindings.plan_sha256){throw 'V3_ROUTINE_REQUEST_PLAN_BINDING_HOLD'}
+  if($mode -ceq 'PaperSameSeriesPrepareStart'){
+   if([string]$request.action_sha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_ROUTINE_REQUEST_ACTION_PIN_HOLD'}
+   $data.bindings['expected_native_task_action_sha256']=[string]$request.action_sha256
+  }
+  if($mode -ceq 'PaperActivate'){
+   $ack=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $C.share 'maintenance-r7-existing-ack.json' 65536 ([string]$request.maintenance_sha256))
+   $old=$C.oldauth.claims.bindings.start_authority
+   if([string]$ack.kind -cne 'V3_EXISTING_MINIPC_MAINTENANCE_ORIGINALHOST_ACK_V1' -or [string]$ack.release_repo_sha -cne $C.commit -or
+      [string]$ack.original_runtime_approval_sha256 -cne $C.oldauth.approval_sha256 -or
+      [string]$ack.original_maintenance_receipt_sha256 -cne [string]$old.maintenance_receipt_sha256 -or
+      [string]$ack.owner_decision_reference -cne $ref -or [string]$ack.prepared_receipt_sha256 -cne $data.prepared.sha -or
+      [string]$ack.native_task_action_sha256 -cne [string]$data.prepared.receipt.native_task_action_sha256 -or
+      $ack.maintenance_reperformed -ne $false -or $ack.historical_maintenance_bytes_relabelled -ne $false -or
+      $ack.lifecycle_running -ne $true -or $ack.cloudsync_running -ne $true -or $ack.real_money_actions -ne $false){throw 'V3_ROUTINE_RETAINED_MAINTENANCE_ACK_HOLD'}
+   foreach($field in $old.PSObject.Properties){if($field.Name -like 'maintenance_*' -and
+      [string]$ack.original_signed_maintenance_claims.($field.Name) -cne [string]$field.Value){throw 'V3_ROUTINE_MAINTENANCE_PROVENANCE_HOLD'}}
+  }
+  $readerPlan=Join-Path $dir ($mode+'.reader-plan.json')
+  Write-V3RoutineNewBytes $readerPlan $data.readbytes
+  $wire=@(& $readerPath -PaperReleaseSignedCurrent -ReviewedNotebookCertificateSha256 $C.readerpin -PaperPlanJson $readerPlan -PaperReleaseId $C.id -CaFile $Ca)
+  $rows=@(foreach($line in $wire){try{$obj=([string]$line|ConvertFrom-Json -ErrorAction Stop);if($obj.kind -ceq 'V3_NOTEBOOK_SIGNED_PRECOMMIT_READER_TRANSFER_V1'){$obj}}catch{}})
+  if($rows.Count -ne 1 -or [string]$rows[0].certificate_sha256 -cne $C.readerpin){throw 'V3_ROUTINE_NATIVE_READER_OUTPUT_HOLD'}
+  $rr=Read-V3ReleaseLocalBytes (Join-Path $rows[0].local_directory 'reader.json') 4096
+  $rc=Read-V3ReleaseLocalBytes (Join-Path $rows[0].local_directory 'reader.cms') 32768
+  Assert-V3ReleaseCms $rr $rc $C.readerpin
+  $receipt=Read-V3ReleaseJson -ObjectScopedKeys $rr
+  $age=([datetimeoffset]::UtcNow-[datetimeoffset]$receipt.observed_at_utc).TotalSeconds
+  if([string]$receipt.release_id -cne $C.id -or [string]$receipt.plan_sha256 -cne (Get-V3ReleaseSha256 $data.readbytes) -or
+     [string]$receipt.state -cne 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' -or $age -lt 0 -or $age -gt 60){throw 'V3_ROUTINE_FRESH_INDEPENDENT_READER_HOLD'}
+  $data.bindings['host_receipt_sha256']=Get-V3ReleaseSha256 $rr
+  $files=[ordered]@{'reader.json'=$rr;'reader.cms'=$rc}
+  if($mode -ceq 'PaperActivate'){
+   $runtime=[ordered]@{};foreach($key in $data.bindings.Keys){$runtime[$key]=$data.bindings[$key]}
+   $runtime['start_authority']=Get-V3RoutineStartAuthority $C $data.prepared $ref ([string]$request.maintenance_sha256)
+   $signed=New-V3RoutineCms $C 'V3_PAPER_RUNTIME_UNTIL_REVOKED' $runtime $certs[0]
+   $files['runtime-approval.json']=$signed.raw;$files['runtime-approval.cms']=$signed.cms
+  }
+  $signed=New-V3RoutineCms $C $data.scope $data.bindings $certs[0]
+  $files['approval.json']=$signed.raw;$files['approval.cms']=$signed.cms
+  if(([datetimeoffset]::UtcNow-[datetimeoffset]$receipt.observed_at_utc).TotalSeconds -gt 75){throw 'V3_ROUTINE_SIGNATURE_READER_STALE_HOLD'}
+  $pins=[ordered]@{}
+  foreach($name in $files.Keys){Write-V3RoutineNewBytes (Join-Path $C.share ($mode+'.'+$name)) $files[$name];$pins[$name]=Get-V3ReleaseSha256 $files[$name]}
+  Write-V3RoutineNewBytes (Join-Path $C.share ($mode+'.ready.json')) (ConvertTo-V3RoutineBytes @{release_id=$C.id;mode=$mode;files=$pins})
+ }
+ $done=Wait-V3RoutineMarker $C.share 'activation.completed.json' $C.wait
+ if([string]$done.kind -cne 'V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1' -or [string]$done.release_commit -cne $C.commit -or
+    [string]$done.series_id -cne $C.series -or [int]$done.writer_pid -le 0){throw 'V3_ROUTINE_FINAL_READBACK_HOLD'}
+ return @{kind='V3_PAPER_ROUTINE_NOTEBOOK_HANDOFF_RETURNED_V1';release_id=$C.id;native_start_readback=$done;paper_operational_claimed=$false}
+}
+function Invoke-V3RoutineCoordinatedRelease([string]$Role,[string]$Root,[string]$Commit,[string]$Id,[string]$PrePin,[string]$AdmissionPin,
+ [string]$PrePath,[string]$AdmissionPath,[Security.SecureString]$Password,[string]$Ca,[int]$Wait) {
+ $share=Get-V3RoutineHandoffDirectory $Role $Id
+ $started=$false;$leases=$null
+ try{
+  $raw=@{}
+  if($Role -ceq 'MiniPC'){
+   Assert-V3PaperOriginalHost 'PaperSameSeriesRebind' $Root $Commit
+   if($null -eq $Password -or (Test-Path -LiteralPath $share)){throw 'V3_ROUTINE_ORIGINAL_INPUT_OR_REPLAY_HOLD'}
+   $raw.pre=Read-V3SameSeriesTradingBytes $PrePath
+   if((Get-V3ReleaseSha256 $raw.pre) -cne $PrePin){throw 'V3_ROUTINE_PRECOMMIT_PIN_HOLD'}
+   $pre=Read-V3ReleaseJson -ObjectScopedKeys $raw.pre
+   $raw.transition=Read-V3SameSeriesTradingBytes $pre.transition_path 16384
+   $raw.oldplan=Read-V3SameSeriesTradingBytes $pre.previous_plan_path
+   $old=Read-V3ReleaseJson -ObjectScopedKeys $raw.oldplan
+   $oldRoot='C:\Users\ADMIN\Trading\Staging\V3Paper-INACTIVE-'+([string]$old.repo_sha).Substring(0,12)
+   $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
+   $inputs=Get-V3PaperRoutineTaskInputs $task $oldRoot 'Running'
+   if([string]$inputs['expected-source-sha'] -cne [string]$old.repo_sha -or
+      [string]$inputs['approval-json'] -cne [string]$old.runtime_bootstrap.approval_json){throw 'V3_ROUTINE_CURRENT_PREDECESSOR_REQUIRED'}
+   $raw.oldspec=Read-V3SameSeriesTradingBytes $inputs['runtime-spec']
+   $raw.oldapproval=Read-V3SameSeriesTradingBytes $inputs['approval-json']
+   $raw.oldcms=Read-V3SameSeriesTradingBytes $inputs['approval-cms'] 32768
+   $raw.admission=Read-V3SameSeriesTradingBytes $AdmissionPath
+   $c=New-V3RoutineReleaseContext $raw $PrePin $Commit $Id $Root $AdmissionPin $share $Wait
+   $leases=Open-V3ReleasePackageReadLease $Root $c.inventory
+   $oldPin=Assert-V3ReleaseAuthorityAdmission (Read-V3SameSeriesTradingBytes $inputs['admission-json']) $inputs['admission-sha256'] $old.repo_sha
+   if($oldPin -cne $c.pin -or $Root -cne $c.stage){throw 'V3_ROUTINE_RETAINED_AUTHORITY_OR_STAGE_HOLD'}
+   Import-Module (Join-Path $Root 'tools/v3-one-time-originalhost-release.psm1') -Force
+   Import-Module (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Scope Local
+   $oldContext=[pscustomobject]@{plan=$old;commit=$old.repo_sha;fence=(Get-V3PaperFencePath);authorization=$c.oldauth}
+   $oldSpec=Read-V3ReleaseJson -ObjectScopedKeys $raw.oldspec
+   $oldReceipt=Read-V3PaperIndependentReceipt $oldContext $inputs['host-receipt'] $inputs['host-cms'] $c.oldauth.claims.bindings.host_receipt_sha256
+   $null=Get-V3PaperRepeatedStart $oldContext $oldSpec $oldReceipt
+   $null=Assert-V3SameSeriesHost $oldContext $pre
+   if(Test-Path -LiteralPath $c.local){throw 'V3_ROUTINE_LOCAL_RELEASE_NO_REPLAY'}
+   foreach($suffix in @('.same-series.stop.attempted.json','.same-series.stop.completed.json','.cas.attempted.json','.cas.returned.json','.same-series.prepare.attempted.json','.activate.attempted.json','.same-series.restore.attempted.json')){
+    if(Test-Path -LiteralPath ((Get-V3PaperStateBase $Id)+$suffix)){throw 'V3_ROUTINE_EXISTING_NATIVE_LATCH_NO_REPLAY'}
+   }
+   [void](New-Item -ItemType Directory -Path $c.local -ErrorAction Stop)
+   Write-V3RoutineNewBytes (Join-Path $c.local 'precommit.json') $raw.pre
+   Write-V3RoutineNewBytes (Join-Path $c.local 'authority-admission.json') $raw.admission
+   [void](New-Item -ItemType Directory -Path $share -ErrorAction Stop)
+   $started=$true
+   foreach($key in @('pre','transition','oldplan','oldspec','oldapproval','oldcms','admission')){
+    Write-V3RoutineNewBytes (Join-Path $share ($key+'.bin')) $raw[$key]
+   }
+   Write-V3RoutineNewBytes (Join-Path $share 'handoff.ready.json') (ConvertTo-V3RoutineBytes @{release_id=$Id;release_commit=$Commit;precommit_sha256=$PrePin;admission_sha256=$AdmissionPin})
+   Write-Host ('Existing Mistral handoff ready: '+$Id)
+   return Invoke-V3PaperSignedPhaseChain $c.chain $Commit $Root (Join-Path $c.local 'authority-admission.json') $AdmissionPin $Password $Ca $Wait -Coordinator $c
+  }
+  $h=Wait-V3RoutineMarker $share 'handoff.ready.json' $Wait
+  $started=$true
+  if([string]$h.release_id -cne $Id -or [string]$h.release_commit -cne $Commit -or
+     [string]$h.precommit_sha256 -cne $PrePin -or [string]$h.admission_sha256 -cne $AdmissionPin){throw 'V3_ROUTINE_HANDOFF_IDENTITY_HOLD'}
+  foreach($key in @('pre','transition','oldplan','oldspec','oldapproval','oldcms','admission')){
+   $raw[$key]=Read-V3RoutineSharedBytes $share ($key+'.bin')
+  }
+  $c=New-V3RoutineReleaseContext $raw $PrePin $Commit $Id $Root $AdmissionPin $share $Wait
+  $leases=Open-V3ReleasePackageReadLease $Root $c.inventory
+  return Invoke-V3RoutineNotebook $c $Root $Ca
+ }catch{
+  if($started){
+   $name=if($Role -ceq 'MiniPC'){'minipc.hold.json'}else{'notebook.hold.json'}
+   try{Write-V3RoutineNewBytes (Join-Path $share $name) (ConvertTo-V3RoutineBytes @{release_id=$Id;status='HOLD_NO_REPLAY';production_effects_not_assumed_absent=$true;automatic_retry=$false})}catch{}
+  }
+  throw
+ }finally{if($null -ne $leases){foreach($lease in $leases){$lease.Dispose()}}}
 }

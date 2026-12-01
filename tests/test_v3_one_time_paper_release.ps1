@@ -22,7 +22,7 @@ function Reject([scriptblock]$f,[string]$message){
   if($_.Exception.Message -notlike ('*'+$message+'*')){throw}
  }
 }
-foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-release.ps1')){
+foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-release.ps1','tools/v3-one-time-paper-same-series.ps1')){
  $t=$null;$e=$null
  $null=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root $file),[ref]$t,[ref]$e)
  Need ($e.Count -eq 0) 'PAPER_PARSE_FAILURE'
@@ -1151,6 +1151,18 @@ try{
     $restricted.native_start_readback.writer_status -ceq 'DEGRADED_SCANNER_INPUT' -and -not $restricted.paper_operational_claimed -and
     -not $restricted.retry_authorized) 'CHAIN_RESTRICTED_START_MISCLASSIFIED'
    $fixture.deferred=$false
+   $coordinator=@{received=@();published=@()}
+   function Receive-V3RoutinePhase($C,$Row){$C.received+= [string]$Row.mode}
+   function Publish-V3RoutineOriginalReceipt($C,[string]$Mode,$Result){$C.published+= $Mode}
+   $fixture.calls=@()
+   $null=Invoke-V3PaperSignedPhaseChain $p $commit $root 'fixture' ('c'*64) $null '' 1 -Coordinator $coordinator
+   Need (($coordinator.received -join '|') -ceq ($modes -join '|') -and
+    ($coordinator.published -join '|') -ceq ($modes -join '|')) 'ROUTINE_HANDOFF_NOT_ALL_PHASES'
+   $coordinator.received=@();$coordinator.published=@()
+   $fixture.calls=@();$fixture.fail='PaperSameSeriesRebind'
+   Reject {Invoke-V3PaperSignedPhaseChain $p $commit $root 'fixture' ('c'*64) $null '' 1 -Coordinator $coordinator} 'V3_CHAIN_HOLD_NO_RETRY PaperSameSeriesRebind'
+   Need (($coordinator.received -join '|') -ceq 'PaperSameSeriesStop|PaperSameSeriesRebind' -and
+    ($coordinator.published -join '|') -ceq 'PaperSameSeriesStop') 'ROUTINE_HANDOFF_PUBLISHED_UNKNOWN_EFFECT'
    $fixture.calls=@();$fixture.fail='PaperSameSeriesRebind'
    Reject {Invoke-V3PaperSignedPhaseChain $p $commit $root 'fixture' ('c'*64) $null '' 1} 'V3_CHAIN_HOLD_NO_RETRY PaperSameSeriesRebind'
    Need (($fixture.calls -join '|') -ceq 'PaperSameSeriesStop|PaperSameSeriesRebind') 'CHAIN_DISPATCHED_AFTER_FAILURE'
@@ -1284,3 +1296,112 @@ try{
  Assert-V3PaperParameterPayload $p $ctx
  Write-Output 'V3_PAPER_PARAMETER_PAYLOAD_OFFLINE_PASS'
 }
+
+# Normal planned same-series STOP accepts exactly the same protected-deferred
+# predecessor as PR816/818; unknown failures remain on their separate gates.
+& {
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ $hb=[pscustomobject]@{status='HEALTHY';cycle_status='FOLLOWUP_DEFERRED_MODEL_NOT_FINAL';operating_level=3}
+ Need (Test-V3SameSeriesNormalStopHeartbeat $hb 180) 'STOP_HEALTHY_REGRESSION'
+ Need (-not (Test-V3SameSeriesNormalStopHeartbeat $hb 181)) 'STOP_STALE_HEALTHY_ADMITTED'
+ $hb.status='DEGRADED_SCANNER_INPUT'
+ Need (Test-V3SameSeriesNormalStopHeartbeat $hb 90) 'STOP_PROTECTED_DEFERRED_REJECTED'
+ Need (-not (Test-V3SameSeriesNormalStopHeartbeat $hb 91)) 'STOP_STALE_DEFERRED_ADMITTED'
+ Need (-not (Test-V3SameSeriesNormalStopHeartbeat $hb -1)) 'STOP_FUTURE_DEFERRED_ADMITTED'
+ $hb.operating_level=2
+ Need (-not (Test-V3SameSeriesNormalStopHeartbeat $hb 1)) 'STOP_UNPROTECTED_LEVEL_ADMITTED'
+ $hb.operating_level=3;$hb.cycle_status='POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD'
+ Need (-not (Test-V3SameSeriesNormalStopHeartbeat $hb 1)) 'STOP_UNPROTECTED_CYCLE_ADMITTED'
+ $hb.cycle_status='FOLLOWUP_DEFERRED_MODEL_NOT_FINAL';$hb.status='HOLD'
+ Need (-not (Test-V3SameSeriesNormalStopHeartbeat $hb 1)) 'STOP_GENERIC_HOLD_ADMITTED'
+ Write-Output 'V3_NORMAL_STOP_PROTECTED_DEFERRED_PASS'
+}
+
+# Derive future plans only from exact original stop/CAS/prepare receipts.
+# The historical CMS validation is isolated in the fixture; no host, key
+# store, GitHub or Cloud is contacted.
+& {
+ Microsoft.PowerShell.Core\Import-Module -Name (Join-Path $root 'tools/v3-one-time-release-authorization.psm1') -Force -Scope Local -ErrorAction Stop
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ $dir=Join-Path ([IO.Path]::GetTempPath()) ('routine-handoff-'+[guid]::NewGuid().ToString('N'))
+ [void][IO.Directory]::CreateDirectory($dir)
+ try{
+  $id='V3-ONETIME-'+('a'*32);$series='PAPER-V3-20261124T140152Z';$commit='b'*40
+  $old=[ordered]@{kind='V3_ONE_TIME_PAPER_RELEASE_PLAN_V1';series_id=$series;repo_sha=('a'*40);
+   bundle_sha256=('c'*64);strategy_sha256=('d'*64);cas_epoch=@{epoch_id=('V3CAS-AUDIT-'+('a'*32))};
+   tasks=@(@{name='CryptoMiniPC-V3PaperSingleWriter';xml_path='retained';xml_sha256=('e'*64)});
+   intake_processes=@(@{pid=1});runtime_bootstrap=@{approval_json='old-runtime'}}
+  $spec=[ordered]@{kind='V3_NATIVE_UNBOUNDED_PAPER_RUNTIME_SPEC_V1';phase='REPEATED_PAPER';candidate=$null;preflight=$null;
+   series_id=$series;repo_sha=$old.repo_sha;bundle_sha256=$old.bundle_sha256;strategy_sha256=$old.strategy_sha256;
+   release_root='old';release_packet='old';paper_plan='old';journal='original-journal';ack_file='original-ack'}
+  $transition=[pscustomobject]@{previous=[pscustomobject]@{repo_sha=$old.repo_sha;bundle_sha256=$old.bundle_sha256;strategy_sha256=$old.strategy_sha256;manifest_sha256=('1'*64)};
+   next=[pscustomobject]@{repo_sha=$commit;bundle_sha256=('f'*64);strategy_sha256=('2'*64);manifest_sha256=('3'*64)}}
+  $pre=[pscustomobject]@{transition_sha256=('4'*64);release_packet_sha256=('5'*64);release_packet_file_sha256=('6'*64);
+   previous_fence_sha256=('7'*64);previous_writer_action_sha256=('8'*64);historical_cas_commit=('c'*40);
+   release_packet_path=(Join-Path $dir 'release-packet.json')}
+  $c=[pscustomobject]@{id=$id;series=$series;commit=$commit;pre=$pre;prepin=('9'*64);readerpin=('a'*64);pin=('b'*64);
+   raw=@{pre=(ConvertTo-V3RoutineBytes $pre);oldplan=(ConvertTo-V3RoutineBytes $old);oldspec=(ConvertTo-V3RoutineBytes $spec)};
+   old=(Read-V3ReleaseJson -ObjectScopedKeys (ConvertTo-V3RoutineBytes $old));transition=$transition;share=$dir;local=$dir;
+   inventory=@{'paper_evaluator/v3_paper_minipc_native_launcher_v1.py'=('c'*64)}}
+  function Get-V3PaperStateBase([string]$ReleaseId){Join-Path $dir $ReleaseId}
+  $signatures=@{}
+  function Assert-V3RoutinePriorPhaseSignature($C,[string]$Mode,[string]$ExpectedSha,[string]$Scope){
+   $x=$signatures[$Mode]
+   if($null -eq $x -or $x.sha -cne $ExpectedSha -or $x.scope -cne $Scope){throw 'FIXTURE_PRIOR_PHASE_HOLD'}
+   return $x
+  }
+  $stop=[ordered]@{kind='V3_SAME_SERIES_STOP_ORIGINALHOST_V1';state='DISABLED_NO_WRITER_PROCESS';release_id=$id;series_id=$series;
+   stop_approval_sha256=('d'*64);cloud_cas_performed=$false;writer_started=$false;real_money_actions=$false}
+  foreach($key in @('transition_sha256','release_packet_sha256','previous_fence_sha256','previous_writer_action_sha256')){$stop[$key]=$pre.$key}
+  $stopBytes=ConvertTo-V3RoutineBytes $stop;$stopSha=Get-V3ReleaseSha256 $stopBytes
+  Write-V3RoutineNewBytes (Join-Path $dir 'stop.completed.json') $stopBytes
+  Need ((Get-V3ReleaseSha256 (Read-V3RoutineSharedBytes $dir 'stop.completed.json' 65536 $stopSha)) -ceq $stopSha) 'ROUTINE_TRANSFER_BYTES_CHANGED'
+  Reject {Read-V3RoutineSharedBytes $dir 'stop.completed.json' 65536 ('0'*64)} 'V3_ROUTINE_HANDOFF_DIGEST_HOLD'
+  Reject {Read-V3RoutineSharedBytes $dir '..'} 'V3_ROUTINE_HANDOFF_NAME_HOLD'
+  $overwrote=$true;try{Write-V3RoutineNewBytes (Join-Path $dir 'stop.completed.json') ([byte[]]@(1))}catch{$overwrote=$false}
+  Need (-not $overwrote) 'ROUTINE_ORIGINAL_RECEIPT_OVERWRITTEN'
+  $signatures['PaperSameSeriesStop']=[pscustomobject]@{sha=$stop.stop_approval_sha256;scope='V3_PAPER_SAME_SERIES_STOP';bindings=[pscustomobject]@{plan_sha256=$c.prepin}}
+  $rb=Get-V3RoutinePhaseData $c 'PaperSameSeriesRebind'
+  Need ($rb.bindings.stop_receipt_sha256 -ceq $stopSha) 'ROUTINE_REBIND_NOT_BOUND_TO_ORIGINAL_STOP'
+  $cas=[ordered]@{kind='V3_SAME_SERIES_RUNTIME_REBIND_V1';series_id=$series;epoch_id=$old.cas_epoch.epoch_id;
+   approval_sha256=('e'*64);stop_receipt_sha256=$stopSha;transition_sha256=$pre.transition_sha256;
+   release_packet_sha256=$pre.release_packet_sha256;previous=$transition.previous;next=$transition.next}
+  Write-V3RoutineNewBytes (Join-Path $dir 'cas.returned.json') (ConvertTo-V3RoutineBytes $cas)
+  $signatures['PaperSameSeriesRebind']=[pscustomobject]@{sha=$cas.approval_sha256;scope='V3_PAPER_SAME_SERIES_REBIND';
+   bindings=[pscustomobject]@{plan_sha256=$c.prepin;stop_receipt_sha256=$stopSha}}
+  $prep=Get-V3RoutinePhaseData $c 'PaperSameSeriesPrepareStart'
+  Need ($prep.post.plan.repo_sha -ceq $commit -and $prep.post.spec.journal -ceq 'original-journal' -and
+   $prep.post.spec.ack_file -ceq 'original-ack' -and $prep.post.binding.stop_receipt_sha256 -ceq $stopSha) 'ROUTINE_CHANGED_ORIGINAL_POSITION_OR_ACK_PATH'
+  $prepared=[ordered]@{kind='V3_SAME_SERIES_DISABLED_START_PREPARED_V1';release_id=$id;series_id=$series;repo_sha=$commit;
+   bundle_sha256=$transition.next.bundle_sha256;strategy_sha256=$transition.next.strategy_sha256;
+   runtime_spec_sha256=$prep.bindings.runtime_spec_sha256;disabled_writer_xml_path=((Get-V3PaperStateBase $id)+'.same-series.v3-disabled.xml');
+   disabled_writer_xml_sha256=('f'*64);native_task_action_sha256=('1'*64);preparation_approval_sha256=('2'*64);
+   writer_started=$false;real_money_actions=$false}
+  foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){$prepared[$key]=$prep.post.binding[$key]}
+  $preparedBytes=ConvertTo-V3RoutineBytes $prepared
+  Write-V3RoutineNewBytes (Join-Path $dir 'prepared.completed.json') $preparedBytes
+  $signatures['PaperSameSeriesPrepareStart']=[pscustomobject]@{sha=$prepared.preparation_approval_sha256;scope='V3_PAPER_SAME_SERIES_PREPARE_START';
+   bindings=[pscustomobject]@{plan_sha256=$prep.bindings.plan_sha256;runtime_spec_sha256=$prep.bindings.runtime_spec_sha256;expected_native_task_action_sha256=$prepared.native_task_action_sha256}}
+  $final=Get-V3RoutinePhaseData $c 'PaperActivate'
+  Need ($final.bindings.same_series_prepared_receipt_sha256 -ceq (Get-V3ReleaseSha256 $preparedBytes) -and
+   $final.post.plan.tasks[0].xml_sha256 -ceq $prepared.disabled_writer_xml_sha256 -and
+   $final.post.plan.tasks[0].xml_path -ceq $prepared.disabled_writer_xml_path -and
+   $final.bindings.plan_sha256 -cne $prep.bindings.plan_sha256) 'ROUTINE_ACTIVATION_NOT_BOUND_TO_ACTUAL_PREPARED_XML'
+  $signatures['PaperSameSeriesPrepareStart'].bindings.expected_native_task_action_sha256=('0'*64)
+  Reject {Get-V3RoutinePhaseData $c 'PaperActivate'} 'V3_ROUTINE_PREPARED_SIGNED_BINDING_HOLD'
+  Write-V3RoutineNewBytes (Join-Path $dir 'notebook.hold.json') (ConvertTo-V3RoutineBytes @{status='HOLD'})
+  Reject {Wait-V3RoutineMarker $dir 'prepared.completed.json' 1} 'V3_ROUTINE_PEER_HOLD_NO_REPLAY'
+  if($env:OS -ceq 'Windows_NT'){
+   $chain=Get-V3RoutinePhaseRows ('C:\Users\ADMIN\Trading\Staging\V3Routine-'+$id) $commit $id $series
+   Need ($chain.phases.Count -eq 4 -and $chain.phases[3].reader_json.EndsWith('postcas-reader.json') -and
+    $chain.phases[3].runtime_spec_json -ceq $chain.phases[2].runtime_spec_json) 'ROUTINE_DETERMINISTIC_PHASE_PATHS_HOLD'
+  }
+  Write-Output 'V3_ROUTINE_ORIGINAL_RECEIPT_CHAIN_OFFLINE_PASS'
+ }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
+}
+# Regression: parameter-only stage validates the same pinned interpreter as
+# the already tested original native writer identity check.
+$source=[IO.File]::ReadAllText((Join-Path $root 'tools/v3-one-time-paper-release.ps1'))
+# Avoid PowerShell interpolation in a regex of the source variable.
+$match=[regex]::Match($source,'(?m)^ if\(\(Get-FileHash -LiteralPath \$python -Algorithm SHA256 -ErrorAction Stop\).Hash -ine ''([a-f0-9]+)''\)\{throw ''V3_PARAMETER_VALIDATOR_PYTHON_PIN_HOLD''\}')
+Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c82777fbfb56217ea7809b771bc760d0a9ecb179b') 'PARAMETER_VALIDATOR_NATIVE_INTERPRETER_PIN_DRIFT'
