@@ -501,7 +501,16 @@ class CloudReleaseGuardError(ValueError):
     def __init__(self, condition):
         self.detail = {"kind": "V3_CLOUD_RELEASE_CHECK_FAILURE_V1",
                        "condition": condition, "retryable": False}
-        super().__init__("non-CANARY Paper release source mismatch or stale: " + condition)
+        # Preserve the existing public error-message contract while providing
+        # an exact machine-readable condition in detail.
+        message = {
+            "EXPECTED_RELEASE_IDENTITY_INVALID": "exact release-pinned non-CANARY Paper identity required",
+            "ACTIVE_SERIES_RESPONSE_ABSENT": "independent live Paper-series readback absent",
+            "ACTIVE_SERIES_CONFIG_INVALID": "invalid active Paper-series source/clock",
+            "CLOUD_TIMESTAMP_INVALID": "invalid active Paper-series source/clock",
+            "HOST_TIMESTAMP_INVALID": "invalid active Paper-series source/clock",
+        }.get(condition, "non-CANARY Paper release source mismatch or stale")
+        super().__init__(message)
 
 
 class CloudReleaseClockDeferred(TransientCloudReadUnavailable):
