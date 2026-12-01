@@ -178,6 +178,53 @@ class RepeatedPaperTests(unittest.TestCase):
         self.assertTrue(all(beat["expires_at_utc"] is None for beat in self.heartbeats))
         self.assertEqual(json.loads(self.heartbeat.read_text())["status"], "HOLD")
 
+    def test_readonly_timeout_budget_recovers_again_after_successful_cycle(self):
+        self.spec["kind"] = native.UNBOUNDED_SPEC
+        self.lease.update(scope=native.UNBOUNDED_SCOPE, runtime_spec=self.spec.copy(),
+                          expires_at_utc=None)
+        attempted = 0
+
+        def observe(**kwargs):
+            return {"kind": "V3_PAPER_RUNTIME_BOOTSTRAP_V1" if kwargs["bootstrap"] else "live",
+                    "runtime_lease": self.lease}
+
+        def dispatch(**kwargs):
+            nonlocal attempted
+            kwargs["originalhost_release_readback"]()
+            if kwargs.get("position_sweep") is True:
+                attempted += 1
+                if attempted in (1, 2, 4, 5, 6, 7, 8, 9):
+                    raise native._OriginalhostReadbackHold("POWERSHELL_TIMEOUT")
+                self.phases.append("protected")
+                return {"position_checks_complete": True, "new_intake_allowed_before_recheck": True,
+                        "positions": []}
+            self.phases.append(kwargs["phase"])
+            return {"status": "NO_UNSYNCED_V3_RECEIPTS"}
+
+        def pause(seconds):
+            self.heartbeats.append(json.loads(self.heartbeat.read_text()))
+            self.now += timedelta(seconds=seconds)
+            self.write_scanner_heartbeat()
+
+        with patch.object(native, "ORIGINALHOST_TRADING_ROOT", str(self.root)), \
+             patch.object(native, "_originalhost_wall_clock_utc", side_effect=lambda: self.now), \
+             patch.object(native, "authenticated_originalhost_release_provider", side_effect=observe), \
+             patch.object(native, "dispatch_from_original_windows_one_shot", side_effect=dispatch), \
+             patch.object(native, "prepare_next_scanner_input", return_value=None), \
+             patch.object(native.time, "sleep", side_effect=pause):
+            with self.assertRaises(native._OriginalhostReadbackHold):
+                native._run_repeated_paper(args=None, spec=self.spec,
+                    params={"journal": self.journal, "capture_dir": self.capture_dir, "ack_file": self.ack_file},
+                    packet={"primary_decision_route": native.FREE_RULE_ROUTE,
+                            "bounded_research_scope": {"max_observation_days": None, "max_candidates": None}},
+                    token="offline")
+        self.assertEqual(attempted, 9)
+        self.assertEqual(self.phases, ["protected", "CLOUD_RECEIPT_ACK"])
+        self.assertTrue(any(beat["status"] == "DEGRADED_AUTHORITY_READ" for beat in self.heartbeats))
+        self.assertTrue(any(beat["status"] == "HEALTHY" for beat in self.heartbeats))
+        self.assertEqual(json.loads(self.heartbeat.read_text())["status"], "HOLD")
+        self.assertFalse(list(self.state.glob("v3-paper-readback-timeout-*.attempted")))
+
     def test_multiple_cycles_expiry_and_restart_use_one_owner(self):
         def observe(**kwargs):
             if not kwargs["bootstrap"]:
@@ -470,3 +517,53 @@ class SignedPositionParameterChannelTests(unittest.TestCase):
         exits,stages=protection.execution_policies(inv,contract,self.now.isoformat())
         self.assertIn("at-cutover",exits)
         self.assertEqual(stages,{})
+
+
+class OriginalCloudTimingTests(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 12, 1, 19, 0, tzinfo=timezone.utc)
+        self.series = "PAPER-V3-20261124T140152Z"
+        self.config = dict(series_id=self.series, strategy_revision=sync.REVISION,
+            release_repo_sha="a"*40, runtime_bundle_fingerprint_sha256="b"*64,
+            strategy_fingerprint_sha256="c"*64, paper_only=True,
+            real_money_actions_enabled=False, automatic_activation_allowed=False,
+            physical_v2r4_writer_fence_verified=True, supervisor_old_intake_rearm_blocked=True,
+            old_followup_owner_preserved=True, independent_six_e2e_proofs_verified=True)
+
+    def reply(self, seconds=0, **changes):
+        return dict(series_id=self.series, status="active", strategy_revision=sync.REVISION,
+            observed_at_utc=(self.now+timedelta(seconds=seconds)).isoformat(),
+            config={**self.config, **changes})
+
+    def gate(self, reply, at=None):
+        from paper_evaluator.v3_paper_minipc_selective_tick_v1 import _require_released_paper_cloud
+        return _require_released_paper_cloud(series_id=self.series,
+            expected_repo_sha="a"*40, expected_bundle_sha256="b"*64,
+            expected_strategy_sha256="c"*64, read_active_series=lambda _: reply,
+            clock_now=lambda: (at or self.now).isoformat())
+
+    def test_wait_small_clock_lead_rechecks_actual_time(self):
+        later = self.now + timedelta(seconds=12.1)
+        reply = self.reply(12)
+        with patch.object(native.time, "sleep") as sleep, patch.object(
+                native, "_originalhost_wall_clock_utc", return_value=later) as clock:
+            actual = native._wait_for_current_cloud_observation(reply, self.now)
+        sleep.assert_called_once_with(12.05)
+        clock.assert_called_once()
+        self.assertEqual(self.gate(reply, actual), reply)
+        with self.assertRaises(sync.TransientCloudReadUnavailable):
+            self.gate(reply, self.now)
+        with patch.object(native.time, "sleep") as sleep:
+            self.assertEqual(native._wait_for_current_cloud_observation(self.reply(31), self.now), self.now)
+        sleep.assert_not_called()
+
+    def test_no_future_or_stale_or_foreign_authority(self):
+        self.assertEqual(self.gate(self.reply(-90))["config"], self.config)
+        for reply, message in [(self.reply(-91), "observation stale"),
+                               (self.reply(31), "ahead beyond recovery tolerance"),
+                               (self.reply(3, release_repo_sha="d"*40), "identity or safety mismatch"),
+                               (self.reply(3, real_money_actions_enabled=True), "identity or safety mismatch")]:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message) as caught:
+                    self.gate(reply)
+                self.assertNotIsInstance(caught.exception, sync.TransientCloudReadUnavailable)
