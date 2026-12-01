@@ -61,6 +61,9 @@ $operatorSource=@(
  'tools/v3-one-time-release.ps1',
  'tools/v3-one-time-release-authorization.psm1',
  'tools/v3-one-time-paper-release.ps1',
+ # Same-series operator and its exact SQL are one mandatory staged pair.
+ 'tools/v3-one-time-paper-same-series.ps1',
+ 'supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql',
  'supabase/v3-cas-audit-stage4-followup-release.sql','supabase/v3-cas-audit-stage5-original-epoch-seal-INACTIVE.sql',
  'tools/v3-notebook-cas-audit-original-readonly-witness-INACTIVE.ps1',
  'tools/v3-one-time-originalhost-release.psm1',
