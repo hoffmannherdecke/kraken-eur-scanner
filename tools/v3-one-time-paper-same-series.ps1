@@ -154,6 +154,119 @@ function Assert-V3SameSeriesFailedPredecessor($Plan,$Transition,$Writer,[byte[]]
  }
 }
 
+
+# A completed previous same-series CAS followed by a failed pre-heartbeat
+# activation is forward-only. The previous activation/prepare/CAS receipts
+# remain immutable. A new signed plan may attest the already-disabled task;
+# it must never enable the failed predecessor just to satisfy STOP.
+function Assert-V3SameSeriesFailedActivation($Context,$Plan,$Transition,$Reader,[string]$PackageRoot,$Writer) {
+ $failure=$Plan.previous_failed_activation
+ $keys=@('kind','previous_release_id','activation_sha256','prepared_sha256','heartbeat_sha256','readback_error_sha256','last_run_utc','last_task_result')
+ if($null -eq $failure -or @($failure.PSObject.Properties).Count -ne $keys.Count -or
+    @($failure.PSObject.Properties.Name|Where-Object {$_ -cnotin $keys}).Count -or
+    [string]$failure.kind -cne 'V3_SAME_SERIES_FAILED_ACTIVATION_DISABLED_V1' -or
+    [string]$failure.previous_release_id -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$' -or
+    [string]$failure.previous_release_id -ceq [string]$Context.authorization.claims.release_id -or
+    ($failure.last_task_result -isnot [int] -and $failure.last_task_result -isnot [long]) -or
+    $failure.last_task_result -ne 1 -or $null -ne $Plan.PSObject.Properties['previous_failed_writer']){
+  throw 'V3_REBIND_FAILED_ACTIVATION_SIGNED_EVIDENCE_HOLD'
+ }
+ foreach($key in @('activation_sha256','prepared_sha256','heartbeat_sha256','readback_error_sha256')){
+  if([string]$failure.$key -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_REBIND_FAILED_ACTIVATION_PIN_HOLD'}
+ }
+ foreach($key in @('previous_admission_sha256','previous_runtime_spec_sha256')){
+  if([string]$Plan.$key -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_REBIND_FAILED_ACTIVATION_PIN_HOLD'}
+ }
+ $lastRun=Convert-V3SameSeriesFailureUtc $failure.last_run_utc
+ $info=Get-ScheduledTaskInfo -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
+ if($Writer.State -cne 'Disabled' -or $Writer.Settings.Enabled -ne $false -or
+    [long]$info.LastTaskResult -ne 1 -or
+    ([datetimeoffset]$info.LastRunTime).ToUniversalTime() -ne $lastRun -or
+    $lastRun -gt [datetimeoffset]::UtcNow -or @(Get-V3SameSeriesWriterProcesses).Count){
+  throw 'V3_REBIND_FAILED_ACTIVATION_NOT_ABSENT_HOLD'
+ }
+ $old=$Context.plan;$boot=$old.runtime_bootstrap
+ $oldRb=$old.same_series_runtime_transition_binding
+ if($null -eq $oldRb -or
+    [string]$oldRb.release_packet_sha256 -cne [string]$Transition.previous_release_packet_sha256 -or
+    [string]$Reader.runtime_transition_release_packet_sha256 -cne [string]$oldRb.release_packet_sha256){
+  throw 'V3_REBIND_FAILED_ACTIVATION_PREVIOUS_CAS_HOLD'
+ }
+ foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+  $wireKey=if($key -ceq 'transition_sha256'){'runtime_transition_sha256'}else{'runtime_transition_'+$key}
+  if([string]$oldRb.$key -cnotmatch '^[a-f0-9]{64}$' -or [string]$Reader.$wireKey -cne [string]$oldRb.$key){
+   throw 'V3_REBIND_FAILED_ACTIVATION_PREVIOUS_CAS_HOLD'
+  }
+ }
+ $oldRoot=Join-Path (Split-Path $PackageRoot -Parent) ('V3Paper-INACTIVE-'+([string]$Transition.previous.repo_sha).Substring(0,12))
+ $inv=Get-V3PaperReleaseInventory $oldRoot
+ $files=Read-V3SameSeriesStage $oldRoot $Transition.previous
+ foreach($rel in $inv.Keys){
+  if(-not $files.ContainsKey($rel) -or $files[$rel] -cne $inv[$rel]){throw 'V3_REBIND_FAILED_ACTIVATION_ARTIFACT_HOLD'}
+ }
+ $leases=Open-V3ReleasePackageReadLease $oldRoot $inv
+ try{
+  # Reauthenticate the retained prior unbounded authority, not a fresh start.
+  $admission=Read-V3SameSeriesTradingBytes $boot.admission_json
+  $pin=Assert-V3ReleaseAuthorityAdmission $admission $Plan.previous_admission_sha256 $old.repo_sha
+  $raw=Read-V3SameSeriesTradingBytes $boot.approval_json
+  if((Get-V3ReleaseSha256 $raw) -cne [string]$Plan.previous_runtime_approval_sha256){throw 'V3_REBIND_FAILED_ACTIVATION_PRIOR_AUTHORITY_HOLD'}
+  $runtime=Assert-V3OneTimeReleaseAuthorization -Payload $raw -Cms (Read-V3SameSeriesTradingBytes $boot.approval_cms 32768) -ReviewedAuthorityCertificateSha256 $pin -Scope 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -ExpectedReleaseCommit $old.repo_sha -ExpectedArtifacts $inv
+  $b=$runtime.claims.bindings
+  if([string]$runtime.claims.release_id -cne [string]$failure.previous_release_id -or
+     [string]$b.plan_sha256 -cne [string]$Plan.previous_plan_sha256 -or
+     [string]$b.runtime_spec_sha256 -cne [string]$Plan.previous_runtime_spec_sha256 -or
+     [string]$b.same_series_prepared_receipt_sha256 -cne [string]$failure.prepared_sha256){
+   throw 'V3_REBIND_FAILED_ACTIVATION_PRIOR_AUTHORITY_HOLD'
+  }
+  $spec=Read-V3PaperPinnedJson $Plan.previous_runtime_spec_path $Plan.previous_runtime_spec_sha256
+  Assert-V3PaperRuntimeSpec $spec $old
+  if([string]$spec.kind -cne 'V3_NATIVE_UNBOUNDED_PAPER_RUNTIME_SPEC_V1' -or
+     [string]$spec.paper_plan -cne [string]$Plan.previous_plan_path){throw 'V3_REBIND_FAILED_ACTIVATION_PRIOR_SPEC_HOLD'}
+  $priorCtx=[pscustomobject]@{authorization=$runtime;commit=$old.repo_sha;plan=$old;fence=$Context.fence}
+  $prior=Read-V3PaperIndependentReceipt $priorCtx $boot.host_receipt $boot.host_cms $b.host_receipt_sha256
+  $null=Get-V3PaperRepeatedStart $priorCtx $spec $prior
+  # The existing preparation guard checks both durable CAS latches, the
+  # prepared receipt, the actual disabled XML, action and committed fence.
+  $a=Assert-V3SameSeriesActivationPrepared $priorCtx $Reader
+  $activationPath=$a.base+'.activate.attempted.json'
+  $activationRaw=Read-V3ReleaseLocalBytes $activationPath
+  if((Get-V3ReleaseSha256 $activationRaw) -cne [string]$failure.activation_sha256){throw 'V3_REBIND_FAILED_ACTIVATION_LATCH_HOLD'}
+  $activation=Read-V3ReleaseJson -ObjectScopedKeys $activationRaw
+  if([string]$activation.approval_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+     [string]$activation.runtime_approval_sha256 -cne [string]$runtime.approval_sha256 -or
+     [string]$activation.post_cas_receipt_sha256 -cne [string]$b.host_receipt_sha256){
+   throw 'V3_REBIND_FAILED_ACTIVATION_LATCH_HOLD'
+  }
+  $hbRaw=Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json'
+  $errRaw=Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-originalhost-readback-error.json'
+  if((Get-V3ReleaseSha256 $hbRaw) -cne [string]$failure.heartbeat_sha256 -or
+     (Get-V3ReleaseSha256 $errRaw) -cne [string]$failure.readback_error_sha256){
+   throw 'V3_REBIND_FAILED_ACTIVATION_HISTORICAL_RECEIPT_DRIFT_HOLD'
+  }
+  $hb=Read-V3ReleaseJson -ObjectScopedKeys $hbRaw
+  $err=Read-V3ReleaseJson -ObjectScopedKeys $errRaw
+  $h=Convert-V3SameSeriesFailureUtc $hb.checked_at_utc
+  $e=Convert-V3SameSeriesFailureUtc $err.checked_at_utc
+  if([string]$hb.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
+     [string]$hb.series_id -cne [string]$Transition.series_id -or
+     [string]$hb.release_repo_sha -cne [string]$Reader.same_series_runtime_transition.previous.repo_sha -or
+     [string]$hb.runtime_bundle_sha256 -cne [string]$Reader.same_series_runtime_transition.previous.bundle_sha256 -or
+     [string]$hb.strategy_sha256 -cne [string]$Reader.same_series_runtime_transition.previous.strategy_sha256 -or
+     $hb.paper_only -ne $true -or $hb.orders -ne $false -or $hb.real_money_actions -ne $false -or
+     [string]$err.kind -cne 'V3_ORIGINALHOST_LOCAL_ERROR_V2' -or
+     [string]$err.series_id -cne [string]$hb.series_id -or
+     [string]$err.runtime_bundle_sha256 -cne [string]$hb.runtime_bundle_sha256 -or
+     [string]$err.runtime_approval_sha256 -cne [string]$hb.runtime_approval_sha256 -or
+     $h -ge $lastRun -or $e -lt $h -or $e -ge $lastRun){
+   throw 'V3_REBIND_FAILED_ACTIVATION_HISTORICAL_RECEIPT_HOLD'
+  }
+  # The unchanged prior heartbeat is NOT credited as current health.
+  if((Get-Item -LiteralPath $activationPath).LastWriteTimeUtc -gt $lastRun.UtcDateTime -or
+     @(Get-V3SameSeriesWriterProcesses).Count){throw 'V3_REBIND_FAILED_ACTIVATION_CHRONOLOGY_HOLD'}
+ }finally{foreach($stream in $leases){$stream.Dispose()}}
+}
+
 function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transition,[hashtable]$Inventory) {
  $gate='tools/v3_experimental_paper_technical_gate.py'
  $newFiles=Read-V3SameSeriesStage $PackageRoot $Transition.next
@@ -272,19 +385,22 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
   if($Mode -ceq 'PaperSameSeriesStop'){
    if([IO.File]::Exists($casLatch)){throw 'V3_REBIND_CAS_ALREADY_ATTEMPTED_HOLD'}
    $failedMode=$null -ne $plan.PSObject.Properties['previous_failed_writer']
-   $writer=Assert-V3SameSeriesHost $ctx $plan -AlreadyFailed:$failedMode
+   $failedActivation=$null -ne $plan.PSObject.Properties['previous_failed_activation']
+   if($failedActivation -and $failedMode){throw 'V3_REBIND_STOP_MODE_HOLD'}
+   $writer=Assert-V3SameSeriesHost $ctx $plan -AlreadyFailed:$failedMode -Stopped:$failedActivation
+   if($failedActivation){Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $PackageRoot $writer}
    $hbRaw=Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json'
    $hb=Read-V3ReleaseJson -ObjectScopedKeys $hbRaw
    if($failedMode){Assert-V3SameSeriesFailedPredecessor $plan $t $writer $hbRaw}
    $hbAge=([datetimeoffset]::UtcNow-[datetimeoffset]::Parse([string]$hb.checked_at_utc)).TotalSeconds
-   if((-not $failedMode -and ($hbAge -lt -30 -or $hbAge -gt 180 -or [string]$hb.status -cne 'HEALTHY')) -or
+   if(-not $failedActivation -and ((-not $failedMode -and ($hbAge -lt -30 -or $hbAge -gt 180 -or [string]$hb.status -cne 'HEALTHY')) -or
       [string]$hb.series_id -cne [string]$t.series_id -or
       [string]$hb.release_repo_sha -cne [string]$t.previous.repo_sha -or
       [string]$hb.runtime_bundle_sha256 -cne [string]$t.previous.bundle_sha256 -or
       [string]$hb.strategy_sha256 -cne [string]$t.previous.strategy_sha256 -or
       [string]$hb.runtime_approval_sha256 -cne [string]$plan.previous_runtime_approval_sha256 -or
       [string]$hb.runtime_scope -cne 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -or $null -ne $hb.expires_at_utc -or
-      $hb.paper_only -ne $true -or $hb.orders -ne $false -or $hb.real_money_actions -ne $false){
+      $hb.paper_only -ne $true -or $hb.orders -ne $false -or $hb.real_money_actions -ne $false)){
     throw 'V3_REBIND_PREVIOUS_HEARTBEAT_HOLD'
    }
    if($failedMode){
@@ -298,9 +414,9 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
    Write-V3PaperReceipt ($base+'.same-series.stop.attempted.json') @{
     approval_sha256=$Auth.approval_sha256;transition_sha256=$plan.transition_sha256;
     release_packet_sha256=$plan.release_packet_sha256}
-   Disable-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop|Out-Null
-   if(-not $failedMode -or @(Get-V3SameSeriesWriterProcesses).Count -gt 0 -or
-      (Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter').State -ceq 'Running'){
+   if(-not $failedActivation){Disable-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop|Out-Null}
+   if(-not $failedActivation -and (-not $failedMode -or @(Get-V3SameSeriesWriterProcesses).Count -gt 0 -or
+      (Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter').State -ceq 'Running')){
     Stop-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
    }
    $until=[datetimeoffset]::UtcNow.AddSeconds(40)
@@ -311,13 +427,15 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
    }while([datetimeoffset]::UtcNow -lt $until)
    $null=Assert-V3SameSeriesHost $ctx $plan -Stopped
    $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'))
-   Write-V3PaperReceipt $stopPath ([ordered]@{
+   $stopReceipt=[ordered]@{
     kind='V3_SAME_SERIES_STOP_ORIGINALHOST_V1';state='DISABLED_NO_WRITER_PROCESS';
     release_id=$Auth.claims.release_id;series_id=$t.series_id;transition_sha256=$plan.transition_sha256;
     release_packet_sha256=$plan.release_packet_sha256;stop_approval_sha256=$Auth.approval_sha256;
     previous_fence_sha256=$plan.previous_fence_sha256;previous_writer_action_sha256=$plan.previous_writer_action_sha256;
     disabled_writer_xml_sha256=(Get-V3ReleaseSha256 $xml);observed_at_utc=[datetimeoffset]::UtcNow.ToString('o');
-    cloud_cas_performed=$false;writer_started=$false;real_money_actions=$false})
+    cloud_cas_performed=$false;writer_started=$false;real_money_actions=$false}
+   if($failedActivation){$stopReceipt['failed_activation_no_restart']=$true}
+   Write-V3PaperReceipt $stopPath $stopReceipt
    return @{kind='V3_SAME_SERIES_STOP_RETURNED';stop_receipt_path=$stopPath;
     stop_receipt_sha256=(Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $stopPath));cloud_cas_performed=$false;writer_started=$false}
   }
@@ -336,7 +454,12 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
   foreach($key in @('transition_sha256','release_packet_sha256','previous_fence_sha256','previous_writer_action_sha256')){
    if([string]$stop.$key -cne [string]$plan.$key){throw 'V3_REBIND_STOP_RECEIPT_BINDING_HOLD'}
   }
-  $null=Assert-V3SameSeriesHost $ctx $plan -Stopped
+  $failedActivation=$null -ne $plan.PSObject.Properties['previous_failed_activation']
+  $receiptFailedActivation=($null -ne $stop.PSObject.Properties['failed_activation_no_restart'] -and $stop.failed_activation_no_restart -eq $true)
+  if($failedActivation -ne $receiptFailedActivation){throw 'V3_REBIND_FAILED_ACTIVATION_STOP_BINDING_HOLD'}
+  if($receiptFailedActivation -and $Mode -ceq 'PaperSameSeriesRestore'){throw 'V3_REBIND_FAILED_ACTIVATION_FORWARD_ONLY_HOLD'}
+  $writer=Assert-V3SameSeriesHost $ctx $plan -Stopped
+  if($failedActivation){Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $PackageRoot $writer}
   $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'))
   if((Get-V3ReleaseSha256 $xml) -cne [string]$stop.disabled_writer_xml_sha256){throw 'V3_REBIND_DISABLED_TASK_DRIFT_HOLD'}
   if($Mode -ceq 'PaperSameSeriesRestore'){
@@ -652,6 +775,7 @@ function Stop-V3SameSeriesFailedStart {
 # a committed or ambiguous Cloud transition and never starts the new runtime.
 function Invoke-V3SameSeriesPrecommitRestore($Context,$Plan,$Transition,$Reader,
  [string]$PackageRoot,[string]$Base,[string]$StopSha) {
+ if($null -ne $Plan.PSObject.Properties['previous_failed_activation']){throw 'V3_REBIND_FAILED_ACTIVATION_FORWARD_ONLY_HOLD'}
  if([string]$Context.authorization.claims.scope -cne 'V3_PAPER_SAME_SERIES_PRECOMMIT_RESTORE' -or
     [IO.File]::Exists($Base+'.cas.attempted.json') -or
     [IO.File]::Exists($Base+'.same-series.prepare.attempted.json') -or
