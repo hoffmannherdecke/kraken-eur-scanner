@@ -1511,3 +1511,17 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
  }
  Write-Output 'V3_COORDINATED_TIMING_OFFLINE_PASS'
 }
+
+
+# The standard stage must contain the complete existing same-series pair,
+# including its immutable SQL bytes. Do not repair a staged manifest by hand.
+& {
+ $stageSource=[IO.File]::ReadAllText((Join-Path $root 'tools/stage-minipc-v3-paper-inactive.ps1'))
+ $inventoryMatch=[regex]::Match($stageSource,'(?ms)^\$operatorSource=@\(\s*(.*?)^\)')
+ Need $inventoryMatch.Success 'V3_STANDARD_STAGE_OPERATOR_INVENTORY_MISSING'
+ foreach($path in @('tools/v3-one-time-paper-same-series.ps1','supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql')){
+  Need ($inventoryMatch.Groups[1].Value.Contains("'"+$path+"'") -and (Test-Path -LiteralPath (Join-Path $root $path) -PathType Leaf)) 'V3_STANDARD_STAGE_SAME_SERIES_PAIR_MISSING'
+ }
+ Need ($stageSource.Contains('+ $operatorSource')) 'V3_STANDARD_STAGE_REQUIRED_INVENTORY_CHANGED'
+ Write-Output 'V3_STANDARD_STAGE_SAME_SERIES_PAIR_PASS'
+}
