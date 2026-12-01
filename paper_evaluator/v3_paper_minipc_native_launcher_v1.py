@@ -271,6 +271,7 @@ from paper_evaluator.v3_paper_cloud_receipt_sync_v1 import (
     _post_to_existing_relay, _replace_json, read_active_paper_series,
 )
 from paper_evaluator.v3_paper_minipc_selective_tick_v1 import (
+    CloudReleaseGuardError, CloudReleaseClockDeferred,
     released_paper_first_scanner_rule_once,
     released_paper_first_scanner_model_once,
     released_paper_followup_tick_once,
@@ -376,6 +377,7 @@ def dispatch_one_owned_paper_phase(*, phase: str,
         model_key: str | None = None,
         relay_token: str | None = None,
         clock_now: Callable | None = None,
+        cloud_clock_now: Callable | None = None,
         source_capture: Callable | None = None,
         source_acquire: Callable | None = None,
         model_client: Callable | None = None,
@@ -411,6 +413,10 @@ def dispatch_one_owned_paper_phase(*, phase: str,
         if not callable(clock_now):
             raise ValueError("invalid single owner clock")
         common["clock_now"] = clock_now
+    if cloud_clock_now is not None:
+        if not callable(cloud_clock_now):
+            raise ValueError("invalid single owner Cloud clock")
+        common["cloud_clock_now"] = cloud_clock_now
 
     if (type(position_sweep) is not bool or type(require_shared_paper_budget) is not bool or
             (position_sweep and (phase!="FOLLOWUP_6H24H72H" or candidate is not None)) or
@@ -761,6 +767,7 @@ def dispatch_after_native_release_readback(*,
         deadline = (None if lease.get("scope") == UNBOUNDED_SCOPE and expiry is None
                     else datetime.fromisoformat(expiry))
         original_cloud_readback = phase_args["read_active_series"]
+        original_cloud_clock = phase_args.get("cloud_clock_now")
 
         def guarded_cloud(series_id):
             _check_runtime_deadline(deadline)
@@ -772,11 +779,17 @@ def dispatch_after_native_release_readback(*,
             _check_runtime_deadline(deadline)
             return _originalhost_wall_clock_utc().isoformat()
 
+        def guarded_cloud_clock():
+            _check_runtime_deadline(deadline)
+            return (original_cloud_clock() if original_cloud_clock is not None
+                    else guarded_clock())
+
         def guarded_post(url, token, payload):
             _check_runtime_deadline(deadline)
             return _post_to_existing_relay(url, token, payload)
 
         phase_args.update(read_active_series=guarded_cloud, clock_now=guarded_clock,
+                          cloud_clock_now=guarded_cloud_clock,
                           max_scanner_candidates=release_packet["bounded_research_scope"]["max_candidates"])
         if phase == "CLOUD_RECEIPT_ACK":
             phase_args["cloud_post"] = guarded_post
@@ -848,7 +861,7 @@ def dispatch_after_originalhost_and_cloud_readback(*,
     # No cloud_callback, alternate relay URL or fake transport can be supplied
     # to this future production-bound entry. Stubs belong to isolated tests.
     prohibited = ("read_active_series", "cloud_post", "relay_token",
-                  "clock_now", "model_client", "source_capture",
+                  "clock_now", "cloud_clock_now", "model_client", "source_capture",
                   "source_acquire", "source_fetch", "source_ticker", "position_execution_contract",
                   "require_shared_paper_budget")
     if any(name in phase_args for name in prohibited):
@@ -901,6 +914,22 @@ def dispatch_after_originalhost_and_cloud_readback(*,
             raise ValueError("native release originalhost stale after Cloud relay")
         return reply
 
+    def original_cloud_clock() -> str:
+        # The shared Cloud guard may wait for a small future timestamp.
+        # Revalidate the actual host observation on every recheck; do not
+        # extend its 90-second freshness or the signed runtime authority.
+        now = _originalhost_wall_clock_utc()
+        if (observed_host_stamp is None or now.tzinfo is None
+                or now.utcoffset() is None):
+            raise CloudReleaseGuardError("ORIGINALHOST_TIMESTAMP_INVALID")
+        age = (now - observed_host_stamp).total_seconds()
+        if age < 0:
+            raise CloudReleaseGuardError("ORIGINALHOST_TIMESTAMP_FUTURE")
+        if age > 90:
+            raise CloudReleaseClockDeferred("ORIGINALHOST_TIMESTAMP_STALE_RECHECK_REQUIRED")
+        return now.isoformat()
+
+    phase_args["cloud_clock_now"] = original_cloud_clock
     # Only the original Cloud ACK worker receives its existing relay token.
     # The other phases are never allowed to perform a Cloud POST here.
     if phase == "CLOUD_RECEIPT_ACK":
@@ -2739,9 +2768,13 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     aftercare_retry_deadline = None
                     aftercare_recheck_pending = False
                     owner_wait_detail = None
-                except TransientCloudReadUnavailable:
+                except TransientCloudReadUnavailable as exc:
                     _check_runtime_deadline(deadline)
-                    publish("DEGRADED_CLOUD_READ", "WAITING_FOR_FRESH_ACTIVE_PAPER_SERIES")
+                    if isinstance(exc, CloudReleaseClockDeferred):
+                        publish("DEGRADED_CLOUD_READ", "WAITING_FOR_FRESH_ACTIVE_PAPER_SERIES",
+                                failure_detail=exc.detail)
+                    else:
+                        publish("DEGRADED_CLOUD_READ", "WAITING_FOR_FRESH_ACTIVE_PAPER_SERIES")
                 except TransientCloudReceiptAckUnavailable:
                     _check_runtime_deadline(deadline)
                     publish("DEGRADED_CLOUD_ACK", "WAITING_TO_RECONCILE_PAPER_RECEIPTS")
@@ -2817,7 +2850,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         except PaperRuntimeLeaseExpired:
             publish("EXPIRED")
         except Exception as exc:
-            failure_class = ("VALUEERROR" if type(exc) is _OriginalhostReadbackHold else
+            failure_class = ("VALUEERROR" if type(exc) is _OriginalhostReadbackHold
+                             or isinstance(exc, CloudReleaseGuardError) else
                              re.sub(r"[^A-Z0-9_]", "_", type(exc).__name__.upper())[:60])
             tb = exc.__traceback__
             site = None
@@ -2830,7 +2864,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             "line": tb.tb_lineno}
                 tb = tb.tb_next
             publish("HOLD", "HOLD_" + current_phase + "_" + failure_class, site,
-                    exc.detail if type(exc) is _OriginalhostReadbackHold else None)
+                    exc.detail if (type(exc) is _OriginalhostReadbackHold
+                                   or isinstance(exc, CloudReleaseGuardError)) else None)
             if type(exc) is _OriginalhostReadbackHold:
                 persist_readback_failure(exc)
             raise
