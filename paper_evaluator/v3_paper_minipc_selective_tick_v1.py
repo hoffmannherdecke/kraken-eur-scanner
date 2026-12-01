@@ -39,7 +39,7 @@ from paper_evaluator.v3_second_leg_policy_candidate_v1 import (
     canonical_second_leg_episode,prepare_original_owner_reentry_child,
 )
 from paper_evaluator.v3_paper_cloud_receipt_sync_v1 import (
-    sync_once, _RELEASED_CLOUD_SYNC_NATIVE_OWNER,
+    sync_once, _RELEASED_CLOUD_SYNC_NATIVE_OWNER, TransientCloudReadUnavailable,
 )
 
 from paper_evaluator.v3_paper_position_protection_v1 import (
@@ -517,8 +517,7 @@ def _require_released_paper_cloud(*,series_id:str,
         config=original["config"]
     except (KeyError,ValueError,TypeError,AttributeError) as exc:
         raise ValueError("invalid active Paper-series source/clock") from exc
-    if (observed>now or (now-observed).total_seconds()>90
-            or not isinstance(config,dict)
+    if (not isinstance(config,dict)
             or original.get("series_id")!=series_id
             or original.get("status")!="active"
             or original.get("strategy_revision")!=REVISION
@@ -534,7 +533,17 @@ def _require_released_paper_cloud(*,series_id:str,
             or config.get("supervisor_old_intake_rearm_blocked") is not True
             or config.get("old_followup_owner_preserved") is not True
             or config.get("independent_six_e2e_proofs_verified") is not True):
-        raise ValueError("non-CANARY Paper release source mismatch or stale")
+        raise ValueError("non-CANARY Paper release source identity or safety mismatch")
+    age = (now - observed).total_seconds()
+    if -30 <= age < 0:
+        # The original native callback already waited and re-read real time.
+        # A still-future timestamp is NOT a fresh authorization. Recover only
+        # through a completely new authenticated native phase.
+        raise TransientCloudReadUnavailable("active Paper-series observation slightly ahead")
+    if age < -30:
+        raise ValueError("active Paper-series clock ahead beyond recovery tolerance")
+    if age > 90:
+        raise ValueError("active Paper-series observation stale")
     return original
 
 
