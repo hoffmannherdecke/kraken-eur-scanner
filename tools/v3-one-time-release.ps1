@@ -2,7 +2,7 @@
 # Default is local inventory only. No implicit installation, STOP, CAS or Paper.
 [CmdletBinding()]
 param(
- [ValidateSet('Inventory','PaperInventory','InstallCloud','InstallExpiredStage4Abort','ReadbackCloud','OriginalhostAbortRestore','OriginalhostReconcile','Stage4Epoch','PaperOpenEpoch','PaperSealEpoch','GateAAbort','GateAReadback','PaperPrepare','PaperStop','PaperCas','InstallPaperCas','PaperActivate','PaperRollback','PaperPostStopFenceArchive','PaperPostArchiveRestore','PaperHostReadback','PaperRuntimeBootstrap','PaperResume','PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperSameSeriesRestore')][string]$Mode='Inventory',
+ [ValidateSet('Inventory','PaperInventory','InstallCloud','InstallExpiredStage4Abort','ReadbackCloud','OriginalhostAbortRestore','OriginalhostReconcile','Stage4Epoch','PaperOpenEpoch','PaperSealEpoch','GateAAbort','GateAReadback','PaperPrepare','PaperStop','PaperCas','InstallPaperCas','PaperActivate','PaperRollback','PaperPostStopFenceArchive','PaperPostArchiveRestore','PaperHostReadback','PaperRuntimeBootstrap','PaperResume','PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperSameSeriesRestore','PaperSameSeriesChain')][string]$Mode='Inventory',
  [string]$PackageRoot=(Split-Path $PSScriptRoot -Parent),
  [string]$ApprovalJson='', [string]$ApprovalCms='', [string]$ExpectedReleaseCommit='',
  [string]$AuthorityAdmissionJson='', [string]$ExpectedAuthorityAdmissionSha256='',
@@ -18,7 +18,9 @@ param(
  [string]$PaperPlanJson='', [string]$RuntimeSpecJson='',
  [string]$HostReceiptJson='', [string]$HostReceiptCms='',
  [switch]$ReplaceExistingCas,
- [switch]$RequireFreshAftercare
+ [switch]$RequireFreshAftercare,
+ [string]$ChainPlanJson='', [string]$ExpectedChainPlanSha256='',
+ [ValidateRange(1,900)][int]$ChainWaitSeconds=600
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -156,6 +158,128 @@ function Write-V3NativeReadbackError([System.Management.Automation.ErrorRecord]$
  $row=[ordered]@{type=$type;category=[string]$Record.CategoryInfo.Category;hresult=$hr;script=$script;line=$line;command=$command}
  [Console]::Error.WriteLine('V3_NATIVE_ERROR_V2 '+($row|ConvertTo-Json -Compress))
 }
+
+
+# Foreground orchestration only. The existing native scopes and signed
+# receipts remain the sole authority for every effect. This plan specifies
+# paths and ordering, not authorization. Never replay a dispatched phase.
+function Get-V3PaperSignedChainPhases($Plan,[string]$Commit) {
+ if((($Plan.PSObject.Properties.Name|Sort-Object)-join '|') -cne 'kind|phases|release_commit|release_id|series_id' -or
+    [string]$Plan.kind -cne 'V3_PAPER_SIGNED_PHASE_CHAIN_V1' -or
+    [string]$Plan.release_commit -cne $Commit -or $Commit -cnotmatch '^[a-f0-9]{40}$' -or
+    [string]$Plan.release_id -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$' -or
+    [string]$Plan.series_id -cnotmatch '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$'){
+  throw 'V3_CHAIN_PLAN_IDENTITY_HOLD'
+ }
+ $order=@('PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperActivate')
+ $rows=@($Plan.phases)
+ if($rows.Count -lt 1 -or $rows.Count -gt $order.Count){throw 'V3_CHAIN_PHASE_COUNT_HOLD'}
+ $offset=$order.Count-$rows.Count
+ for($i=0;$i -lt $rows.Count;$i++){
+  $row=$rows[$i]
+  if($null -eq $row -or (($row.PSObject.Properties.Name|Sort-Object)-join '|') -cne 'approval_cms|approval_json|mode|plan_json|reader_cms|reader_json|ready_json|runtime_spec_json' -or
+     [string]$row.mode -cne $order[$offset+$i]){throw 'V3_CHAIN_PHASE_ORDER_OR_FIELDS_HOLD'}
+  foreach($name in @('approval_cms','approval_json','plan_json','reader_cms','reader_json','ready_json','runtime_spec_json')){
+   $value=$row.$name
+   if($name -ceq 'runtime_spec_json' -and $row.mode -cin @('PaperSameSeriesStop','PaperSameSeriesRebind')){
+    if($null -ne $value -and $value -cne ''){throw 'V3_CHAIN_UNUSED_SPEC_HOLD'}
+    continue
+   }
+   if($value -isnot [string] -or -not $value.StartsWith('C:\Users\ADMIN\Trading\',[StringComparison]::OrdinalIgnoreCase) -or
+      $value -cne [IO.Path]::GetFullPath($value) -or $value.IndexOf(':',2) -ge 0 -or
+      $value.IndexOfAny([char[]]@('*','?','"')) -ge 0){throw 'V3_CHAIN_LOCAL_PATH_HOLD'}
+  }
+  $paths=@($row.approval_cms,$row.approval_json,$row.plan_json,$row.reader_cms,$row.reader_json,$row.ready_json)
+  if($row.runtime_spec_json){$paths+= $row.runtime_spec_json}
+  if(@($paths|Sort-Object -Unique).Count -ne $paths.Count){throw 'V3_CHAIN_INPUT_ALIAS_HOLD'}
+ }
+ if(@($rows.ready_json|Sort-Object -Unique).Count -ne $rows.Count){throw 'V3_CHAIN_READY_ALIAS_HOLD'}
+ return $rows
+}
+function Invoke-V3PaperSignedPhaseChain {
+ param($Plan,[string]$Commit,[string]$Root,[string]$Admission,[string]$AdmissionSha,
+  [Security.SecureString]$Password,[string]$Ca,[int]$WaitSeconds)
+ $rows=@(Get-V3PaperSignedChainPhases $Plan $Commit)
+ $scopes=@{PaperSameSeriesStop='V3_PAPER_SAME_SERIES_STOP';PaperSameSeriesRebind='V3_PAPER_SAME_SERIES_REBIND';
+  PaperSameSeriesPrepareStart='V3_PAPER_SAME_SERIES_PREPARE_START';PaperActivate='V3_PAPER_ACTIVATE'}
+ $kinds=@{PaperSameSeriesStop='V3_SAME_SERIES_STOP_RETURNED';
+  PaperSameSeriesRebind='V3_SAME_SERIES_CAS_RETURNED_INDEPENDENT_READER_REQUIRED';
+  PaperSameSeriesPrepareStart='V3_SAME_SERIES_DISABLED_START_PREPARED_V1';
+  PaperActivate='V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1'}
+ $completed=@()
+ foreach($row in $rows){
+  $phase=[string]$row.mode
+  $leases=@()
+  try{
+   # The existing producing device publishes readiness only after all
+   # independent reader/approval inputs and the phase plan are available.
+   # Waiting is not a retry and never dispatches anything on timeout.
+   $timer=[Diagnostics.Stopwatch]::StartNew()
+   while(-not [IO.File]::Exists([string]$row.ready_json)){
+    if($timer.Elapsed.TotalSeconds -ge $WaitSeconds){throw 'V3_CHAIN_INPUT_NOT_READY'}
+    Start-Sleep -Milliseconds 500
+   }
+   $ready=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $row.ready_json 16384)
+   if([string]$ready.release_id -cne [string]$Plan.release_id){throw 'V3_CHAIN_READY_RELEASE_HOLD'}
+   # Retain exact input files through native dispatch. The existing
+   # native operator still independently verifies CMS, inventory, reader,
+   # freshness, plan and latches; this coordination pin grants no rights.
+   $inputs=@($row.approval_json,$row.approval_cms,$row.reader_json,$row.reader_cms,$row.plan_json)
+   if($row.runtime_spec_json){$inputs+=$row.runtime_spec_json}
+   foreach($file in $inputs){
+    $null=Read-V3ReleaseLocalBytes $file
+    $leases+= [IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+   }
+   $header=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes $row.approval_json)
+   if([string]$header.release_id -cne [string]$Plan.release_id -or
+      [string]$header.release_commit -cne $Commit -or
+      [string]$header.scope -cne $scopes[$phase]){throw 'V3_CHAIN_APPROVAL_IDENTITY_HOLD'}
+   $params=@{Mode=$phase;PackageRoot=$Root;ExpectedReleaseCommit=$Commit;
+    AuthorityAdmissionJson=$Admission;ExpectedAuthorityAdmissionSha256=$AdmissionSha;
+    PaperPlanJson=[string]$row.plan_json;RuntimeSpecJson=[string]$row.runtime_spec_json;
+    ApprovalJson=[string]$row.approval_json;ApprovalCms=[string]$row.approval_cms;
+    HostReceiptJson=[string]$row.reader_json;HostReceiptCms=[string]$row.reader_cms;
+    PostgresPassword=$Password;CaFile=$Ca}
+   Write-Host ('V3_CHAIN_DISPATCH '+$phase)
+   $wire=@(Invoke-V3OneTimePaperRelease @params)
+   if($wire.Count -ne 1 -or [string]$wire[0].kind -cne $kinds[$phase]){throw 'V3_CHAIN_NATIVE_RESULT_HOLD'}
+   $result=$wire[0]
+   if($phase -ceq 'PaperActivate'){
+    if([string]$result.release_commit -cne $Commit -or [string]$result.series_id -cne [string]$Plan.series_id -or
+       [int]$result.writer_pid -le 0){throw 'V3_CHAIN_HEALTH_BINDING_HOLD'}
+   }elseif($result.writer_started -ne $false){throw 'V3_CHAIN_UNEXPECTED_WRITER_HOLD'}
+   if($phase -ceq 'PaperSameSeriesStop' -and $result.cloud_cas_performed -ne $false){throw 'V3_CHAIN_STOP_RESULT_HOLD'}
+   if($phase -ceq 'PaperSameSeriesRebind' -and $result.retry_authorized -ne $false){throw 'V3_CHAIN_REBIND_RESULT_HOLD'}
+   $completed+= $phase
+   Write-Host ('V3_CHAIN_RETURNED '+$phase)
+  }catch{
+   # A dispatched operation may already have effects. Do not retry,
+   # delete a latch, restore or infer that the writer is absent.
+   throw ('V3_CHAIN_HOLD_NO_RETRY '+$phase+': '+$_.Exception.Message)
+  }finally{foreach($lease in $leases){$lease.Dispose()}}
+ }
+ return [pscustomobject]@{kind='V3_PAPER_SIGNED_PHASE_CHAIN_RETURNED_V1';release_id=$Plan.release_id;
+  release_commit=$Commit;series_id=$Plan.series_id;completed_phases=$completed;
+  native_start_readback=$result;retry_authorized=$false;paper_operational_claimed=$false}
+}
+if($Mode -eq 'PaperSameSeriesChain'){
+ if($ExpectedChainPlanSha256 -cnotmatch '^[a-f0-9]{64}$' -or -not $ChainPlanJson -or
+    $ReplaceExistingCas -or $RequireFreshAftercare -or $ApprovalJson -or $ApprovalCms -or
+    $PaperPlanJson -or $RuntimeSpecJson -or $HostReceiptJson -or $HostReceiptCms){
+  throw 'V3_CHAIN_EXPLICIT_INPUTS_REQUIRED'
+ }
+ Assert-V3OriginalInteractiveOwner
+ $raw=Read-V3ReleaseLocalBytes $ChainPlanJson
+ if((Get-V3ReleaseSha256 $raw) -cne $ExpectedChainPlanSha256){throw 'V3_CHAIN_PLAN_HASH_HOLD'}
+ $plan=Read-V3ReleaseJson -ObjectScopedKeys $raw
+ . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
+ Assert-V3PaperOriginalHost 'PaperSameSeriesRebind' $PackageRoot $ExpectedReleaseCommit
+ if([IO.Path]::GetFullPath($PSScriptRoot) -cne (Join-Path $PackageRoot 'tools')){throw 'V3_CHAIN_OPERATOR_PACKAGE_HOLD'}
+ Invoke-V3PaperSignedPhaseChain $plan $ExpectedReleaseCommit $PackageRoot $AuthorityAdmissionJson $ExpectedAuthorityAdmissionSha256 $PostgresPassword $CaFile $ChainWaitSeconds |
+  ConvertTo-Json -Depth 24 -Compress
+ return
+}
+if($ChainPlanJson -or $ExpectedChainPlanSha256){throw 'V3_CHAIN_INPUTS_OUTSIDE_MODE'}
 
 if($Mode -in @('PaperOpenEpoch','PaperSealEpoch','PaperPrepare','PaperStop','PaperCas','InstallPaperCas','PaperActivate','PaperRollback','PaperPostStopFenceArchive','PaperPostArchiveRestore','PaperHostReadback','PaperRuntimeBootstrap','PaperResume','PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperSameSeriesRestore')){
  try {
