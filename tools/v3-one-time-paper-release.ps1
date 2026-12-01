@@ -287,7 +287,20 @@ function Get-V3PaperNativeWriterIdentity([object]$Action,[int]$HeartbeatPid,
     (Get-FileHash -LiteralPath $python -Algorithm SHA256 -ErrorAction Stop).Hash -ine $pythonPin){return}
  return [pscustomobject]@{launcher_pid=[int]$parent.ProcessId;worker_pid=[int]$child.ProcessId}
 }
-function Get-V3PaperRepeatedHealth([object]$Context,[object]$Runtime,[object]$Action,[datetimeoffset]$StartedAt) {
+# This exact cycle is emitted only after the native signed position sweep,
+# fresh-quote protection check, eligible pending research and receipt ACK.
+# It is not a general exception for degraded, HOLD or expired writers.
+function Test-V3PaperDeferredFollowupStartHeartbeat([object]$Heartbeat) {
+ return ($null -ne $Heartbeat -and
+  $null -ne $Heartbeat.PSObject.Properties['status'] -and
+  $null -ne $Heartbeat.PSObject.Properties['cycle_status'] -and
+  $null -ne $Heartbeat.PSObject.Properties['operating_level'] -and
+  [string]$Heartbeat.status -ceq 'DEGRADED_SCANNER_INPUT' -and
+  [string]$Heartbeat.cycle_status -ceq 'FOLLOWUP_DEFERRED_MODEL_NOT_FINAL' -and
+  ($Heartbeat.operating_level -is [int] -or $Heartbeat.operating_level -is [long]) -and
+  $Heartbeat.operating_level -eq 3)
+}
+function Get-V3PaperRepeatedHealth([object]$Context,[object]$Runtime,[object]$Action,[datetimeoffset]$StartedAt,[switch]$AllowDeferredFollowupStart) {
  Assert-V3PaperDeadline $Context
  Assert-V3PaperNoCompetingTasks
  Assert-V3PaperProcesses $Context.plan -Absent
@@ -307,9 +320,35 @@ function Get-V3PaperRepeatedHealth([object]$Context,[object]$Runtime,[object]$Ac
  $superAt=[datetimeoffset]$super.checked_at_utc
  $now=[datetimeoffset]::UtcNow
  $plan=$Context.plan
+ $deferred=$AllowDeferredFollowupStart -and (Test-V3PaperDeferredFollowupStartHeartbeat $heartbeat)
+ $superStatus=[string]$super.v3_paper_successor_readonly.status
+ # The installed older read-only supervisor conflates this explicitly
+ # permitted cycle with stale/foreign data. Never credit that HOLD itself
+ # as a valid observation: use a fresh, error-free committed-fence report
+ # plus all direct exact live task, heartbeat, approval and process checks
+ # below. No other supervisor HOLD can enter this narrow initial-start path.
+ $legacyDeferred=$false
+ if($deferred -and $superStatus -ceq 'HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN'){
+  $legacyDeferred=(
+   $null -ne $super.PSObject.Properties['kind'] -and
+   $null -ne $super.PSObject.Properties['status'] -and
+   $null -ne $super.PSObject.Properties['error'] -and
+   [string]$super.kind -ceq 'MINIPC_RUNTIME_SUPERVISOR_V1' -and
+   [string]$super.status -ceq 'WARNING' -and [string]::IsNullOrEmpty([string]$super.error) -and
+   $null -ne $super.v3_paper_old_intake_fence.PSObject.Properties['marker_present'] -and
+   $super.v3_paper_old_intake_fence.marker_present -eq $true -and
+   [string]$super.v3_paper_successor_readonly.kind -ceq 'V3_PAPER_SUCCESSOR_SUPERVISOR_READONLY_OBSERVATION_V1' -and
+   $super.v3_paper_successor_readonly.v3_auto_restart_authorized -eq $false -and
+   $super.v3_paper_successor_readonly.native_v3_task_action_invoked -eq $false -and
+   $super.v3_paper_successor_readonly.real_money_actions -eq $false -and
+   $heartbeatAt -le $superAt -and ($superAt-$heartbeatAt).TotalSeconds -le 90)
+ }
+ $superMatches=($superStatus -ceq 'LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF' -or
+  ($deferred -and ($superStatus -ceq 'LOCAL_TASK_AND_DEGRADED_SCANNER_HEARTBEAT_MATCH_NOT_RELEASE_PROOF' -or $legacyDeferred)))
  if($heartbeatAt -lt $StartedAt -or $heartbeatAt -gt $now -or ($now-$heartbeatAt).TotalSeconds -gt 90 -or
     $superAt -lt $StartedAt -or $superAt -gt $now -or ($now-$superAt).TotalSeconds -gt 150 -or
-    [string]$heartbeat.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or [string]$heartbeat.status -cne 'HEALTHY' -or
+    [string]$heartbeat.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
+    ([string]$heartbeat.status -cne 'HEALTHY' -and -not $deferred) -or
     [string]$heartbeat.series_id -cne [string]$plan.series_id -or [string]$heartbeat.release_repo_sha -cne $Context.commit -or
     [string]$heartbeat.runtime_bundle_sha256 -cne [string]$plan.bundle_sha256 -or
     [string]$heartbeat.strategy_sha256 -cne [string]$plan.strategy_sha256 -or
@@ -318,7 +357,7 @@ function Get-V3PaperRepeatedHealth([object]$Context,[object]$Runtime,[object]$Ac
     ($null -ne $Runtime.expires_at -and [datetimeoffset]$heartbeat.expires_at_utc -ne $Runtime.expires_at) -or
     $heartbeat.paper_only -ne $true -or $heartbeat.orders -ne $false -or $heartbeat.real_money_actions -ne $false -or
     [string]$super.v3_paper_old_intake_fence.mode -cne 'CLOUD_COMMITTED' -or
-    [string]$super.v3_paper_successor_readonly.status -cne 'LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'){return}
+    -not $superMatches){return}
  $processId=[int]$heartbeat.pid
  if($processId -le 0){return}
  $identity=Get-V3PaperNativeWriterIdentity $Action $processId $heartbeatAt $StartedAt
@@ -326,7 +365,10 @@ function Get-V3PaperRepeatedHealth([object]$Context,[object]$Runtime,[object]$Ac
  return @{kind='V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1';series_id=$plan.series_id;release_commit=$Context.commit;
   writer_pid=$processId;task_action_sha256=(Get-V3PaperTaskActionSha256 $Action);
   heartbeat_at_utc=$heartbeatAt.ToUniversalTime().ToString('o');supervisor_at_utc=$superAt.ToUniversalTime().ToString('o');
-  runtime_approval_sha256=$Runtime.approval_sha256;paper_operational_claimed=$false}
+  runtime_approval_sha256=$Runtime.approval_sha256;paper_operational_claimed=$false;
+  writer_status=[string]$heartbeat.status;
+  initial_start_deferred_followup=$deferred;
+  legacy_supervisor_classification_replaced_by_exact_current_readback=$legacyDeferred}
 }
 function Assert-V3PaperTaskPins([object]$Plan,[switch]$AllowDisabledIntake,[switch]$AllowRunningWriter,[switch]$ObserveAftercareRestart) {
  $names=@('CryptoMiniPC-V2R4PaperCandidates','CryptoMiniPC-V2R4PaperWait',
@@ -1616,7 +1658,7 @@ function Invoke-V3OneTimePaperRelease {
    Start-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop
    $deadline=$startedAt.AddSeconds(150)
    do{
-    $health=Get-V3PaperRepeatedHealth $ctx $runtime $v3.Actions[0] $startedAt
+    $health=Get-V3PaperRepeatedHealth $ctx $runtime $v3.Actions[0] $startedAt -AllowDeferredFollowupStart:$sameSeriesActivation
     if($null -ne $health){return $health}
     Start-Sleep -Seconds 2
    }while([datetimeoffset]::UtcNow -lt $deadline)
