@@ -168,7 +168,7 @@ function Assert-V3SameSeriesFailedActivation($Context,$Plan,$Transition,$Reader,
     [string]$failure.previous_release_id -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$' -or
     [string]$failure.previous_release_id -ceq [string]$Context.authorization.claims.release_id -or
     ($failure.last_task_result -isnot [int] -and $failure.last_task_result -isnot [long]) -or
-    $failure.last_task_result -ne 1 -or $null -ne $Plan.PSObject.Properties['previous_failed_writer']){
+    $failure.last_task_result -notin @(1,267014) -or $null -ne $Plan.PSObject.Properties['previous_failed_writer']){
   throw 'V3_REBIND_FAILED_ACTIVATION_SIGNED_EVIDENCE_HOLD'
  }
  foreach($key in @('activation_sha256','prepared_sha256','heartbeat_sha256','readback_error_sha256')){
@@ -180,7 +180,7 @@ function Assert-V3SameSeriesFailedActivation($Context,$Plan,$Transition,$Reader,
  $lastRun=Convert-V3SameSeriesFailureUtc $failure.last_run_utc
  $info=Get-ScheduledTaskInfo -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
  if($Writer.State -cne 'Disabled' -or $Writer.Settings.Enabled -ne $false -or
-    [long]$info.LastTaskResult -ne 1 -or
+    [long]$info.LastTaskResult -ne [long]$failure.last_task_result -or
     ([datetimeoffset]$info.LastRunTime).ToUniversalTime() -ne $lastRun -or
     $lastRun -gt [datetimeoffset]::UtcNow -or @(Get-V3SameSeriesWriterProcesses).Count){
   throw 'V3_REBIND_FAILED_ACTIVATION_NOT_ABSENT_HOLD'
@@ -294,16 +294,52 @@ function Assert-V3SameSeriesFailedActivation($Context,$Plan,$Transition,$Reader,
      [string]$err.failure.reported_code -ceq 'V3_PAPER_PROCESS_IDENTITY_HOLD' -and
      $null -eq $err.retry_at_utc -and
      $h -ge $lastRun -and $e -ge $h -and $e -le [datetimeoffset]::UtcNow)
-  if([string]$hb.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
-     [string]$hb.series_id -cne [string]$Transition.series_id -or
-     -not ($historicalIdentityMatches -or $currentFailedHeartbeatMatches) -or
-     $hb.paper_only -ne $true -or $hb.orders -ne $false -or $hb.real_money_actions -ne $false -or
-     [string]$err.kind -cne 'V3_ORIGINALHOST_LOCAL_ERROR_V2' -or
-     [string]$err.series_id -cne [string]$hb.series_id -or
-     [string]$err.runtime_bundle_sha256 -cne [string]$hb.runtime_bundle_sha256 -or
-     [string]$err.runtime_approval_sha256 -cne [string]$hb.runtime_approval_sha256 -or
-     $e -lt $h -or (-not $currentFailedHeartbeatMatches -and ($h -ge $lastRun -or $e -ge $lastRun))){
-   throw 'V3_REBIND_FAILED_ACTIVATION_HISTORICAL_RECEIPT_HOLD'
+  # PR813 actually started but its activation operator terminated it at
+  # the 150s HEALTHY-only timeout. Preserve the unchanged PR812 error;
+  # never describe it as a new PR813 writer error.
+  if($failure.last_task_result -eq 267014){
+   if([string]$Transition.previous.repo_sha -cne '3e305a63e3d64453674220550a924dd576de89fd' -or
+      [string]$Transition.previous_release_packet_sha256 -cne '8028448c1456ca7d684006e8bea32eb48acc2e8916c91a73fc7de1f2ae6205e0' -or
+      [string]$failure.previous_release_id -cne 'V3-ONETIME-a46b50951c7144d5876ccbbd7f78a07e' -or
+      -not (Test-V3PaperDeferredFollowupStartHeartbeat $hb) -or
+      [string]$hb.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
+      [string]$hb.series_id -cne [string]$Transition.series_id -or
+      [string]$hb.release_repo_sha -cne [string]$Transition.previous.repo_sha -or
+      [string]$hb.runtime_bundle_sha256 -cne [string]$Transition.previous.bundle_sha256 -or
+      [string]$hb.strategy_sha256 -cne [string]$Transition.previous.strategy_sha256 -or
+      [string]$hb.runtime_approval_sha256 -cne [string]$runtime.approval_sha256 -or
+      $hb.paper_only -ne $true -or $hb.orders -ne $false -or $hb.real_money_actions -ne $false -or
+      $null -ne $hb.expires_at_utc -or [int]$hb.pid -le 0 -or
+      $h -lt $lastRun -or $h -gt $lastRun.AddSeconds(150) -or $h -gt [datetimeoffset]::UtcNow -or
+      $null -eq $a.PSObject.Properties['pre'] -or
+      $null -eq $a.pre.PSObject.Properties['previous_failed_activation'] -or
+      $null -eq $a.pre.PSObject.Properties['previous_runtime_approval_sha256']){
+    throw 'V3_REBIND_OPERATOR_TERMINATED_RESTRICTED_START_HOLD'
+   }
+   $priorFailure=$a.pre.previous_failed_activation
+   if($null -eq $priorFailure -or
+      [string]$priorFailure.kind -cne 'V3_SAME_SERIES_FAILED_ACTIVATION_DISABLED_V1' -or
+      [string]$priorFailure.previous_release_id -ceq [string]$failure.previous_release_id -or
+      [string]$priorFailure.readback_error_sha256 -cne [string]$failure.readback_error_sha256 -or
+      [string]$err.kind -cne 'V3_ORIGINALHOST_LOCAL_ERROR_V2' -or
+      [string]$err.series_id -cne [string]$hb.series_id -or
+      [string]$err.runtime_bundle_sha256 -cne [string]$ancestor.bundle_sha256 -or
+      [string]$err.runtime_approval_sha256 -cne [string]$a.pre.previous_runtime_approval_sha256 -or
+      $e -lt (Convert-V3SameSeriesFailureUtc $priorFailure.last_run_utc) -or $e -ge $lastRun){
+    throw 'V3_REBIND_OPERATOR_TERMINATED_HISTORICAL_ERROR_HOLD'
+   }
+  }else{
+   if([string]$hb.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
+      [string]$hb.series_id -cne [string]$Transition.series_id -or
+      -not ($historicalIdentityMatches -or $currentFailedHeartbeatMatches) -or
+      $hb.paper_only -ne $true -or $hb.orders -ne $false -or $hb.real_money_actions -ne $false -or
+      [string]$err.kind -cne 'V3_ORIGINALHOST_LOCAL_ERROR_V2' -or
+      [string]$err.series_id -cne [string]$hb.series_id -or
+      [string]$err.runtime_bundle_sha256 -cne [string]$hb.runtime_bundle_sha256 -or
+      [string]$err.runtime_approval_sha256 -cne [string]$hb.runtime_approval_sha256 -or
+      $e -lt $h -or (-not $currentFailedHeartbeatMatches -and ($h -ge $lastRun -or $e -ge $lastRun))){
+    throw 'V3_REBIND_FAILED_ACTIVATION_HISTORICAL_RECEIPT_HOLD'
+   }
   }
   # The unchanged prior heartbeat is NOT credited as current health.
   if((Get-Item -LiteralPath $activationPath).LastWriteTimeUtc -gt $lastRun.UtcDateTime -or
