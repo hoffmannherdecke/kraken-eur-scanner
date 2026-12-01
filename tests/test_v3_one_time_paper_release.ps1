@@ -1284,3 +1284,23 @@ try{
  Assert-V3PaperParameterPayload $p $ctx
  Write-Output 'V3_PAPER_PARAMETER_PAYLOAD_OFFLINE_PASS'
 }
+
+# Normal planned same-series STOP accepts exactly the same protected-deferred
+# predecessor as PR816/818; unknown failures remain on their separate gates.
+& {
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ $hb=[pscustomobject]@{status='HEALTHY';cycle_status='FOLLOWUP_DEFERRED_MODEL_NOT_FINAL';operating_level=3}
+ Need (Test-V3SameSeriesNormalStopHeartbeat $hb 180) 'STOP_HEALTHY_REGRESSION'
+ Need (-not (Test-V3SameSeriesNormalStopHeartbeat $hb 181)) 'STOP_STALE_HEALTHY_ADMITTED'
+ $hb.status='DEGRADED_SCANNER_INPUT'
+ Need (Test-V3SameSeriesNormalStopHeartbeat $hb 90) 'STOP_PROTECTED_DEFERRED_REJECTED'
+ Need (-not (Test-V3SameSeriesNormalStopHeartbeat $hb 91)) 'STOP_STALE_DEFERRED_ADMITTED'
+ Need (-not (Test-V3SameSeriesNormalStopHeartbeat $hb -1)) 'STOP_FUTURE_DEFERRED_ADMITTED'
+ $hb.operating_level=2
+ Need (-not (Test-V3SameSeriesNormalStopHeartbeat $hb 1)) 'STOP_UNPROTECTED_LEVEL_ADMITTED'
+ $hb.operating_level=3;$hb.cycle_status='POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD'
+ Need (-not (Test-V3SameSeriesNormalStopHeartbeat $hb 1)) 'STOP_UNPROTECTED_CYCLE_ADMITTED'
+ $hb.cycle_status='FOLLOWUP_DEFERRED_MODEL_NOT_FINAL';$hb.status='HOLD'
+ Need (-not (Test-V3SameSeriesNormalStopHeartbeat $hb 1)) 'STOP_GENERIC_HOLD_ADMITTED'
+ Write-Output 'V3_NORMAL_STOP_PROTECTED_DEFERRED_PASS'
+}
