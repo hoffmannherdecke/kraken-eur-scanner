@@ -1143,19 +1143,7 @@ function Assert-V3PaperParameterAcl([string]$Path,[switch]$Directory) {
      [string]$ace.IdentityReference.Value -cnotin $trusted){throw 'V3_PARAMETER_FOREIGN_WRITER_HOLD'}
  }
 }
-function Read-V3PaperParameterEnvelope([byte[]]$Raw,$Context,[string]$Pin) {
- $wire=Read-V3ReleaseJson -ObjectScopedKeys $Raw
- if(((@($wire.PSObject.Properties.Name)|Sort-Object)-join '|') -cne 'cms_base64|kind|payload_base64' -or
-    [string]$wire.kind -cne 'V3_PAPER_POSITION_PARAMETER_CMS_V1' -or
-    $wire.payload_base64 -isnot [string] -or $wire.cms_base64 -isnot [string] -or
-    $wire.payload_base64.Length -gt 24000 -or $wire.cms_base64.Length -gt 44000){
-  throw 'V3_PARAMETER_ENVELOPE_HOLD'
- }
- $payload=[Convert]::FromBase64String($wire.payload_base64)
- $cms=[Convert]::FromBase64String($wire.cms_base64)
- if($payload.Length -gt 18000){throw 'V3_PARAMETER_PAYLOAD_SIZE_HOLD'}
- Assert-V3ReleaseCms $payload $cms $Pin
- $p=Read-V3ReleaseJson -ObjectScopedKeys $payload
+function Assert-V3PaperParameterPayload($p,$Context) {
  $fields='contract|kind|previous_update_sha256|release_commit|release_id|runtime_approval_sha256|series_id|strategy_fingerprint_sha256|version'
  if(((@($p.PSObject.Properties.Name)|Sort-Object)-join '|') -cne $fields -or
     [string]$p.kind -cne 'V3_PAPER_POSITION_PARAMETER_UPDATE_V1' -or
@@ -1180,8 +1168,29 @@ function Read-V3PaperParameterEnvelope([byte[]]$Raw,$Context,[string]$Pin) {
    throw 'V3_PARAMETER_CONTRACT_APPROVAL_HOLD'
   }
  }
+}
+function Read-V3PaperParameterEnvelope([byte[]]$Raw,$Context,[string]$Pin) {
+ $wire=Read-V3ReleaseJson -ObjectScopedKeys $Raw
+ if(((@($wire.PSObject.Properties.Name)|Sort-Object)-join '|') -cne 'cms_base64|kind|payload_base64' -or
+    [string]$wire.kind -cne 'V3_PAPER_POSITION_PARAMETER_CMS_V1' -or
+    $wire.payload_base64 -isnot [string] -or $wire.cms_base64 -isnot [string] -or
+    $wire.payload_base64.Length -gt 24000 -or $wire.cms_base64.Length -gt 44000){
+  throw 'V3_PARAMETER_ENVELOPE_HOLD'
+ }
+ $payload=[Convert]::FromBase64String($wire.payload_base64)
+ $cms=[Convert]::FromBase64String($wire.cms_base64)
+ if($payload.Length -gt 18000){throw 'V3_PARAMETER_PAYLOAD_SIZE_HOLD'}
+ Assert-V3ReleaseCms $payload $cms $Pin
+ $p=Read-V3ReleaseJson -ObjectScopedKeys $payload
+ Assert-V3PaperParameterPayload $p $Context
  return [pscustomobject]@{payload=$p;payload_base64=$wire.payload_base64;
   envelope_base64=[Convert]::ToBase64String($Raw);update_sha256=(Get-V3ReleaseSha256 $payload)}
+}
+function Set-V3PaperParameterFileOwner([string]$Path) {
+ $acl=Get-Acl -LiteralPath $Path -ErrorAction Stop
+ $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+ Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+ Assert-V3PaperParameterAcl $Path
 }
 function Initialize-V3PaperPositionParameterChannel($Context) {
  $dir=Get-V3PaperParameterDirectory $Context
@@ -1213,7 +1222,7 @@ function Initialize-V3PaperPositionParameterChannel($Context) {
  Assert-V3PaperParameterAcl $dir -Directory
  Write-V3PaperReceipt $headPath ([ordered]@{kind='V3_PAPER_POSITION_PARAMETER_HEAD_V1';
   runtime_approval_sha256=$Context.authorization.approval_sha256;version=0;update_sha256=$null;accepted_at_utc=$null;existing_policy_migrations=@{}})
- Assert-V3PaperParameterAcl $headPath
+ Set-V3PaperParameterFileOwner $headPath
 }
 function Read-V3PaperParameterHead($Context,[string]$Pin) {
  $dir=Get-V3PaperParameterDirectory $Context
@@ -1221,7 +1230,7 @@ function Read-V3PaperParameterHead($Context,[string]$Pin) {
  $headPath=Join-Path $dir 'head.json'
  Assert-V3PaperParameterAcl $headPath
  $headRaw=Read-V3ReleaseLocalBytes $headPath 16384
- $head=Read-V3ReleaseJson $headRaw
+ $head=Read-V3ReleaseJson -ObjectScopedKeys $headRaw
  if(((@($head.PSObject.Properties.Name)|Sort-Object)-join '|') -cne 'accepted_at_utc|existing_policy_migrations|kind|runtime_approval_sha256|update_sha256|version' -or
     [string]$head.kind -cne 'V3_PAPER_POSITION_PARAMETER_HEAD_V1' -or
     [string]$head.runtime_approval_sha256 -cne [string]$Context.authorization.approval_sha256 -or
@@ -1240,7 +1249,8 @@ function Read-V3PaperParameterHead($Context,[string]$Pin) {
   Assert-V3PaperParameterAcl $activePath
   $active=Read-V3PaperParameterEnvelope (Read-V3ReleaseLocalBytes $activePath) $Context $Pin
   if($active.payload.version -ne $head.version -or $active.update_sha256 -cne [string]$head.update_sha256 -or
-     [string]$head.accepted_at_utc -notmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|\+00:00)$' -or
+     ($head.accepted_at_utc -isnot [datetime] -and [string]$head.accepted_at_utc -notmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|\+00:00)$') -or
+     ($head.accepted_at_utc -is [datetime] -and $head.accepted_at_utc.Kind -eq [DateTimeKind]::Unspecified) -or
      [datetimeoffset]$head.accepted_at_utc -gt [datetimeoffset]::UtcNow){throw 'V3_PARAMETER_ACTIVE_HEAD_DRIFT_HOLD'}
   if($head.version -gt 1){
    $previousPath=Join-Path $dir ('{0:D8}.json' -f ([int]$head.version-1))
@@ -1274,7 +1284,7 @@ function Read-V3PaperPositionParameterChannel($Context,[string]$Pin) {
   $out=[ordered]@{kind='V3_PAPER_POSITION_PARAMETER_READBACK_V1';status='READY';
    release_id=[string]$Context.authorization.claims.release_id;version=[int]$s.head.version;update_sha256=$s.head.update_sha256;accepted_at_utc=$s.head.accepted_at_utc;
    existing_policy_migrations=$s.head.existing_policy_migrations;head_sha256=$s.head_sha256;active_payload_base64=$null;pending_payload_base64=$null;pending_update_sha256=$null}
-  if($null -ne $s.active){$out.active_payload_base64=$s.active.payload_base64}
+  if($null -ne $s.active){$out.active_payload_base64=$s.active.payload_base64;$out.accepted_at_utc=([datetimeoffset]$s.head.accepted_at_utc).ToUniversalTime().ToString('o')}
   if($null -ne $s.next){
    $out.pending_payload_base64=$s.next.payload_base64
    $out.pending_update_sha256=$s.next.update_sha256
@@ -1316,7 +1326,7 @@ function Stage-V3PaperPositionParameters($Context,[string]$Pin,[string]$Envelope
   try{
    $file=[IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
    try{$file.Write($raw,0,$raw.Length);$file.Flush($true)}finally{$file.Dispose()}
-   Assert-V3PaperParameterAcl $tmp
+   Set-V3PaperParameterFileOwner $tmp
    [IO.File]::Move($tmp,$dest)
   }finally{if([IO.File]::Exists($tmp)){[IO.File]::Delete($tmp)}}
  }
