@@ -1421,6 +1421,27 @@ try{
   $signatures['PaperSameSeriesStop']=[pscustomobject]@{sha=$stop.stop_approval_sha256;scope='V3_PAPER_SAME_SERIES_STOP';bindings=[pscustomobject]@{plan_sha256=$c.prepin}}
   $rb=Get-V3RoutinePhaseData $c 'PaperSameSeriesRebind'
   Need ($rb.bindings.stop_receipt_sha256 -ceq $stopSha) 'ROUTINE_REBIND_NOT_BOUND_TO_ORIGINAL_STOP'
+
+  Need ((Get-V3RoutinePredecessorTaskState $pre) -ceq 'Running') 'ROUTINE_NORMAL_PREDECESSOR_CHANGED'
+  $pre|Add-Member NoteProperty previous_failed_writer ([pscustomobject]@{
+   kind='V3_CLOUD_RELEASE_CLOCK_FAILED_PREDECESSOR_V1';heartbeat_sha256=('1'*64);
+   last_run_utc='2026-12-01T19:00:00Z';last_task_result=1;readback_error_sha256=('2'*64)})
+  Need ((Get-V3RoutinePredecessorTaskState $pre) -ceq 'Ready') 'ROUTINE_FORWARD_ONLY_RECOVERY_NOT_SELECTED'
+  Reject {Get-V3RoutineStop $c} 'V3_ROUTINE_STOP_FORWARD_ONLY_BINDING_HOLD'
+  $stop['failed_writer_no_restart']=$true
+  [IO.File]::WriteAllBytes((Join-Path $dir 'stop.completed.json'),(ConvertTo-V3RoutineBytes $stop))
+  $failedStop=Get-V3RoutineStop $c
+  Need ($failedStop.value.failed_writer_no_restart -and $failedStop.sha -cne $stopSha) 'ROUTINE_FORWARD_ONLY_RECEIPT_NOT_BOUND'
+  $pre.previous_failed_writer.kind='GENERIC_HOLD'
+  Reject {Get-V3RoutinePredecessorTaskState $pre} 'V3_ROUTINE_UNSUPPORTED_FAILED_PREDECESSOR_HOLD'
+  $pre.PSObject.Properties.Remove('previous_failed_writer')
+  Reject {Get-V3RoutineStop $c} 'V3_ROUTINE_STOP_FORWARD_ONLY_BINDING_HOLD'
+  $pre|Add-Member NoteProperty previous_failed_activation ([pscustomobject]@{kind='OTHER_FAILURE'})
+  Reject {Get-V3RoutinePredecessorTaskState $pre} 'V3_ROUTINE_UNSUPPORTED_FAILED_PREDECESSOR_HOLD'
+  $pre.PSObject.Properties.Remove('previous_failed_activation')
+  $stop.Remove('failed_writer_no_restart')
+  [IO.File]::WriteAllBytes((Join-Path $dir 'stop.completed.json'),$stopBytes)
+  Need ((Get-V3RoutineStop $c).sha -ceq $stopSha) 'ROUTINE_NORMAL_STOP_BINDING_CHANGED'
   $cas=[ordered]@{kind='V3_SAME_SERIES_RUNTIME_REBIND_V1';series_id=$series;epoch_id=$old.cas_epoch.epoch_id;
    approval_sha256=('e'*64);stop_receipt_sha256=$stopSha;transition_sha256=$pre.transition_sha256;
    release_packet_sha256=$pre.release_packet_sha256;previous=$transition.previous;next=$transition.next}
