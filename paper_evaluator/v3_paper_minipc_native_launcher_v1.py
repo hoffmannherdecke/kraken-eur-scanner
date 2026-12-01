@@ -827,6 +827,26 @@ def dispatch_after_native_release_readback(*,
     return result
 
 
+def _wait_for_current_cloud_observation(reply, now):
+    """Wait for a slightly ahead Cloud clock, never authorize a future sample.
+
+    The caller rechecks its actual host proof AFTER this wait. The shared
+    locked Cloud gate still checks all identity fields and the 90s age.
+    """
+    stamp = reply.get("observed_at_utc") if isinstance(reply, dict) else None
+    if isinstance(stamp, str):
+        try:
+            observed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        except (ValueError, OverflowError):
+            return now
+        if observed.utcoffset() is not None and now.utcoffset() is not None:
+            ahead = (observed - now).total_seconds()
+            if 0 < ahead <= 30:
+                time.sleep(min(30.0, ahead + 0.05))
+                return _originalhost_wall_clock_utc()
+    return now
+
+
 def dispatch_after_originalhost_and_cloud_readback(*,
         originalhost_readback: Callable[[], dict[str, Any]] | None = None,
         release_root: Path | None = None,
@@ -895,10 +915,13 @@ def dispatch_after_originalhost_and_cloud_readback(*,
         # clock principle is applied at the *actual* native phase boundary,
         # where a slow response could otherwise outlive the prior 90s host
         # approval while leaving the worker Cloud sample fresh.
-        now = _originalhost_wall_clock_utc()
-        if (now.tzinfo is None or now.utcoffset() is None
-                or not 0 <= (now - observed_host_stamp).total_seconds() <= 90):
-            raise ValueError("native release originalhost stale after Cloud relay")
+        now = _wait_for_current_cloud_observation(reply, _originalhost_wall_clock_utc())
+        if now.tzinfo is None or now.utcoffset() is None or now < observed_host_stamp:
+            raise ValueError("native release originalhost clock invalid after Cloud relay")
+        if (now - observed_host_stamp).total_seconds() > 90:
+            # No stale approval accepted; the next cycle repeats ALL original
+            # host and Cloud read checks, not a partially authorized phase.
+            raise TransientCloudReadUnavailable("native release originalhost stale after Cloud relay")
         return reply
 
     # Only the original Cloud ACK worker receives its existing relay token.
@@ -2440,6 +2463,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     current_phase = "BOOTSTRAP"
     owner_retry_at = None
     owner_retry_attempt = 0
+    readback_timeout_attempt = 0
     native_guard_retry_attempt = 0
     aftercare_retry_attempt = 0
     aftercare_retry_deadline = None
@@ -2734,6 +2758,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # Only a successfully completed, freshly authorized cycle
                     # resets the consecutive temporary-failure backoff.
                     owner_retry_attempt = 0
+                    readback_timeout_attempt = 0
                     native_guard_retry_attempt = 0
                     aftercare_retry_attempt = 0
                     aftercare_retry_deadline = None
@@ -2782,22 +2807,20 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         # after backoff; no cached authority or phase dispatch here.
                         continue
                     if exc.detail["category"] == "POWERSHELL_TIMEOUT":
-                        # A timed-out readback child is terminated by subprocess.run.
-                        # Spend one attempt for this signed lease before retrying.
-                        timeout_attempt = state / (
-                            "v3-paper-readback-timeout-" + approval_sha + ".attempted"
-                        )
-                        try:
-                            with timeout_attempt.open("xb") as receipt:
-                                receipt.write(b"PaperHostReadback timeout\n")
-                                receipt.flush()
-                                os.fsync(receipt.fileno())
-                        except OSError:
-                            raise exc from None
-                        persist_readback_failure(exc)
-                        publish("DEGRADED_AUTHORITY_READ", "WAITING_TO_RECHECK_HOST_READBACK",
-                                failure_detail=exc.detail)
-                        pause()
+                        # subprocess.run has terminated the timed-out READ-ONLY
+                        # child. Each new attempt repeats full signed authority,
+                        # host and Cloud checks. Bound consecutive failures, not
+                        # the lifetime of an until-revoked authorization.
+                        if readback_timeout_attempt >= 5:
+                            raise
+                        delay = (5, 15, 30, 60, 120)[readback_timeout_attempt]
+                        readback_timeout_attempt += 1
+                        owner_retry_at = now + timedelta(seconds=delay)
+                        owner_wait_cycle = "WAITING_TO_RECHECK_HOST_READBACK"
+                        owner_wait_detail = exc.detail
+                        persist_readback_failure(exc, owner_retry_at)
+                        publish("DEGRADED_AUTHORITY_READ", owner_wait_cycle,
+                                failure_detail=owner_wait_detail)
                         continue
                     owner_retry_at = _owner_http_retry_at(
                         exc, _originalhost_wall_clock_utc(), owner_retry_attempt)
