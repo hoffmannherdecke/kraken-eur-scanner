@@ -473,7 +473,7 @@ def execution_policies(inv,contract,now):
     if at<cutover: return {},{}
     exits, stages={},{}
     for cid,p in inv["positions"].items():
-        existing=clock(p["fill"]["known_at_utc"])<cutover
+        existing=clock(p["fill"]["known_at_utc"])<=cutover
         if not existing or contract["existing_positions_policy"]=="APPROVED_EXIT_RULES_FROM_CUTOVER":
             policy={**contract["exit_policy"],"candidate_id":cid}
             digest=hashlib.sha256(json.dumps(policy,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
