@@ -157,7 +157,7 @@ class WriterControlFlow(unittest.TestCase):
             def check_deadline(deadline):
                 self.assertIsNone(deadline)
 
-            env = load(LAUNCHER, ["_owner_http_retry_at", "_native_guard_retry_at", "_run_repeated_paper"],
+            env = load(LAUNCHER, ["_owner_http_retry_at", "_native_guard_retry_at", "_aftercare_guard_retry_at", "_run_repeated_paper"],
                 _OriginalhostReadbackHold=ReadbackHold,
                 TransientCloudReadUnavailable=type("CloudRead", (Exception,), {}),
                 TransientCloudReceiptAckUnavailable=type("CloudAck", (Exception,), {}),
@@ -442,9 +442,28 @@ class NativeGuardReadRecoveryCandidate(unittest.TestCase):
         if integrated:
             # R7 has the exact guard delta in its actual source. Verify the
             # complete two resulting parser hunks, not a broad marker match.
+            # Preserve the exact historic CIM hunks while allowing ONLY the
+            # explicit new diagnostic schema insertion. Execute the current
+            # parser below; never substitute this projection for runtime code.
+            lineage = source
+            if 'def _aftercare_guard_retry_at(' in source:
+                additions = (
+                    '        "V3_NATIVE_AFTERCARE_DIAGNOSTIC_V1 ": "aftercare_diagnostic",\n',
+                    '''        elif key == "aftercare_diagnostic":
+            allowed = {"READY", "RESTART_WAIT", "HISTORICAL_DELAY", "UNKNOWN",
+                       "IDENTITY_HOLD", "TASK_STATE_HOLD", "HEARTBEAT_HOLD",
+                       "TIME_HOLD", "RESTART_EVIDENCE_EXPIRED"}
+            if (set(obj) != {"lifecycle", "cloudsync"}
+                    or not all(isinstance(v, str) and v in allowed for v in obj.values())):
+                continue
+''',
+                )
+                for addition in additions:
+                    self.assertEqual(lineage.count(addition), 1)
+                    lineage = lineage.replace(addition, "", 1)
             for hunk in hunks[:2]:
                 exact_new = "\n".join(l[1:] for l in hunk.splitlines() if l[0] in " +") + "\n"
-                self.assertEqual(source.count(exact_new), 1)
+                self.assertEqual(lineage.count(exact_new), 1)
         else:
             for hunk in hunks[:2]:
                 source = self.apply_hunk(source, hunk)
@@ -499,7 +518,20 @@ class NativeGuardReadRecoveryCandidate(unittest.TestCase):
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         source = path.read_text(encoding="utf-8")
         target = "596306defa076402aaad1a9e52c0af5b9420185ce3a0bcecdfc9e038229c9260"
-        if digest != target:
+        # R7 preserves the PR793 CIM observer except for the exact widening
+        # of the scheduler result integer (Windows HRESULT can exceed int32).
+        # Prove the reverse delta against the original pin and run the actual
+        # current source, not a reconstructed production permission.
+        current_aftercare_delta = False
+        widened = "$record.last_task_result=[long]$oldInfo.LastTaskResult"
+        if digest != target and source.count(widened) == 1:
+            raw = path.read_bytes()
+            self.assertEqual(raw.count(widened.encode("utf-8")), 1)
+            predecessor = raw.replace(widened.encode("utf-8"),
+                b"$record.last_task_result=[int]$oldInfo.LastTaskResult", 1)
+            self.assertEqual(hashlib.sha256(predecessor).hexdigest(), target)
+            current_aftercare_delta = True
+        if digest != target and not current_aftercare_delta:
             self.assertEqual(digest,
                              "69638dd6fc0f07823f5dda4a280b88d756f2b53b7476241feb02fc8c720d4462")
             baseline = (ROOT / "tools/v3-paper-postcas-installed-venv-baseline-20261129.patch").read_text(
@@ -510,7 +542,8 @@ class NativeGuardReadRecoveryCandidate(unittest.TestCase):
                              "bacc25ec08b4d743f9920cd646e34362959d067c03095e5c8c281763870ab32e")
             for hunk in self.hunks(patch):
                 source = self.apply_hunk(source,hunk)
-        self.assertEqual(hashlib.sha256(source.encode("utf-8")).hexdigest(), target)
+        historical = source.replace(widened, "$record.last_task_result=[int]$oldInfo.LastTaskResult", 1) if current_aftercare_delta else source
+        self.assertEqual(hashlib.sha256(historical.encode("utf-8")).hexdigest(), target)
         # Six process identity queries (three outer, three Venv including
         # the two iterations of the worker/launcher reread).
         self.assertEqual(source.count("Get-CimInstance Win32_Process"),2)
