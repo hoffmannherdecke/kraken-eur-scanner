@@ -276,11 +276,19 @@ function Assert-V3SameSeriesFailedActivation($Context,$Plan,$Transition,$Reader,
   # or an unrelated process. The signed prior authority, disabled task and
   # immutable activation latch were already checked above.
   $currentFailedHeartbeatMatches=(
+     $null -ne $hb.PSObject.Properties['status'] -and
      [string]$hb.status -ceq 'HOLD' -and
      [string]$hb.release_repo_sha -ceq [string]$Transition.previous.repo_sha -and
      [string]$hb.runtime_bundle_sha256 -ceq [string]$Transition.previous.bundle_sha256 -and
      [string]$hb.strategy_sha256 -ceq [string]$Transition.previous.strategy_sha256 -and
      [string]$hb.runtime_approval_sha256 -ceq [string]$runtime.approval_sha256 -and
+     $null -ne $hb.PSObject.Properties['pid'] -and
+     $null -ne $err.PSObject.Properties['pid'] -and
+     $null -ne $err.PSObject.Properties['phase'] -and
+     $null -ne $err.PSObject.Properties['failure'] -and
+     $null -ne $err.failure -and
+     $null -ne $err.failure.PSObject.Properties['reported_code'] -and
+     $null -ne $err.PSObject.Properties['retry_at_utc'] -and
      [int]$hb.pid -gt 0 -and [int]$err.pid -eq [int]$hb.pid -and
      [string]$err.phase -ceq 'FOLLOWUP_6H24H72H' -and
      [string]$err.failure.reported_code -ceq 'V3_PAPER_PROCESS_IDENTITY_HOLD' -and
