@@ -181,6 +181,13 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
 # with local in-memory receipts and explicitly mocked external boundaries.
 # No production task, HTTP, credentials, or Cloud mutation is involved.
 & {
+ trap {
+  # Only synthetic CI fixtures. Emit a bounded actionable annotation.
+  $message=($_.Exception.Message -replace '[\r\n]',' ')
+  if($message.Length -gt 300){$message=$message.Substring(0,300)}
+  Write-Output ('::error title=R7 forward-only fixture::'+$message)
+  throw
+ }
  . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
  function Bytes($v){return ,([Text.Encoding]::UTF8.GetBytes(($v|ConvertTo-Json -Depth 20 -Compress)))}
  $now=[datetimeoffset]::UtcNow
@@ -208,14 +215,14 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
  $priorBase='/fixture/prior'
  $hbPath='C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json'
  $errPath='C:\Users\ADMIN\Trading\State\v3-paper-originalhost-readback-error.json'
- $files=@{'/fixture/admission'=(Bytes @{fixture='admission'});'/fixture/approval'=$approvalRaw;'/fixture/approval.cms'=(Bytes @{fixture='cms'});'/fixture/reader'=(Bytes @{fixture='reader'});'/fixture/reader.cms'=(Bytes @{fixture='reader-cms'})}
- $files[$priorBase+'.activate.attempted.json']=$activationRaw
- $files[$hbPath]=Bytes $hb;$files[$errPath]=Bytes $err
- $failure=[pscustomobject]@{kind='V3_SAME_SERIES_FAILED_ACTIVATION_DISABLED_V1';previous_release_id=$priorId;activation_sha256=(Get-V3ReleaseSha256 $activationRaw);prepared_sha256=$runtime.claims.bindings.same_series_prepared_receipt_sha256;heartbeat_sha256=(Get-V3ReleaseSha256 $files[$hbPath]);readback_error_sha256=(Get-V3ReleaseSha256 $files[$errPath]);last_run_utc=$lastRun.ToString('o');last_task_result=1}
+ $fixtureBytes=@{'/fixture/admission'=(Bytes @{fixture='admission'});'/fixture/approval'=$approvalRaw;'/fixture/approval.cms'=(Bytes @{fixture='cms'});'/fixture/reader'=(Bytes @{fixture='reader'});'/fixture/reader.cms'=(Bytes @{fixture='reader-cms'})}
+ $fixtureBytes[$priorBase+'.activate.attempted.json']=$activationRaw
+ $fixtureBytes[$hbPath]=Bytes $hb;$fixtureBytes[$errPath]=Bytes $err
+ $failure=[pscustomobject]@{kind='V3_SAME_SERIES_FAILED_ACTIVATION_DISABLED_V1';previous_release_id=$priorId;activation_sha256=(Get-V3ReleaseSha256 $activationRaw);prepared_sha256=$runtime.claims.bindings.same_series_prepared_receipt_sha256;heartbeat_sha256=(Get-V3ReleaseSha256 $fixtureBytes[$hbPath]);readback_error_sha256=(Get-V3ReleaseSha256 $fixtureBytes[$errPath]);last_run_utc=$lastRun.ToString('o');last_task_result=1}
  $plan|Add-Member -NotePropertyName previous_failed_activation -NotePropertyValue $failure
  function Get-ScheduledTaskInfo {param($TaskPath,$TaskName,$ErrorAction) return @{LastRunTime=$fx.lastRun.UtcDateTime;LastTaskResult=$fx.result}}
  function Get-V3SameSeriesWriterProcesses {return $fx.processes}
- function Read-V3ReleaseLocalBytes {param($Path,$MaxBytes) if(-not $files.ContainsKey([string]$Path)){throw 'UNEXPECTED_FIXTURE_READ'};return ,([byte[]]$files[[string]$Path])}
+ function Read-V3ReleaseLocalBytes {param($Path,$MaxBytes) if(-not $fixtureBytes.ContainsKey([string]$Path)){throw 'UNEXPECTED_FIXTURE_READ'};return ,([byte[]]$fixtureBytes[[string]$Path])}
  function Read-V3SameSeriesTradingBytes {param($Path,$Limit) return ,(Read-V3ReleaseLocalBytes $Path $Limit)}
  function Get-V3PaperReleaseInventory {param($PackageRoot) return @{'tools/v3-one-time-release.ps1'=('4'*64)}}
  function Read-V3SameSeriesStage {param($Root,$Identity) return @{'tools/v3-one-time-release.ps1'=('4'*64)}}
@@ -249,7 +256,7 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
  Reject {Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $package $writer} 'V3_REBIND_FAILED_ACTIVATION_LATCH_HOLD'
  $failure.activation_sha256=$pin
  $hb.checked_at_utc=$lastRun.AddSeconds(1).ToString('o')
- $files[$hbPath]=Bytes $hb;$failure.heartbeat_sha256=Get-V3ReleaseSha256 $files[$hbPath]
+ $fixtureBytes[$hbPath]=Bytes $hb;$failure.heartbeat_sha256=Get-V3ReleaseSha256 $fixtureBytes[$hbPath]
  Reject {Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $package $writer} 'V3_REBIND_FAILED_ACTIVATION_HISTORICAL_RECEIPT_HOLD'
  $failure.previous_release_id=$nextId
  Reject {Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $package $writer} 'V3_REBIND_FAILED_ACTIVATION_SIGNED_EVIDENCE_HOLD'
