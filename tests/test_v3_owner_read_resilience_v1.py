@@ -200,7 +200,8 @@ class WriterControlFlow(unittest.TestCase):
             self.assertTrue(waiting)
             self.assertTrue(all(h["status"]=="DEGRADED_AUTHORITY_READ" and h["operating_level"]==3
                                 and h["expires_at_utc"] is None for _,h in waiting))
-            self.assertLessEqual(max(b[0]-a[0] for a,b in zip(waiting,waiting[1:])),30)
+            # Float subtraction of accumulated simulated jitter may round up by a few ULPs.
+            self.assertLessEqual(max(b[0]-a[0] for a,b in zip(waiting,waiting[1:])),30+1e-9)
             self.assertTrue(any(h["status"]=="HEALTHY" for _,h in heartbeats))
             self.assertEqual(heartbeats[-1][1]["status"],"HOLD")
             self.assertEqual(pending,set())
