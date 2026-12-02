@@ -155,6 +155,42 @@ if(@($entryErrors).Count){throw ('V3_RECOVERY_OBSERVATION_PARSE_FAILED '+($entry
  }finally{$response.Dispose()}
 }
 
+# Actual peer-wait functions, using a disposable directory instead of Mistral.
+# Do not sleep, access GitHub or create an authorization/phase marker.
+& {
+ Import-Module (Join-Path $repo 'tools/v3-one-time-release-authorization.psm1') -Scope Local -ErrorAction Stop
+ foreach($name in @('ConvertTo-V3RoutineBytes','Write-V3RoutineNewBytes','Read-V3RoutineSharedBytes','Publish-V3RoutineQuotaWait','New-V3RoutineQuotaWaitCallback','Update-V3RoutinePreparationClock')){
+  $f=@($recoveryAst.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true))
+  if($f.Count -ne 1){throw ('V3_ROUTINE_QUOTA_HANDOFF_HELPER_MISSING '+$name)}
+  . ([scriptblock]::Create($f[0].Extent.Text))
+ }
+ $dir=Join-Path ([IO.Path]::GetTempPath()) ('V3QuotaHandoff-'+[guid]::NewGuid().ToString('N'))
+ [void][IO.Directory]::CreateDirectory($dir)
+ try{
+  $id='V3-ONETIME-'+('a'*32);$commit='b'*40;$share=Join-Path $dir $id
+  $local=[Diagnostics.Stopwatch]::StartNew();$peer=[Diagnostics.Stopwatch]::StartNew()
+  $notify=New-V3RoutineQuotaWaitCallback $share $id $commit 'notebook' $local
+  & $notify ([datetimeoffset]::UtcNow.AddMinutes(2))
+  if($local.IsRunning){throw 'V3_ROUTINE_LOCAL_QUOTA_CLOCK_NOT_PAUSED'}
+  Update-V3RoutinePreparationClock $peer $share $id $commit 'notebook'
+  if($peer.IsRunning){throw 'V3_ROUTINE_PEER_QUOTA_CLOCK_NOT_PAUSED'}
+  $rejected=$false
+  try{Update-V3RoutinePreparationClock $peer $share $id ('c'*40) 'notebook'}catch{
+   if($_.Exception.Message -notlike '*V3_ROUTINE_QUOTA_WAIT_BINDING_HOLD*'){throw}
+   $rejected=$true
+  }
+  if(-not $rejected){throw 'V3_ROUTINE_PEER_QUOTA_WRONG_COMMIT_ACCEPTED'}
+  Remove-Item -LiteralPath ($share+'-quota-notebook.json') -Force
+  Update-V3RoutinePreparationClock $peer $share $id $commit 'notebook'
+  if(-not $peer.IsRunning){throw 'V3_ROUTINE_PEER_QUOTA_CLOCK_NOT_RESUMED'}
+  Publish-V3RoutineQuotaWait $share $id $commit 'minipc' ([datetimeoffset]::UtcNow.AddMinutes(2))
+  Update-V3RoutinePreparationClock $peer $share $id $commit 'minipc'
+  if($peer.IsRunning){throw 'V3_ROUTINE_MINIPC_QUOTA_CLOCK_NOT_PAUSED'}
+  if(Test-Path -LiteralPath $share){throw 'V3_ROUTINE_QUOTA_CREATED_PHASE_AUTHORITY'}
+  Write-Output 'V3_ROUTINE_QUOTA_PEER_HANDOFF_OFFLINE_PASS'
+ }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
+}
+
 & {
  foreach($name in @('Convert-V3SameSeriesFailureUtc','Assert-V3RoutineFailedObservationIdentity','Assert-V3OriginalBoundFailurePlan','Assert-V3OriginalBoundFailurePacket','Get-V3RoutinePredecessorTaskState')){
   $functions=@($recoveryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true))
