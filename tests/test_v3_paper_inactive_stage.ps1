@@ -44,10 +44,65 @@ if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-Stri
   if($caught -cne $case.error){throw ('V3_ENTRY_WRONG_DISPATCH '+$case.error+' got '+$caught)}
  }
 }
+# Native process argument transport, including values containing whitespace.
+# The fixture is a temporary, inert script; never invoke the real operator.
+& {
+ $f=@($entryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'New-V3EntryIsolatedArguments'},$true))
+ if($f.Count -ne 1){throw 'V3_ENTRY_ARGUMENT_HELPER_MISSING'}
+ . ([scriptblock]::Create($f[0].Extent.Text))
+ $temp=Join-Path ([IO.Path]::GetTempPath()) ('V3 arguments '+[guid]::NewGuid().ToString('N'))
+ [void](New-Item -ItemType Directory -Path $temp)
+ try{
+  $fixture=Join-Path $temp 'argument fixture.ps1'
+  $body=@'
+param([string]$Mode,[string]$ReleaseCommit,[int]$WaitSeconds,[switch]$IsolatedProcess,
+      [string]$ReleaseId,[string]$PrecommitPlan,[string]$PrecommitSha256,
+      [string]$AdmissionJson,[string]$AdmissionSha256,[string]$CaFile)
+[ordered]@{Mode=$Mode;ReleaseCommit=$ReleaseCommit;WaitSeconds=$WaitSeconds;IsolatedProcess=[bool]$IsolatedProcess;
+ ReleaseId=$ReleaseId;PrecommitPlan=$PrecommitPlan;PrecommitSha256=$PrecommitSha256;AdmissionJson=$AdmissionJson;
+ AdmissionSha256=$AdmissionSha256;CaFile=$CaFile}|ConvertTo-Json -Compress
+'@
+  [IO.File]::WriteAllText($fixture,$body,[Text.UTF8Encoding]::new($false))
+  $exe=Join-Path $PSHOME 'powershell.exe'
+  if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){$exe=Join-Path $PSHOME 'pwsh.exe'}
+  if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){$exe=Join-Path $PSHOME 'pwsh'}
+  $opt=@{ReleaseId=('V3-ONETIME-'+('a'*32));PrecommitPlan=(Join-Path $temp 'plan with space.json');
+   PrecommitSha256=('b'*64);AdmissionJson=(Join-Path $temp 'admission with space.json');
+   AdmissionSha256=('c'*64);CaFile=(Join-Path $temp 'ca with space.crt')}
+  $argsList=@(New-V3EntryIsolatedArguments $fixture 'Update' ('d'*40) 123 $opt)
+  $out=@(& $exe @argsList)
+  if($LASTEXITCODE -ne 0 -or $out.Count -ne 1){throw 'V3_ENTRY_NATIVE_ARGUMENT_TRANSPORT_FAILED'}
+  $got=$out[0]|ConvertFrom-Json
+  if($got.Mode -cne 'Update' -or $got.ReleaseCommit -cne ('d'*40) -or $got.WaitSeconds -ne 123 -or $got.IsolatedProcess -ne $true){throw 'V3_ENTRY_NATIVE_ARGUMENT_REQUIRED_DRIFT'}
+  foreach($key in $opt.Keys){if($got.$key -cne $opt[$key]){throw ('V3_ENTRY_NATIVE_ARGUMENT_DRIFT '+$key)}}
+ }finally{Remove-Item -LiteralPath $temp -Recurse -Force}
+}
 # Actual native read-only observation identity checks. No host calls.
 $recoveryAst=[System.Management.Automation.Language.Parser]::ParseFile(
  (Join-Path $repo 'tools/v3-one-time-paper-same-series.ps1'),[ref]$entryTokens,[ref]$entryErrors)
 if(@($entryErrors).Count){throw ('V3_RECOVERY_OBSERVATION_PARSE_FAILED '+($entryErrors|Out-String))}
+
+& {
+ $f=@($recoveryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-V3RoutineOwnerRateLimitDelay'},$true))
+ if($f.Count -ne 1){throw 'V3_ROUTINE_QUOTA_HELPER_MISSING'}
+ . ([scriptblock]::Create($f[0].Extent.Text))
+ foreach($case in @(
+  @{status=403;remaining='0';reset='1060';retry='';budget=300;expected=62},
+  @{status=403;remaining='0';reset='1060';retry='90';budget=300;expected=90},
+  @{status=403;remaining='1';reset='1060';retry='90';budget=300;expected=-1},
+  @{status=403;remaining='';reset='';retry='';budget=300;expected=-1},
+  @{status=403;remaining='0';reset='999';retry='';budget=300;expected=-1},
+  @{status=403;remaining='0';reset='4000';retry='';budget=300;expected=-1},
+  @{status=403;remaining='0';reset='1060';retry='bad';budget=300;expected=-1},
+  @{status=429;remaining='';reset='';retry='90';budget=300;expected=90},
+  @{status=429;remaining='';reset='';retry='';budget=300;expected=-1},
+  @{status=401;remaining='0';reset='1060';retry='90';budget=300;expected=-1}
+ )){
+  $got=Get-V3RoutineOwnerRateLimitDelay $case.status $case.remaining $case.reset $case.retry 1000 $case.budget
+  if($got -ne $case.expected){throw ('V3_ROUTINE_QUOTA_CLASSIFICATION_FAILED '+($case|ConvertTo-Json -Compress))}
+ }
+}
+
 & {
  foreach($name in @('Convert-V3SameSeriesFailureUtc','Assert-V3RoutineFailedObservationIdentity','Assert-V3OriginalBoundFailurePlan','Assert-V3OriginalBoundFailurePacket','Get-V3RoutinePredecessorTaskState')){
   $functions=@($recoveryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true))
