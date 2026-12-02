@@ -1569,25 +1569,75 @@ function Test-V3RoutineOwnerReadTransient([string]$WebStatus,[int]$HttpStatus) {
  if($HttpStatus -ne 0){return ($HttpStatus -in @(408,429,500,502,503,504))}
  return ($WebStatus -cin @('NameResolutionFailure','ConnectFailure','ReceiveFailure','SendFailure','ConnectionClosed','KeepAliveFailure','Timeout','ProxyNameResolutionFailure'))
 }
-function Read-V3RoutineOwnerComment([string]$Url) {
- for($attempt=0;$attempt -lt 4;$attempt++){
-  try{return Invoke-RestMethod -Uri $Url -Method Get -TimeoutSec 30 -MaximumRedirection 0 -Headers @{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}}
-  catch [Net.WebException] {
-   $e=$_.Exception;$status=0
-   if($null -ne $e.Response){$status=[int]$e.Response.StatusCode}
-   if($attempt -ge 3 -or -not (Test-V3RoutineOwnerReadTransient ([string]$e.Status) $status)){throw}
-   $delay=@(5,15,30)[$attempt]
-   if($status -eq 429 -and $null -ne $e.Response){
-    $retry=[int]0
-    if([int]::TryParse([string]$e.Response.Headers['Retry-After'],[ref]$retry) -and $retry -gt 0){
-     if($retry -gt 300){throw}
-     $delay=[Math]::Max($delay,$retry)
-    }else{throw}
+# Quota state is transport metadata only, never cached owner/review authority.
+function Get-V3RoutineOwnerQuota($Headers,[datetimeoffset]$Now) {
+ $remaining=$null;$reset=$null;$retry=$null;$n=[long]0
+ if($null -ne $Headers){
+  if([long]::TryParse([string]$Headers['X-RateLimit-Remaining'],[ref]$n) -and $n -ge 0 -and $n -le 10000000){$remaining=$n}
+  if([long]::TryParse([string]$Headers['X-RateLimit-Reset'],[ref]$n) -and $n -ge 0 -and $n -le 4102444800){$reset=[datetimeoffset]::FromUnixTimeSeconds($n)}
+  $raw=[string]$Headers['Retry-After'];$date=[datetimeoffset]::MinValue
+  if([long]::TryParse($raw,[ref]$n) -and $n -ge 0 -and $n -le 86400){$retry=$Now.AddSeconds($n)}
+  elseif([datetimeoffset]::TryParseExact($raw,'r',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeUniversal,[ref]$date)){$retry=$date.ToUniversalTime()}
+ }
+ return [pscustomobject]@{remaining=$remaining;reset=$reset;retry=$retry}
+}
+function Wait-V3RoutineOwnerQuota([datetimeoffset]$Until,[Diagnostics.Stopwatch]$ReviewClock) {
+ # Pause only the unsigned review-discovery clock, never a CMS/fence deadline.
+ $running=$null -ne $ReviewClock -and $ReviewClock.IsRunning
+ if($running){$ReviewClock.Stop()}
+ try{
+  $seconds=[Math]::Ceiling(($Until-[datetimeoffset]::UtcNow).TotalSeconds)
+  if($seconds -gt 0){Write-Host ('GitHub GET wartet bis '+$Until.UtcDateTime.ToString('o'))}
+  while($seconds -gt 0){
+   Start-Sleep -Seconds ([int][Math]::Min(60,$seconds))
+   $seconds=[Math]::Ceiling(($Until-[datetimeoffset]::UtcNow).TotalSeconds)
+  }
+ }finally{if($running){$ReviewClock.Start()}}
+}
+function Read-V3RoutineOwnerComment([string]$Url,[Diagnostics.Stopwatch]$ReviewClock) {
+ $attempt=0;$limited=0
+ $isDiscovery=$Url -cmatch '^https://api\.github\.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/(99|353)/comments\?per_page=3&page=1&since='
+ while($true){
+  $quotaVar=Get-Variable -Name V3RoutineOwnerReadQuota -Scope Script -ErrorAction SilentlyContinue
+  if($null -ne $quotaVar){
+   $quota=$quotaVar.Value;$now=[datetimeoffset]::UtcNow
+   if($null -ne $quota.reset -and $quota.reset -gt $now -and
+      ($quota.remaining -eq 0 -or ($isDiscovery -and $null -ne $quota.remaining -and $quota.remaining -le 5))){
+    Wait-V3RoutineOwnerQuota ($quota.reset.AddSeconds(2)) $ReviewClock
    }
+   if($null -ne $quota.retry -and $quota.retry -gt [datetimeoffset]::UtcNow){Wait-V3RoutineOwnerQuota ($quota.retry.AddSeconds(2)) $ReviewClock}
+  }
+  try{
+   # Same GET, URL, TLS and redirect boundary; retain response headers.
+   $response=Invoke-WebRequest -UseBasicParsing -Uri $Url -Method Get -TimeoutSec 30 -MaximumRedirection 0 -Headers @{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'} -ErrorAction Stop
+   $script:V3RoutineOwnerReadQuota=Get-V3RoutineOwnerQuota $response.Headers ([datetimeoffset]::UtcNow)
+   $wire=[Text.UTF8Encoding]::new($false,$true).GetString($response.RawContentStream.ToArray())
+   return ($wire|ConvertFrom-Json -ErrorAction Stop)
+  }catch [Net.WebException]{
+   $e=$_.Exception;$status=0;$headers=$null
+   if($null -ne $e.Response){$status=[int]$e.Response.StatusCode;$headers=$e.Response.Headers}
+   $now=[datetimeoffset]::UtcNow;$quota=Get-V3RoutineOwnerQuota $headers $now
+   $details=if($null -ne $_.ErrorDetails){[string]$_.ErrorDetails.Message}else{''}
+   $rateLimited=$status -eq 429 -or ($status -eq 403 -and
+     ($quota.remaining -eq 0 -or $null -ne $quota.retry -or $details -match '(?i)secondary rate limit|API rate limit exceeded'))
+   if($rateLimited){
+    # Only a confirmed throttled GET is deferred; never retry a native phase.
+    $limited++;$until=$now;$hint=$false
+    if($null -ne $quota.retry -and $quota.retry -gt $now){$until=$quota.retry;$hint=$true}
+    if(($quota.remaining -eq 0 -or ($status -eq 429 -and $null -eq $quota.remaining)) -and $null -ne $quota.reset -and $quota.reset -gt $now){
+     if($quota.reset -gt $until){$until=$quota.reset};$hint=$true
+    }
+    if(-not $hint){$until=$now.AddSeconds([Math]::Min(900,60*[Math]::Pow(2,[Math]::Min(4,$limited-1))))}
+    $quota.retry=$until;$script:V3RoutineOwnerReadQuota=$quota
+    Wait-V3RoutineOwnerQuota ($until.AddSeconds(2)) $ReviewClock
+    continue
+   }
+   # Keep the existing finite network/server retry and fail-closed classification.
+   if($attempt -ge 3 -or -not (Test-V3RoutineOwnerReadTransient ([string]$e.Status) $status)){throw}
+   $delay=@(5,15,30)[$attempt];$attempt++
    Start-Sleep -Seconds $delay
   }
  }
- throw 'V3_ROUTINE_OWNER_READ_RETRY_EXHAUSTED'
 }
 function Assert-V3RoutineOwnerDecision([string]$Id,$Expected) {
  if($Id -cnotmatch '^[1-9][0-9]{0,18}$'){throw 'V3_ROUTINE_EXACT_OWNER_COMMENT_REQUIRED'}
@@ -2138,14 +2188,14 @@ function Receive-V3RoutineIndependentOriginalReview($Result,[string]$Id,[int]$Wa
    if([string]$source.review_request_sha256 -cne $pin -or [string]$source.comment_id -cnotmatch '^[1-9][0-9]{0,18}$'){
     throw 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_PIN_HOLD'
    }
-   $comment=Read-V3RoutineOwnerComment ('https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+[string]$source.comment_id)
+   $comment=Read-V3RoutineOwnerComment ('https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+[string]$source.comment_id) -ReviewClock $clock
    $bytes=Assert-V3RoutineIndependentReviewComment $comment $pin
    if((Get-V3ReleaseSha256 $bytes) -cne [string]$source.review_sha256){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_CHANGED_HOLD'}
   }elseif($clock.Elapsed.TotalSeconds -ge $nextPoll){
    # Three recent original comments only, no paging or history sweep.
    $since=[datetime]::UtcNow.AddMinutes(-4).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
    $url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/353/comments?per_page=3&page=1&since='+[uri]::EscapeDataString($since)
-   $rows=@(Read-V3RoutineOwnerComment $url)
+   $rows=@(Read-V3RoutineOwnerComment $url -ReviewClock $clock)
    if($rows.Count -gt 3){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_WINDOW_HOLD'}
    $matches=@()
    foreach($row in $rows){
