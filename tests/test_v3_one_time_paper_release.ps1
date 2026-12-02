@@ -85,6 +85,74 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
  Reject {Assert-V3SameSeriesFailedPredecessor $plan $transition $writer $hbRaw} 'V3_REBIND_CLOUD_CLOCK_FAILED_PREDECESSOR_IDENTITY_HOLD'
  Write-Output 'V3_R7_CLOUD_CLOCK_FAILED_PREDECESSOR_FORWARD_ONLY_PASS'
 }
+# Exact PR820 scanner failure contract. Byte digests are mocked ONLY in
+# this offline fixture, never in the physical operator or release evidence.
+& {
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ $run=[datetimeoffset]::Parse('2026-12-02T07:45:52.0000000Z')
+ $identity=[pscustomobject]@{
+  repo_sha='0d50d78bf16bf9b0e44bc2b0996b0bef319a0863'
+  bundle_sha256='51b868a765ad508e7941f6b88d473027480007ad7e5b7aec57f0148098705d04'
+  strategy_sha256='3ec3c2fb25d646129ed04391eabfabb0b16ed6a9282876520565d0a372b92e67'
+  manifest_sha256='05cca4b86e50087161784c530b3ac7e65da86aada49946ad214148a5c8cc9295'
+ }
+ $transition=[pscustomobject]@{series_id='PAPER-V3-20261124T140152Z';previous=$identity;
+  previous_release_packet_sha256='aa51418f4b98773a68abf6273621c1304298569918d814749fbdc03554f7946e'}
+ $hbPin='f216abe2bf7be199280f2549d0ca9a209d402100f2c688475436b6d578fce68a'
+ $oldErrorPin='5c72e97df5428677f445511f801c3547a1aca14233bc9d61c8504ed2d2ef8083'
+ $approval='90428452879356d33189c5fafe0b90553412c7907f0b11247dfef5e537cd3125'
+ $hb=[pscustomobject]@{kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1';status='HOLD';
+  cycle_status='HOLD_FIRST_SCANNER_MODEL_P4_VALUEERROR';operating_level=4;pid=4620;
+  series_id=$transition.series_id;release_repo_sha=$identity.repo_sha;runtime_bundle_sha256=$identity.bundle_sha256;
+  strategy_sha256=$identity.strategy_sha256;runtime_approval_sha256=$approval;runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';
+  expires_at_utc=$null;paper_only=$true;orders=$false;real_money_actions=$false;checked_at_utc='2026-12-02T09:19:57.573858Z';
+  failure_site=[pscustomobject]@{file='v3_paper_minipc_native_launcher_v1.py';function='_run_repeated_paper';line=2718};failure_detail=$null}
+ $err=[pscustomobject]@{kind='V3_ORIGINALHOST_LOCAL_ERROR_V2';series_id=$transition.series_id;pid=19524;
+  runtime_bundle_sha256='62521078472b32c7eb1c78b7d0b01fdbdff93fcdae209e8bc8efbaf0c3c61071';
+  runtime_approval_sha256='7cb94ebf9ae2ba555b522352a5436631914f9ecc1be554aa1cf7bcc58c91e20d';
+  checked_at_utc='2026-12-01T16:50:26.146043Z';failure=[pscustomobject]@{reported_code='V3_PAPER_PROCESS_IDENTITY_HOLD'}}
+ $errRaw=[Text.Encoding]::UTF8.GetBytes(($err|ConvertTo-Json -Compress -Depth 4))
+ $hbRaw=[Text.Encoding]::UTF8.GetBytes(($hb|ConvertTo-Json -Compress -Depth 4))
+ $fixture=@{workers=0;lastResult=1;drift=$false}
+ function Get-ScheduledTaskInfo {param($TaskPath,$TaskName,$ErrorAction)
+  return [pscustomobject]@{LastTaskResult=$fixture.lastResult;LastRunTime=$run.UtcDateTime}}
+ function Get-V3SameSeriesWriterProcesses {if($fixture.workers){return @{ProcessId=4620}}}
+ function Read-V3ReleaseLocalBytes {param($Path,$MaxBytes) return ,$errRaw}
+ function Get-V3ReleaseSha256 {param([byte[]]$Bytes)
+  if([Convert]::ToBase64String($Bytes) -ceq [Convert]::ToBase64String($errRaw)){return $oldErrorPin}
+  if(-not $fixture.drift -and [Convert]::ToBase64String($Bytes) -ceq [Convert]::ToBase64String($hbRaw)){return $hbPin}
+  return ('0'*64)
+ }
+ $failure=[pscustomobject]@{kind='V3_SCANNER_EXPIRY_FAILED_PREDECESSOR_V1';
+  heartbeat_sha256=$hbPin;readback_error_sha256=$oldErrorPin;last_run_utc=$run.ToString('o');last_task_result=1}
+ $plan=[pscustomobject]@{previous_failed_writer=$failure;
+  previous_plan_sha256='e48ac0b57b5ed4e10171f63c4fb7fcb029be001e0197c6a5ae1c6a2aa1910baf';
+  previous_runtime_spec_sha256='d4132a867e334b205a0e552b8c39890ecf40fe6f18ed9419c0faecc44bbbb3cd';
+  previous_admission_sha256='f4cdcb80d8b8a0d9e32538cf45f834dd91dfba058281c65a665c93a5c4e1d2c2';
+  previous_runtime_approval_sha256=$approval}
+ $writer=[pscustomobject]@{State='Ready';Settings=[pscustomobject]@{Enabled=$true}}
+ Need ((Get-V3RoutinePredecessorTaskState $plan) -ceq 'Ready') 'SCANNER_RECOVERY_SELECTOR_HOLD'
+ Assert-V3SameSeriesFailedPredecessor $plan $transition $writer $hbRaw
+ $writer.State='Disabled';$writer.Settings.Enabled=$false
+ Assert-V3SameSeriesFailedPredecessor $plan $transition $writer $hbRaw -Stopped
+ Reject {Invoke-V3SameSeriesPrecommitRestore $null $plan $transition $null '' '' ''} 'V3_REBIND_FAILED_ACTIVATION_FORWARD_ONLY_HOLD'
+ $writer.State='Ready';$writer.Settings.Enabled=$true
+ $fixture.workers=1
+ Reject {Assert-V3SameSeriesFailedPredecessor $plan $transition $writer $hbRaw} 'V3_REBIND_FAILED_PREDECESSOR_NOT_ABSENT_HOLD'
+ $fixture.workers=0;$fixture.drift=$true
+ Reject {Assert-V3SameSeriesFailedPredecessor $plan $transition $writer $hbRaw} 'V3_REBIND_FAILED_PREDECESSOR_RECEIPT_DRIFT_HOLD'
+ $fixture.drift=$false
+ $originalPlanPin=$plan.previous_plan_sha256;$plan.previous_plan_sha256=('0'*64)
+ Reject {Assert-V3SameSeriesFailedPredecessor $plan $transition $writer $hbRaw} 'V3_REBIND_SCANNER_FAILED_PREDECESSOR_IDENTITY_HOLD'
+ $plan.previous_plan_sha256=$originalPlanPin
+ $hb.failure_site.line=2719
+ $hbRaw=[Text.Encoding]::UTF8.GetBytes(($hb|ConvertTo-Json -Compress -Depth 4))
+ Reject {Assert-V3SameSeriesFailedPredecessor $plan $transition $writer $hbRaw} 'V3_REBIND_SCANNER_FAILED_PREDECESSOR_IDENTITY_HOLD'
+ $hb.failure_site.line=2718;$hb.orders=$true
+ $hbRaw=[Text.Encoding]::UTF8.GetBytes(($hb|ConvertTo-Json -Compress -Depth 4))
+ Reject {Assert-V3SameSeriesFailedPredecessor $plan $transition $writer $hbRaw} 'V3_REBIND_SCANNER_FAILED_PREDECESSOR_IDENTITY_HOLD'
+ Write-Output 'V3_R7_SCANNER_FAILED_PREDECESSOR_FORWARD_ONLY_PASS'
+}
 # The observed fourth R7 startup completed the protected deferred-followup
 # cycle. Exercise the actual readback and supervisor classifier together,
 # not a second production start. All task/CIM/receipt IO is disposable.
