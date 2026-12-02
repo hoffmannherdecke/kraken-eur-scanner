@@ -733,11 +733,7 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook','PaperRoutineP
    if($LASTEXITCODE -ne 0 -or $dirty.Count){throw 'V3_ROUTINE_NOTEBOOK_BOOTSTRAP_DIRTY_HOLD'}
    if(-not (Read-V3RoutinePreparationOnNotebook $PackageRoot $ExpectedReleaseCommit $RoutineReleaseId $CaFile $ChainWaitSeconds)){return}
    $local=Import-V3RoutineNotebookPackage $ExpectedReleaseCommit $RoutineReleaseId $ExpectedPrecommitPlanSha256 $ExpectedAuthorityAdmissionSha256 $ChainWaitSeconds
-   $exe=Join-Path $PSHOME 'powershell.exe'
-   if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){$exe=Join-Path $PSHOME 'pwsh.exe'}
-   if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){throw 'V3_ROUTINE_NOTEBOOK_LOCAL_SHELL_HOLD'}
-   & $exe -NoProfile -ExecutionPolicy RemoteSigned -File (Join-Path $local.root 'tools/v3-one-time-release.ps1') -Mode PaperRoutineUpdateNotebook -PackageRoot $local.root -ExpectedReleaseCommit $ExpectedReleaseCommit -RoutineReleaseId $RoutineReleaseId -ExpectedPrecommitPlanSha256 $local.prepin -ExpectedAuthorityAdmissionSha256 $local.admissionpin -CaFile $CaFile -ChainWaitSeconds $ChainWaitSeconds
-   if($LASTEXITCODE -ne 0){throw 'V3_ROUTINE_NOTEBOOK_NATIVE_OPERATOR_HOLD'}
+   & (Join-Path $local.root 'tools/v3-one-time-release.ps1') -Mode PaperRoutineUpdateNotebook -PackageRoot $local.root -ExpectedReleaseCommit $ExpectedReleaseCommit -RoutineReleaseId $RoutineReleaseId -ExpectedPrecommitPlanSha256 $local.prepin -ExpectedAuthorityAdmissionSha256 $local.admissionpin -CaFile $CaFile -ChainWaitSeconds $ChainWaitSeconds
    return
   }
   if(-not $ExpectedPrecommitPlanSha256){throw 'V3_ROUTINE_NOTEBOOK_EXACT_PRECOMMIT_PIN_REQUIRED'}
