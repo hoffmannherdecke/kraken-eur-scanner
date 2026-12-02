@@ -1078,5 +1078,183 @@ class OptionalProjectionIsolation(unittest.TestCase):
                              "POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD")
 
 
+class R7ScannerNoEntryContinuity(unittest.TestCase):
+    def make_case(self, mutate=None, source_error=None):
+        from tests.test_v3_paper_minipc_one_candidate_v1 import (
+            SID, REVISION, fixture, stage_scanner_original, one_candidate, dt,
+        )
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        journal, budgets = Path(temp.name) / "journal", Path(temp.name) / "budgets"
+        journal.mkdir()
+        budgets.mkdir()
+        xs = fixture()
+        candidate = dict(xs[0], entry_origin="SCANNER")
+        stage_scanner_original(journal, candidate)
+        if mutate is not None:
+            mutate(xs)
+
+        def acquire(_):
+            if source_error is not None:
+                raise source_error
+            return tuple(xs[1:])
+
+        # Exercise the actual staged worker and its immutable receipts,
+        # without calling a model, public network or Paper runtime.
+        result = one_candidate(
+            candidate=candidate, series_id=SID,
+            local_receipts=journal, model_reservations=budgets,
+            admit_staged_scanner_no_model=True,
+            acquire=acquire, clock=lambda: dt(12))
+        scan = dict(
+            status="FIRST_SCANNER_RULE_OR_SOURCE_INCOMPLETE_HOLD",
+            series_id=SID, candidate_id=candidate["candidate_id"],
+            rule_result=result, paper_entry_receipt_verified_local=False,
+            paper_entry_receipt_sha256=None,
+            paper_entry_status="NO_VERIFIED_FINAL_P4_HOLD",
+            independent_cloud_paper_fill_ack=False, paper_writer_active=False,
+            model_http_calls=0, model_http_attempts_reserved=0,
+            orders=False, real_money_actions=False)
+        env = load(
+            LAUNCHER, ["_scanner_no_entry_disposition", "_scanner_expiry_is_durable",
+                       "_bounded_release_json"],
+            REVISION=REVISION,
+            _originalhost_wall_clock_utc=lambda: datetime.fromisoformat(dt(13).replace("Z","+00:00")))
+        return env, scan, candidate, SID, journal, budgets
+
+    def run_disposition(self, case):
+        env, scan, candidate, sid, journal, budgets = case
+        return env["_scanner_no_entry_disposition"](scan, candidate, sid, journal)
+
+    def verify_actual_branch(self, case, expected, healthy):
+        env, scan, candidate, sid, journal, budgets = case
+        before = {p.name:p.read_bytes() for p in journal.glob("*.json")}
+        fn = next(n for n in ast.parse(LAUNCHER.read_bytes()).body
+                  if getattr(n, "name", "") == "_run_repeated_paper")
+        branch = next(n for n in ast.walk(fn) if isinstance(n, ast.If)
+                      and isinstance(n.test, ast.Compare)
+                      and isinstance(n.test.comparators[0], ast.Constant)
+                      and n.test.comparators[0].value == "FIRST_SCANNER_POSITION_BUDGET_HOLD"
+                      and ast.unparse(n.test.left) == "scan.get('status')")
+        code = compile(ast.Module(body=[branch], type_ignores=[]),
+                       "actual scanner continuity branch", "exec")
+        env = dict(env, scan=scan, candidate=candidate, series_id=sid,
+                   cid=candidate["candidate_id"], params={"journal":journal},
+                   scanner_ready=True, pending={"existing-position"})
+        if expected is None:
+            with self.assertRaisesRegex(ValueError, "requires reconciliation"):
+                exec(code, env)
+        else:
+            exec(code, env)
+            self.assertEqual(env["cycle_status"], expected)
+            self.assertIs(env["scanner_ready"], healthy)
+        self.assertEqual(env["pending"], {"existing-position"})
+        self.assertEqual(before, {p.name:p.read_bytes() for p in journal.glob("*.json")})
+        self.assertFalse(list(budgets.glob("*.json")))
+
+    def test_real_candidate_rejection_and_quote_data_dispositions(self):
+        cases = (
+            (lambda xs: xs[3].update(minimum_order_passed=False),
+             "CORE_ENTRY_OR_TRADABILITY_NOT_READY",
+             "SCANNER_INELIGIBLE_NO_REPLAY", True),
+            (lambda xs: xs[2].update(bid=11.0),
+             "UNKNOWN_INVERTED_OR_INVALID_EXECUTION_QUOTE",
+             "SCANNER_CANDIDATE_DATA_UNAVAILABLE_NO_REPLAY", False),
+        )
+        for mutation, review, expected, healthy in cases:
+            with self.subTest(review=review):
+                case = self.make_case(mutation)
+                self.assertEqual(case[1]["rule_result"]["review_status"], review)
+                self.assertEqual(self.run_disposition(case), expected)
+                self.verify_actual_branch(case, expected, healthy)
+
+    def test_real_source_timeout_and_nontransient_failure(self):
+        for error in (TimeoutError("offline timeout"), ConnectionResetError("offline reset")):
+            with self.subTest(error=type(error).__name__):
+                case = self.make_case(source_error=error)
+                self.assertEqual(case[1]["rule_result"]["status"], "UNKNOWN_SOURCE_INPUT_FAILED")
+                expected = "SCANNER_CANDIDATE_TRANSPORT_UNAVAILABLE_NO_REPLAY"
+                self.assertEqual(self.run_disposition(case), expected)
+                self.verify_actual_branch(case, expected, False)
+        case = self.make_case(source_error=ValueError("ambiguous source identity"))
+        self.assertIsNone(self.run_disposition(case))
+        self.verify_actual_branch(case, None, False)
+
+    def test_all_explicit_market_data_statuses_and_clock_bound_expiry(self):
+        from tests.test_v3_paper_minipc_one_candidate_v1 import dt
+        cases = (
+            ("UNKNOWN_COIN_ATR_LOW_OR_VOLUME", None,
+             "SCANNER_CANDIDATE_DATA_UNAVAILABLE_NO_REPLAY"),
+            ("UNKNOWN_STALE_EXECUTION_OR_METADATA", None,
+             "SCANNER_CANDIDATE_DATA_UNAVAILABLE_NO_REPLAY"),
+            ("UNKNOWN_REQUIRED_INITIAL_PIT_OR_QUOTE", "CLOSED_1M_5M_15M_COIN",
+             "SCANNER_CANDIDATE_DATA_UNAVAILABLE_NO_REPLAY"),
+            ("UNKNOWN_REQUIRED_INITIAL_PIT_OR_QUOTE", "KRAKEN_EXECUTION_METADATA",
+             "SCANNER_CANDIDATE_DATA_UNAVAILABLE_NO_REPLAY"),
+            ("UNKNOWN_REQUIRED_INITIAL_PIT_OR_QUOTE", "ORIGINAL_CANDIDATE_TIME", None),
+            ("UNKNOWN_KRAKEN_EUR_PAIR_MISMATCH", None, None),
+            ("UNKNOWN_EXECUTION_OR_METADATA_CLOCK", None, None),
+            ("UNKNOWN_CANONICAL_CANDIDATE", None, None),
+            ("UNRECOGNIZED_FUTURE_STATUS", None, None),
+            ("STALE_OR_FUTURE_ORIGINAL_CANDIDATE", None, None),
+        )
+        for status, stage, expected in cases:
+            with self.subTest(status=status, stage=stage):
+                case = self.make_case(lambda xs: xs[3].update(minimum_order_passed=False))
+                env, scan, candidate, sid, journal, _ = case
+                key = "|".join((sid, candidate["candidate_id"], "FULL_REVIEW_ELIGIBILITY", "FRESHRECHECK"))
+                path = journal / (hashlib.sha256(key.encode()).hexdigest() + ".json")
+                row = json.loads(path.read_bytes())
+                row["data"].update(review_status=status, phase_failure_stage=stage, review_checks={})
+                path.write_text(json.dumps(row), encoding="utf-8")
+                scan["rule_result"]["review_status"] = status
+                self.assertEqual(self.run_disposition(case), expected)
+                if status == "STALE_OR_FUTURE_ORIGINAL_CANDIDATE":
+                    # Stale and future-clock cases share the producer status.
+                    # Only an actually elapsed age can be accepted.
+                    row["known_at_utc"] = dt(1000)
+                    path.write_text(json.dumps(row), encoding="utf-8")
+                    env["_scanner_no_entry_disposition"].__globals__["_originalhost_wall_clock_utc"] = (
+                        lambda: datetime.fromisoformat(dt(1001).replace("Z","+00:00")))
+                    self.assertEqual(self.run_disposition(case), "SCANNER_ORIGINAL_EXPIRED_NO_REPLAY")
+
+    def test_foreign_unsafe_or_incomplete_evidence_never_normalized(self):
+        case = self.make_case(lambda xs: xs[3].update(minimum_order_passed=False))
+        env, scan, candidate, sid, journal, _ = case
+        check = env["_scanner_no_entry_disposition"]
+        self.assertEqual(self.run_disposition(case), "SCANNER_INELIGIBLE_NO_REPLAY")
+        for key, value in (("series_id","foreign"),("candidate_id","foreign"),
+                           ("paper_entry_receipt_verified_local",True),
+                           ("paper_entry_receipt_sha256","a"*64),
+                           ("independent_cloud_paper_fill_ack",True),
+                           ("paper_writer_active",True),("model_http_calls",1),
+                           ("model_http_attempts_reserved",1),("orders",True),
+                           ("real_money_actions",True),("paper_entry_status","FILLED"),
+                           ("status","FIRST_SCANNER_RULE_OR_LEDGER_INCOMPLETE_HOLD")):
+            with self.subTest(key=key):
+                self.assertIsNone(check(dict(scan, **{key:value}),candidate,sid,journal))
+        key = "|".join((sid, candidate["candidate_id"], "FULL_REVIEW_ELIGIBILITY", "FRESHRECHECK"))
+        review = journal / (hashlib.sha256(key.encode()).hexdigest() + ".json")
+        raw = review.read_bytes()
+        for field, value in (("pair","OTHER/EUR"),("result","PASS"),("orders",True),
+                             ("real_money_actions",True),("known_at_utc","2099-01-01T00:00:00Z"),
+                             ("revision","V3-FOREIGN")):
+            row = json.loads(raw)
+            row[field] = value
+            review.write_text(json.dumps(row), encoding="utf-8")
+            self.assertIsNone(self.run_disposition(case))
+        review.unlink()
+        self.assertIsNone(self.run_disposition(case))
+        review.write_bytes(raw)
+        for phase in ("MODEL_REQUEST", "P4_VALIDATION", "PAPER_FILL"):
+            key = "|".join((sid, candidate["candidate_id"], phase, "FRESHRECHECK"))
+            p = journal / (hashlib.sha256(key.encode()).hexdigest() + ".json")
+            p.write_text("{}", encoding="utf-8")
+            self.assertIsNone(self.run_disposition(case))
+            p.unlink()
+        self.assertEqual(self.run_disposition(case), "SCANNER_INELIGIBLE_NO_REPLAY")
+
+
+
 if __name__ == "__main__":
     unittest.main()

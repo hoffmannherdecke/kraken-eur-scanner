@@ -2499,6 +2499,121 @@ def _scanner_expiry_is_durable(scan, candidate, series_id, journal):
         return False
 
 
+def _scanner_no_entry_disposition(scan, candidate, series_id, journal):
+    """Continue only for explicit, durably proven candidate-local no-entry outcomes.
+
+    No new decision, fill, retry, receipt or authority is created here. Runtime
+    identity/clock errors, ambiguous journal state and unknown return contracts
+    must still use the existing fail-closed reconciliation path.
+    """
+    from paper_evaluator.v3_experimental_paper_journal_v1 import make_receipt
+    try:
+        cid = candidate["candidate_id"]
+        if (candidate.get("entry_origin") != "SCANNER"
+                or scan.get("status") != "FIRST_SCANNER_RULE_OR_SOURCE_INCOMPLETE_HOLD"
+                or scan.get("series_id") != series_id or scan.get("candidate_id") != cid
+                or scan.get("paper_entry_receipt_verified_local") is not False
+                or scan.get("paper_entry_receipt_sha256") is not None
+                or scan.get("paper_entry_status") != "NO_VERIFIED_FINAL_P4_HOLD"
+                or scan.get("independent_cloud_paper_fill_ack") is not False
+                or scan.get("paper_writer_active") is not False
+                or scan.get("orders") is not False or scan.get("real_money_actions") is not False
+                or type(scan.get("model_http_calls")) is not int or scan["model_http_calls"] != 0
+                or type(scan.get("model_http_attempts_reserved")) is not int
+                or scan["model_http_attempts_reserved"] != 0):
+            return None
+        rule = scan["rule_result"]
+        if not isinstance(rule, dict) or rule.get("paper_only") is not True:
+            return None
+        now = _originalhost_wall_clock_utc()
+        original = datetime.fromisoformat(candidate["event_time_utc"].replace("Z", "+00:00"))
+        if original.utcoffset() != timedelta(0) or not original <= now:
+            return None
+
+        def receipt_path(phase, event_key):
+            key = "|".join((series_id, cid, phase, event_key))
+            return journal / (hashlib.sha256(key.encode("utf-8")).hexdigest() + ".json")
+
+        def receipt(phase, event_key, results):
+            row = _bounded_release_json(receipt_path(phase, event_key))
+            if (row.get("revision") != REVISION or row.get("result") not in results
+                    or row != make_receipt(
+                        series_id=series_id, revision=REVISION, candidate_id=cid,
+                        pair=candidate["pair"], event_time_utc=candidate["event_time_utc"],
+                        known_at_utc=row["known_at_utc"], phase=phase, event_key=event_key,
+                        result=row["result"], data=row["data"])):
+                raise ValueError("noncanonical scanner disposition receipt")
+            known = datetime.fromisoformat(row["known_at_utc"].replace("Z", "+00:00"))
+            if known.utcoffset() != timedelta(0) or not original <= known <= now:
+                raise ValueError("scanner disposition receipt chronology")
+            return row, known
+
+        capture, captured = receipt("SCANNER_CAPTURE", "FIRST", {"SEEN"})
+        enrolled, admitted = receipt("FULL_REVIEW_ELIGIBILITY", "FIRST", {"PASS", "UNKNOWN"})
+        if (capture["data"].get("candidate_origin") != "SCANNER"
+                or capture["data"].get("source_status") != "ORIGINAL_SELECTED_FOR_PRE_MODEL_REVIEW_ONLY"
+                or captured > admitted):
+            return None
+        # These are the only candidate-local no-entry paths before any P4 or fill.
+        # A conflicting later-phase receipt is never normalized as an ordinary skip.
+        for phase in ("MODEL_REQUEST", "MODEL_RESPONSE", "MODEL_ERROR", "P4_VALIDATION",
+                      "PAPER_FILL", "PAPER_STAGE2", "PAPER_PARTIAL_EXIT", "PAPER_EXIT"):
+            for key in ("FIRST", "FRESHRECHECK", "STAGE2", "PARTIAL", "TERMINAL"):
+                p = receipt_path(phase, key)
+                if p.exists() or p.is_symlink() or getattr(p, "is_junction", lambda: False)():
+                    return None
+
+        if rule.get("status") == "NO_ELIGIBLE_INITIAL_V3_MODEL_REVIEW":
+            if set(rule) != {"status", "review_status", "paper_only"}:
+                return None
+            source, source_at = receipt("SOURCE_INPUT", "FRESHRECHECK", {"PASS", "UNKNOWN"})
+            review, review_at = receipt("FULL_REVIEW_ELIGIBILITY", "FRESHRECHECK", {"SKIP"})
+            data = review["data"]
+            status = rule["review_status"]
+            if (not admitted <= source_at <= review_at
+                    or data.get("review_status") != status
+                    or data.get("review_family") != "FIRST_SCANNER_EARLY_REVIEW"
+                    or data.get("candidate_origin") != "SCANNER"):
+                return None
+            if status == "CORE_ENTRY_OR_TRADABILITY_NOT_READY":
+                from paper_evaluator.v3_experimental_paper_initial_review_v1 import CHECKS
+                checks = data.get("review_checks")
+                if (not isinstance(checks, dict) or set(checks) != CHECKS
+                        or any(type(v) is not bool for v in checks.values()) or all(checks.values())):
+                    return None
+                return "SCANNER_INELIGIBLE_NO_REPLAY"
+            if status == "STALE_OR_FUTURE_ORIGINAL_CANDIDATE":
+                return ("SCANNER_ORIGINAL_EXPIRED_NO_REPLAY"
+                        if (review_at - original).total_seconds() > 900 else None)
+            if status in {"UNKNOWN_COIN_ATR_LOW_OR_VOLUME",
+                          "UNKNOWN_STALE_EXECUTION_OR_METADATA",
+                          "UNKNOWN_INVERTED_OR_INVALID_EXECUTION_QUOTE"}:
+                return "SCANNER_CANDIDATE_DATA_UNAVAILABLE_NO_REPLAY"
+            if (status == "UNKNOWN_REQUIRED_INITIAL_PIT_OR_QUOTE"
+                    and data.get("phase_failure_stage") in
+                    {"CLOSED_1M_5M_15M_COIN", "KRAKEN_EXECUTION_METADATA"}):
+                return "SCANNER_CANDIDATE_DATA_UNAVAILABLE_NO_REPLAY"
+            return None
+
+        if rule == {"status": "UNKNOWN_SOURCE_INPUT_FAILED", "paper_only": True}:
+            source, source_at = receipt("SOURCE_INPUT", "FRESHRECHECK", {"ERROR"})
+            data = source["data"]
+            if (admitted > source_at or set(data) != {"phase_failure_class", "phase_failure_stage"}
+                    or data["phase_failure_stage"] != "KRAKEN_COIN_TICKER_ASSETPAIRS"
+                    or data["phase_failure_class"] not in
+                    {"TimeoutError", "ConnectionResetError", "ConnectionAbortedError",
+                     "ConnectionRefusedError", "BrokenPipeError", "ConnectTimeout", "ReadTimeout"}):
+                return None
+            p = receipt_path("FULL_REVIEW_ELIGIBILITY", "FRESHRECHECK")
+            if p.exists() or p.is_symlink() or getattr(p, "is_junction", lambda: False)():
+                return None
+            return "SCANNER_CANDIDATE_TRANSPORT_UNAVAILABLE_NO_REPLAY"
+        return None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return None
+
+
+
 def _paper_economics_mistral(sources):
     """Reuse the existing Mini-PC path contract without a local fallback."""
     module = base64.b64encode(sources["tools/mistral-transfer.psm1"]).decode("ascii")
@@ -2902,6 +3017,15 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             # replay it, never invent a P4 decision or trade.
                             # The existing ACK/followup path and next sweep remain active.
                             cycle_status = "SCANNER_ORIGINAL_EXPIRED_NO_REPLAY"
+                        elif scan.get("status") == "FIRST_SCANNER_RULE_OR_SOURCE_INCOMPLETE_HOLD":
+                            disposition = _scanner_no_entry_disposition(
+                                scan, candidate, series_id, params["journal"])
+                            if disposition is None:
+                                raise ValueError("V3 Paper Scanner phase requires reconciliation")
+                            cycle_status = disposition
+                            if disposition in {"SCANNER_CANDIDATE_DATA_UNAVAILABLE_NO_REPLAY",
+                                               "SCANNER_CANDIDATE_TRANSPORT_UNAVAILABLE_NO_REPLAY"}:
+                                scanner_ready = False
                         else:
                             if scan.get("status") != "FIRST_SCANNER_FREE_RULE_P4_DURABLE_WAIT_FOR_FOLLOWUP":
                                 raise ValueError("V3 Paper Scanner phase requires reconciliation")
