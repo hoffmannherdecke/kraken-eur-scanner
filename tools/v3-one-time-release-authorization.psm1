@@ -377,15 +377,14 @@ function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostic
  $offline=$env:GITHUB_ACTIONS -eq 'true' -or $env:V3_GITHUB_OFFLINE -eq '1'
  if($offline -and $null -eq $OfflineTransport){throw 'V3_RELEASE_GITHUB_OFFLINE_TRANSPORT_HOLD'}
  if(-not $offline -and $null -ne $OfflineTransport){throw 'V3_RELEASE_GITHUB_TEST_TRANSPORT_OUTSIDE_OFFLINE_HOLD'}
- if($Url -cnotmatch '^https://api\.github\.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/(comments/[1-9][0-9]{0,18}|(99|353)/comments\?per_page=3&page=1&since=[A-Za-z0-9%:+-]+)$'){throw 'V3_RELEASE_GITHUB_READ_URL_HOLD'}
+ if($Url -cnotmatch '^https://api\.github\.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/[1-9][0-9]{0,18}$'){throw 'V3_RELEASE_GITHUB_READ_URL_HOLD'}
  $budgetClock=[Diagnostics.Stopwatch]::StartNew()
- $isDiscovery=$Url -cmatch '/issues/(99|353)/comments\?'
  for($attempt=0;$attempt -lt 4;$attempt++){
   $quotaVar=Get-Variable -Name V3RoutineOwnerReadQuota -Scope Global -ErrorAction SilentlyContinue
   if($null -ne $quotaVar -and $null -ne $quotaVar.Value){
    $quota=$quotaVar.Value;$now=[datetimeoffset]::UtcNow
    if($null -ne $quota.reset -and $quota.reset -gt $now -and
-      ($quota.remaining -eq 0 -or ($isDiscovery -and $null -ne $quota.remaining -and $quota.remaining -le 5))){
+      $quota.remaining -eq 0){
     Wait-V3RoutineOwnerQuota ($quota.reset.AddSeconds(2)) $ReviewClock $QuotaWait $budgetClock $ReadBudgetSeconds
    }
    if($null -ne $quota.retry -and $quota.retry -gt [datetimeoffset]::UtcNow){
