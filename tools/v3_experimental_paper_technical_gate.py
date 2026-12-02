@@ -1381,6 +1381,15 @@ def _same_series_runtime_transition_error(
                 or cloud.get("series_rotation_performed") is not False
                 or any(cloud.get(k) is not True for k in cloud_checks)):
             return prefix + "original Cloud runtime CAS or single-series boundary incomplete"
+        if "failed_predecessor_recovery" in packet:
+            if not _r7_routine_scope_requested(packet, postcas_runtime_series):
+                return prefix + "original-bound recovery requires routine independent evidence"
+            error = _r7_original_bound_failure_error(
+                host.get("current_native_observation"), packet["failed_predecessor_recovery"], binding, review)
+            if error:
+                return prefix + error
+        elif host.get("current_native_observation", {}).get("writer_state") == "Ready":
+            return prefix + "failed predecessor cannot use normal transition evidence"
         if (review.get("independent_original_receipts_verified") is not True
                 or review.get("verified_receipt_sha256") != {
                     k: digests[k] for k in ("MINIPC_PHYSICAL", "SUPABASE_CLOUD")}
@@ -1460,6 +1469,152 @@ def _r7_routine_delta_allowed(delta):
             and set(delta).issubset(_R7_ROUTINE_ALLOWED_DELTA | {relay})
             and (relay not in delta or delta[relay] == _R7_ROUTINE_RELAY_DIAGNOSTIC))
 
+_R7_ORIGINAL_BOUND_FAILURE_KIND = "V3_ORIGINAL_BOUND_FAILED_PREDECESSOR_V1"
+
+
+def _r7_original_bound_recovery_delta_allowed(delta):
+    """Reuse only existing reviewed operational scopes, never arbitrary new code.
+
+    New/removed source, Cloud contract, economic strategy or security scope
+    outside these existing paths requires its own normal proof/release path.
+    Every changed byte pair still needs an independent disposition.
+    """
+    allowed = (_R7_ROUTINE_ALLOWED_DELTA | _R7_RECOVERY_ALLOWED_DELTA | {
+        "paper_evaluator/v3_paper_minipc_selective_tick_v1.py",
+        "tools/stage-minipc-v3-paper-inactive.ps1",
+        "tools/v3-paper-operation.ps1",
+        "tests/test_v3_owner_read_resilience_v1.py",
+        "tests/test_v3_paper_inactive_stage.ps1",
+    })
+    return (bool(delta)
+            and "paper_evaluator/v3_paper_minipc_native_launcher_v1.py" in delta
+            and set(delta).issubset(allowed)
+            and all(isinstance(v, dict) and set(v) == {"previous_sha256", "next_sha256"}
+                    and all(isinstance(v[k], str) and SHA.fullmatch(v[k])
+                            for k in ("previous_sha256", "next_sha256"))
+                    and v["previous_sha256"] != v["next_sha256"] for v in delta.values()))
+
+
+def _r7_original_bound_failure_error(native, failure, transition, review=None):
+    """Check exact captured originals and, when supplied, independent verdict.
+
+    No exception-name allowlist and no self-issued recovery authority. A real
+    absent failed owner is necessary, never sufficient to authorize a start.
+    """
+    import base64
+
+    def decode(key, pin, limit):
+        raw = base64.b64decode(native[key], validate=True)
+        if not 0 < len(raw) <= limit or hashlib.sha256(raw).hexdigest() != pin:
+            raise ValueError("failed original bytes differ")
+        def unique(pairs):
+            obj = {}
+            for k, v in pairs:
+                if k in obj:
+                    raise ValueError("duplicate original field")
+                obj[k] = v
+            return obj
+        return json.loads(raw, object_pairs_hook=unique)
+
+    try:
+        if (not isinstance(failure, dict)
+                or set(failure) != {"kind", "heartbeat_sha256", "readback_error_sha256",
+                                    "last_run_utc", "last_task_result", "observation_sha256"}
+                or failure["kind"] != _R7_ORIGINAL_BOUND_FAILURE_KIND
+                or type(failure["last_task_result"]) is not int
+                or not 1 <= failure["last_task_result"] <= 4294967295
+                or any(not isinstance(failure[k], str) or not SHA.fullmatch(failure[k])
+                       for k in ("heartbeat_sha256", "observation_sha256"))
+                or (failure["readback_error_sha256"] is not None
+                    and (not isinstance(failure["readback_error_sha256"], str)
+                         or not SHA.fullmatch(failure["readback_error_sha256"])))):
+            return "invalid signed failed predecessor binding"
+        obs = decode("failed_observation_original_b64", failure["observation_sha256"], 16384)
+        hb = decode("failed_heartbeat_original_b64", failure["heartbeat_sha256"], 16384)
+        errpin = failure["readback_error_sha256"]
+        err = decode("failed_error_original_b64", errpin, 16384) if errpin is not None else None
+        if errpin is None and native.get("failed_error_original_b64") is not None:
+            return "unexpected original error bytes"
+        prev = transition["previous"]
+        if (native.get("writer_state") != "Ready" or native.get("writer_pid") != 0
+                or native.get("failed_predecessor_recovery") != failure
+                or native.get("heartbeat_sha256") != failure["heartbeat_sha256"]
+                or obs.get("kind") != "V3_ROUTINE_FAILED_PREDECESSOR_ORIGINAL_OBSERVATION_V1"
+                or obs.get("status") != "FAILED_PREDECESSOR_ORIGINALS_READY_NOT_AUTHORIZED"
+                or obs.get("proposed_release_commit") != transition["next"]["repo_sha"]
+                or obs.get("series_id") != transition["series_id"] or obs.get("previous") != prev
+                or obs.get("previous_release_packet_sha256") != transition["previous_release_packet_sha256"]
+                or obs.get("task_state") != "Ready" or obs.get("task_enabled") is not True
+                or obs.get("native_writer_absent") is not True
+                or obs.get("last_heartbeat_status") != "HOLD"
+                or obs.get("independent_review_required") is not True
+                or obs.get("recovery_authorized") is not False
+                or obs.get("production_mutated") is not False or obs.get("real_money_actions") is not False
+                or any(obs.get(k) != failure[k] for k in ("last_run_utc", "last_task_result", "heartbeat_sha256"))
+                or obs.get("error_sha256") != errpin
+                or any(obs.get(k) != native.get(k) for k in ("previous_plan_sha256",
+                    "previous_runtime_approval_sha256", "previous_fence_sha256", "previous_writer_action_sha256"))):
+            return "failed predecessor original observation mismatch"
+        if (hb.get("kind") != "V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1" or hb.get("status") != "HOLD"
+                or hb.get("operating_level") != 4
+                or not isinstance(hb.get("cycle_status"), str) or not hb["cycle_status"].startswith("HOLD_")
+                or hb.get("series_id") != transition["series_id"]
+                or hb.get("release_repo_sha") != prev["repo_sha"]
+                or hb.get("runtime_bundle_sha256") != prev["bundle_sha256"]
+                or hb.get("strategy_sha256") != prev["strategy_sha256"]
+                or hb.get("runtime_approval_sha256") != obs["previous_runtime_approval_sha256"]
+                or hb.get("runtime_scope") != "V3_PAPER_RUNTIME_UNTIL_REVOKED"
+                or "expires_at_utc" not in hb or hb["expires_at_utc"] is not None
+                or hb.get("paper_only") is not True or hb.get("orders") is not False
+                or hb.get("real_money_actions") is not False
+                or type(hb.get("pid")) is not int or hb["pid"] <= 0):
+            return "failed heartbeat identity or safety boundary mismatch"
+        def stamp(value):
+            v = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if v.utcoffset() is None:
+                raise ValueError("timezone missing")
+            return v
+        if (not stamp(failure["last_run_utc"]) <= stamp(hb["checked_at_utc"])
+                <= stamp(obs["observed_at_utc"]) <= stamp(native["observed_at_utc"])
+                or stamp(obs["heartbeat_at_utc"]) != stamp(hb["checked_at_utc"])
+                or stamp(native["heartbeat_at_utc"]) != stamp(hb["checked_at_utc"])
+                or (stamp(native["observed_at_utc"]) - stamp(obs["observed_at_utc"])).total_seconds() > 90):
+            return "failed original observation chronology mismatch"
+        # Stale/absent diagnostics are labelled as such; they never become
+        # evidence of the current cause. The independent reviewer must resolve
+        # the actual failure, not simply recognize a familiar exception name.
+        if obs.get("current_error_correlated") is True:
+            if (not isinstance(err, dict) or err.get("kind") != "V3_ORIGINALHOST_LOCAL_ERROR_V2"
+                    or err.get("series_id") != hb["series_id"] or err.get("pid") != hb["pid"]
+                    or err.get("runtime_bundle_sha256") != hb["runtime_bundle_sha256"]
+                    or err.get("runtime_approval_sha256") != hb["runtime_approval_sha256"]
+                    or not 0 <= (stamp(err["checked_at_utc"]) - stamp(hb["checked_at_utc"])).total_seconds() <= 5
+                    or stamp(err["checked_at_utc"]) > stamp(obs["observed_at_utc"])
+                    or ("terminal_heartbeat_sha256" in err
+                        and err["terminal_heartbeat_sha256"] != failure["heartbeat_sha256"])):
+                return "current failed error original mismatch"
+        elif obs.get("current_error_correlated") is not False:
+            return "failed error correlation not explicit"
+        if review is not None:
+            verdict = review.get("failed_predecessor_resolution")
+            if (not isinstance(verdict, dict)
+                    or verdict.get("observation_sha256") != failure["observation_sha256"]
+                    or verdict.get("heartbeat_sha256") != failure["heartbeat_sha256"]
+                    or verdict.get("readback_error_sha256") != errpin
+                    or verdict.get("successor_repo_sha") != transition["next"]["repo_sha"]
+                    or verdict.get("disposition") != "REPAIRED_FORWARD_ONLY"
+                    or verdict.get("actual_failure_cause_verified") is not True
+                    or verdict.get("no_unresolved_security_or_integrity_violation") is not True
+                    or verdict.get("original_positions_journal_ack_continuity_verified") is not True
+                    or verdict.get("failed_predecessor_restart_forbidden") is not True
+                    or not isinstance(verdict.get("reason"), str)
+                    or not 40 <= len(verdict["reason"].strip()) <= 2000):
+                return "independent original-bound repair resolution missing"
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return "invalid failed predecessor original evidence"
+    return None
+
+
 def _r7_routine_scope_requested(packet, series):
     binding = packet.get("same_series_runtime_transition")
     return (packet.get("routine_original_scope_reuse") == _R7_ROUTINE_REUSE_KIND
@@ -1486,7 +1641,10 @@ def _r7_routine_anchor(previous_packet, transition, series):
     if pin == _R7_ROUTINE_FIRST_PARENT_PACKET:
         if prior["next"] != _R7_ROUTINE_FIRST_PARENT:
             return None
-    elif previous_packet.get("routine_original_scope_reuse") != _R7_ROUTINE_REUSE_KIND:
+    elif (previous_packet.get("routine_original_scope_reuse") != _R7_ROUTINE_REUSE_KIND
+          and not _r7_failed_activation_parent(prior, series)):
+        # Previously signed legacy recovery successors have the same five
+        # immutable scopes. Native preflight authenticates their actual CMS.
         return None
     rows = previous_packet.get("experimental_paper_technical_proofs")
     if (not isinstance(rows, list) or len(rows) != len(PROOFS)
@@ -1649,8 +1807,11 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
                  if old_inventory.get(p) != new_inventory.get(p)}
         if not delta:
             return prefix + "runtime transition requires actual source delta"
-        if routine and not _r7_routine_delta_allowed(delta):
-            return prefix + "routine proof retention limited to existing operator-only byte changes"
+        if routine:
+            allowed = (_r7_original_bound_recovery_delta_allowed(delta)
+                       if "failed_predecessor_recovery" in packet else _r7_routine_delta_allowed(delta))
+            if not allowed:
+                return prefix + "routine proof retention outside reviewed operational source scopes"
         required_delta = (_R7_SECOND_RECOVERY_REQUIRED_DELTA
                           if previous in (_R7_SECOND_FAILED_ACTIVATION_RUNTIME,
                                           _R7_THIRD_FAILED_ACTIVATION_RUNTIME)
@@ -1708,7 +1869,7 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
                 return prefix + "current observation original digest mismatch"
             combined = json.loads(combined_raw)
             for record_key, prefix_name, pin, extension, limit in (
-                ("current_native_original_b64", "native-pretransition-", host["current_native_observation_sha256"], ".json", 16384),
+                ("current_native_original_b64", "native-pretransition-", host["current_native_observation_sha256"], ".json", 49152),
                 ("current_reader_original_b64", "cloud-pretransition-", cloud["current_reader_sha256"], ".json", 4096),
                 ("current_reader_cms_original_b64", "cloud-pretransition-", cloud["current_reader_cms_sha256"], ".cms", 32768),
             ):
@@ -2279,7 +2440,24 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
     a, b = manifest(old_stage, prev), manifest(stage, nxt)
     delta = {p: {"previous_sha256": a.get(p), "next_sha256": b.get(p)}
              for p in sorted(set(a) | set(b)) if a.get(p) != b.get(p)}
-    need(_r7_routine_delta_allowed(delta),
+    # Failed recovery uses the same independent witness, with the exact
+    # failed original additionally bound to the packet and later signed plan.
+    failure = None
+    if observation_path is not None:
+        candidate_combined = json.loads(read(observation_path, 16384, observation_sha))
+        candidate_native_pin = candidate_combined["native_observation_sha256"]
+        need(isinstance(candidate_native_pin, str) and SHA.fullmatch(candidate_native_pin), "native observation pin")
+        candidate_native = json.loads(read(stage.parent / ("V3R7-NACHWEISE-" + commit[:12])
+            / ("native-pretransition-" + candidate_native_pin + ".json"), 49152, candidate_native_pin))
+        failure = candidate_native.get("failed_predecessor_recovery")
+        if candidate_native.get("writer_state") == "Ready":
+            need(failure is not None, "failed predecessor requires exact originals")
+            error = _r7_original_bound_failure_error(candidate_native, failure, transition)
+            need(error is None, error or "failed original")
+        else:
+            need(failure is None, "running predecessor cannot use failed originals")
+    need((_r7_original_bound_recovery_delta_allowed(delta) if failure is not None
+          else _r7_routine_delta_allowed(delta)),
          "changed physical or strategy scope requires its own current proof")
     prior_root = safe(Path(prior_packet_path).absolute().parent)
     need(prior_root.parent == stage.parent, "original evidence root")
@@ -2304,6 +2482,9 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
     once(transition_path, transition_bytes)
     packet = copy.deepcopy(prior)
     packet.pop("historical_proof_reuse", None)
+    packet.pop("failed_predecessor_recovery", None)
+    if failure is not None:
+        packet["failed_predecessor_recovery"] = failure
     packet.update(routine_original_scope_reuse=_R7_ROUTINE_REUSE_KIND,
                   same_series_runtime_transition=transition,
                   code_fingerprint_sha256=nxt["bundle_sha256"],
@@ -2347,7 +2528,7 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
             cpin = combined["independent_cloud_reader_sha256"]
             cspin = combined["independent_cloud_cms_sha256"]
             need(all(isinstance(x, str) and SHA.fullmatch(x) for x in (npin, cpin, cspin)), "observation digests")
-            native = json.loads(read(root / ("native-pretransition-" + npin + ".json"), 16384, npin))
+            native = json.loads(read(root / ("native-pretransition-" + npin + ".json"), 49152, npin))
             reader = json.loads(read(root / ("cloud-pretransition-" + cpin + ".json"), 4096, cpin))
             read(root / ("cloud-pretransition-" + cspin + ".cms"), 32768, cspin)
             need(native["kind"] == "V3_ROUTINE_CURRENT_NATIVE_PRETRANSITION_READBACK_V1"
@@ -2356,8 +2537,10 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
                  and native["series_id"] == series
                  and native["observed_active_runtime"] == prev
                  and native["prior_signed_packet_sha256"] == prior_sha
-                 and native["writer_state"] == "Running"
-                 and type(native["writer_pid"]) is int and native["writer_pid"] > 0
+                 and ((failure is None and native["writer_state"] == "Running"
+                       and type(native["writer_pid"]) is int and native["writer_pid"] > 0)
+                      or (failure is not None and native["writer_state"] == "Ready"
+                          and native["writer_pid"] == 0))
                  and native["production_mutated"] is False and native["real_money_actions"] is False
                  and native["physical_stop_or_restore_reperformed"] is False
                  and reader["kind"] == "V3_PAPER_RELEASE_EPOCH_READER_V1"
@@ -2374,7 +2557,7 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
             host_time, cloud_time = native["observed_at_utc"], reader["observed_at_utc"]
             need(host_time == combined["host_observed_at_utc"] and cloud_time == combined["cloud_observed_at_utc"]
                  and abs((stamp(host_time) - stamp(cloud_time)).total_seconds()) <= 90
-                 and -30 <= (stamp(host_time) - stamp(native["heartbeat_at_utc"])).total_seconds() <= 180,
+                 and (failure is not None or -30 <= (stamp(host_time) - stamp(native["heartbeat_at_utc"])).total_seconds() <= 180),
                  "actual observation chronology")
 
             normal_root = stage.parent / ("V3R7-NACHWEISE-" + _R7_FAILED_ACTIVATION_RUNTIME["repo_sha"][:12])
@@ -2467,7 +2650,7 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
             request = dict(kind="V3_ROUTINE_INDEPENDENT_REVIEW_REQUEST_V1", transition=transition,
                            current_reader_original_b64=base64.b64encode(read(root / ("cloud-pretransition-" + cpin + ".json"), 4096, cpin)).decode("ascii"),
                            current_reader_cms_original_b64=base64.b64encode(read(root / ("cloud-pretransition-" + cspin + ".cms"), 32768, cspin)).decode("ascii"),
-                           current_native_original_b64=base64.b64encode(read(root / ("native-pretransition-" + npin + ".json"), 16384, npin)).decode("ascii"),
+                           current_native_original_b64=base64.b64encode(read(root / ("native-pretransition-" + npin + ".json"), 49152, npin)).decode("ascii"),
                            actual_regression_output=log,
                            source_delta=delta, source_delta_sha256=digest(canonical(delta)),
                            retained_normal_scope_packet_sha256=_R7_FAILED_ACTIVATION_PACKET_SHA256,
@@ -2502,6 +2685,8 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
         once(witness, assembled)
     if not witness.exists():
         return result
+    # No cached normal witness may authorize a failed predecessor. The
+    # independent envelope validator verifies the exact failure on every use.
     raw = read(witness, 65536)
     error = _same_series_runtime_transition_error(cas_id, raw, packet, series)
     need(error is None, error or "current transition")
