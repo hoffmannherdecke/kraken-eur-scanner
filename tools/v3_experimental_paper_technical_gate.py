@@ -1312,7 +1312,10 @@ def _same_series_runtime_transition_error(
                 or proof.get("real_e2e_fixture_only") is not False):
             return prefix + "distinct real same-series evidence required"
         sources = proof["source_originals"]
-        if not isinstance(sources, list) or len(sources) != 3:
+        exempt = packet.get("routine_manual_review_exempt") is True
+        if exempt and ("failed_predecessor_recovery" in packet or "affected_component_evidence" not in packet):
+            return prefix + "manual-review exemption outside routine scope"
+        if not isinstance(sources, list) or len(sources) != (2 if exempt else 3):
             return prefix + "physical, Cloud and independent review originals required"
         records, digests, times = {}, {}, {}
         for item in sources:
@@ -1336,9 +1339,10 @@ def _same_series_runtime_transition_error(
             if stamp.utcoffset() is None:
                 return prefix + "original observation timezone missing"
             records[origin], digests[origin], times[origin] = record, digest, stamp
-        host, cloud, review = (records[k] for k in ("MINIPC_PHYSICAL", "SUPABASE_CLOUD", "WORK"))
+        host, cloud = (records[k] for k in ("MINIPC_PHYSICAL", "SUPABASE_CLOUD"))
+        review = None if exempt else records["WORK"]
         if (abs((times["MINIPC_PHYSICAL"] - times["SUPABASE_CLOUD"]).total_seconds()) > 90
-                or times["WORK"] < max(times["MINIPC_PHYSICAL"], times["SUPABASE_CLOUD"])):
+                or (not exempt and times["WORK"] < max(times["MINIPC_PHYSICAL"], times["SUPABASE_CLOUD"]))):
             return prefix + "independent observation chronology mismatch"
         host_checks = (
             "original_task_identity_and_source_pins_verified",
@@ -1391,7 +1395,7 @@ def _same_series_runtime_transition_error(
                 return prefix + error
         elif host.get("current_native_observation", {}).get("writer_state") == "Ready":
             return prefix + "failed predecessor cannot use normal transition evidence"
-        if (review.get("independent_original_receipts_verified") is not True
+        if not exempt and (review.get("independent_original_receipts_verified") is not True
                 or review.get("verified_receipt_sha256") != {
                     k: digests[k] for k in ("MINIPC_PHYSICAL", "SUPABASE_CLOUD")}
                 or review.get("same_series_transition_reviewed") is not True):
@@ -1934,6 +1938,17 @@ def _r7_component_transition_originals(stage, root, transition, scope):
     return originals, normal_packet_pin, hashlib.sha256(proof_raw).hexdigest()
 
 
+def _r7_manual_review_exempt(packet, delta):
+    """Reuse exact staged bytes for a healthy Paper runtime transition."""
+    transition = packet["same_series_runtime_transition"]
+    evidence = packet["affected_component_evidence"]
+    return (delta == {}
+            and "failed_predecessor_recovery" not in packet
+            and transition["previous"]["strategy_sha256"] == transition["next"]["strategy_sha256"]
+            and all(row["mode"] == "RETAINED" for row in evidence["proofs"].values())
+            and evidence["transition_scope"]["mode"] in ("RETAINED_NORMAL_SCOPE", "RETAINED_PRIOR_SCOPE"))
+
+
 def _r7_component_scope_error(root, packet, series, by_id):
     """Validate the entire new evidence-scoped route, including the CAS proof.
 
@@ -1967,7 +1982,10 @@ def _r7_component_scope_error(root, packet, series, by_id):
         a, b = _r7_component_inventory(old_stage, previous), _r7_component_inventory(stage, successor)
         delta = {p: {"previous_sha256": a.get(p), "next_sha256": b.get(p)}
                  for p in sorted(set(a) | set(b)) if a.get(p) != b.get(p)}
-        if not _r7_manifest_delta_well_formed(delta) or _routine_digest(delta) != evidence["source_delta_sha256"]:
+        exempt = packet.get("routine_manual_review_exempt") is True
+        if exempt != _r7_manual_review_exempt(packet, delta):
+            return "manual-review mode does not match actual staged scope"
+        if (not exempt and not _r7_manifest_delta_well_formed(delta)) or _routine_digest(delta) != evidence["source_delta_sha256"]:
             return "actual complete source delta mismatch"
         for name, choice in evidence["proofs"].items():
             if by_id[name]["status"] != "VERIFIED_PHYSICAL_OR_CLOUD_E2E" or by_id[name]["sha256"] != choice["sha256"]:
@@ -1994,20 +2012,24 @@ def _r7_component_scope_error(root, packet, series, by_id):
             return "exact component review request pin missing"
         request_raw = _r7_component_read(research / ("routine-current-transition-originals-" + rp + ".json"), research, 65536, rp)
         request = json.loads(request_raw)
-        review_raw = _r7_component_read(research / ("routine-current-review-" + rp + ".json"), research, 65536)
-        review = json.loads(review_raw)
-        source = json.loads(_r7_component_read(research / ("routine-current-review-" + rp + ".source.json"), research, 4096))
-        cid = str(source.get("comment_id", ""))
         if (request_raw != _routine_canonical(request) or request.get("transition") != transition
-                or request.get("source_delta") != delta or request.get("affected_component_evidence") != evidence
-                or source.get("kind") != "V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1"
-                or source.get("review_request_sha256") != rp
-                or source.get("review_sha256") != hashlib.sha256(review_raw).hexdigest()
-                or not re.fullmatch(r"[1-9][0-9]{0,18}", cid)
-                or source.get("original_review_url") !=
-                    "https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/353#issuecomment-" + cid
-                or _routine_canonical(_routine_original_envelope(request, review)) != cas_raw):
-            return "exact external independent component review source incomplete"
+                or request.get("source_delta") != delta or request.get("affected_component_evidence") != evidence):
+            return "exact transition request binding required"
+        if exempt and _routine_canonical(_routine_original_envelope(request, None)) != cas_raw:
+            return "exact native and Cloud envelope required"
+        if not exempt:
+            review_raw = _r7_component_read(research / ("routine-current-review-" + rp + ".json"), research, 65536)
+            review = json.loads(review_raw)
+            source = json.loads(_r7_component_read(research / ("routine-current-review-" + rp + ".source.json"), research, 4096))
+            cid = str(source.get("comment_id", ""))
+            if (source.get("kind") != "V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1"
+                    or source.get("review_request_sha256") != rp
+                    or source.get("review_sha256") != hashlib.sha256(review_raw).hexdigest()
+                    or not re.fullmatch(r"[1-9][0-9]{0,18}", cid)
+                    or source.get("original_review_url") !=
+                        "https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/353#issuecomment-" + cid
+                    or _routine_canonical(_routine_original_envelope(request, review)) != cas_raw):
+                return "exact external independent component review source incomplete"
         host, cloud = request["host"], request["cloud"]
         observation_pin = request["current_observation_sha256"]
         if not isinstance(observation_pin, str) or not SHA.fullmatch(observation_pin):
@@ -2098,7 +2120,7 @@ def _r7_component_scope_error(root, packet, series, by_id):
                 or any(not any(re.search(r"\(" + re.escape(m) + r"\.[^)]+\)$", line)
                                for line in results) for m in modules)):
             return "current actual regression output incomplete"
-        return _r7_component_review_error(evidence, delta, review, set(results), log_sha)
+        return None if exempt else _r7_component_review_error(evidence, delta, review, set(results), log_sha)
     except (AttributeError, KeyError, OSError, StopIteration, TypeError, ValueError, OverflowError):
         return "invalid or incomplete affected-component originals"
 
@@ -2841,6 +2863,18 @@ def _routine_original_envelope(request, review):
     reviewer. It must explicitly acknowledge the exact request and retained
     scope. No local generation of a WORK success record is permitted.
     """
+    if review is None:
+        if (request.get("kind") != "V3_ROUTINE_INDEPENDENT_REVIEW_REQUEST_V1"
+                or request.get("independent_review_present") is not False
+                or request.get("source_delta") != {}):
+            raise ValueError("V3_ROUTINE_INDEPENDENT_REVIEW_REQUIRED")
+        return dict(kind=PROOF_KIND, proof_id=_R7_CAS_PROOF_ID,
+                    cutover_witness_mode=request["transition"]["kind"], fixture_only=False,
+                    real_e2e_fixture_only=False,
+                    source_originals=[dict(origin=origin, original_id=record["source_id"],
+                                           original_record=record, original_sha256=_routine_digest(record))
+                                      for origin, record in (("MINIPC_PHYSICAL", request["host"]),
+                                                             ("SUPABASE_CLOUD", request["cloud"]))])
     if (request.get("kind") != "V3_ROUTINE_INDEPENDENT_REVIEW_REQUEST_V1"
             or request.get("independent_review_present") is not False
             or review.get("kind") != "V3_ROUTINE_INDEPENDENT_ORIGINAL_REVIEW_V1"
@@ -2968,7 +3002,7 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
             need(error is None, error or "failed original")
         else:
             need(failure is None, "running predecessor cannot use failed originals")
-    need(_r7_manifest_delta_well_formed(delta), "actual manifest source delta")
+    need(delta == {} or _r7_manifest_delta_well_formed(delta), "actual manifest source delta")
     prior_root = safe(Path(prior_packet_path).absolute().parent)
     need(prior_root.parent == stage.parent, "original evidence root")
     root = safe(stage.parent / ("V3R7-NACHWEISE-" + commit[:12]))
@@ -3026,6 +3060,7 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
     packet.pop("historical_proof_reuse", None)
     packet.pop("failed_predecessor_recovery", None)
     packet.pop("routine_review_request_sha256", None)
+    packet.pop("routine_manual_review_exempt", None)
     packet["affected_component_evidence"] = evidence
     # Carry the selected exact original paths and pins into the final packet.
     # Only the transition row is replaced by the independent current witness.
@@ -3179,20 +3214,26 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
         request_path = safe(root / ("research/routine-current-transition-originals-" + request_pin + ".json"))
         review_path = safe(root / ("research/routine-current-review-" + request_pin + ".json"))
         once(request_path, request_raw)
-        template_path = root / ("research/routine-current-review-template-" + request_pin + ".json")
-        once(template_path, canonical(_r7_component_review_template(request, request_pin, digest(lograw))))
-        result["independent_review_template_path"] = str(template_path)
+        exempt = _r7_manual_review_exempt(packet, delta)
+        if not exempt:
+            template_path = root / ("research/routine-current-review-template-" + request_pin + ".json")
+            once(template_path, canonical(_r7_component_review_template(request, request_pin, digest(lograw))))
+            result["independent_review_template_path"] = str(template_path)
         packet["routine_review_request_sha256"] = request_pin
         request = json.loads(read(request_path, 65536))
         need(request["transition"] == transition and request["source_delta"] == delta
              and request.get("affected_component_evidence") == evidence,
              "existing independent review request identity")
-        result["independent_review_request_path"] = str(request_path)
-        result["independent_review_request_sha256"] = _routine_digest(request)
-        if not review_path.exists():
-            result["status"] = "HOLD_INDEPENDENT_ORIGINAL_REVIEW_REQUIRED"
-            return result
-        review = json.loads(read(review_path, 65536))
+        if exempt:
+            packet["routine_manual_review_exempt"] = True
+            review = None
+        else:
+            result["independent_review_request_path"] = str(request_path)
+            result["independent_review_request_sha256"] = _routine_digest(request)
+            if not review_path.exists():
+                result["status"] = "HOLD_INDEPENDENT_ORIGINAL_REVIEW_REQUIRED"
+                return result
+            review = json.loads(read(review_path, 65536))
         assembled = canonical(_routine_original_envelope(request, review))
         witness_rel = "research/routine-current-transition-" + digest(assembled)[:24] + ".json"
         witness = safe(root / witness_rel)
