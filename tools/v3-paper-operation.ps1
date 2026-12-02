@@ -2,7 +2,7 @@
 # No runtime authority, new service, scheduler, retries or alternate release path.
 [CmdletBinding()]
 param(
- [Parameter(Mandatory=$true)][ValidateSet('Start','Stop','Restart','Install','Reinstall','Update','Parameters','Restore','Rollback','Stage','Prepare','Notebook')][string]$Mode,
+ [Parameter(Mandatory=$true)][ValidateSet('Start','Stop','Restart','Install','Reinstall','Update','Parameters','Resume','Restore','Rollback','Stage','Prepare','Notebook')][string]$Mode,
  [Parameter(Mandatory=$true)][ValidatePattern('^[a-f0-9]{40}$')][string]$ReleaseCommit,
  [ValidatePattern('^V3-ONETIME-[a-f0-9]{32}$')][string]$ReleaseId,
  [string]$PrecommitPlan,
@@ -61,12 +61,75 @@ if($Mode -ceq 'Notebook'){
  & (Join-Path $source 'tools/v3-one-time-release.ps1') @params
  return
 }
-Need (((-not $PrecommitPlan -or $PrecommitSha256) -and (-not $PrecommitSha256 -or $PrecommitPlan -or ($Mode -ceq 'Update' -and $ReleaseId))) -and ([bool]$AdmissionJson -eq [bool]$AdmissionSha256)) 'V3_ENTRY_EXACT_INPUT_PAIR_REQUIRED'
+Need (((-not $PrecommitPlan -or $PrecommitSha256) -and (-not $PrecommitSha256 -or $PrecommitPlan -or ($Mode -cin @('Update','Resume') -and $ReleaseId))) -and ([bool]$AdmissionJson -eq [bool]$AdmissionSha256)) 'V3_ENTRY_EXACT_INPUT_PAIR_REQUIRED'
 Need ($env:COMPUTERNAME -ceq 'MINI-PC') 'V3_ENTRY_ORIGINAL_MINIPC_REQUIRED'
 $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 Need ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'V3_ENTRY_EXISTING_ADMIN_OPERATOR_REQUIRED'
 $trading='C:\Users\ADMIN\Trading'
 $stage=Join-Path $trading ('Staging\V3Paper-INACTIVE-'+$ReleaseCommit.Substring(0,12))
+if($Mode -ceq 'Resume'){
+ Need ([bool]$ReleaseId -and -not ($PrecommitPlan -or $Phase -or $ApprovalJson -or $ApprovalCms -or $PaperPlanJson -or
+  $RuntimeSpecJson -or $HostReceiptJson -or $HostReceiptCms -or $ChainPlanJson -or
+  $ChainPlanSha256 -or $ParameterUpdateJson)) 'V3_ENTRY_RESUME_RELEASE_ID_REQUIRED'
+ $prefix=Join-Path (Join-Path $trading 'State') $ReleaseId
+ $local=Join-Path $trading ('Staging\V3Routine-'+$ReleaseId)
+ $suffixes=@('epoch.attempted','install.attempted','prepare.attempted','seal.attempted',
+  'stop.attempted','stop.completed','same-series.stop.attempted','same-series.stop.completed',
+  'cas.attempted','cas.returned','same-series.prepare.attempted','same-series.prepare.completed',
+  'activate.attempted','same-series.restore.attempted','same-series.restore.completed','rollback.attempted')
+ $markers=@($suffixes | Where-Object {Test-Path -LiteralPath ($prefix+'.'+$_+'.json')})
+ $epochMarkers=@(Get-ChildItem -LiteralPath (Split-Path $prefix -Parent) -Filter ($ReleaseId+'.*.epoch.attempted.json') -File)
+ $hasEffects=$markers.Count -gt 0 -or $epochMarkers.Count -gt 0 -or (Test-Path -LiteralPath $local)
+ $completed='NONE_CONFIRMED'
+ $action='CHECK_EXISTING_PREPARATION'
+ if($hasEffects){
+  $action='SIGNED_PAPER_RESUME_READBACK_REQUIRED_NO_REPLAY'
+  if('same-series.restore.completed' -cin $markers){$completed='RESTORE_COMPLETED'}
+  elseif('same-series.prepare.completed' -cin $markers){$completed='DISABLED_SUCCESSOR_PREPARED'}
+  elseif('cas.returned' -cin $markers){$completed='CAS_RETURN_RECORDED'}
+  elseif('same-series.stop.completed' -cin $markers -or 'stop.completed' -cin $markers){$completed='STOP_COMPLETED'}
+  $operationPath=Join-Path $local 'operation-observation.json'
+  if('activate.attempted' -cin $markers -and (Test-Path -LiteralPath $operationPath -PathType Leaf)){
+   $recordItem=Get-Item -LiteralPath $operationPath -Force
+   Need ($recordItem.Length -gt 0 -and $recordItem.Length -le 65536 -and
+    -not [bool]($recordItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_RESUME_OPERATION_FILE_HOLD'
+   $record=Get-Content -LiteralPath $operationPath -Raw | ConvertFrom-Json
+   Need ([string]$record.kind -ceq 'V3_ROUTINE_ORIGINALHOST_OPERATION_OBSERVATION_V1' -and
+    [string]$record.release_id -ceq $ReleaseId -and [string]$record.release_commit -ceq $ReleaseCommit) 'V3_ENTRY_RESUME_OPERATION_IDENTITY_HOLD'
+   $completed='NATIVE_START_RECORDED'
+  }
+ }
+ $prepared=$null
+ if(-not $hasEffects){
+  $mapping=@(Get-SmbShare -Name 'Mistral_450' -ErrorAction Stop)
+  Need ($mapping.Count -eq 1 -and [string]$mapping[0].Path -cmatch '^[A-Za-z]:\\') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
+  $handoff=Join-Path (Join-Path ([string]$mapping[0].Path) 'V3-PR682-Authority-Handoff') $ReleaseId
+  $prep=Join-Path ($handoff+'-READONLY-PREPARATION') 'preparation.completed.json'
+  if(-not $hasEffects -and (Test-Path -LiteralPath $handoff)){
+   $hasEffects=$true
+   $action='SIGNED_PAPER_RESUME_READBACK_REQUIRED_NO_REPLAY'
+  }
+  if(-not $hasEffects -and (Test-Path -LiteralPath $prep -PathType Leaf)){
+   $item=Get-Item -LiteralPath $prep -Force
+   Need ($item.Length -gt 0 -and $item.Length -le 16384 -and
+    -not [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_RESUME_PREPARATION_FILE_HOLD'
+   $prepared=Get-Content -LiteralPath $prep -Raw | ConvertFrom-Json
+   Need ([string]$prepared.release_id -ceq $ReleaseId -and [string]$prepared.release_commit -ceq $ReleaseCommit) 'V3_ENTRY_RESUME_PREPARATION_IDENTITY_HOLD'
+   $completed=[string]$prepared.status
+   if($completed -ceq 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY'){
+    $action='RESUME_WITH_EXACT_PRECOMMIT_SHA256'
+   }
+  }
+ }
+ if($null -eq $prepared -or $completed -cne 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY' -or -not $PrecommitSha256){
+  [ordered]@{release_id=$ReleaseId;release_commit=$ReleaseCommit;last_local_record=$completed;
+   next_action=$action;readback_mode='Restore';readback_phase='PaperResume';native_markers=$markers;epoch_attempts=$epochMarkers.Count;production_replayed=$false} | ConvertTo-Json -Compress
+  return
+ }
+ # Resume only the exact pinned, unsigned preparation. The existing native
+ # update entry rechecks the plan and all replay guards before any phase.
+ $Mode='Update'
+}
 $routes=@{
  Start=@('PaperRoutineRestart','PaperActivate')
  Stop=@('PaperRoutineStop','PaperStop','PaperSameSeriesStop')
@@ -119,7 +182,7 @@ Need (@($task.Actions).Count -eq 1) 'V3_ENTRY_SINGLE_ACTION_REQUIRED'
 $hb=Get-Content -LiteralPath (Join-Path $trading 'State\v3-paper-single-writer-heartbeat.json') -Raw | ConvertFrom-Json
 $series=[string]$hb.series_id
 Need ($series -cmatch '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$') 'V3_ENTRY_ORIGINAL_SERIES_REQUIRED'
-Assert-V3EntryTaskMode $Mode ([string]$task.State) ([bool]$PrecommitPlan) ([bool]$ReleaseId) ([bool]$AdmissionJson)
+Assert-V3EntryTaskMode $Mode ([string]$task.State) ([bool]($PrecommitPlan -or $PrecommitSha256)) ([bool]$ReleaseId) ([bool]$AdmissionJson)
 if($PrecommitPlan){
  Need ((Get-FileHash -LiteralPath $PrecommitPlan -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $PrecommitSha256) 'V3_ENTRY_PRECOMMIT_HASH_HOLD'
  $plan=Get-Content -LiteralPath $PrecommitPlan -Raw | ConvertFrom-Json
