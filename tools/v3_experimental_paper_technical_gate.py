@@ -1313,7 +1313,7 @@ def _same_series_runtime_transition_error(
             return prefix + "distinct real same-series evidence required"
         sources = proof["source_originals"]
         exempt = packet.get("routine_manual_review_exempt") is True
-        if exempt and ("failed_predecessor_recovery" in packet or "affected_component_evidence" not in packet):
+        if exempt and "affected_component_evidence" not in packet:
             return prefix + "manual-review exemption outside routine scope"
         if not isinstance(sources, list) or len(sources) != (2 if exempt else 3):
             return prefix + "physical, Cloud and independent review originals required"
@@ -1389,6 +1389,9 @@ def _same_series_runtime_transition_error(
         if "failed_predecessor_recovery" in packet:
             if not _r7_routine_scope_requested(packet, postcas_runtime_series):
                 return prefix + "original-bound recovery requires routine independent evidence"
+            if exempt and not _r7_review_exempt_readback_failure(
+                    host.get("current_native_observation"), packet["failed_predecessor_recovery"], binding):
+                return prefix + "failed predecessor requires a verified read-only timeout"
             error = _r7_original_bound_failure_error(
                 host.get("current_native_observation"), packet["failed_predecessor_recovery"], binding, review)
             if error:
@@ -1938,13 +1941,43 @@ def _r7_component_transition_originals(stage, root, transition, scope):
     return originals, normal_packet_pin, hashlib.sha256(proof_raw).hexdigest()
 
 
-def _r7_manual_review_exempt(packet, delta, old_stage, stage):
+def _r7_review_exempt_readback_failure(native, failure, transition):
+    """Recognize the existing read-only timeout recovery from exact originals."""
+    import base64
+
+    if _r7_original_bound_failure_error(native, failure, transition) is not None:
+        return False
+    try:
+        observation = json.loads(base64.b64decode(native["failed_observation_original_b64"], validate=True))
+        heartbeat = json.loads(base64.b64decode(native["failed_heartbeat_original_b64"], validate=True))
+        error = json.loads(base64.b64decode(native["failed_error_original_b64"], validate=True))
+        details = heartbeat["failure_detail"]
+        site = heartbeat["failure_site"]
+        return (observation["current_error_correlated"] is True
+                and error["terminal_heartbeat_sha256"] == failure["heartbeat_sha256"]
+                and error["retry_at_utc"] is None
+                and error["paper_only"] is True and error["orders"] is False
+                and error["real_money_actions"] is False
+                and all(error[key] == heartbeat[key] for key in ("release_repo_sha", "strategy_sha256"))
+                and site["file"] == "v3_paper_minipc_native_launcher_v1.py"
+                and site["function"] == "authenticated_originalhost_release_provider"
+                and re.fullmatch(r"[A-Z0-9_]{1,80}", error["phase"]) is not None
+                and heartbeat["cycle_status"] == "HOLD_" + error["phase"] + "_VALUEERROR"
+                and details == error["failure"] == {
+                    "kind": "ORIGINALHOST_READBACK_FAILURE_V1", "category": "POWERSHELL_TIMEOUT"}
+                and error["native"] == {})
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _r7_manual_review_exempt(packet, delta, old_stage, stage, native=None):
     """Compare exact staged Python syntax and source positions before reusing scope."""
     transition = packet["same_series_runtime_transition"]
     evidence = packet["affected_component_evidence"]
     if ("failed_predecessor_recovery" in packet
-            or transition["previous"]["strategy_sha256"] != transition["next"]["strategy_sha256"]
-            or any(row["mode"] != "RETAINED" for row in evidence["proofs"].values())
+            and not _r7_review_exempt_readback_failure(native, packet["failed_predecessor_recovery"], transition)):
+        return False
+    if (any(row["mode"] != "RETAINED" for row in evidence["proofs"].values())
             or evidence["transition_scope"]["mode"] not in ("RETAINED_NORMAL_SCOPE", "RETAINED_PRIOR_SCOPE")):
         return False
     if delta and not _r7_manifest_delta_well_formed(delta):
@@ -2015,8 +2048,6 @@ def _r7_component_scope_error(root, packet, series, by_id):
         delta = {p: {"previous_sha256": a.get(p), "next_sha256": b.get(p)}
                  for p in sorted(set(a) | set(b)) if a.get(p) != b.get(p)}
         exempt = packet.get("routine_manual_review_exempt") is True
-        if exempt != _r7_manual_review_exempt(packet, delta, old_stage, stage):
-            return "manual-review mode does not match actual staged scope"
         if (not exempt and not _r7_manifest_delta_well_formed(delta)) or _routine_digest(delta) != evidence["source_delta_sha256"]:
             return "actual complete source delta mismatch"
         for name, choice in evidence["proofs"].items():
@@ -2080,6 +2111,8 @@ def _r7_component_scope_error(root, packet, series, by_id):
                 return "current original bytes differ"
         native = json.loads(base64.b64decode(request["current_native_original_b64"], validate=True))
         reader = json.loads(base64.b64decode(request["current_reader_original_b64"], validate=True))
+        if exempt != _r7_manual_review_exempt(packet, delta, old_stage, stage, native):
+            return "manual-review mode does not match actual staged scope"
         failed = "failed_predecessor_recovery" in packet
         if (combined.get("kind") != "V3_ROUTINE_CURRENT_PRETRANSITION_OBSERVATIONS_V1"
                 or combined.get("release_commit") != successor["repo_sha"]
@@ -3246,7 +3279,7 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
         request_path = safe(root / ("research/routine-current-transition-originals-" + request_pin + ".json"))
         review_path = safe(root / ("research/routine-current-review-" + request_pin + ".json"))
         once(request_path, request_raw)
-        exempt = _r7_manual_review_exempt(packet, delta, old_stage, stage)
+        exempt = _r7_manual_review_exempt(packet, delta, old_stage, stage, native)
         if not exempt:
             template_path = root / ("research/routine-current-review-template-" + request_pin + ".json")
             once(template_path, canonical(_r7_component_review_template(request, request_pin, digest(lograw))))
