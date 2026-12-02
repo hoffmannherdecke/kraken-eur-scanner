@@ -1705,3 +1705,30 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
   Write-Output 'V3_ROUTINE_OBSERVATION_ACK_AND_READER_OFFLINE_PASS'
  }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
 }
+
+
+# The separately authored WORK original cannot be replaced by a comment from
+# another issue/account, or by an unrelated request. No network in this test.
+& {
+ Microsoft.PowerShell.Core\Import-Module -Name (Join-Path $root 'tools/v3-one-time-release-authorization.psm1') -Force -Scope Local -ErrorAction Stop
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ $pin='a'*64
+ $review=[ordered]@{kind='V3_ROUTINE_INDEPENDENT_ORIGINAL_REVIEW_V1';review_request_sha256=$pin;
+  independent_original_receipts_verified=$true;same_series_transition_reviewed=$true;retained_scope_reuse_reviewed=$true}
+ $comment=[pscustomobject]@{id=123;user=[pscustomobject]@{id=331995561;login='hoffmannherdecke'};
+  issue_url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/353';
+  body=($review|ConvertTo-Json -Compress)}
+ $bytes=Assert-V3RoutineIndependentReviewComment $comment $pin
+ Need (([Text.Encoding]::UTF8.GetString($bytes)) -ceq $comment.body) 'INDEPENDENT_REVIEW_ORIGINAL_BYTES_CHANGED'
+ Reject {Assert-V3RoutineIndependentReviewComment $comment ('b'*64)} 'V3_ROUTINE_INDEPENDENT_REVIEW_BINDING_HOLD'
+ $comment.issue_url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/99'
+ Reject {Assert-V3RoutineIndependentReviewComment $comment $pin} 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_HOLD'
+ $comment.issue_url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/353'
+ $comment.user.id=1
+ Reject {Assert-V3RoutineIndependentReviewComment $comment $pin} 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_HOLD'
+ $comment.user.id=331995561
+ $review.retained_scope_reuse_reviewed=$false
+ $comment.body=$review|ConvertTo-Json -Compress
+ Reject {Assert-V3RoutineIndependentReviewComment $comment $pin} 'V3_ROUTINE_INDEPENDENT_REVIEW_BINDING_HOLD'
+ Write-Output 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_OFFLINE_PASS'
+}
