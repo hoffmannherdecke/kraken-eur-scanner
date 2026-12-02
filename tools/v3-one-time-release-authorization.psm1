@@ -327,7 +327,8 @@ function Read-V3ReleaseOriginalOwnerDecision([string]$OriginalUrl,[switch]$UseEx
  return Read-V3ReleaseJson ([Text.Encoding]::UTF8.GetBytes([string]$original.body))
 }
 function Assert-V3ReleaseExactAdmissionFields($Actual,$Expected) {
- if($Actual -isnot [pscustomobject] -or @($Actual.PSObject.Properties).Count -ne $Expected.Count){throw 'V3_RELEASE_ROUTINE_ADMISSION_FIELDS_HOLD'}
+ if($Actual -isnot [pscustomobject] -or @($Actual.PSObject.Properties).Count -ne $Expected.Count -or
+    @($Actual.PSObject.Properties.Name|Where-Object {$_ -cnotin @($Expected.Keys)}).Count){throw 'V3_RELEASE_ROUTINE_ADMISSION_FIELDS_HOLD'}
  foreach($key in $Expected.Keys){
   $p=$Actual.PSObject.Properties[$key];$v=$Expected[$key]
   if($null -eq $p -or ($null -eq $v -and $null -ne $p.Value) -or
