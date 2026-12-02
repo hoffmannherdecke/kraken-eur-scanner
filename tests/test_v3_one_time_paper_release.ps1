@@ -1373,6 +1373,29 @@ try{
  Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
  $hb.operating_level=3;$hb.cycle_status='POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD'
  Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
+ # Feed the exact stopped heartbeat through the real Supervisor and restart guards.
+ $st=$null;$se=$null
+ $superAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'tools/minipc-runtime-supervisor.ps1'),[ref]$st,[ref]$se)
+ Need ($se.Count -eq 0) 'ROUTINE_STOP_SUPERVISOR_PARSE_HOLD'
+ $observer=@($superAst.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+  $n.Name -ceq 'Get-V3PaperSuccessorReadOnlyObservation'},$true))
+ Need ($observer.Count -eq 1) 'ROUTINE_STOP_SUPERVISOR_OBSERVER_MISSING'
+ . ([scriptblock]::Create($observer[0].Extent.Text))
+ $hb.status='STOPPED_BY_OPERATOR';$hb.cycle_status='ROUTINE_STOP_JOURNAL_ACK_DRAINED';$hb.operating_level=0
+ $marker=[pscustomobject]@{successor_task_name='CryptoMiniPC-V3PaperSingleWriter';proposed_successor_series_id=$series;
+  proposed_v3_repo_sha=$commit;proposed_v3_bundle_sha256=$bundle;proposed_v3_strategy_sha256=$strategy;
+  paper_only=$true;orders_enabled=$false;real_money_actions=$false}
+ $stoppedTask=[pscustomobject]@{TaskName='CryptoMiniPC-V3PaperSingleWriter';State='Ready'}
+ $observed=Get-V3PaperSuccessorReadOnlyObservation 'CLOUD_COMMITTED' $marker $stoppedTask $hb $now.UtcDateTime $info
+ Need ($observed.status -ceq 'LOCAL_CONTROLLED_STOP_OBSERVED_NOT_RELEASE_PROOF' -and
+  $observed.v3_auto_restart_authorized -eq $false -and $observed.native_v3_task_action_invoked -eq $false) 'ROUTINE_STOP_SUPERVISOR_BOUNDARY'
+ Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now
+ $info.LastRunTime=$now.AddHours(-1)
+ $drifted=Get-V3PaperSuccessorReadOnlyObservation 'CLOUD_COMMITTED' $marker $stoppedTask $hb $now.UtcDateTime $info
+ Need ($drifted.status -ceq 'HOLD_NATIVE_SUCCESSOR_TASK_NOT_RUNNING') 'ROUTINE_STOP_STALE_SUPERVISOR_ACCEPTED'
+ Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
+ $info.LastRunTime=$now.AddDays(-1)
+ $hb.status='DEGRADED_SCANNER_INPUT';$hb.operating_level=3
  $hb.cycle_status='FOLLOWUP_DEFERRED_MODEL_NOT_FINAL';$hb.runtime_approval_sha256='e'*64
  Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
  $hb.runtime_approval_sha256=$approval
