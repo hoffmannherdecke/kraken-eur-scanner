@@ -9,6 +9,38 @@ $logDir = Join-Path $TradingRoot "Logs"
 $repo = Join-Path $TradingRoot "Repos\kraken-eur-scanner"
 $venvPython = Join-Path $TradingRoot "Runtime\kraken-eur-scanner-venv\Scripts\python.exe"
 
+# Read the existing immutable-as-observed protection report once at the
+# watchdog's original cutoff, not later with an invented health timestamp.
+# The later original task/fence/heartbeat check must still admit its projection.
+# Keep all input bytes private to this process; never create a second journal.
+$paperPositionReportCapture=$null
+try {
+  $source=Join-Path $stateDir "v3-paper-position-protection.json"
+  $before=Get-Item -LiteralPath $source -ErrorAction Stop
+  $limit=2000000
+  if($before.PSIsContainer -or $before.Length -le 0 -or $before.Length -gt $limit){throw "Accounting read bound"}
+  for($item=$before; $null -ne $item; $item=$(if($item -is [IO.FileInfo]){$item.Directory}else{$item.Parent})){
+    if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw "Accounting path bound"}
+  }
+  $size=$before.Length
+  $ticks=$before.LastWriteTimeUtc.Ticks
+  $stream=[IO.File]::Open($source,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+  try {
+    if($stream.Length -ne $size){throw "Accounting changed"}
+    $raw=New-Object byte[] ([int]$size)
+    $offset=0
+    while($offset -lt $raw.Length){
+      $n=$stream.Read($raw,$offset,$raw.Length-$offset)
+      if($n -le 0){throw "Accounting changed"}
+      $offset+=$n
+    }
+    if($stream.ReadByte() -ne -1){throw "Accounting changed"}
+  } finally {$stream.Dispose()}
+  $after=Get-Item -LiteralPath $source -ErrorAction Stop
+  if($after.Length -ne $size -or $after.LastWriteTimeUtc.Ticks -ne $ticks){throw "Accounting changed"}
+  $paperPositionReportCapture=[Convert]::ToBase64String($raw)
+} catch {$paperPositionReportCapture=$null}
+
 New-Item -ItemType Directory -Force -Path $stateDir,$logDir | Out-Null
 
 $checks = [ordered]@{}
@@ -318,6 +350,7 @@ try {
 # Read-only successor diagnostics. A committed local fence retires old
 # intake, not historical aftercare. Never start or change a task here.
 $paperSuccessorObservation=$null
+$paperPositionAccounting=$null
 $v3CommittedFence=$false
 $localV3WriterFault=$null
 try {
@@ -390,6 +423,53 @@ try {
         independent_runtime_proof=$false
       }
       if($unbounded){$paperSuccessorObservation.runtime_scope="V3_PAPER_RUNTIME_UNTIL_REVOKED"}
+      # Accounting only: reuse the already verified active writer binding.
+      # An absent/old/unreconciled report does not affect health or trade state.
+      if($writerBound -and $unbounded -and $null -ne $paperPositionReportCapture){
+        $readerProcess=$null
+        try {
+          $readerPath=Join-Path $PSScriptRoot "minipc_native_accounting_status.py"
+          if(-not (Test-Path -LiteralPath $readerPath -PathType Leaf)){throw "Accounting reader absent"}
+          $writer=Get-Process -Id ([int]$h.pid) -ErrorAction Stop
+          $argsForReader=@('-I','-B',$readerPath,'--trading-root',$TradingRoot,'--series',[string]$h.series_id,
+            '--repo-sha',[string]$h.release_repo_sha,'--bundle-sha',[string]$h.runtime_bundle_sha256,
+            '--strategy-sha',[string]$h.strategy_sha256,'--pid',[string]$h.pid,
+            '--writer-started',$writer.StartTime.ToUniversalTime().ToString('o'),
+            '--watchdog-heartbeat',$stamp.ToString('o'),'--cutoff',$now.ToUniversalTime().ToString('o'),'--captured-report-stdin')
+          if(@($argsForReader | Where-Object { [string]$_ -match '["\r\n]' }).Count -ne 0){throw "Accounting argument bound"}
+          $psi=New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName=$venvPython
+          $psi.Arguments=($argsForReader | ForEach-Object {'"'+([string]$_ -replace '(\\+)$','$1$1')+'"'}) -join ' '
+          $psi.UseShellExecute=$false
+          $psi.CreateNoWindow=$true
+          $psi.RedirectStandardInput=$true
+          $psi.RedirectStandardOutput=$true
+          $psi.RedirectStandardError=$true
+          $readerProcess=New-Object System.Diagnostics.Process
+          $readerProcess.StartInfo=$psi
+          if(-not $readerProcess.Start()){throw "Accounting reader start failed"}
+          $stdout=$readerProcess.StandardOutput.ReadToEndAsync()
+          $stderr=$readerProcess.StandardError.ReadToEndAsync()
+          # Async bounded transport: the only child is the read-only reader.
+          $send=$readerProcess.StandardInput.WriteLineAsync($paperPositionReportCapture)
+          if(-not $send.Wait(3000)){throw "Accounting reader input timeout"}
+          $readerProcess.StandardInput.Close()
+          if(-not $readerProcess.WaitForExit(5000)){throw "Accounting reader timeout"}
+          $rawProjection=$stdout.GetAwaiter().GetResult()
+          if($readerProcess.ExitCode -eq 0 -and $rawProjection.Length -le 2000000){
+            $candidateProjection=$rawProjection | ConvertFrom-Json -ErrorAction Stop
+            if($candidateProjection.verified -eq $true -and $candidateProjection.series_id -ceq [string]$h.series_id){
+              $paperPositionAccounting=$candidateProjection
+            }
+          }
+        } catch {$paperPositionAccounting=$null}
+        finally {
+          if($null -ne $readerProcess){
+            try {if(-not $readerProcess.HasExited){$readerProcess.Kill()}} catch {}
+            $readerProcess.Dispose()
+          }
+        }
+      }
       $writerDetail="local task/process/heartbeat match="+$ok+" age_sec="+[math]::Round($age,1)
       if($null -ne $level){$writerDetail+=" operating_level="+$level}
       if($ok){$localV3WriterFault=$false}
@@ -1233,6 +1313,7 @@ $report = [ordered]@{
   state_reason_codes = @($stateReasonCodes)
   checks = $checks
   paper_successor_observation = $paperSuccessorObservation
+  paper_position_accounting = $paperPositionAccounting
   native_task_readback = [ordered]@{
     kind = "MINIPC_NATIVE_TASK_READBACK_V1"
     observations = $nativeTaskReadback
