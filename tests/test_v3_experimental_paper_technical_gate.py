@@ -1984,6 +1984,38 @@ class R7RoutinePreparationTests(unittest.TestCase):
         t["previous_release_packet_sha256"]=self.pin(previous)
         self.assertIsNone(g._r7_routine_anchor(previous,t,series))
 
+    def test_independent_original_envelope_requires_exact_review(self):
+        g = technical_gate
+        transition = dict(kind="V3_SAME_SERIES_RUNTIME_TRANSITION_V1", series_id="PAPER-V3-20261124T140152Z")
+        host = dict(source_id="fixture-host", observed_at_utc="2026-12-02T09:00:00Z")
+        cloud = dict(source_id="fixture-cloud", observed_at_utc="2026-12-02T09:00:01Z")
+        request = dict(kind="V3_ROUTINE_INDEPENDENT_REVIEW_REQUEST_V1", transition=transition,
+                       retained_normal_scope_packet_sha256="a"*64, retained_normal_scope_proof_sha256="b"*64,
+                       host=host, cloud=cloud, independent_review_present=False)
+        review = dict(kind="V3_ROUTINE_INDEPENDENT_ORIGINAL_REVIEW_V1", source_id="fixture-work",
+                      review_request_sha256=self.pin(request), transition=transition,
+                      retained_normal_scope_packet_sha256="a"*64, retained_normal_scope_proof_sha256="b"*64,
+                      independent_original_receipts_verified=True, same_series_transition_reviewed=True,
+                      retained_scope_reuse_reviewed=True,
+                      verified_receipt_sha256={"MINIPC_PHYSICAL":self.pin(host),"SUPABASE_CLOUD":self.pin(cloud)})
+        envelope = g._routine_original_envelope(request, review)
+        self.assertEqual([x["origin"] for x in envelope["source_originals"]],
+                         ["MINIPC_PHYSICAL","SUPABASE_CLOUD","WORK"])
+        self.assertEqual(envelope["source_originals"][2]["original_record"], review)
+        self.assertEqual(envelope["source_originals"][2]["original_sha256"], self.pin(review))
+        self.assertFalse(request["independent_review_present"])
+        for bad in ({}, dict(review, retained_scope_reuse_reviewed=False),
+                    dict(review, review_request_sha256="0"*64),
+                    dict(review, retained_normal_scope_packet_sha256="0"*64)):
+            with self.assertRaisesRegex(ValueError, "INDEPENDENT_REVIEW_REQUIRED"):
+                g._routine_original_envelope(request, bad)
+        for bad in (dict(review, source_id=host["source_id"]),
+                    dict(review, verified_receipt_sha256={"MINIPC_PHYSICAL":"0"*64,"SUPABASE_CLOUD":self.pin(cloud)})):
+            with self.assertRaisesRegex(ValueError, "INDEPENDENT_REVIEW_BINDING_HOLD"):
+                g._routine_original_envelope(request, bad)
+        with self.assertRaisesRegex(ValueError, "INDEPENDENT_REVIEW_REQUIRED"):
+            g._routine_original_envelope(dict(request, cloud=dict(cloud, observed_at_utc="2026-12-02T09:00:02Z")), review)
+
     def test_preparation_preserves_originals_and_holds_without_current_witness(self):
         g=technical_gate
         series="PAPER-V3-20261124T140152Z"
