@@ -115,6 +115,12 @@ def load_native_runtime_snapshot(*, repo_sha: str, proposed_series_id: str):
     import importlib
     native = importlib.import_module("paper_evaluator.v3_paper_minipc_native_launcher_v1")
     native._require_staged_v3_source_manifest(repo_sha=repo_sha)
+    # Optional economics consumes only bytes retained by the authenticated
+    # staged loader. It never imports tools from a mutable working directory.
+    native._PAPER_ECONOMICS_SOURCES = MappingProxyType({
+        name: raw for name, raw in source.items() if name.startswith("tools/r7_strategy/") or
+        name == "paper_evaluator/v3_paper_position_protection_v1.py"
+    })
     # Import the entire existing static closure, including deferred strategy
     # modules. The readonly CLI prohibits network/process/write effects.
     for rel in manifest["static_transitive_closure_files"]:
@@ -2492,6 +2498,40 @@ def _scanner_expiry_is_durable(scan, candidate, series_id, journal):
         return False
 
 
+def _paper_economics_aftercare(*, sources, spec, params, state):
+    """Run offline research on retained release bytes, outside trade decisions."""
+    prefix = "tools/r7_strategy/"
+    loaded = {}
+
+    def component(name):
+        if name not in loaded:
+            path = prefix + name
+            namespace = {"__name__": "_v3_paper_economics", "__file__": path}
+            exec(compile(sources[path], path, "exec", dont_inherit=True), namespace)
+            namespace["components"] = component
+            loaded[name] = namespace
+        return loaded[name]
+
+    try:
+        api = component("R7-Paper-Nachbetrachtung.py")
+        trial = json.loads(sources[prefix + "R7-Parametervergleich-P1-P2-v1.json"])
+        native = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
+        if native is None:
+            return
+        trial["source_commit"] = spec["repo_sha"]
+        # The staged bootstrap already verified the full source bytes.
+        raw = sources["paper_evaluator/v3_paper_position_protection_v1.py"]
+        trial["native_position_module_git_blob"] = hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()
+        api["evaluate_native_aftercare"](native, trial,
+            {"repo_sha":spec["repo_sha"],"series_id":spec["series_id"]},
+            params["journal"],params["ack_file"],params["capture_dir"],
+            params["capture_dir"],state,120,latest_only=True)
+    except Exception:
+        # Filesystem races, incomplete evidence and replay errors are isolated
+        # from the authenticated owner, its heartbeat and protective decisions.
+        return
+
+
 def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     """One existing Windows Task process, repeatedly using its locked phases."""
     if packet.get("primary_decision_route") != FREE_RULE_ROUTE:
@@ -2517,6 +2557,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     checked = {}
     attempted = set()
     next_retry = None
+    economics_worker = None
+    economics_due = 0.0
     if not unbounded and (type(max_days) is not int or not 1 <= max_days <= 21):
         raise ValueError("repeated V3 Paper requires a signed finite observation scope")
     heartbeat = state / "v3-paper-single-writer-heartbeat.json"
@@ -2709,6 +2751,18 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # erase a durable close or make the next cycle close twice.
                     # All existing authority and relay guards remain mandatory.
                     run_phase("CLOUD_RECEIPT_ACK")
+                    sources = globals().get("_PAPER_ECONOMICS_SOURCES", {})
+                    if (unbounded and sources and time.monotonic() >= economics_due
+                            and (economics_worker is None or not economics_worker.is_alive())):
+                        economics_due = time.monotonic() + 1800
+                        try:
+                            from threading import Thread
+                            economics_worker = Thread(target=_paper_economics_aftercare,
+                                kwargs={"sources":sources,"spec":spec,"params":params,"state":state},
+                                name="v3-paper-economics",daemon=True)
+                            economics_worker.start()
+                        except Exception:
+                            economics_worker = None
                     if sweep is not None:
                         moment = _originalhost_wall_clock_utc()
                         protection_ok = protection_ok and all(

@@ -50,7 +50,7 @@ def observed_sweep(native, observation_dir, **kwargs):
 
 
 def evaluate_native_aftercare(native, trial, runtime_identity, journal, ack_file,
-                              observation_dir, snapshot_dir, output, horizon_minutes):
+                              observation_dir, snapshot_dir, output, horizon_minutes, *, latest_only=False):
     """Call from existing aftercare after journal/ACK reconciliation. No manual export."""
     if runtime_identity["repo_sha"] != trial["source_commit"]:
         raise ValueError("Trial does not match the deployed source identity")
@@ -75,7 +75,7 @@ def evaluate_native_aftercare(native, trial, runtime_identity, journal, ack_file
                 "runtime":runtime_identity,"packet_position_execution_contract_count":0,
                 "original_sha256":{"ack":hashlib.sha256(ack).hexdigest()},
                 "journal_count":count,"capture_count":0}))
-        return evaluate_aftercare(native,trial,archive,observation_dir,snapshot_dir,output,horizon_minutes)
+        return evaluate_aftercare(native,trial,archive,observation_dir,snapshot_dir,output,horizon_minutes,latest_only=latest_only)
 
 
 def optional_aftercare(evaluate, *args, **kwargs):
@@ -100,7 +100,7 @@ def parameter_check(native, trial, envelope, series, strategy_hash, profile):
                 "PaperSignPositionParameters","PaperStagePositionParameters"]}
 
 
-def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, output, horizon_minutes):
+def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, output, horizon_minutes, *, latest_only=False):
     adapter = components("R7-Paper-Beobachtung.py")
     api = components("R7-Originaldaten-Vergleich-v2.py")
     replay = components("R7-Paper-Wirtschaftsreplay.py")
@@ -124,7 +124,8 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
               "verified_supplemental_snapshots":manifest["byte_verified_supplemental_snapshots"],
               "observations":matched,"economic_report":scorer["evaluate"](matched)}
     raw = adapter["encode"](result)
-    path = output/("R7-Wirkung-"+hashlib.sha256(raw).hexdigest()+".json")
+    path = output/("R7-Wirkung-aktuell.json" if latest_only else
+                   "R7-Wirkung-"+hashlib.sha256(raw).hexdigest()+".json")
     # Publish a completely written report. Concurrent identical runs converge.
     with tempfile.NamedTemporaryFile(dir=output,delete=False) as handle:
         temp = Path(handle.name)
