@@ -30,10 +30,11 @@ if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-Stri
  Assert-V3EntryTaskMode 'Prepare' 'Ready' $false $false $false
  Assert-V3EntryTaskMode 'Update' 'Running' $false $false $false
  Assert-V3EntryTaskMode 'Update' 'Ready' $true $true $true
+ Assert-V3EntryTaskMode 'Update' 'Ready' $false $true $false
+ Assert-V3EntryTaskMode 'Update' 'Ready' $false $false $false
  foreach($case in @(
    @{mode='Prepare';state='Disabled';plan=$false;id=$false;admission=$false;error='V3_ENTRY_PREPARE_REQUIRES_SUPPORTED_PREDECESSOR'},
    @{mode='Prepare';state='Ready';plan=$true;id=$false;admission=$false;error='V3_ENTRY_PREPARE_REQUIRES_SUPPORTED_PREDECESSOR'},
-   @{mode='Update';state='Ready';plan=$false;id=$true;admission=$false;error='V3_ENTRY_FAILED_PREDECESSOR_REQUIRES_VALIDATED_RECOVERY_PLAN_AND_RELEASE_ID'},
    @{mode='Update';state='Ready';plan=$true;id=$false;admission=$false;error='V3_ENTRY_FAILED_PREDECESSOR_REQUIRES_VALIDATED_RECOVERY_PLAN_AND_RELEASE_ID'},
    @{mode='Update';state='Disabled';plan=$true;id=$true;admission=$true;error='V3_ENTRY_NATIVE_PREDECESSOR_STATE_HOLD'},
    @{mode='Update';state='Running';plan=$false;id=$true;admission=$true;error='V3_ENTRY_ADMISSION_REQUIRES_PRECOMMIT_PLAN'}
@@ -48,11 +49,35 @@ $recoveryAst=[System.Management.Automation.Language.Parser]::ParseFile(
  (Join-Path $repo 'tools/v3-one-time-paper-same-series.ps1'),[ref]$entryTokens,[ref]$entryErrors)
 if(@($entryErrors).Count){throw ('V3_RECOVERY_OBSERVATION_PARSE_FAILED '+($entryErrors|Out-String))}
 & {
- foreach($name in @('Convert-V3SameSeriesFailureUtc','Assert-V3RoutineFailedObservationIdentity')){
+ foreach($name in @('Convert-V3SameSeriesFailureUtc','Assert-V3RoutineFailedObservationIdentity','Assert-V3OriginalBoundFailurePlan','Assert-V3OriginalBoundFailurePacket','Get-V3RoutinePredecessorTaskState')){
   $functions=@($recoveryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true))
   if($functions.Count -ne 1){throw ('V3_RECOVERY_OBSERVATION_FUNCTION_MISSING '+$name)}
   . ([scriptblock]::Create($functions[0].Extent.Text))
  }
+ # Synthetic plan only: state selection is never runtime authorization.
+ $failure=[pscustomobject]@{kind='V3_ORIGINAL_BOUND_FAILED_PREDECESSOR_V1';
+  heartbeat_sha256=('a'*64);readback_error_sha256=$null;observation_sha256=('b'*64);
+  last_task_result=1;last_run_utc='2026-12-01T10:00:00Z'}
+ Assert-V3OriginalBoundFailurePlan $failure
+ Assert-V3OriginalBoundFailurePacket $failure $failure
+ if((Get-V3RoutinePredecessorTaskState ([pscustomobject]@{previous_failed_writer=$failure})) -cne 'Ready'){
+  throw 'V3_ORIGINAL_BOUND_WRONG_STATE'
+ }
+ foreach($case in @(
+  @{key='last_task_result';value=0},
+  @{key='heartbeat_sha256';value='bad'},
+  @{key='observation_sha256';value='bad'},
+  @{key='kind';value='UNCLASSIFIED'},
+  @{key='last_run_utc';value='not-a-date'}
+ )){
+  $bad=$failure.PSObject.Copy();$bad.($case.key)=$case.value;$caught=$false
+  try{Assert-V3OriginalBoundFailurePlan $bad}catch{$caught=$true}
+  if(-not $caught){throw ('V3_ORIGINAL_BOUND_BAD_PLAN_ACCEPTED '+$case.key)}
+ }
+ $bad=$failure.PSObject.Copy();$bad.observation_sha256='c'*64;$caught=$false
+ try{Assert-V3OriginalBoundFailurePacket $failure $bad}catch{$caught=$true}
+ if(-not $caught){throw 'V3_ORIGINAL_BOUND_WRONG_PACKET_ACCEPTED'}
+
  $last=[datetimeoffset]::Parse('2026-12-01T10:00:00Z')
  $now=[datetimeoffset]::Parse('2026-12-02T10:00:00Z')
  $tr=[pscustomobject]@{series_id='PAPER-V3-20261124T140152Z';previous=[pscustomobject]@{repo_sha=('a'*40);bundle_sha256=('b'*64);strategy_sha256=('c'*64)}}
