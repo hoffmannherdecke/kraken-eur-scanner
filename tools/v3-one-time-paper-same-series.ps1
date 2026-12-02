@@ -471,6 +471,35 @@ function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transiti
   $original=Get-V3RoutineOriginalPredecessor $Plan $Transition $oldRoot
   $retained=Read-V3SameSeriesTradingBytes (Join-Path (Split-Path $Plan.release_packet_path -Parent) 'research\same-series-previous-release-packet.json')
   if((Get-V3ReleaseSha256 $retained) -cne (Get-V3ReleaseSha256 $original.packet)){throw 'V3_ROUTINE_PRIOR_ORIGINAL_PACKET_COPY_HOLD'}
+  # Direct native invocation must not bypass the separately published WORK
+  # review. The current effectful phase still has its own fresh signed reader.
+  $research=Join-Path (Split-Path $Plan.release_packet_path -Parent) 'research'
+  $requestRaw=Read-V3SameSeriesTradingBytes (Join-Path $research 'routine-current-transition-originals.json') 65536
+  $requestPin=Get-V3ReleaseSha256 $requestRaw
+  $source=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3SameSeriesTradingBytes (Join-Path $research 'routine-current-review.source.json') 4096)
+  if([string]$source.kind -cne 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1' -or
+     [string]$source.review_request_sha256 -cne $requestPin -or [string]$source.comment_id -cnotmatch '^[1-9][0-9]{0,18}$'){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_PIN_HOLD'}
+  $originalReview=Read-V3RoutineOwnerComment ('https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+[string]$source.comment_id)
+  $reviewRaw=Assert-V3RoutineIndependentReviewComment $originalReview $requestPin
+  if((Get-V3ReleaseSha256 $reviewRaw) -cne [string]$source.review_sha256 -or
+     (Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes (Join-Path $research 'routine-current-review.json') 65536)) -cne [string]$source.review_sha256){
+   throw 'V3_ROUTINE_INDEPENDENT_REVIEW_CHANGED_HOLD'
+  }
+  $request=Read-V3ReleaseJson -ObjectScopedKeys $requestRaw
+  $readerBytes=[Convert]::FromBase64String([string]$request.current_reader_original_b64)
+  $readerCms=[Convert]::FromBase64String([string]$request.current_reader_cms_original_b64)
+  if($readerBytes.Length -lt 1 -or $readerBytes.Length -gt 4096 -or $readerCms.Length -lt 1 -or $readerCms.Length -gt 32768){throw 'V3_ROUTINE_ORIGINAL_READER_SIZE_HOLD'}
+  Assert-V3ReleaseCms $readerBytes $readerCms ([string]$original.auth.claims.bindings.reader_certificate_sha256)
+  $reader=Read-V3ReleaseJson -ObjectScopedKeys $readerBytes
+  if([string]$reader.kind -cne 'V3_PAPER_RELEASE_EPOCH_READER_V1' -or
+     [string]$reader.plan_sha256 -cne [string]$Plan.previous_plan_sha256 -or
+     [string]$reader.successor_series_id -cne [string]$Transition.series_id -or
+     [string]$reader.state -cne 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE'){
+   throw 'V3_ROUTINE_ORIGINAL_READER_BINDING_HOLD'
+  }
+  foreach($key in @('repo_sha','bundle_sha256','strategy_sha256')){
+   if([string]$reader.$key -cne [string]$Transition.previous.$key){throw 'V3_ROUTINE_ORIGINAL_READER_RUNTIME_HOLD'}
+  }
  }
  # Same existing six-proof validator; no synthetic PASS and no runtime dispatch.
  $code="import sys,json,hashlib; from pathlib import Path; r=Path(sys.argv[1]); sys.path.insert(0,str(r)); from tools import v3_experimental_paper_technical_gate as g; p=Path(sys.argv[2]); t=Path(sys.argv[3]); pb=p.read_bytes(); tb=t.read_bytes(); o=json.loads(pb); v=json.loads(tb); c=lambda x:json.dumps(x,sort_keys=True,separators=(',',':'),allow_nan=False).encode('utf-8'); assert sys.flags.optimize==0 and Path(g.__file__).resolve()==(r/'tools/v3_experimental_paper_technical_gate.py').resolve() and hashlib.sha256(pb).hexdigest()==sys.argv[4] and hashlib.sha256(tb).hexdigest()==sys.argv[5] and tb==c(v) and hashlib.sha256(c(o)).hexdigest()==sys.argv[6] and o['same_series_runtime_transition']==v and 'historical_proof_reuse' not in o; e=g.validate_experimental_paper_packet(p.parent,'V3-EXPERIMENTAL-PAPER-20261011-ALL-LESSONS-001',o,postcas_runtime_series=v['series_id']); print(json.dumps({'errors':e})); sys.exit(2 if e else 0)"
@@ -1713,7 +1742,12 @@ function Read-V3RoutinePreparationOnNotebook([string]$Root,[string]$Commit,[stri
  $prep=$share+'-READONLY-PREPARATION'
  $clock=[Diagnostics.Stopwatch]::StartNew()
  $read=$false
+ $reviewNotice=$false
  do{
+  if(-not $reviewNotice -and (Test-Path -LiteralPath (Join-Path $prep 'transition.review.request.json') -PathType Leaf)){
+   Write-Host ('NOTEBOOK: unabhaengiger Originalreview wird im bestehenden Verfahren eingeholt. Datei: '+(Join-Path $prep 'transition.review.request.json'))
+   $reviewNotice=$true
+  }
   if(Test-Path -LiteralPath (Join-Path $share 'handoff.ready.json') -PathType Leaf){return $true}
   if(Test-Path -LiteralPath (Join-Path $prep 'preparation.completed.json') -PathType Leaf){
    $completed=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $prep 'preparation.completed.json' 16384)
@@ -1795,6 +1829,91 @@ function Get-V3RoutinePretransitionCloudReader($Original,[byte[]]$OldPlan,[byte[
  $ctx=[pscustomobject]@{id=$Id;series=[string]$Transition.series_id;readerpin=[string]$Original.auth.claims.bindings.reader_certificate_sha256}
  $receipt=Assert-V3RoutineObservationReader $ctx $rr $rc $OldPlan $Transition.previous
  return [pscustomobject]@{raw=$rr;cms=$rc;receipt=$receipt}
+}
+# WORK review is an external original, not a local signature or a second
+# personal package approval. Use the existing #353 review lane and bounded
+# original-comment reader; never create a successful review locally.
+function Assert-V3RoutineIndependentReviewComment($Comment,[string]$RequestPin) {
+ if([string]$Comment.id -cnotmatch '^[1-9][0-9]{0,18}$' -or
+    [string]$Comment.user.id -cne '331995561' -or
+    [string]$Comment.user.login -cne 'hoffmannherdecke' -or
+    [string]$Comment.issue_url -cne 'https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/353'){
+  throw 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_HOLD'
+ }
+ $bytes=[Text.UTF8Encoding]::new($false,$true).GetBytes([string]$Comment.body)
+ if($bytes.Length -lt 1 -or $bytes.Length -gt 65536){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_SIZE_HOLD'}
+ $review=Read-V3ReleaseJson -ObjectScopedKeys $bytes
+ if([string]$review.kind -cne 'V3_ROUTINE_INDEPENDENT_ORIGINAL_REVIEW_V1' -or
+    [string]$review.review_request_sha256 -cne $RequestPin -or
+    $review.independent_original_receipts_verified -isnot [bool] -or -not $review.independent_original_receipts_verified -or
+    $review.same_series_transition_reviewed -isnot [bool] -or -not $review.same_series_transition_reviewed -or
+    $review.retained_scope_reuse_reviewed -isnot [bool] -or -not $review.retained_scope_reuse_reviewed){
+  throw 'V3_ROUTINE_INDEPENDENT_REVIEW_BINDING_HOLD'
+ }
+ return ,$bytes
+}
+function Receive-V3RoutineIndependentOriginalReview($Result,[string]$Id,[int]$Wait) {
+ $path=[string]$Result.independent_review_request_path
+ $pin=[string]$Result.independent_review_request_sha256
+ $raw=Read-V3SameSeriesTradingBytes $path 65536
+ if((Get-V3ReleaseSha256 $raw) -cne $pin){throw 'V3_ROUTINE_INDEPENDENT_REQUEST_BYTES_HOLD'}
+ $request=Read-V3ReleaseJson -ObjectScopedKeys $raw
+ $research=Split-Path $path -Parent
+ $reviewPath=Join-Path $research 'routine-current-review.json'
+ $sourcePath=Join-Path $research 'routine-current-review.source.json'
+ $prep=(Get-V3RoutineHandoffDirectory 'MiniPC' $Id)+'-READONLY-PREPARATION'
+ $shared=Join-Path $prep 'transition.review.request.json'
+ if(Test-Path -LiteralPath $shared){
+  if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $shared 65536)) -cne $pin){throw 'V3_ROUTINE_INDEPENDENT_REQUEST_TRANSFER_HOLD'}
+ }else{Write-V3RoutineNewBytes $shared $raw}
+ Write-Host ('MINIPC: unabhaengiger Originalreview erforderlich; keine weitere persoenliche Paketfreigabe. Datei: '+$path)
+ Write-Host ('Review-Request SHA256: '+$pin)
+ $clock=[Diagnostics.Stopwatch]::StartNew()
+ $nextPoll=0
+ do{
+  $comment=$null
+  if(Test-Path -LiteralPath $sourcePath -PathType Leaf){
+   $source=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3SameSeriesTradingBytes $sourcePath 4096)
+   if([string]$source.review_request_sha256 -cne $pin -or [string]$source.comment_id -cnotmatch '^[1-9][0-9]{0,18}$'){
+    throw 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_PIN_HOLD'
+   }
+   $comment=Read-V3RoutineOwnerComment ('https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+[string]$source.comment_id)
+   $bytes=Assert-V3RoutineIndependentReviewComment $comment $pin
+   if((Get-V3ReleaseSha256 $bytes) -cne [string]$source.review_sha256){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_CHANGED_HOLD'}
+  }elseif($clock.Elapsed.TotalSeconds -ge $nextPoll){
+   # Three recent original comments only, no paging or history sweep.
+   $since=[datetime]::UtcNow.AddMinutes(-4).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+   $url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/353/comments?per_page=3&page=1&since='+[uri]::EscapeDataString($since)
+   $rows=@(Read-V3RoutineOwnerComment $url)
+   if($rows.Count -gt 3){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_WINDOW_HOLD'}
+   $matches=@()
+   foreach($row in $rows){
+    try{
+     $body=Read-V3ReleaseJson -ObjectScopedKeys ([Text.UTF8Encoding]::new($false,$true).GetBytes([string]$row.body))
+     if([string]$body.kind -ceq 'V3_ROUTINE_INDEPENDENT_ORIGINAL_REVIEW_V1' -and [string]$body.review_request_sha256 -ceq $pin){
+      $null=Assert-V3RoutineIndependentReviewComment $row $pin
+      $matches+=,$row
+     }
+    }catch{}
+   }
+   if($matches.Count -gt 1){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_AMBIGUOUS_HOLD'}
+   if($matches.Count -eq 1){$comment=$matches[0];$bytes=Assert-V3RoutineIndependentReviewComment $comment $pin}
+   $nextPoll=$clock.Elapsed.TotalSeconds+$(if($clock.Elapsed.TotalMinutes -lt 5){30}else{120})
+  }
+  if($null -ne $comment){
+   $source=[ordered]@{kind='V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1';review_request_sha256=$pin;
+    comment_id=[string]$comment.id;review_sha256=(Get-V3ReleaseSha256 $bytes);
+    original_review_url=('https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/353#issuecomment-'+[string]$comment.id)}
+   if(-not (Test-Path -LiteralPath $sourcePath)){Write-V3RoutineNewBytes $sourcePath (ConvertTo-V3RoutineBytes $source)}
+   if(Test-Path -LiteralPath $reviewPath){
+    if((Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes $reviewPath)) -cne $source.review_sha256){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_LOCAL_DRIFT_HOLD'}
+   }else{Write-V3RoutineNewBytes $reviewPath $bytes}
+   Write-Host ('MINIPC: unabhaengiger Originalreview automatisch uebernommen: '+$source.original_review_url)
+   return $true
+  }
+  Start-Sleep -Seconds 1
+ }while($clock.Elapsed.TotalSeconds -lt $Wait)
+ return $false
 }
 function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit,[string]$Id='', [int]$Wait=1800) {
  Assert-V3PaperOriginalHost 'PaperSameSeriesRebind' $Root $Commit
@@ -1895,7 +2014,14 @@ function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit,[s
  $identityPath=Join-Path $directory 'runtime-identity.json'
  if(-not (Test-Path -LiteralPath $identityPath -PathType Leaf)){
   Write-Host 'MINIPC: native inaktive Runtime-Identitaet'
-  $wire=@(& $py -I -B (Join-Path $Root 'paper_evaluator/v3_paper_minipc_native_launcher_v1.py') --runtime-identity-readonly --expected-source-sha $Commit --proposed-v3-series $old.series_id)
+  $identityProgram=@'
+import sys,runpy
+root=sys.argv[1]
+sys.path.insert(0,root)
+sys.argv=["v3_paper_minipc_native_launcher_v1"]+sys.argv[2:]
+runpy.run_module("paper_evaluator.v3_paper_minipc_native_launcher_v1",run_name="__main__")
+'@
+  $wire=@($identityProgram | & $py -I -B - $Root --runtime-identity-readonly --expected-source-sha $Commit --proposed-v3-series $old.series_id)
   if($LASTEXITCODE -ne 0 -or $wire.Count -ne 1){throw 'V3_ROUTINE_PREPARATION_NATIVE_IDENTITY_HOLD'}
   [void](New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop)
   Write-V3RoutineNewBytes $identityPath ([Text.UTF8Encoding]::new($false,$true).GetBytes([string]$wire[0]))
@@ -1909,13 +2035,33 @@ sys.path.insert(0,str(root))
 from tools import v3_experimental_paper_technical_gate as g
 assert Path(g.__file__).resolve()==(root/'tools/v3_experimental_paper_technical_gate.py').resolve()
 identity=json.loads(Path(sys.argv[4]).read_bytes())
-result=g.prepare_r7_routine_release_evidence(root,Path(sys.argv[2]),sys.argv[3],identity)
+result=g.prepare_r7_routine_release_evidence(root,Path(sys.argv[2]),sys.argv[3],identity,
+    Path(sys.argv[5]) if len(sys.argv)>5 else None,sys.argv[6] if len(sys.argv)>6 else None)
 print(json.dumps(result,separators=(',',':')))
 '@
  Write-Host 'MINIPC: Originalnachweise und exakte Releasebindung'
- $wire=@($code | & $py -I -B - $Root $spec.release_packet $transition.previous_release_packet_sha256 $identityPath)
+ $argv=@($Root,$spec.release_packet,$transition.previous_release_packet_sha256,$identityPath)
+ if($null -ne $cloud){$argv+=@($combinedPath,$combinedPin)}
+ $reviewPath=Join-Path $directory 'research\routine-current-review.json'
+ $requestPath=Join-Path $directory 'research\routine-current-transition-originals.json'
+ # When resuming an existing reviewed request, verify the original comment
+ # again before the pure assembler can consume the locally cached bytes.
+ if($Id -and (Test-Path -LiteralPath $reviewPath -PathType Leaf)){
+  if(-not (Test-Path -LiteralPath $requestPath -PathType Leaf)){throw 'V3_ROUTINE_INDEPENDENT_REQUEST_MISSING_HOLD'}
+  $reqpin=Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes $requestPath 65536)
+  $cached=[pscustomobject]@{independent_review_request_path=$requestPath;independent_review_request_sha256=$reqpin}
+  if(-not (Receive-V3RoutineIndependentOriginalReview $cached $Id $Wait)){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_PENDING'}
+ }
+ $wire=@($code | & $py -I -B - @argv)
  if($LASTEXITCODE -ne 0 -or $wire.Count -ne 1){throw 'V3_ROUTINE_PREPARATION_EVIDENCE_HOLD'}
  $result=$wire[0]|ConvertFrom-Json -ErrorAction Stop
+ if($Id -and [string]$result.status -ceq 'HOLD_INDEPENDENT_ORIGINAL_REVIEW_REQUIRED'){
+  if(Receive-V3RoutineIndependentOriginalReview $result $Id $Wait){
+   $wire=@($code | & $py -I -B - @argv)
+   if($LASTEXITCODE -ne 0 -or $wire.Count -ne 1){throw 'V3_ROUTINE_PREPARATION_REVIEWED_EVIDENCE_HOLD'}
+   $result=$wire[0]|ConvertFrom-Json -ErrorAction Stop
+  }
+ }
  if([string]$result.transition.next.repo_sha -cne $Commit -or
     [string]$result.transition.previous.repo_sha -cne [string]$old.repo_sha){throw 'V3_ROUTINE_PREPARATION_TRANSITION_HOLD'}
  Set-V3RoutineField $result 'current_native_observation_path' $observationPath

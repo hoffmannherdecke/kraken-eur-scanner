@@ -303,7 +303,14 @@ if($RoutineSeriesId){
  $native=Join-Path $trading 'Runtime\kraken-eur-scanner-venv\Scripts\python.exe'
  Need ((Fingerprint $native) -ceq '72b29481593c5da37c99248c82777fbfb56217ea7809b771bc760d0a9ecb179b') 'original runtime interpreter identity'
  $clock=[Diagnostics.Stopwatch]::StartNew()
- $identity=@(& $native -I -B (Join-Path $target 'paper_evaluator/v3_paper_minipc_native_launcher_v1.py') --runtime-identity-readonly --expected-source-sha $ExpectedSourceSha --proposed-v3-series $RoutineSeriesId)
+ $identityProgram=@'
+import sys,runpy
+root=sys.argv[1]
+sys.path.insert(0,root)
+sys.argv=["v3_paper_minipc_native_launcher_v1"]+sys.argv[2:]
+runpy.run_module("paper_evaluator.v3_paper_minipc_native_launcher_v1",run_name="__main__")
+'@
+ $identity=@($identityProgram | & $native -I -B - $target --runtime-identity-readonly --expected-source-sha $ExpectedSourceSha --proposed-v3-series $RoutineSeriesId)
  Need ($LASTEXITCODE -eq 0 -and $identity.Count -eq 1) 'native readonly identity failed'
  $id=$identity[0]|ConvertFrom-Json
  $pin=Fingerprint (Join-Path $target 'v3-paper-inactive-source-manifest.json')
@@ -322,5 +329,51 @@ if($RoutineSeriesId){
  $report['manifest_sha256']=$pin
  $report['runtime_identity']=$id
  $report['identity_measurement_seconds']=[math]::Round($clock.Elapsed.TotalSeconds,1)
+ # The existing proof adapter requires the actual output of targeted
+ # regression on the exact current source. No full test suite is repeated.
+ $research=Join-Path $evidence 'research'
+ [void](New-Item -ItemType Directory -Path $research -Force -ErrorAction Stop)
+ Need (-not [bool]((Get-Item -LiteralPath $research -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) 'unsafe regression evidence directory'
+ $logPath=Join-Path $research 'routine-current-regression.txt'
+ $metaPath=Join-Path $research 'routine-current-regression-source.json'
+ if((Test-Path -LiteralPath $logPath) -or (Test-Path -LiteralPath $metaPath)){
+  $meta=Get-Content -LiteralPath $metaPath -Raw -ErrorAction Stop|ConvertFrom-Json
+  Need ($meta.source_commit -ceq $ExpectedSourceSha -and $meta.manifest_sha256 -ceq $pin -and
+        (Fingerprint $logPath) -ceq $meta.output_sha256) 'existing regression evidence differs'
+ }else{
+  $program=@'
+import sys,types,unittest,io,json
+root=sys.argv[1]
+sys.path.insert(0,root)
+tests=types.ModuleType("tests")
+tests.__path__=[root+"/tests"]
+sys.modules["tests"]=tests
+names=[
+ "tests.test_v3_paper_native_owner_launcher_v1.R7AftercareRestartRecoveryTests.test_strict_marker_only_and_bounded_attempts",
+ "tests.test_v3_experimental_paper_technical_gate.R7RoutinePreparationTests.test_exact_prior_scope_and_no_generic_recovery",
+ "tests.test_v3_experimental_paper_technical_gate.R7RoutinePreparationTests.test_independent_original_envelope_requires_exact_review",
+]
+buf=io.StringIO()
+result=unittest.TextTestRunner(stream=buf,verbosity=2).run(unittest.defaultTestLoader.loadTestsFromNames(names))
+print(json.dumps(dict(log=buf.getvalue(),tests_run=result.testsRun,failures=len(result.failures),errors=len(result.errors),skipped=len(result.skipped))))
+sys.exit(0 if result.wasSuccessful() and result.testsRun==len(names) and not result.skipped else 1)
+'@
+  $out=@($program | & $native -I -B - $source)
+  if($LASTEXITCODE -ne 0 -or $out.Count -ne 1){throw ('V3_ROUTINE_TARGETED_REGRESSION_HOLD: '+($out -join [Environment]::NewLine))}
+  $reg=$out[0]|ConvertFrom-Json -ErrorAction Stop
+  Need ($reg.tests_run -eq 3 -and $reg.failures -eq 0 -and $reg.errors -eq 0 -and $reg.skipped -eq 0) 'targeted regression failed'
+  Need (([string](& git -C $source rev-parse HEAD)).Trim() -ceq $ExpectedSourceSha -and $LASTEXITCODE -eq 0) 'regression source drift'
+  $dirty=@(& git -C $source status --porcelain --untracked-files=normal)
+  Need ($LASTEXITCODE -eq 0 -and -not $dirty.Count) 'regression source modified'
+  $raw=[Text.UTF8Encoding]::new($false,$true).GetBytes([string]$reg.log)
+  Need ($raw.Length -gt 0 -and $raw.Length -le 262144) 'bounded regression output'
+  $stream=[IO.File]::Open($logPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+  try{$stream.Write($raw,0,$raw.Length);$stream.Flush($true)}finally{$stream.Dispose()}
+  $meta=[ordered]@{source_commit=$ExpectedSourceSha;manifest_sha256=$pin;output_sha256=(Fingerprint $logPath);tests_run=3;production_mutated=$false;real_money_actions=$false}
+  $raw=[Text.UTF8Encoding]::new($false,$true).GetBytes(($meta|ConvertTo-Json -Compress))
+  $stream=[IO.File]::Open($metaPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+  try{$stream.Write($raw,0,$raw.Length);$stream.Flush($true)}finally{$stream.Dispose()}
+ }
+ $report['targeted_regression_output_sha256']=Fingerprint $logPath
 }
 $report | ConvertTo-Json -Depth 30

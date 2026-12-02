@@ -1643,6 +1643,66 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
                        for p in required_delta)):
             return prefix + "failed activation recovery is limited to the exact affected source scopes"
         delta_sha = digest(delta)
+        if routine:
+            # The routine adapter cannot self-certify its independent review.
+            # Bind the actual original WORK record and the separate source
+            # receipt. Native preflight also rereads that exact comment and
+            # mathematically verifies the original reader CMS.
+            import base64
+            request_raw = bounded(research / "routine-current-transition-originals.json", 65536, research)
+            request = json.loads(request_raw)
+            review_raw = bounded(research / "routine-current-review.json", 65536, research)
+            source = json.loads(bounded(research / "routine-current-review.source.json", 4096, research))
+            rp = hashlib.sha256(request_raw).hexdigest()
+            cid = str(source.get("comment_id", ""))
+            if (request_raw != _routine_canonical(request)
+                    or request.get("transition") != transition or request.get("source_delta") != delta
+                    or json.loads(review_raw) != review
+                    or source.get("kind") != "V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1"
+                    or source.get("review_request_sha256") != rp
+                    or source.get("review_sha256") != hashlib.sha256(review_raw).hexdigest()
+                    or not re.fullmatch(r"[1-9][0-9]{0,18}", cid)
+                    or source.get("original_review_url") !=
+                        "https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/353#issuecomment-" + cid
+                    or _routine_canonical(_routine_original_envelope(request, review)) != cas_raw):
+                return prefix + "exact external independent review source incomplete"
+            cloud = originals["SUPABASE_CLOUD"]["original_record"]
+            observation_pin = request["current_observation_sha256"]
+            if not isinstance(observation_pin, str) or not SHA.fullmatch(observation_pin):
+                return prefix + "current observation digest missing"
+            combined_raw = bounded(root / ("current-pretransition-" + observation_pin + ".json"), 16384, root)
+            if hashlib.sha256(combined_raw).hexdigest() != observation_pin:
+                return prefix + "current observation original digest mismatch"
+            combined = json.loads(combined_raw)
+            for record_key, prefix_name, pin, extension, limit in (
+                ("current_native_original_b64", "native-pretransition-", host["current_native_observation_sha256"], ".json", 16384),
+                ("current_reader_original_b64", "cloud-pretransition-", cloud["current_reader_sha256"], ".json", 4096),
+                ("current_reader_cms_original_b64", "cloud-pretransition-", cloud["current_reader_cms_sha256"], ".cms", 32768),
+            ):
+                if not isinstance(pin, str) or not SHA.fullmatch(pin):
+                    return prefix + "current original digest missing"
+                original_raw = bounded(root / (prefix_name + pin + extension), limit, root)
+                if (hashlib.sha256(original_raw).hexdigest() != pin
+                        or base64.b64decode(request[record_key], validate=True) != original_raw):
+                    return prefix + "current original bytes differ"
+            if (combined.get("native_observation_sha256") != host["current_native_observation_sha256"]
+                    or combined.get("independent_cloud_reader_sha256") != cloud["current_reader_sha256"]
+                    or combined.get("independent_cloud_cms_sha256") != cloud["current_reader_cms_sha256"]
+                    or combined.get("independent_cloud_reader_verified") is not True
+                    or combined.get("current_readonly_identity_verified") is not True
+                    or json.loads(base64.b64decode(request["current_native_original_b64"], validate=True)) != host["current_native_observation"]
+                    or json.loads(base64.b64decode(request["current_reader_original_b64"], validate=True)) != cloud["current_independent_reader"]
+                    or request.get("retained_normal_scope_packet_sha256") != _R7_FAILED_ACTIVATION_PACKET_SHA256
+                    or host.get("historical_tests_reperformed") is not False
+                    or cloud.get("historical_tests_reperformed") is not False):
+                return prefix + "current observation or retained normal scope incomplete"
+            meta = json.loads(bounded(research / "routine-current-regression-source.json", 4096, research))
+            if (meta.get("source_commit") != successor["repo_sha"]
+                    or meta.get("manifest_sha256") != successor["manifest_sha256"]
+                    or meta.get("output_sha256") != host["retained_scope_regressions"][name]["output_sha256"]
+                    or meta.get("tests_run") != host["retained_scope_regressions"][name]["tests_run"]
+                    or meta.get("production_mutated") is not False or meta.get("real_money_actions") is not False):
+                return prefix + "current regression source binding incomplete"
         regression = host["retained_scope_regressions"][name]
         modules = (_R7_RECOVERY_REGRESSION_MODULES if recovery or routine else _SAME_SERIES_RETAINED_MODULES[name])
         if (regression.get("kind") != "V3_RETAINED_SCOPE_TARGETED_REGRESSION_V1"
@@ -2060,8 +2120,50 @@ def _pr692_original_proof_pins(*, pr699: bool = False,
             "691ed3fcc37abfea9d5ebfce21ee681f7730405d09c73f3e9e9faa6974b9f9f8")
 
 
+def _routine_canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _routine_digest(value):
+    return hashlib.sha256(_routine_canonical(value)).hexdigest()
+
+
+def _routine_original_envelope(request, review):
+    """Combine exact independently supplied originals, never issue a review.
+
+    The WORK record is a separate input from the established independent
+    reviewer. It must explicitly acknowledge the exact request and retained
+    scope. No local generation of a WORK success record is permitted.
+    """
+    if (request.get("kind") != "V3_ROUTINE_INDEPENDENT_REVIEW_REQUEST_V1"
+            or request.get("independent_review_present") is not False
+            or review.get("kind") != "V3_ROUTINE_INDEPENDENT_ORIGINAL_REVIEW_V1"
+            or review.get("review_request_sha256") != _routine_digest(request)
+            or review.get("retained_normal_scope_packet_sha256") != request.get("retained_normal_scope_packet_sha256")
+            or review.get("retained_normal_scope_proof_sha256") != request.get("retained_normal_scope_proof_sha256")
+            or review.get("independent_original_receipts_verified") is not True
+            or review.get("same_series_transition_reviewed") is not True
+            or review.get("retained_scope_reuse_reviewed") is not True):
+        raise ValueError("V3_ROUTINE_INDEPENDENT_REVIEW_REQUIRED")
+    host, cloud = request["host"], request["cloud"]
+    if (review.get("verified_receipt_sha256") != {
+            "MINIPC_PHYSICAL": _routine_digest(host), "SUPABASE_CLOUD": _routine_digest(cloud)}
+            or review.get("transition") != request["transition"]
+            or review.get("source_id") in {host["source_id"], cloud["source_id"]}):
+        raise ValueError("V3_ROUTINE_INDEPENDENT_REVIEW_BINDING_HOLD")
+    return dict(kind=PROOF_KIND, proof_id="V3_SINGLE_WRITER_FENCE_CLOUD_CAS_DRYRUN",
+                cutover_witness_mode=request["transition"]["kind"], fixture_only=False,
+                real_e2e_fixture_only=False,
+                source_originals=[dict(origin=origin, original_id=record["source_id"],
+                                       original_record=record, original_sha256=_routine_digest(record))
+                                  for origin, record in (("MINIPC_PHYSICAL", host),
+                                                         ("SUPABASE_CLOUD", cloud), ("WORK", review))])
+
+
 def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
-                                        prior_sha: str, identity: dict) -> dict:
+                                        prior_sha: str, identity: dict,
+                                        observation_path: Path | None = None,
+                                        observation_sha: str | None = None) -> dict:
     """Prepare exact retained bytes, never invent a current original witness.
 
     Caller is the native read-only preparation operator, which authenticates
@@ -2188,10 +2290,183 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
                   retained_original_proofs=len(retained), evidence_directory=str(root),
                   production_mutated=False, cloud_changed=False,
                   writer_started=False, start_authorized=False)
-    # This file is supplied by the existing independent original witness and
-    # review process, not minted from previous PASS booleans by this helper.
+    # Retain exact previously accepted *normal-transition* evidence. The
+    # failed predecessor recovery proof is not a normal rollback proof.
+    # Record current host/Cloud observations separately; previous tests
+    # remain historical. The independent WORK review decides whether the
+    # retained normal scope plus current regression is sufficient.
     witness_rel = "research/routine-current-transition.json"
     witness = safe(root / witness_rel)
+    request_path = safe(root / "research/routine-current-transition-originals.json")
+    review_path = safe(root / "research/routine-current-review.json")
+    if observation_path is not None or request_path.exists():
+        if not request_path.exists():
+            need(isinstance(observation_sha, str) and SHA.fullmatch(observation_sha), "native observation pin")
+            combined = json.loads(read(observation_path, 16384, observation_sha))
+            need(Path(observation_path).parent == root
+                 and combined["kind"] == "V3_ROUTINE_CURRENT_PRETRANSITION_OBSERVATIONS_V1"
+                 and combined["release_commit"] == commit
+                 and combined["independent_cloud_reader_verified"] is True
+                 and combined["current_readonly_identity_verified"] is True
+                 and combined["production_mutated"] is False
+                 and combined["real_money_actions"] is False, "actual native/Cloud observation")
+            npin = combined["native_observation_sha256"]
+            cpin = combined["independent_cloud_reader_sha256"]
+            cspin = combined["independent_cloud_cms_sha256"]
+            need(all(isinstance(x, str) and SHA.fullmatch(x) for x in (npin, cpin, cspin)), "observation digests")
+            native = json.loads(read(root / ("native-pretransition-" + npin + ".json"), 16384, npin))
+            reader = json.loads(read(root / ("cloud-pretransition-" + cpin + ".json"), 4096, cpin))
+            read(root / ("cloud-pretransition-" + cspin + ".cms"), 32768, cspin)
+            need(native["kind"] == "V3_ROUTINE_CURRENT_NATIVE_PRETRANSITION_READBACK_V1"
+                 and native["computer_name"] == "MINI-PC"
+                 and native["proposed_release_commit"] == commit
+                 and native["series_id"] == series
+                 and native["observed_active_runtime"] == prev
+                 and native["prior_signed_packet_sha256"] == prior_sha
+                 and native["writer_state"] == "Running"
+                 and type(native["writer_pid"]) is int and native["writer_pid"] > 0
+                 and native["production_mutated"] is False and native["real_money_actions"] is False
+                 and native["physical_stop_or_restore_reperformed"] is False
+                 and reader["kind"] == "V3_PAPER_RELEASE_EPOCH_READER_V1"
+                 and reader["state"] == "CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE"
+                 and reader["release_id"] == combined["release_id"]
+                 and reader["successor_series_id"] == series
+                 and reader["plan_sha256"] == native["previous_plan_sha256"]
+                 and all(reader[k] == prev[k] for k in ("repo_sha", "bundle_sha256", "strategy_sha256")),
+                 "actual predecessor identity")
+            def stamp(value):
+                moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                need(moment.utcoffset() is not None, "observation timezone")
+                return moment
+            host_time, cloud_time = native["observed_at_utc"], reader["observed_at_utc"]
+            need(host_time == combined["host_observed_at_utc"] and cloud_time == combined["cloud_observed_at_utc"]
+                 and abs((stamp(host_time) - stamp(cloud_time)).total_seconds()) <= 90
+                 and -30 <= (stamp(host_time) - stamp(native["heartbeat_at_utc"])).total_seconds() <= 180,
+                 "actual observation chronology")
+
+            normal_root = stage.parent / ("V3R7-NACHWEISE-" + _R7_FAILED_ACTIVATION_RUNTIME["repo_sha"][:12])
+            normal_packet = json.loads(read(normal_root / "release-packet.VALIDATED-NOT-SIGNED.json",
+                                            65536, _R7_FAILED_ACTIVATION_PACKET_SHA256))
+            need(normal_packet["same_series_runtime_transition"]["next"] == _R7_FAILED_ACTIVATION_RUNTIME,
+                 "exact previously accepted normal scope")
+            normal_row = next(row for row in normal_packet["experimental_paper_technical_proofs"] if row["id"] == cas_id)
+            normal_rel = Path(normal_row["evidence_path"])
+            need(not normal_rel.is_absolute() and normal_rel.parts[0] == "research" and ".." not in normal_rel.parts
+                 and normal_row["status"] == "VERIFIED_PHYSICAL_OR_CLOUD_E2E", "normal original proof row")
+            normal_raw = read(normal_root / normal_rel, 65536, normal_row["sha256"])
+            normal_proof = json.loads(normal_raw)
+            originals = {row["origin"]: row for row in normal_proof["source_originals"]}
+            need(normal_proof["kind"] == PROOF_KIND and normal_proof["proof_id"] == cas_id
+                 and normal_proof["fixture_only"] is False and normal_proof["real_e2e_fixture_only"] is False
+                 and set(originals) == {"MINIPC_PHYSICAL", "SUPABASE_CLOUD", "WORK"}, "normal original envelope")
+            for row in originals.values():
+                need(_routine_digest(row["original_record"]) == row["original_sha256"]
+                     and row["original_record"]["transition"] == normal_packet["same_series_runtime_transition"],
+                     "normal original receipt digest")
+            old_review = originals["WORK"]["original_record"]
+            need(old_review["independent_original_receipts_verified"] is True
+                 and old_review["same_series_transition_reviewed"] is True
+                 and old_review["verified_receipt_sha256"] == {
+                     k: originals[k]["original_sha256"] for k in ("MINIPC_PHYSICAL", "SUPABASE_CLOUD")},
+                 "historical independent review")
+            host_keys = (
+                "original_task_identity_and_source_pins_verified", "previous_signed_release_packet_verified",
+                "physical_writer_fence_dry_run_passed", "single_writer_exclusion_tested",
+                "precommit_original_backup_verified", "precommit_restore_only_before_cloud_commit_tested",
+                "old_supervisor_intake_rearm_fence_tested", "unknown_python_worker_blocks_unclassified",
+                "partial_restore_keeps_fence_until_actual_worker_ack",
+                "original_positions_journal_and_ack_preserved_tested", "compatible_rollback_runtime_tested")
+            cloud_keys = ("single_active_unique_index_present", "expected_runtime_identity_cas_dry_run_passed",
+                          "stale_runtime_identity_cas_rejected_tested", "ambiguous_cloud_outcome_quarantines_both_tested",
+                          "postcommit_no_predecessor_restart_tested")
+            def inherited(origin, keys):
+                source = originals[origin]["original_record"]
+                need(all(source.get(key) is True for key in keys), "historical normal scope incomplete")
+                return {key: source[key] for key in keys}
+
+            logrel = "research/routine-current-regression.txt"
+            lograw = read(root / logrel, 262144)
+            logmeta = json.loads(read(root / "research/routine-current-regression-source.json", 4096))
+            need(logmeta.get("source_commit") == commit and logmeta.get("manifest_sha256") == nxt["manifest_sha256"]
+                 and logmeta.get("output_sha256") == digest(lograw)
+                 and logmeta.get("production_mutated") is False
+                 and logmeta.get("real_money_actions") is False, "actual regression source binding")
+            log = lograw.decode("utf-8")
+            counts = re.findall(r"(?m)^Ran (\d+) tests? in [^\r\n]+$", log)
+            results = re.findall(r"(?m)^([^\r\n]+) \.\.\. ok[ \t]*\r?$", log)
+            modules = _R7_RECOVERY_REGRESSION_MODULES
+            need(len(counts) == 1 and int(counts[0]) >= len(modules)
+                 and type(logmeta.get("tests_run")) is int and logmeta["tests_run"] == int(counts[0])
+                 and len(results) == int(counts[0]) and len(set(results)) == len(results)
+                 and re.search(r"(?m)^OK\s*\Z", log)
+                 and all(any(re.search(r"\(" + re.escape(m) + r"\.[^)]+\)$", line)
+                             for line in results) for m in modules), "actual targeted regression result")
+            common = dict(transition=transition, fixture_only=False, real_e2e_fixture_only=False,
+                          production_mutated=False, real_money_actions=False, dry_run_only=True,
+                          retained_normal_scope_packet_sha256=_R7_FAILED_ACTIVATION_PACKET_SHA256,
+                          retained_normal_scope_proof_sha256=normal_row["sha256"],
+                          historical_tests_reperformed=False,
+                          current_observation_sha256=observation_sha)
+            host = dict(common, **inherited("MINIPC_PHYSICAL", host_keys),
+                        source_id=combined["release_id"]+"-MINIPC", computer_name="MINI-PC",
+                        observed_at_utc=host_time, new_v3_writer_started=False,
+                        production_writer_changed=False, observed_active_series_id=series,
+                        observed_active_runtime=prev, current_native_observation=native,
+                        current_native_observation_sha256=npin, retained_scope_regressions={})
+            cloud = dict(common, **inherited("SUPABASE_CLOUD", cloud_keys),
+                         source_id=combined["release_id"]+"-CLOUD", project_ref=PRODUCTION_ORIGINAL_PROJECT,
+                         observed_at_utc=cloud_time, read_only=True, active_series_count=1,
+                         observed_active_series_id=series,
+                         observed_active_runtime={k:prev[k] for k in ("repo_sha","bundle_sha256","strategy_sha256")},
+                         active_paper_series_changed=False, cloud_cas_performed=False, series_rotation_performed=False,
+                         current_independent_reader=reader, current_reader_sha256=cpin,
+                         current_reader_cms_sha256=cspin)
+            for row in retained:
+                name = row["id"]
+                host["retained_scope_regressions"][name] = dict(
+                    kind="V3_RETAINED_SCOPE_TARGETED_REGRESSION_V1", proof_id=name,
+                    original_envelope_sha256=row["sha256"], next_runtime=nxt,
+                    source_delta_sha256=digest(canonical(delta)), test_modules=list(modules),
+                    tests_run=int(counts[0]), failures=0, errors=0, skipped=0, result="PASS",
+                    output_sha256=digest(lograw), output_evidence_path=logrel,
+                    production_mutated=False, real_money_actions=False, isolated_current_source_only=True)
+            import base64
+            request = dict(kind="V3_ROUTINE_INDEPENDENT_REVIEW_REQUEST_V1", transition=transition,
+                           current_reader_original_b64=base64.b64encode(read(root / ("cloud-pretransition-" + cpin + ".json"), 4096, cpin)).decode("ascii"),
+                           current_reader_cms_original_b64=base64.b64encode(read(root / ("cloud-pretransition-" + cspin + ".cms"), 32768, cspin)).decode("ascii"),
+                           current_native_original_b64=base64.b64encode(read(root / ("native-pretransition-" + npin + ".json"), 16384, npin)).decode("ascii"),
+                           actual_regression_output=log,
+                           source_delta=delta, source_delta_sha256=digest(canonical(delta)),
+                           retained_normal_scope_packet_sha256=_R7_FAILED_ACTIVATION_PACKET_SHA256,
+                           retained_normal_scope_proof_sha256=normal_row["sha256"],
+                           current_observation_sha256=observation_sha, host=host, cloud=cloud,
+                           independent_review_present=False)
+            need(len(canonical(request)) <= 65536, "bounded independent review request")
+            once(request_path, canonical(request))
+        request = json.loads(read(request_path, 65536))
+        need(request["transition"] == transition and request["source_delta"] == delta,
+             "existing independent review request identity")
+        result["independent_review_request_path"] = str(request_path)
+        result["independent_review_request_sha256"] = _routine_digest(request)
+        if not review_path.exists():
+            result["status"] = "HOLD_INDEPENDENT_ORIGINAL_REVIEW_REQUIRED"
+            return result
+        review = json.loads(read(review_path, 65536))
+        assembled = canonical(_routine_original_envelope(request, review))
+        witness_rel = "research/routine-current-transition-" + digest(assembled)[:24] + ".json"
+        witness = safe(root / witness_rel)
+        # The unchanged six-proof gate below checks chronology, exact scope
+        # review, actual regression output, retained originals and all flags.
+        error = _same_series_runtime_transition_error(cas_id, assembled, packet, series)
+        need(error is None, error or "assembled transition")
+        for row in packet["experimental_paper_technical_proofs"]:
+            if row["id"] == cas_id:
+                row.update(status="VERIFIED_PHYSICAL_OR_CLOUD_E2E", evidence_path=witness_rel,
+                           sha256=digest(assembled))
+        packet["physical_single_writer_cutover_dry_run_passed"] = True
+        # The full validator reads the witness from this exact path. Preserve
+        # the actual independent bytes; no overwrite, no generated review.
+        once(witness, assembled)
     if not witness.exists():
         return result
     raw = read(witness, 65536)
