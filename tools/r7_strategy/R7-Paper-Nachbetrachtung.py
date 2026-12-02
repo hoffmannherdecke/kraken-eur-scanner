@@ -172,6 +172,8 @@ def publish_report(path, raw):
             raise
     try:
         os.replace(temp,path)
+        if path.read_bytes() != raw:
+            raise OSError("Paper report readback differs from published bytes")
     finally:
         temp.unlink(missing_ok=True)
 

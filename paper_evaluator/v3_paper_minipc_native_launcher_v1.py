@@ -119,7 +119,8 @@ def load_native_runtime_snapshot(*, repo_sha: str, proposed_series_id: str):
     # staged loader. It never imports tools from a mutable working directory.
     native._PAPER_ECONOMICS_SOURCES = MappingProxyType({
         name: raw for name, raw in source.items() if name.startswith("tools/r7_strategy/") or
-        name == "paper_evaluator/v3_paper_position_protection_v1.py"
+        name in ("paper_evaluator/v3_paper_position_protection_v1.py",
+                 "tools/mistral-transfer.psm1")
     })
     # Import the entire existing static closure, including deferred strategy
     # modules. The readonly CLI prohibits network/process/write effects.
@@ -2498,7 +2499,29 @@ def _scanner_expiry_is_durable(scan, candidate, series_id, journal):
         return False
 
 
-def _paper_economics_aftercare(*, sources, spec, params, state):
+def _paper_economics_mistral(sources):
+    """Reuse the existing Mini-PC path contract without a local fallback."""
+    module = base64.b64encode(sources["tools/mistral-transfer.psm1"]).decode("ascii")
+    script = (
+        "$ErrorActionPreference='Stop'; "
+        "$source=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + module + "')); "
+        "$module=New-Module -ScriptBlock ([ScriptBlock]::Create($source)); "
+        "Import-Module -ModuleInfo $module; "
+        "Assert-MistralTransferAccess -Role MiniPc -RelativeDirectory 'R7-Wirtschaft'"
+    )
+    command = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    windows = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    result = subprocess.run([str(windows), "-NoProfile", "-NonInteractive", "-EncodedCommand", command],
+                            capture_output=True, text=True, timeout=15, check=True)
+    target = Path(result.stdout.strip())
+    if not target.is_absolute() or not target.is_dir() or any(
+            part.is_symlink() or getattr(part, "is_junction", lambda: False)()
+            for part in (target, *target.parents)):
+        raise ValueError("Invalid Mistral economics target")
+    return target
+
+
+def _paper_economics_aftercare(*, sources, spec, params):
     """Run offline research on retained release bytes, outside trade decisions."""
     prefix = "tools/r7_strategy/"
     loaded = {}
@@ -2513,6 +2536,7 @@ def _paper_economics_aftercare(*, sources, spec, params, state):
         return loaded[name]
 
     try:
+        output = _paper_economics_mistral(sources)
         api = component("R7-Paper-Nachbetrachtung.py")
         trial = json.loads(sources[prefix + "R7-Parametervergleich-P1-P2-v1.json"])
         native = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
@@ -2526,7 +2550,7 @@ def _paper_economics_aftercare(*, sources, spec, params, state):
         api["evaluate_native_aftercare"](native, trial,
             {"repo_sha":spec["repo_sha"],"series_id":spec["series_id"]},
             params["journal"],params["ack_file"],params["capture_dir"],
-            params["capture_dir"],state,120,latest_only=True)
+            params["capture_dir"],output,120,latest_only=True)
     except Exception:
         # Filesystem races, incomplete evidence and replay errors are isolated
         # from the authenticated owner, its heartbeat and protective decisions.
@@ -2759,7 +2783,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         try:
                             from threading import Thread
                             economics_worker = Thread(target=_paper_economics_aftercare,
-                                kwargs={"sources":sources,"spec":spec,"params":params,"state":state},
+                                kwargs={"sources":sources,"spec":spec,"params":params},
                                 name="v3-paper-economics",daemon=True)
                             economics_worker.start()
                         except Exception:
