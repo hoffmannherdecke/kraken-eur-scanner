@@ -68,9 +68,11 @@ Need ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator
 $trading='C:\Users\ADMIN\Trading'
 $stage=Join-Path $trading ('Staging\V3Paper-INACTIVE-'+$ReleaseCommit.Substring(0,12))
 if($Mode -ceq 'Resume'){
- Need ([bool]$ReleaseId -and -not ($PrecommitPlan -or $Phase -or $ApprovalJson -or $ApprovalCms -or $PaperPlanJson -or
-  $RuntimeSpecJson -or $HostReceiptJson -or $HostReceiptCms -or $ChainPlanJson -or
-  $ChainPlanSha256 -or $ParameterUpdateJson)) 'V3_ENTRY_RESUME_RELEASE_ID_REQUIRED'
+ Need ([bool]$ReleaseId -and -not ($PrecommitPlan -or $ChainPlanJson -or $ChainPlanSha256 -or $ParameterUpdateJson)) 'V3_ENTRY_RESUME_RELEASE_ID_REQUIRED'
+ if(-not $Phase){
+  Need (-not ($ApprovalJson -or $ApprovalCms -or $PaperPlanJson -or $RuntimeSpecJson -or
+   $HostReceiptJson -or $HostReceiptCms)) 'V3_ENTRY_RESUME_EXACT_PHASE_REQUIRED'
+ }
  $prefix=Join-Path (Join-Path $trading 'State') $ReleaseId
  $local=Join-Path $trading ('Staging\V3Routine-'+$ReleaseId)
  $suffixes=@('epoch.attempted','install.attempted','prepare.attempted','seal.attempted',
@@ -121,14 +123,48 @@ if($Mode -ceq 'Resume'){
    }
   }
  }
- if($null -eq $prepared -or $completed -cne 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY' -or -not $PrecommitSha256){
+ $nextPhase=''
+ if('activate.attempted' -cnotin $markers -and
+    'same-series.restore.attempted' -cnotin $markers -and 'same-series.restore.completed' -cnotin $markers -and
+    'rollback.attempted' -cnotin $markers){
+  if('cas.attempted' -cin $markers -and 'cas.returned' -cin $markers){
+   if('same-series.stop.completed' -cin $markers){
+    if('same-series.prepare.attempted' -cnotin $markers -and 'same-series.prepare.completed' -cnotin $markers){
+     $nextPhase='PaperSameSeriesPrepareStart'
+    }elseif('same-series.prepare.attempted' -cin $markers -and 'same-series.prepare.completed' -cin $markers){
+     $nextPhase='PaperActivate'
+    }
+   }elseif('stop.completed' -cin $markers -and
+            'same-series.prepare.attempted' -cnotin $markers -and 'same-series.prepare.completed' -cnotin $markers){
+    $nextPhase='PaperActivate'
+   }
+  }elseif('same-series.stop.attempted' -cin $markers -and 'same-series.stop.completed' -cin $markers -and
+          'cas.attempted' -cnotin $markers -and 'cas.returned' -cnotin $markers -and
+          'same-series.prepare.attempted' -cnotin $markers -and 'same-series.prepare.completed' -cnotin $markers){
+   $nextPhase='PaperSameSeriesRebind'
+  }
+ }
+ if($Phase){
+  Need ($hasEffects -and ($Phase -ceq 'PaperResume' -or ($nextPhase -and $Phase -ceq $nextPhase))) 'V3_ENTRY_RESUME_PHASE_UNCONFIRMED_NO_REPLAY'
+  Need ($ApprovalJson -and $ApprovalCms -and $AdmissionJson -and $PaperPlanJson -and $HostReceiptJson -and
+   $HostReceiptCms -and -not $PrecommitSha256) 'V3_ENTRY_RESUME_EXISTING_SIGNED_PHASE_INPUTS_REQUIRED'
+  $approvalItem=Get-Item -LiteralPath $ApprovalJson -Force
+  Need (-not $approvalItem.PSIsContainer -and $approvalItem.Length -gt 0 -and $approvalItem.Length -le 1048576 -and
+   -not [bool]($approvalItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_RESUME_APPROVAL_FILE_HOLD'
+  $approval=Get-Content -LiteralPath $ApprovalJson -Raw | ConvertFrom-Json
+  Need ([string]$approval.release_id -ceq $ReleaseId -and [string]$approval.release_commit -ceq $ReleaseCommit) 'V3_ENTRY_RESUME_APPROVAL_RELEASE_HOLD'
+  # Native dispatch authenticates CMS, rechecks original receipts and writes
+  # its existing immutable attempted latch before any effect.
+  $ReleaseId=''
+ }elseif($null -ne $prepared -and $completed -ceq 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY' -and $PrecommitSha256){
+  $Mode='Update'
+ }else{
+  if($nextPhase){$action='RESUME_WITH_EXISTING_SIGNED_PHASE'}
   [ordered]@{release_id=$ReleaseId;release_commit=$ReleaseCommit;last_local_record=$completed;
-   next_action=$action;readback_mode='Restore';readback_phase='PaperResume';native_markers=$markers;epoch_attempts=$epochMarkers.Count;production_replayed=$false} | ConvertTo-Json -Compress
+   next_action=$action;next_phase=$nextPhase;readback_mode='Resume';readback_phase='PaperResume';
+   native_markers=$markers;epoch_attempts=$epochMarkers.Count;production_replayed=$false} | ConvertTo-Json -Compress
   return
  }
- # Resume only the exact pinned, unsigned preparation. The existing native
- # update entry rechecks the plan and all replay guards before any phase.
- $Mode='Update'
 }
 $routes=@{
  Start=@('PaperRoutineRestart','PaperActivate')
@@ -137,6 +173,7 @@ $routes=@{
  Install=@('Stage','PaperPrepare','PaperOpenEpoch','PaperSealEpoch','InstallPaperCas','PaperCas','PaperActivate')
  Reinstall=@('PaperSameSeriesChain')
  Parameters=@('PaperStagePositionParameters')
+ Resume=@('PaperResume','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperActivate')
  Restore=@('PaperSameSeriesRestore','PaperPostArchiveRestore','PaperResume')
  Rollback=@('PaperRollback')
 }
@@ -169,7 +206,7 @@ if($routes.ContainsKey($Mode)){
  if($AdmissionJson){$params.AuthorityAdmissionJson=$AdmissionJson;$params.ExpectedAuthorityAdmissionSha256=$AdmissionSha256}
  if($ChainPlanSha256){$params.ExpectedChainPlanSha256=$ChainPlanSha256}
  if($nativeMode -ceq 'PaperSameSeriesChain'){$params.ChainWaitSeconds=$WaitSeconds}
- if($nativeMode -in @('PaperRoutineRestart','PaperRoutineStop','PaperStagePositionParameters')){
+ if($nativeMode -in @('PaperRoutineRestart','PaperRoutineStop','PaperStagePositionParameters','PaperResume')){
   & $operator @params
   return
  }
