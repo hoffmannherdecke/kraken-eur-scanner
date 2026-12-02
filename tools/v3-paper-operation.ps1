@@ -41,6 +41,24 @@ function Assert-V3EntryTaskMode([string]$Operation,[string]$State,[bool]$HasPlan
  }
 }
 
+function Get-V3EntryCommittedResumePhase([string[]]$Markers) {
+ if('cas.attempted' -cnotin $Markers -or
+    @($Markers | Where-Object {$_ -cin @('activate.attempted','rollback.attempted',
+      'same-series.restore.attempted','same-series.restore.completed')}).Count){return ''}
+ $initialStop='stop.attempted' -cin $Markers -or 'stop.completed' -cin $Markers
+ $sameSeriesStop='same-series.stop.attempted' -cin $Markers -or 'same-series.stop.completed' -cin $Markers
+ $prepareAttempted='same-series.prepare.attempted' -cin $Markers
+ $prepared='same-series.prepare.completed' -cin $Markers
+ if($initialStop -and $sameSeriesStop){return ''}
+ if($sameSeriesStop -and 'same-series.stop.attempted' -cin $Markers -and 'same-series.stop.completed' -cin $Markers){
+  if(-not $prepareAttempted -and -not $prepared){return 'PaperSameSeriesPrepareStart'}
+  if($prepareAttempted -and $prepared){return 'PaperActivate'}
+ }
+ if($initialStop -and 'stop.attempted' -cin $Markers -and 'stop.completed' -cin $Markers -and
+    -not $prepareAttempted -and -not $prepared){return 'PaperActivate'}
+ return ''
+}
+
 $source=Split-Path $PSScriptRoot -Parent
 Need ($env:OS -ceq 'Windows_NT' -and [Environment]::UserInteractive -and $env:GITHUB_ACTIONS -ne 'true') 'V3_ENTRY_INTERACTIVE_WINDOWS_REQUIRED'
 $head=@(& git -C $source rev-parse HEAD)
@@ -130,16 +148,7 @@ if($Mode -ceq 'Resume'){
     'same-series.restore.attempted' -cnotin $markers -and 'same-series.restore.completed' -cnotin $markers -and
     'rollback.attempted' -cnotin $markers){
   if('cas.attempted' -cin $markers -and 'cas.returned' -cin $markers){
-   if('same-series.stop.completed' -cin $markers){
-    if('same-series.prepare.attempted' -cnotin $markers -and 'same-series.prepare.completed' -cnotin $markers){
-     $nextPhase='PaperSameSeriesPrepareStart'
-    }elseif('same-series.prepare.attempted' -cin $markers -and 'same-series.prepare.completed' -cin $markers){
-     $nextPhase='PaperActivate'
-    }
-   }elseif('stop.completed' -cin $markers -and
-            'same-series.prepare.attempted' -cnotin $markers -and 'same-series.prepare.completed' -cnotin $markers){
-    $nextPhase='PaperActivate'
-   }
+   $nextPhase=Get-V3EntryCommittedResumePhase $markers
   }elseif('same-series.stop.attempted' -cin $markers -and 'same-series.stop.completed' -cin $markers -and
           'cas.attempted' -cnotin $markers -and 'cas.returned' -cnotin $markers -and
           'same-series.prepare.attempted' -cnotin $markers -and 'same-series.prepare.completed' -cnotin $markers){
@@ -163,16 +172,7 @@ if($Mode -ceq 'Resume'){
       'cas.attempted' -cin $markers){
     # A missing CAS return is not a new CAS authorization. The native
     # continuation verifies the signed successor against the attempted latch.
-    if('same-series.stop.completed' -cin $markers){
-     if('same-series.prepare.attempted' -cnotin $markers -and 'same-series.prepare.completed' -cnotin $markers){
-      $nextPhase='PaperSameSeriesPrepareStart'
-     }elseif('same-series.prepare.attempted' -cin $markers -and 'same-series.prepare.completed' -cin $markers){
-      $nextPhase='PaperActivate'
-     }
-    }elseif('stop.completed' -cin $markers -and 'same-series.stop.attempted' -cnotin $markers -and
-      'same-series.prepare.attempted' -cnotin $markers -and 'same-series.prepare.completed' -cnotin $markers){
-     $nextPhase='PaperActivate'
-    }
+    $nextPhase=Get-V3EntryCommittedResumePhase $markers
    }
    if(@($terminalBoundary).Count -eq 0 -and 'cas.attempted' -cnotin $markers -and 'cas.returned' -cnotin $markers -and
       'same-series.stop.attempted' -cnotin $markers -and 'same-series.prepare.attempted' -cnotin $markers){
@@ -289,16 +289,7 @@ if($routes.ContainsKey($Mode)){
       if('activate.attempted' -cin $markers){
        $recoveryAction='VERIFY_EXISTING_WRITER; USE_RESTART_ONLY_IF_NATIVE_CHECKS_PERMIT'
        $recoveryMode='Restart'
-      }elseif('same-series.stop.completed' -cin $markers){
-       if('same-series.prepare.attempted' -cnotin $markers -and 'same-series.prepare.completed' -cnotin $markers){
-        $recoveryPhase='PaperSameSeriesPrepareStart'
-       }elseif('same-series.prepare.attempted' -cin $markers -and 'same-series.prepare.completed' -cin $markers){
-        $recoveryPhase='PaperActivate'
-       }
-      }elseif('stop.completed' -cin $markers -and 'same-series.stop.attempted' -cnotin $markers -and
-        'same-series.prepare.attempted' -cnotin $markers -and 'same-series.prepare.completed' -cnotin $markers){
-       $recoveryPhase='PaperActivate'
-      }
+      }else{$recoveryPhase=Get-V3EntryCommittedResumePhase $markers}
      }
     }
     'PRECAS_ABORT_SEALED_OLD_ONLY_ZERO_ATTEMPTS' {
