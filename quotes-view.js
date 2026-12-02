@@ -37,7 +37,17 @@ const receiptQuoteSources=new WeakMap();
 function receiptQuotePairs(){
  return [...new Set([...document.querySelectorAll('.paper-entry-mark')].filter(n=>!n.closest('[hidden]')&&receiptQuoteSources.get(n)?.current).map(n=>receiptQuoteSources.get(n).entry.pair))].slice(0,15);
 }
-function activeQuotePairs(){const finance=typeof paperFinanceOpenPairs==='function'?paperFinanceOpenPairs():[];return quotePairs(data,$('market').hidden?[...finance,...receiptQuotePairs()]:[]);}
+// Extend the same bounded ticker request only when the verified finance view
+// needs more pairs. Never silently truncate a claimed complete valuation.
+function financeQuoteSelection(v,financePairs,receiptPairs,marketVisible){
+ if(marketVisible)return quotePairs(v,[]);
+ const baseline=quotePairs(v,receiptPairs);
+ if(!Array.isArray(v?.series)||v.series.length!==1||v.series[0].status!=='active'||!Array.isArray(v.decisions)||!Array.isArray(financePairs)||!financePairs.length)return baseline;
+ const finance=[...new Set(financePairs)];
+ if(finance.some(p=>typeof p!=='string'||!/^[A-Z0-9]{1,20}\/EUR$/.test(p))||finance.length>PAPER_FINANCE_QUOTE_PAIR_LIMIT)return baseline;
+ return [...new Set([...finance,...baseline])].slice(0,PAPER_FINANCE_QUOTE_PAIR_LIMIT);
+}
+function activeQuotePairs(){const finance=typeof paperFinanceOpenPairs==='function'?paperFinanceOpenPairs():[];return financeQuoteSelection(data,finance,receiptQuotePairs(),!$('market').hidden);}
 function renderReceiptQuoteCard(node){
  const s=receiptQuoteSources.get(node),cache=quotesLast;
  const q=cache?.rows.find(r=>r.pair===s?.entry.pair);

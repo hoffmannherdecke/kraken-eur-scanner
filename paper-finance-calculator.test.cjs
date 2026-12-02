@@ -180,3 +180,38 @@ test('finance UI presents central net result and preserves details without fabri
  assert.ok(t.some(v=>v.includes('Historische Nettovermögensstände seit Serienstart nicht belegt')));
 });
 
+// PR826 refinement: the accepted design is the six primary values, chart,
+// then all other financial fields. Existing tests remain unchanged.
+test('PR826 layout primary six fields before history; neutral amounts are not missing',()=>{
+ const p=ui.paperFinanceSummary(nativeTransport(),true,purchases,nativeCache(),10000);
+ const grids=flatten(p).filter(n=>n.className==='paper-finance-unknown paper-finance-summary-grid');
+ assert.equal(grids.length,2);
+ assert.deepEqual(grids[0].children.map(n=>n.children[0].txt),['Startkapital','Aktuelles Gesamtvermögen','Realisiertes Nettoergebnis','Unrealisiertes Nettoergebnis','Frei verfügbares Kapital','Aktueller Positionswert (netto)']);
+ assert.equal(grids[0].children[0].children[1].className,'');
+ assert.equal(grids[0].children[1].children[1].className,'');
+ assert.equal(grids[1].children[0].children[0].txt,'Aktuell gebundenes Kapital');
+ assert.ok(p.children.indexOf(grids[0])<p.children.findIndex(n=>n.className==='paper-finance-history'));
+ assert.ok(p.children.findIndex(n=>n.className==='paper-finance-history')<p.children.findIndex(n=>n.className==='paper-finance-additional'));
+});
+test('PR826 layout distinguishes unavailable return denominator from known net outcome',()=>{
+ const s=nativeTransport();s.paper_budget.amount_eur=900;
+ const p=ui.paperFinanceSummary(s,true,purchases,nativeCache(),10000),t=texts(p);
+ assert.ok(t.some(v=>v.includes('8,69')));assert.ok(t.includes('Gesamtrendite: Budgetabgleich fehlt'));
+});
+test('PR826 shared quote selection covers all finance pairs within one explicit bound',()=>{
+ const select=new Function('$','document','PAPER_FINANCE_QUOTE_PAIR_LIMIT',quoteSource+'\nreturn financeQuoteSelection;')(()=>({addEventListener(){}}),{querySelectorAll:()=>[]},50);
+ const s={series:[{status:'active'}],decisions:[]};
+ for(const n of [1,20,50]){
+  const pairs=Array.from({length:n},(_,i)=>'C'+i+'/EUR'),selected=select(s,pairs,['OLD/EUR'],false);
+  assert.ok(pairs.every(p=>selected.includes(p)));assert.ok(selected.length<=50);
+ }
+ assert.deepEqual(select(s,['C1/EUR','C1/EUR'],['OLD/EUR'],false),['C1/EUR','OLD/EUR']);
+});
+test('PR826 quote selection over capacity fails explicitly without disrupting market or receipt view',()=>{
+ const select=new Function('$','document','PAPER_FINANCE_QUOTE_PAIR_LIMIT',quoteSource+'\nreturn financeQuoteSelection;')(()=>({addEventListener(){}}),{querySelectorAll:()=>[]},50);
+ const s={series:[{status:'active'}],decisions:[]},pairs=Array.from({length:51},(_,i)=>'C'+i+'/EUR');
+ assert.deepEqual(select(s,pairs,['OLD/EUR'],false),['OLD/EUR']);
+ assert.deepEqual(select(s,['C1/EUR'],['OLD/EUR'],true),['BTC/EUR','ETH/EUR','SOL/EUR']);
+ assert.deepEqual(select({...s,series:[]},['C1/EUR'],['OLD/EUR'],false),[]);
+});
+
