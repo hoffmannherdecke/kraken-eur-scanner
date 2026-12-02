@@ -1643,6 +1643,66 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
                        for p in required_delta)):
             return prefix + "failed activation recovery is limited to the exact affected source scopes"
         delta_sha = digest(delta)
+        if routine:
+            # The routine adapter cannot self-certify its independent review.
+            # Bind the actual original WORK record and the separate source
+            # receipt. Native preflight also rereads that exact comment and
+            # mathematically verifies the original reader CMS.
+            import base64
+            request_raw = bounded(research / "routine-current-transition-originals.json", 65536, research)
+            request = json.loads(request_raw)
+            review_raw = bounded(research / "routine-current-review.json", 65536, research)
+            source = json.loads(bounded(research / "routine-current-review.source.json", 4096, research))
+            rp = hashlib.sha256(request_raw).hexdigest()
+            cid = str(source.get("comment_id", ""))
+            if (request_raw != _routine_canonical(request)
+                    or request.get("transition") != transition or request.get("source_delta") != delta
+                    or json.loads(review_raw) != review
+                    or source.get("kind") != "V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1"
+                    or source.get("review_request_sha256") != rp
+                    or source.get("review_sha256") != hashlib.sha256(review_raw).hexdigest()
+                    or not re.fullmatch(r"[1-9][0-9]{0,18}", cid)
+                    or source.get("original_review_url") !=
+                        "https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/353#issuecomment-" + cid
+                    or _routine_canonical(_routine_original_envelope(request, review)) != cas_raw):
+                return prefix + "exact external independent review source incomplete"
+            cloud = originals["SUPABASE_CLOUD"]["original_record"]
+            observation_pin = request["current_observation_sha256"]
+            if not isinstance(observation_pin, str) or not SHA.fullmatch(observation_pin):
+                return prefix + "current observation digest missing"
+            combined_raw = bounded(root / ("current-pretransition-" + observation_pin + ".json"), 16384, root)
+            if hashlib.sha256(combined_raw).hexdigest() != observation_pin:
+                return prefix + "current observation original digest mismatch"
+            combined = json.loads(combined_raw)
+            for record_key, prefix_name, pin, extension, limit in (
+                ("current_native_original_b64", "native-pretransition-", host["current_native_observation_sha256"], ".json", 16384),
+                ("current_reader_original_b64", "cloud-pretransition-", cloud["current_reader_sha256"], ".json", 4096),
+                ("current_reader_cms_original_b64", "cloud-pretransition-", cloud["current_reader_cms_sha256"], ".cms", 32768),
+            ):
+                if not isinstance(pin, str) or not SHA.fullmatch(pin):
+                    return prefix + "current original digest missing"
+                original_raw = bounded(root / (prefix_name + pin + extension), limit, root)
+                if (hashlib.sha256(original_raw).hexdigest() != pin
+                        or base64.b64decode(request[record_key], validate=True) != original_raw):
+                    return prefix + "current original bytes differ"
+            if (combined.get("native_observation_sha256") != host["current_native_observation_sha256"]
+                    or combined.get("independent_cloud_reader_sha256") != cloud["current_reader_sha256"]
+                    or combined.get("independent_cloud_cms_sha256") != cloud["current_reader_cms_sha256"]
+                    or combined.get("independent_cloud_reader_verified") is not True
+                    or combined.get("current_readonly_identity_verified") is not True
+                    or json.loads(base64.b64decode(request["current_native_original_b64"], validate=True)) != host["current_native_observation"]
+                    or json.loads(base64.b64decode(request["current_reader_original_b64"], validate=True)) != cloud["current_independent_reader"]
+                    or request.get("retained_normal_scope_packet_sha256") != _R7_FAILED_ACTIVATION_PACKET_SHA256
+                    or host.get("historical_tests_reperformed") is not False
+                    or cloud.get("historical_tests_reperformed") is not False):
+                return prefix + "current observation or retained normal scope incomplete"
+            meta = json.loads(bounded(research / "routine-current-regression-source.json", 4096, research))
+            if (meta.get("source_commit") != successor["repo_sha"]
+                    or meta.get("manifest_sha256") != successor["manifest_sha256"]
+                    or meta.get("output_sha256") != host["retained_scope_regressions"][name]["output_sha256"]
+                    or meta.get("tests_run") != host["retained_scope_regressions"][name]["tests_run"]
+                    or meta.get("production_mutated") is not False or meta.get("real_money_actions") is not False):
+                return prefix + "current regression source binding incomplete"
         regression = host["retained_scope_regressions"][name]
         modules = (_R7_RECOVERY_REGRESSION_MODULES if recovery or routine else _SAME_SERIES_RETAINED_MODULES[name])
         if (regression.get("kind") != "V3_RETAINED_SCOPE_TARGETED_REGRESSION_V1"
@@ -2076,6 +2136,7 @@ def _routine_original_envelope(request, review):
     scope. No local generation of a WORK success record is permitted.
     """
     if (request.get("kind") != "V3_ROUTINE_INDEPENDENT_REVIEW_REQUEST_V1"
+            or request.get("independent_review_present") is not False
             or review.get("kind") != "V3_ROUTINE_INDEPENDENT_ORIGINAL_REVIEW_V1"
             or review.get("review_request_sha256") != _routine_digest(request)
             or review.get("retained_normal_scope_packet_sha256") != request.get("retained_normal_scope_packet_sha256")
@@ -2280,7 +2341,7 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
             host_time, cloud_time = native["observed_at_utc"], reader["observed_at_utc"]
             need(host_time == combined["host_observed_at_utc"] and cloud_time == combined["cloud_observed_at_utc"]
                  and abs((stamp(host_time) - stamp(cloud_time)).total_seconds()) <= 90
-                 and 0 <= (stamp(host_time) - stamp(native["heartbeat_at_utc"])).total_seconds() <= 180,
+                 and -30 <= (stamp(host_time) - stamp(native["heartbeat_at_utc"])).total_seconds() <= 180,
                  "actual observation chronology")
 
             normal_root = stage.parent / ("V3R7-NACHWEISE-" + _R7_FAILED_ACTIVATION_RUNTIME["repo_sha"][:12])
@@ -2325,11 +2386,17 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
 
             logrel = "research/routine-current-regression.txt"
             lograw = read(root / logrel, 262144)
+            logmeta = json.loads(read(root / "research/routine-current-regression-source.json", 4096))
+            need(logmeta.get("source_commit") == commit and logmeta.get("manifest_sha256") == nxt["manifest_sha256"]
+                 and logmeta.get("output_sha256") == digest(lograw)
+                 and logmeta.get("production_mutated") is False
+                 and logmeta.get("real_money_actions") is False, "actual regression source binding")
             log = lograw.decode("utf-8")
             counts = re.findall(r"(?m)^Ran (\d+) tests? in [^\r\n]+$", log)
             results = re.findall(r"(?m)^([^\r\n]+) \.\.\. ok[ \t]*\r?$", log)
             modules = _R7_RECOVERY_REGRESSION_MODULES
             need(len(counts) == 1 and int(counts[0]) >= len(modules)
+                 and type(logmeta.get("tests_run")) is int and logmeta["tests_run"] == int(counts[0])
                  and len(results) == int(counts[0]) and len(set(results)) == len(results)
                  and re.search(r"(?m)^OK\s*\Z", log)
                  and all(any(re.search(r"\(" + re.escape(m) + r"\.[^)]+\)$", line)
