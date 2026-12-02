@@ -803,7 +803,10 @@ try{
  function Get-V3PaperReleaseInventory {return @{'paper_evaluator/v3_paper_minipc_native_launcher_v1.py'=('e'*64)}}
  function Open-V3ReleasePackageReadLease {return @()}
  function Assert-V3ReleaseAuthorityAdmission {return 'd'*64}
- function Read-V3ReleaseLocalBytes {return ,[byte[]](123,125)}
+ function Read-V3ReleaseLocalBytes([string]$Path) {
+  if($Path -ceq 'fixture-admission.json'){return ,([Text.Encoding]::UTF8.GetBytes('{"kind":"V3_INDEPENDENT_RELEASE_AUTHORITY_ADMISSION_V1"}'))}
+  return ,[byte[]](123,125)
+ }
  function Assert-V3OneTimeReleaseAuthorization {
   param($Scope)
   if($Scope -ceq 'V3_PAPER_RUNTIME_REPEATED'){
@@ -842,7 +845,7 @@ try{
   claims=@{release_id='test';bindings=@{plan_sha256=('b'*64);runtime_spec_sha256=('c'*64);reader_certificate_sha256=('d'*64)}}}
  $script:plan=@{kind='V3_ONE_TIME_PAPER_RELEASE_PLAN_V1';repo_sha=('a'*40);series_id='PAPER-V3-20261106T120000Z';bundle_sha256=('b'*64);strategy_sha256=('c'*64)}
  $script:receipt=@{state='UNKNOWN'};$script:effects=@()
- $common=@{PackageRoot=$root;ExpectedReleaseCommit=('a'*40)}
+ $common=@{PackageRoot=$root;ExpectedReleaseCommit=('a'*40);AuthorityAdmissionJson='fixture-admission.json'}
  $oldPlan=$script:plan
  $script:plan=[pscustomobject]($script:plan.Clone())
  $script:plan | Add-Member NoteProperty supersession ([pscustomobject]@{
