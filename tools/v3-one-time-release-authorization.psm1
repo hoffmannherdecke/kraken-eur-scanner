@@ -457,7 +457,7 @@ function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostic
 Export-ModuleMember -Function Invoke-V3ReleaseGitHubRead
 
 # Same fixed owner/issue lookup and existing diagnostic transport for both formats.
-function Read-V3ReleaseOriginalOwnerDecision([string]$OriginalUrl,[switch]$UseExistingCadenceRead,[scriptblock]$QuotaWait) {
+function Read-V3ReleaseOriginalOwnerDecision([string]$OriginalUrl,[switch]$UseExistingCadenceRead,[scriptblock]$QuotaWait,[scriptblock]$OfflineTransport) {
  if($OriginalUrl -cnotmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-[1-9][0-9]{0,18}$'){throw 'V3_RELEASE_ORIGINAL_OWNER_URL_HOLD'}
  # A file digest and a local accepted=true flag are NOT original authority.
  # Re-read the existing #99 decision itself from GitHub over authenticated
@@ -470,7 +470,7 @@ function Read-V3ReleaseOriginalOwnerDecision([string]$OriginalUrl,[switch]$UseEx
   $original=Read-V3ExistingCadenceOwnerComment $id
  }else{
  try{
- $original=Invoke-V3ReleaseGitHubRead -Url $url -TimeoutSec 10 -QuotaWait $QuotaWait
+ $original=Invoke-V3ReleaseGitHubRead -Url $url -TimeoutSec 10 -QuotaWait $QuotaWait -OfflineTransport $OfflineTransport
  }catch{
   $ownerError=$_
   try{
@@ -546,8 +546,8 @@ function Get-V3PaperRoutineSignerDecision([string]$Certificate) {
   scope='V3_PAPER_SAME_SERIES_SIGNING_ONLY';authorized=$true;expires_at_utc=$null;
   paper_only=$true;real_money_actions=$false}
 }
-function Assert-V3PaperRoutineSignerAdmission([string]$Url,[string]$Certificate,[scriptblock]$QuotaWait) {
- $decision=Read-V3ReleaseOriginalOwnerDecision $Url -QuotaWait $QuotaWait
+function Assert-V3PaperRoutineSignerAdmission([string]$Url,[string]$Certificate,[scriptblock]$QuotaWait,[scriptblock]$OfflineTransport) {
+ $decision=Read-V3ReleaseOriginalOwnerDecision $Url -QuotaWait $QuotaWait -OfflineTransport $OfflineTransport
  Assert-V3ReleaseExactAdmissionFields $decision (Get-V3PaperRoutineSignerDecision $Certificate)
 }
 # Flat package-specific owner decision. The independent durable signer
@@ -618,7 +618,7 @@ function Assert-V3PaperRoutineAdmissionCmsBinding($Admission,$Auth) {
   }
  }
 }
-function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha256,[string]$ReleaseCommit,[switch]$UseExistingCadenceRead,[switch]$AllowPaperRoutineAdmission,[scriptblock]$QuotaWait) {
+function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha256,[string]$ReleaseCommit,[switch]$UseExistingCadenceRead,[switch]$AllowPaperRoutineAdmission,[scriptblock]$QuotaWait,[scriptblock]$OfflineTransport) {
  if($ExpectedSha256 -cnotmatch '^[a-f0-9]{64}$' -or
     (Get-V3ReleaseSha256 $Bytes) -cne $ExpectedSha256){throw 'V3_RELEASE_INDEPENDENT_ADMISSION_HASH_HOLD'}
  $a=Read-V3ReleaseJson $Bytes
@@ -629,9 +629,9 @@ function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha2
   # decision via the existing cadence, not a second GET on every worker cycle.
   # Fresh signing/installation checks the currently authorized signer as well.
   if(-not $UseExistingCadenceRead){
-   Assert-V3PaperRoutineSignerAdmission $a.signer_admission_url $a.certificate_sha256 -QuotaWait $QuotaWait
+   Assert-V3PaperRoutineSignerAdmission $a.signer_admission_url $a.certificate_sha256 -QuotaWait $QuotaWait -OfflineTransport $OfflineTransport
   }
-  $decision=Read-V3ReleaseOriginalOwnerDecision $a.original_approval_url -UseExistingCadenceRead:$UseExistingCadenceRead -QuotaWait $QuotaWait
+  $decision=Read-V3ReleaseOriginalOwnerDecision $a.original_approval_url -UseExistingCadenceRead:$UseExistingCadenceRead -QuotaWait $QuotaWait -OfflineTransport $OfflineTransport
   Assert-V3ReleaseExactAdmissionFields $decision $expected
   return [string]$a.certificate_sha256
  }
@@ -645,7 +645,7 @@ function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha2
     [string]$a.original_approval_url -cnotmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-[0-9]+$'){
   throw 'V3_RELEASE_INDEPENDENT_AUTHORITY_NOT_ADMITTED'
  }
- $decision=Read-V3ReleaseOriginalOwnerDecision ([string]$a.original_approval_url) -UseExistingCadenceRead:$UseExistingCadenceRead -QuotaWait $QuotaWait
+ $decision=Read-V3ReleaseOriginalOwnerDecision ([string]$a.original_approval_url) -UseExistingCadenceRead:$UseExistingCadenceRead -QuotaWait $QuotaWait -OfflineTransport $OfflineTransport
  $decisionFields=@('kind','release_commit','certificate_sha256','independent_key_custody_accepted')
  if(@($decision.PSObject.Properties).Count -ne $decisionFields.Count -or
     @($decision.PSObject.Properties.Name|Where-Object {$_ -cnotin $decisionFields}).Count -or
