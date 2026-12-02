@@ -1934,6 +1934,33 @@ class R7RoutinePreparationTests(unittest.TestCase):
     def pin(self, value):
         return hashlib.sha256(self.raw(value)).hexdigest()
 
+    def test_canonical_stage_uses_git_blob_not_windows_checkout_bytes(self):
+        text = (ROOT / "tools/stage-minipc-v3-paper-inactive.ps1").read_text(encoding="utf-8")
+        start = text.index("# Canonical tracked Git blobs")
+        program = text[start:].split("$code=@'\n", 1)[1].split("\n'@", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            src=Path(tmp)/"source"; target=Path(tmp)/"stage"; src.mkdir();target.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git","-C",str(src),*args],stderr=subprocess.DEVNULL).decode().strip()
+            git("init")
+            git("config","core.autocrlf","false")
+            git("config","user.email","fixture@example.invalid")
+            git("config","user.name","Offline fixture")
+            paths=["file%d.txt"%i for i in range(20)]
+            for rel in paths:
+                (src/rel).write_bytes(b"canonical\n")
+                (target/rel).write_bytes(b"canonical\r\n")
+            git("add",*paths);git("commit","-m","fixture")
+            commit=git("rev-parse","HEAD")
+            result=subprocess.run([sys.executable,"-I","-B","-",str(src),str(target),commit,*paths],
+                                  input=program.encode(),capture_output=True,timeout=60,check=True)
+            rows=json.loads(result.stdout)
+            self.assertEqual(len(rows),20)
+            for row in rows:
+                self.assertEqual((target/row["relative_path"]).read_bytes(),b"canonical\n")
+                self.assertEqual(row["sha256"],hashlib.sha256(b"canonical\n").hexdigest())
+            self.assertEqual(git("status","--porcelain"),"")
+
     def test_exact_prior_scope_and_no_generic_recovery(self):
         g = technical_gate
         series = "PAPER-V3-20261124T140152Z"
