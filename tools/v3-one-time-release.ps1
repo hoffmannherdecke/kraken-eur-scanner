@@ -763,7 +763,7 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook','PaperRoutineP
      ($ExpectedPrecommitPlanSha256 -and -not $PaperPlanJson -and -not $RoutineReleaseId) -or
      ([bool]$AuthorityAdmissionJson -ne [bool]$ExpectedAuthorityAdmissionSha256) -or
      ($AuthorityAdmissionJson -and $RoutineSignerAdmissionUrl) -or
-     ($AuthorityAdmissionJson -and -not $PaperPlanJson)){throw 'V3_ROUTINE_ORIGINAL_HOST_INPUTS_REQUIRED'}
+     ($AuthorityAdmissionJson -and -not $ExpectedPrecommitPlanSha256)){throw 'V3_ROUTINE_ORIGINAL_HOST_INPUTS_REQUIRED'}
   if(-not $RoutineReleaseId){$RoutineReleaseId='V3-ONETIME-'+[guid]::NewGuid().ToString('N')}
   Write-Host ('Gemeinsamer Release: '+$RoutineReleaseId+' / '+$ExpectedReleaseCommit)
   if(-not $PaperPlanJson){
