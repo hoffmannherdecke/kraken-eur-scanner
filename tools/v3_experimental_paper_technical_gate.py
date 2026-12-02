@@ -2076,6 +2076,7 @@ def _routine_original_envelope(request, review):
     scope. No local generation of a WORK success record is permitted.
     """
     if (request.get("kind") != "V3_ROUTINE_INDEPENDENT_REVIEW_REQUEST_V1"
+            or review.get("kind") != "V3_ROUTINE_INDEPENDENT_ORIGINAL_REVIEW_V1"
             or review.get("review_request_sha256") != _routine_digest(request)
             or review.get("retained_normal_scope_packet_sha256") != request.get("retained_normal_scope_packet_sha256")
             or review.get("retained_normal_scope_proof_sha256") != request.get("retained_normal_scope_proof_sha256")
@@ -2237,7 +2238,7 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
     witness = safe(root / witness_rel)
     request_path = safe(root / "research/routine-current-transition-originals.json")
     review_path = safe(root / "research/routine-current-review.json")
-    if not witness.exists() and (observation_path is not None or request_path.exists()):
+    if observation_path is not None or request_path.exists():
         if not request_path.exists():
             need(isinstance(observation_sha, str) and SHA.fullmatch(observation_sha), "native observation pin")
             combined = json.loads(read(observation_path, 16384, observation_sha))
@@ -2362,12 +2363,18 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
                     tests_run=int(counts[0]), failures=0, errors=0, skipped=0, result="PASS",
                     output_sha256=digest(lograw), output_evidence_path=logrel,
                     production_mutated=False, real_money_actions=False, isolated_current_source_only=True)
+            import base64
             request = dict(kind="V3_ROUTINE_INDEPENDENT_REVIEW_REQUEST_V1", transition=transition,
+                           current_reader_original_b64=base64.b64encode(read(root / ("cloud-pretransition-" + cpin + ".json"), 4096, cpin)).decode("ascii"),
+                           current_reader_cms_original_b64=base64.b64encode(read(root / ("cloud-pretransition-" + cspin + ".cms"), 32768, cspin)).decode("ascii"),
+                           current_native_original_b64=base64.b64encode(read(root / ("native-pretransition-" + npin + ".json"), 16384, npin)).decode("ascii"),
+                           actual_regression_output=log,
                            source_delta=delta, source_delta_sha256=digest(canonical(delta)),
                            retained_normal_scope_packet_sha256=_R7_FAILED_ACTIVATION_PACKET_SHA256,
                            retained_normal_scope_proof_sha256=normal_row["sha256"],
                            current_observation_sha256=observation_sha, host=host, cloud=cloud,
                            independent_review_present=False)
+            need(len(canonical(request)) <= 65536, "bounded independent review request")
             once(request_path, canonical(request))
         request = json.loads(read(request_path, 65536))
         need(request["transition"] == transition and request["source_delta"] == delta,
@@ -2379,6 +2386,8 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
             return result
         review = json.loads(read(review_path, 65536))
         assembled = canonical(_routine_original_envelope(request, review))
+        witness_rel = "research/routine-current-transition-" + digest(assembled)[:24] + ".json"
+        witness = safe(root / witness_rel)
         # The unchanged six-proof gate below checks chronology, exact scope
         # review, actual regression output, retained originals and all flags.
         error = _same_series_runtime_transition_error(cas_id, assembled, packet, series)
