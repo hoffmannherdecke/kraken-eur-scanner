@@ -2132,6 +2132,25 @@ def _aftercare_guard_retry_at(exc, now, attempt):
     return now + timedelta(seconds=(5, 15, 30, 45)[attempt])
 
 
+def _combined_aftercare_read_retry_at(exc, now, attempt):
+    """Reuse the existing retry classifiers within the ONE strict recovery budget."""
+    if type(exc) is not _OriginalhostReadbackHold or type(attempt) is not int or not 0 <= attempt < 4:
+        return None
+    native = getattr(exc, "native_diagnostics", {})
+    if not isinstance(native, dict):
+        return None
+    keys = set(native)
+    # No mixed/unknown diagnostic can be converted into a transient condition.
+    if exc.detail == {"kind": "ORIGINALHOST_READBACK_FAILURE_V1",
+                      "category": "POWERSHELL_TIMEOUT"} and not keys:
+        return now + timedelta(seconds=(5, 15, 30, 45)[attempt])
+    if "native_guard_failure" in keys and keys <= {"native_guard_failure", "native_error"}:
+        return _native_guard_retry_at(exc, now, attempt)
+    if "owner_http_failure" in keys and keys <= {"owner_http_failure", "native_error"}:
+        return _owner_http_retry_at(exc, now, attempt)
+    return None
+
+
 def authenticated_originalhost_release_provider(*, args, repeated=False, bootstrap=False,
                                                 require_fresh_aftercare=False,
                                                 recovery_timeout=None) -> dict[str, Any]:
@@ -3111,6 +3130,11 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     _check_runtime_deadline(deadline)
                     now = _originalhost_wall_clock_utc()
                     aftercare_retry_at = _aftercare_guard_retry_at(exc, now, aftercare_retry_attempt)
+                    if aftercare_retry_at is None and aftercare_retry_deadline is not None:
+                        # Keep the SAME strict fresh-aftercare readback and original
+                        # monotonic deadline. Never enter a second retry regime.
+                        aftercare_retry_at = _combined_aftercare_read_retry_at(
+                            exc, now, aftercare_retry_attempt)
                     if aftercare_retry_at is not None:
                         if aftercare_retry_deadline is None:
                             aftercare_retry_deadline = time.monotonic() + 180
