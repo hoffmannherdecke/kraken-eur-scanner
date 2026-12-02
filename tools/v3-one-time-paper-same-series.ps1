@@ -2146,53 +2146,41 @@ function Receive-V3RoutineIndependentOriginalReview($Result,[string]$Id,[int]$Wa
  Write-Host ('MINIPC: unabhaengiger Originalreview erforderlich; keine weitere persoenliche Paketfreigabe. Datei: '+$path)
  Write-Host ('Review-Request SHA256: '+$pin)
  $clock=[Diagnostics.Stopwatch]::StartNew()
- $nextPoll=0
- do{
-  $comment=$null
-  if(Test-Path -LiteralPath $sourcePath -PathType Leaf){
-   $source=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3SameSeriesTradingBytes $sourcePath 4096)
-   if([string]$source.review_request_sha256 -cne $pin -or [string]$source.comment_id -cnotmatch '^[1-9][0-9]{0,18}$'){
-    throw 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_PIN_HOLD'
-   }
-   $comment=Read-V3RoutineOwnerComment ('https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+[string]$source.comment_id) -ReviewClock $clock -QuotaWait $quotaWait
-   $bytes=Assert-V3RoutineIndependentReviewComment $comment $pin
-   if((Get-V3ReleaseSha256 $bytes) -cne [string]$source.review_sha256){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_CHANGED_HOLD'}
-  }elseif($clock.Elapsed.TotalSeconds -ge $nextPoll){
-   # Three recent original comments only, no paging or history sweep.
-   $since=[datetime]::UtcNow.AddMinutes(-4).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
-   $url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/353/comments?per_page=3&page=1&since='+[uri]::EscapeDataString($since)
-   $readBudget=[int][Math]::Floor($Wait-$clock.Elapsed.TotalSeconds)
-   if($readBudget -lt 1){return $false}
-   $rows=@(Read-V3RoutineOwnerComment $url ([Math]::Min(3600,$readBudget)) -ReviewClock $clock -QuotaWait $quotaWait)
-   if($rows.Count -gt 3){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_WINDOW_HOLD'}
-   $matches=@()
-   foreach($row in $rows){
-    try{
-     $body=Read-V3ReleaseJson -ObjectScopedKeys ([Text.UTF8Encoding]::new($false,$true).GetBytes([string]$row.body))
-     if([string]$body.kind -ceq 'V3_ROUTINE_INDEPENDENT_ORIGINAL_REVIEW_V1' -and [string]$body.review_request_sha256 -ceq $pin){
-      $null=Assert-V3RoutineIndependentReviewComment $row $pin
-      $matches+=,$row
-     }
-    }catch{}
-   }
-   if($matches.Count -gt 1){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_AMBIGUOUS_HOLD'}
-   if($matches.Count -eq 1){$comment=$matches[0];$bytes=Assert-V3RoutineIndependentReviewComment $comment $pin}
-   $nextPoll=$clock.Elapsed.TotalSeconds+$(if($clock.Elapsed.TotalMinutes -lt 5){30}else{120})
+ $source=$null
+ if(Test-Path -LiteralPath $sourcePath -PathType Leaf){
+  $source=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3SameSeriesTradingBytes $sourcePath 4096)
+  if([string]$source.kind -cne 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1' -or
+     [string]$source.review_request_sha256 -cne $pin -or [string]$source.comment_id -cnotmatch '^[1-9][0-9]{0,18}$'){
+   throw 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_PIN_HOLD'
   }
-  if($null -ne $comment){
-   $source=[ordered]@{kind='V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1';review_request_sha256=$pin;
-    comment_id=[string]$comment.id;review_sha256=(Get-V3ReleaseSha256 $bytes);
-    original_review_url=('https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/353#issuecomment-'+[string]$comment.id)}
-   if(-not (Test-Path -LiteralPath $sourcePath)){Write-V3RoutineNewBytes $sourcePath (ConvertTo-V3RoutineBytes $source)}
-   if(Test-Path -LiteralPath $reviewPath){
-    if((Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes $reviewPath)) -cne $source.review_sha256){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_LOCAL_DRIFT_HOLD'}
-   }else{Write-V3RoutineNewBytes $reviewPath $bytes}
-   Write-Host ('MINIPC: unabhaengiger Originalreview automatisch uebernommen: '+$source.original_review_url)
-   return $true
+  $id=[string]$source.comment_id
+ }else{
+  $link=(Read-Host 'Nach Veroeffentlichung den exakten Review-Kommentarlink aus Issue 353 eingeben').Trim()
+  if(-not $link){return $false}
+  if($link -cnotmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/353#issuecomment-([1-9][0-9]{0,18})$'){
+   throw 'V3_ROUTINE_EXACT_REVIEW_COMMENT_REQUIRED'
   }
-  Start-Sleep -Seconds 1
- }while($clock.Elapsed.TotalSeconds -lt $Wait)
- return $false
+  $id=$Matches[1]
+ }
+ $clock.Restart()
+ $comment=Read-V3RoutineOwnerComment ('https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+$id) -ReadBudgetSeconds $Wait -ReviewClock $clock -QuotaWait $quotaWait
+ if([string]$comment.id -cne $id){throw 'V3_ROUTINE_EXACT_REVIEW_COMMENT_REQUIRED'}
+ $bytes=Assert-V3RoutineIndependentReviewComment $comment $pin
+ $reviewSha=Get-V3ReleaseSha256 $bytes
+ if($null -ne $source -and $reviewSha -cne [string]$source.review_sha256){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_CHANGED_HOLD'}
+ if(Test-Path -LiteralPath $reviewPath){
+  if((Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes $reviewPath 65536)) -cne $reviewSha){
+   throw 'V3_ROUTINE_INDEPENDENT_REVIEW_LOCAL_DRIFT_HOLD'
+  }
+ }else{Write-V3RoutineNewBytes $reviewPath $bytes}
+ if($null -eq $source){
+  $source=[ordered]@{kind='V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1';review_request_sha256=$pin;
+   comment_id=$id;review_sha256=$reviewSha;
+   original_review_url=('https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/353#issuecomment-'+$id)}
+  Write-V3RoutineNewBytes $sourcePath (ConvertTo-V3RoutineBytes $source)
+ }
+ Write-Host ('MINIPC: unabhaengiger Originalreview uebernommen: '+$source.original_review_url)
+ return $true
 }
 # General failed-predecessor ORIGINAL observation only, independent of failure
 # taxonomy. Never admits a recovery plan, bypasses a gate or restarts a task.
