@@ -1166,6 +1166,9 @@ try{
  # Previous execution heartbeat is not current, even if its age is below 180 seconds.
  $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 125) (R7Sync 20) $series $now
  Need ($d.lifecycle -ceq 'RESTART_WAIT') 'R7_PRE_RESTART_HEARTBEAT_TREATED_AS_CURRENT'
+ $l.heartbeat_fresh_for_role=$false
+ $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 400) (R7Sync 20) $series $now
+ Need ($d.lifecycle -ceq 'RESTART_WAIT') 'R7_RECENT_RESTART_WITH_OLDER_VALID_HEARTBEAT_NOT_WAITED'
  $l.last_run_utc=$now.AddSeconds(-181).ToString('o');$l.heartbeat_fresh_for_role=$false
  $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 200) (R7Sync 20) $series $now
  Need ($d.lifecycle -ceq 'RESTART_EVIDENCE_EXPIRED') 'R7_UNBOUNDED_RESTART_ACCEPTED'
@@ -1187,7 +1190,7 @@ try{
    orders{$life.order_api=$true}
    series{$sync.successor_series_id='PAPER-V3-20990101T000000Z'}
    future{$l.last_run_utc=$now.AddSeconds(1).ToString('o')}
-   old{$life.checked_at_utc=$now.AddSeconds(-400).ToString('o')}
+   old{$life.checked_at_utc=$now.AddSeconds(-400).ToString('o');$l.last_run_utc=$now.AddSeconds(-181).ToString('o')}
   }
   $d=Get-V3PaperAftercareRestartDiagnostic $observed $life $sync $series $now
   Need ($d.lifecycle -cnotin @('READY','RESTART_WAIT','HISTORICAL_DELAY') -or
@@ -1855,4 +1858,68 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
   Reject {Export-V3RoutineNotebookReviewBundle $prep $commit $id $download} 'V3_ROUTINE_HANDOFF_DIGEST_HOLD'
   Write-Output 'V3_ROUTINE_REVIEW_BUNDLE_OFFLINE_PASS'
  }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
+}
+
+# Recovered transient readback exit: exact terminal bytes, no actual host task.
+& {
+ $tokens=$null;$errors=$null
+ $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'tools/v3-one-time-release.ps1'),[ref]$tokens,[ref]$errors)
+ Need ($errors.Count -eq 0) 'RECOVERED_RESTART_PARSE_FAILURE'
+ foreach($name in @('Get-V3PaperRoutineRecoveredReadFailure','Assert-V3PaperRoutinePriorHealth')){
+  $definition=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true))
+  Need ($definition.Count -eq 1) 'RECOVERED_RESTART_FUNCTION_NOT_UNIQUE'
+  . ([scriptblock]::Create($definition[0].Extent.Text))
+ }
+ $now=[datetimeoffset]::Parse('2026-12-02T17:17:00Z')
+ $ctx=[pscustomobject]@{commit=('a'*40);plan=[pscustomobject]@{series_id='PAPER-V3-20261124T140152Z';bundle_sha256=('b'*64);strategy_sha256=('c'*64)};
+  authorization=[pscustomobject]@{approval_sha256=('d'*64);not_before=$now.AddHours(-2)}}
+ $info=[pscustomobject]@{LastTaskResult=1;LastRunTime=$now.AddMinutes(-11)}
+ $h=[ordered]@{kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1';status='HOLD';operating_level=4;
+  cycle_status='HOLD_FOLLOWUP_6H24H72H_VALUEERROR';checked_at_utc=$now.AddMinutes(-6).ToString('o');
+  failure_site=@{file='v3_paper_minipc_native_launcher_v1.py';function='authenticated_originalhost_release_provider';line=2177};
+  pid=19316;series_id=$ctx.plan.series_id;release_repo_sha=$ctx.commit;runtime_bundle_sha256=$ctx.plan.bundle_sha256;
+  strategy_sha256=$ctx.plan.strategy_sha256;runtime_approval_sha256=$ctx.authorization.approval_sha256;
+  expires_at_utc=$null;paper_only=$true;orders=$false;real_money_actions=$false}
+ $utf8=[Text.UTF8Encoding]::new($false)
+ function Verify-R7Recovered($failure,$native,[string]$expected,[string]$bad=''){
+  $h.failure_detail=$failure
+  $hb=$utf8.GetBytes(($h|ConvertTo-Json -Depth 10 -Compress))
+  $e=[ordered]@{kind='V3_ORIGINALHOST_LOCAL_ERROR_V2';checked_at_utc=$now.AddMinutes(-6).AddSeconds(1).ToString('o');
+   terminal_heartbeat_sha256=(Get-V3ReleaseSha256 $hb);phase='FOLLOWUP_6H24H72H';pid=$h.pid;
+   series_id=$h.series_id;release_repo_sha=$h.release_repo_sha;runtime_bundle_sha256=$h.runtime_bundle_sha256;
+   strategy_sha256=$h.strategy_sha256;runtime_approval_sha256=$h.runtime_approval_sha256;
+   paper_only=$true;orders=$false;real_money_actions=$false;retry_at_utc=$null;failure=$failure;native=$native}
+  switch($bad){
+   pin{$e.terminal_heartbeat_sha256='e'*64}
+   pid{$e.pid=12}
+   series{$e.series_id='PAPER-V3-20990101T000000Z'}
+   future{$e.checked_at_utc=$now.AddSeconds(1).ToString('o')}
+   real{$e.real_money_actions=$true}
+  }
+  $raw=$utf8.GetBytes(($e|ConvertTo-Json -Depth 10 -Compress))
+  $parsed=Read-V3ReleaseJson $hb
+  if($expected){Need ((Assert-V3PaperRoutinePriorHealth $parsed $info $ctx $now $hb $raw) -ceq $expected) 'RECOVERED_RESTART_CLASSIFICATION'}
+  else{Reject {Assert-V3PaperRoutinePriorHealth $parsed $info $ctx $now $hb $raw} 'V3_ROUTINE_'}
+ }
+ $fixed=[ordered]@{kind='ORIGINALHOST_READBACK_FAILURE_V1';category='POWERSHELL_REPORTED_FIXED_CODE';reported_code='V3_PAPER_ACTUAL_NATIVE_TASK_PROCESS_SOURCE_HOLD';returncode=1}
+ $after=[ordered]@{native_guard_failure=@{inventory_status='COMPLETE';failed_checks=@('AFTERCARE_READY');read_failure=$null};
+  aftercare_diagnostic=@{lifecycle='RESTART_EVIDENCE_EXPIRED';cloudsync='READY'}}
+ Verify-R7Recovered $fixed $after 'AFTERCARE_RESTART'
+ foreach($bad in @('pin','pid','series','future','real')){Verify-R7Recovered $fixed $after '' $bad}
+ $after.aftercare_diagnostic.lifecycle='IDENTITY_HOLD';Verify-R7Recovered $fixed $after ''
+ $after.aftercare_diagnostic.lifecycle='RESTART_WAIT';$after.native_guard_failure.failed_checks=@('AFTERCARE_READY','LAUNCHER_PIN')
+ Verify-R7Recovered $fixed $after ''
+ $cim=@{native_guard_failure=@{inventory_status='COMPLETE';failed_checks=@('PARENT_PROCESS','SYSTEM_TOKEN');read_failure='CIM_RPC_BUSY'}}
+ Verify-R7Recovered $fixed $cim 'NATIVE_READ_UNAVAILABLE'
+ $cim.native_guard_failure.read_failure=$null;Verify-R7Recovered $fixed $cim ''
+ $http=[ordered]@{kind='ORIGINALHOST_READBACK_FAILURE_V1';category='POWERSHELL_UNCLASSIFIED_ERROR';returncode=1}
+ $transport=@{owner_http_failure=@{status=503;remaining=$null;reset_epoch=$null;retry_after_sec=$null;web_status='ProtocolError'}}
+ Verify-R7Recovered $http $transport 'OWNER_READ_UNAVAILABLE'
+ $transport.owner_http_failure.status=403;$transport.owner_http_failure.remaining=0
+ Verify-R7Recovered $http $transport 'OWNER_READ_UNAVAILABLE'
+ $transport.owner_http_failure.remaining=1;Verify-R7Recovered $http $transport ''
+ $transport.owner_http_failure.status=401;Verify-R7Recovered $http $transport ''
+ Verify-R7Recovered ([ordered]@{kind='ORIGINALHOST_READBACK_FAILURE_V1';category='POWERSHELL_TIMEOUT'}) @{} 'READBACK_TIMEOUT'
+ Verify-R7Recovered ([ordered]@{kind='ORIGINALHOST_READBACK_FAILURE_V1';category='UNKNOWN'}) @{} ''
+ Write-Output 'V3_RECOVERED_RUNTIME_RESTART_OFFLINE_PASS'
 }
