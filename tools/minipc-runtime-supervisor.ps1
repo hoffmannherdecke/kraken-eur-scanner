@@ -215,7 +215,8 @@ function Test-V3PaperIntakeFence([bool]$Present,[object]$Marker) {
 # Original Supervisor only: observe a future Paper successor, never auto-restart.
 # A local marker or heartbeat is not independent Cloud/host release proof.
 function Get-V3PaperSuccessorReadOnlyObservation(
-  [string]$FenceMode,[object]$Marker,[object]$NativeTask,[object]$Heartbeat,[datetime]$ObservedUtc
+  [string]$FenceMode,[object]$Marker,[object]$NativeTask,[object]$Heartbeat,[datetime]$ObservedUtc,
+  [object]$LastTaskInfo
 ) {
   $status='NO_V3_PAPER_CUTOVER_RECORDED'
   if($FenceMode -eq 'INVALID_FAIL_CLOSED'){$status='HOLD_INVALID_FENCE'}
@@ -230,6 +231,23 @@ function Get-V3PaperSuccessorReadOnlyObservation(
        $Marker.paper_only -ne $true -or $Marker.orders_enabled -ne $false -or
        $Marker.real_money_actions -ne $false){
       $status='HOLD_UNPINNED_SUCCESSOR_IDENTITY'
+    } elseif($null -ne $NativeTask -and [string]$NativeTask.TaskName -ceq 'CryptoMiniPC-V3PaperSingleWriter' -and
+             [string]$NativeTask.State -ceq 'Ready' -and $null -ne $LastTaskInfo -and
+             $LastTaskInfo.LastTaskResult -eq 0 -and $null -ne $Heartbeat -and
+             [string]$Heartbeat.kind -ceq 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -and
+             [string]$Heartbeat.status -ceq 'STOPPED_BY_OPERATOR' -and
+             [string]$Heartbeat.cycle_status -ceq 'ROUTINE_STOP_JOURNAL_ACK_DRAINED' -and
+             [string]$Heartbeat.series_id -ceq [string]$Marker.proposed_successor_series_id -and
+             [string]$Heartbeat.release_repo_sha -ceq [string]$Marker.proposed_v3_repo_sha -and
+             [string]$Heartbeat.runtime_bundle_sha256 -ceq [string]$Marker.proposed_v3_bundle_sha256 -and
+             [string]$Heartbeat.strategy_sha256 -ceq [string]$Marker.proposed_v3_strategy_sha256 -and
+             $Heartbeat.paper_only -eq $true -and $Heartbeat.orders -eq $false -and $Heartbeat.real_money_actions -eq $false){
+      $stoppedAt=[datetimeoffset]::MinValue
+      if([datetimeoffset]::TryParse([string]$Heartbeat.checked_at_utc,[ref]$stoppedAt) -and
+         $null -ne $LastTaskInfo.LastRunTime -and $stoppedAt -ge [datetimeoffset]$LastTaskInfo.LastRunTime -and
+         $stoppedAt -le [datetimeoffset]$ObservedUtc){
+        $status='LOCAL_CONTROLLED_STOP_OBSERVED_NOT_RELEASE_PROOF'
+      }else{$status='HOLD_NATIVE_SUCCESSOR_TASK_NOT_RUNNING'}
     } elseif($null -eq $NativeTask -or
              [string]$NativeTask.TaskName -cne 'CryptoMiniPC-V3PaperSingleWriter' -or
              [string]$NativeTask.State -cne 'Running'){
@@ -351,12 +369,17 @@ if($v3FenceMode -ne "NONE" -and $maintenanceMode -ne "NONE"){
 # NEVER append the future task to the restart-capable $specs list.
 $v3SuccessorTask=$null
 $v3SuccessorHeartbeat=$null
+$v3SuccessorTaskInfo=$null
 if($v3FenceMode -eq 'CLOUD_COMMITTED' -and
    [string]$v3FenceReceipt.successor_task_name -ceq 'CryptoMiniPC-V3PaperSingleWriter'){
   $v3SuccessorTask=Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction SilentlyContinue
   $v3SuccessorHeartbeat=Read-Heartbeat (Join-Path $stateDir 'v3-paper-single-writer-heartbeat.json')
+  if($null -ne $v3SuccessorTask -and [string]$v3SuccessorTask.State -ceq 'Ready' -and
+     $null -ne $v3SuccessorHeartbeat -and [string]$v3SuccessorHeartbeat.status -ceq 'STOPPED_BY_OPERATOR'){
+   $v3SuccessorTaskInfo=Get-ScheduledTaskInfo -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction SilentlyContinue
+  }
 }
-$v3SuccessorObservation=Get-V3PaperSuccessorReadOnlyObservation -FenceMode $v3FenceMode -Marker $v3FenceReceipt -NativeTask $v3SuccessorTask -Heartbeat $v3SuccessorHeartbeat -ObservedUtc (Get-Date).ToUniversalTime()
+$v3SuccessorObservation=Get-V3PaperSuccessorReadOnlyObservation -FenceMode $v3FenceMode -Marker $v3FenceReceipt -NativeTask $v3SuccessorTask -Heartbeat $v3SuccessorHeartbeat -ObservedUtc (Get-Date).ToUniversalTime() -LastTaskInfo $v3SuccessorTaskInfo
 
 # Post-cutover V3-H3-001 is permanently frozen on its ORIGINAL baseline.
 # A committed, fully verified local record only prevents restarting that
