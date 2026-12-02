@@ -521,7 +521,7 @@ function Assert-V3SameSeriesFailedActivation($Context,$Plan,$Transition,$Reader,
 # Routine retention authenticates the actual prior signed runtime, not a
 # copied proof packet merely labelled "previous". The existing current
 # physical/Cloud/review witness and all native effect gates remain mandatory.
-function Get-V3RoutineOriginalPredecessor($Plan,$Transition,[string]$OldRoot) {
+function Get-V3RoutineOriginalPredecessor($Plan,$Transition,[string]$OldRoot,[scriptblock]$QuotaWait) {
  $oldRaw=Read-V3SameSeriesTradingBytes $Plan.previous_plan_path
  if((Get-V3ReleaseSha256 $oldRaw) -cne [string]$Plan.previous_plan_sha256){throw 'V3_ROUTINE_PRIOR_PLAN_PIN_HOLD'}
  $old=Read-V3ReleaseJson -ObjectScopedKeys $oldRaw
@@ -534,7 +534,7 @@ function Get-V3RoutineOriginalPredecessor($Plan,$Transition,[string]$OldRoot) {
  $leases=Open-V3ReleasePackageReadLease $OldRoot $inv
  try{
   $admission=Read-V3SameSeriesTradingBytes $boot.admission_json
-  $pin=Assert-V3ReleaseAuthorityAdmission $admission $Plan.previous_admission_sha256 $old.repo_sha -AllowPaperRoutineAdmission
+  $pin=Assert-V3ReleaseAuthorityAdmission $admission $Plan.previous_admission_sha256 $old.repo_sha -AllowPaperRoutineAdmission -QuotaWait $QuotaWait
   $raw=Read-V3SameSeriesTradingBytes $boot.approval_json
   if((Get-V3ReleaseSha256 $raw) -cne [string]$Plan.previous_runtime_approval_sha256){throw 'V3_ROUTINE_PRIOR_CMS_PAYLOAD_HOLD'}
   $auth=Assert-V3OneTimeReleaseAuthorization -Payload $raw -Cms (Read-V3SameSeriesTradingBytes $boot.approval_cms 32768) -ReviewedAuthorityCertificateSha256 $pin -Scope 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -ExpectedReleaseCommit $old.repo_sha -ExpectedArtifacts $inv
@@ -1305,7 +1305,57 @@ function Read-V3RoutineSharedBytes([string]$Dir,[string]$Name,[int]$Max=65536,[s
  if($Pin -and ($Pin -cnotmatch '^[a-f0-9]{64}$' -or (Get-V3ReleaseSha256 $b) -cne $Pin)){throw 'V3_ROUTINE_HANDOFF_DIGEST_HOLD'}
  return ,$b
 }
-function Wait-V3RoutineMarker([string]$Dir,[string]$Name,[int]$Seconds) {
+# Advisory GET wait metadata only, in the existing per-release Mistral handoff.
+# This does not confer authority, change signed evidence or extend phase deadlines.
+function Publish-V3RoutineQuotaWait([string]$Share,[string]$Id,[string]$Commit,[string]$Role,[datetimeoffset]$Until) {
+ if($Role -cnotin @('minipc','notebook') -or $Id -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$' -or
+    $Commit -cnotmatch '^[a-f0-9]{40}$' -or (Split-Path $Share -Leaf) -cne $Id){throw 'V3_ROUTINE_QUOTA_WAIT_SCOPE_HOLD'}
+ $now=[datetimeoffset]::UtcNow
+ if($Until -le $now){return}
+ if($Until -gt $now.AddHours(24).AddSeconds(5)){throw 'V3_ROUTINE_QUOTA_WAIT_RANGE_HOLD'}
+ $path=$Share+'-quota-'+$Role+'.json'
+ $tmp=Join-Path (Split-Path $Share -Parent) ([guid]::NewGuid().ToString('N')+'.quota.tmp')
+ $bytes=ConvertTo-V3RoutineBytes @{kind='V3_ROUTINE_GITHUB_GET_WAIT_V1';release_id=$Id;release_commit=$Commit;role=$Role;
+  until_epoch=($Until.ToUnixTimeSeconds()+1)}
+ try{
+  Write-V3RoutineNewBytes $tmp $bytes
+  for($i=0;$i -lt 4;$i++){
+   try{
+    if(Test-Path -LiteralPath $path){
+     $item=Get-Item -LiteralPath $path -Force -ErrorAction Stop
+     if($item.PSIsContainer -or [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'V3_ROUTINE_QUOTA_WAIT_PATH_HOLD'}
+     [IO.File]::Replace($tmp,$path,$null)
+    }else{[IO.File]::Move($tmp,$path)}
+    return
+   }catch [IO.IOException]{if($i -eq 3){throw};Start-Sleep -Milliseconds 200}
+  }
+ }finally{if([IO.File]::Exists($tmp)){[IO.File]::Delete($tmp)}}
+}
+function New-V3RoutineQuotaWaitCallback([string]$Share,[string]$Id,[string]$Commit,[string]$Role,[Diagnostics.Stopwatch]$Clock) {
+ $publish=(Get-Command Publish-V3RoutineQuotaWait -CommandType Function).ScriptBlock
+ return ({param([datetimeoffset]$Until)
+  if($null -ne $Clock){$Clock.Stop()}
+  & $publish $Share $Id $Commit $Role $Until
+ }.GetNewClosure())
+}
+function Update-V3RoutinePreparationClock([Diagnostics.Stopwatch]$Clock,[string]$Share,[string]$Id,[string]$Commit,[string]$Peer) {
+ if($Peer -cnotin @('minipc','notebook') -or (Split-Path $Share -Leaf) -cne $Id){throw 'V3_ROUTINE_QUOTA_WAIT_SCOPE_HOLD'}
+ $path=$Share+'-quota-'+$Peer+'.json'
+ $paused=$false
+ if(Test-Path -LiteralPath $path -PathType Leaf){
+  try{
+   $m=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes (Split-Path $path -Parent) (Split-Path $path -Leaf) 4096)
+   if([string]$m.kind -cne 'V3_ROUTINE_GITHUB_GET_WAIT_V1' -or [string]$m.release_id -cne $Id -or
+      [string]$m.release_commit -cne $Commit -or [string]$m.role -cne $Peer -or
+      ($m.until_epoch -isnot [int] -and $m.until_epoch -isnot [long])){throw 'V3_ROUTINE_QUOTA_WAIT_BINDING_HOLD'}
+   $now=[datetimeoffset]::UtcNow.ToUnixTimeSeconds()
+   if([long]$m.until_epoch -gt $now+86406){throw 'V3_ROUTINE_QUOTA_WAIT_RANGE_HOLD'}
+   $paused=[long]$m.until_epoch -gt $now
+  }catch [IO.IOException]{return}
+ }
+ if($paused){$Clock.Stop()}else{$Clock.Start()}
+}
+function Wait-V3RoutineMarker([string]$Dir,[string]$Name,[int]$Seconds,[string]$PreparationShare='', [string]$PreparationId='', [string]$PreparationCommit='') {
  $watch=[Diagnostics.Stopwatch]::StartNew()
  do{
   foreach($hold in @('minipc.hold.json','notebook.hold.json')){
@@ -1314,6 +1364,7 @@ function Wait-V3RoutineMarker([string]$Dir,[string]$Name,[int]$Seconds) {
   if(Test-Path -LiteralPath (Join-Path $Dir $Name) -PathType Leaf){
    return (Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $Dir $Name 16384))
   }
+  if($PreparationShare){Update-V3RoutinePreparationClock $watch $PreparationShare $PreparationId $PreparationCommit 'notebook'}
   Start-Sleep -Milliseconds 500
  }while($watch.Elapsed.TotalSeconds -lt $Seconds)
  throw 'V3_ROUTINE_HANDOFF_TIMEOUT_NO_REPLAY'
@@ -1565,50 +1616,8 @@ function Get-V3RoutineOwnerDecision($C,$Prepared) {
 # The owner comment read is side-effect-free. Retry only proven temporary
 # transport/server failures; credentials, TLS, redirects and identity failures
 # remain fail closed. No retry of any signature or native phase dispatch.
-function Test-V3RoutineOwnerReadTransient([string]$WebStatus,[int]$HttpStatus) {
- if($HttpStatus -ne 0){return ($HttpStatus -in @(408,429,500,502,503,504))}
- return ($WebStatus -cin @('NameResolutionFailure','ConnectFailure','ReceiveFailure','SendFailure','ConnectionClosed','KeepAliveFailure','Timeout','ProxyNameResolutionFailure'))
-}
-function Get-V3RoutineOwnerRateLimitDelay([int]$Status,[string]$Remaining,[string]$Reset,[string]$RetryAfter,[long]$NowEpoch,[int]$Budget) {
- if($Status -notin @(403,429) -or $Budget -lt 1){return -1}
- $delay=[long]0
- if($Remaining -ceq '0'){
-  $epoch=[long]0
-  if($Reset -cnotmatch '^[0-9]{1,12}$' -or -not [long]::TryParse($Reset,[ref]$epoch) -or $epoch -lt $NowEpoch){return -1}
-  $delay=$epoch-$NowEpoch+2
- }elseif($Status -eq 403){return -1}
- if($RetryAfter){
-  $retry=[long]0
-  if($RetryAfter -cnotmatch '^[0-9]{1,5}$' -or -not [long]::TryParse($RetryAfter,[ref]$retry) -or $retry -lt 1){return -1}
-  $delay=[Math]::Max($delay,$retry)
- }
- if($delay -lt 1 -or $delay -gt $Budget){return -1}
- return [int]$delay
-}
-function Read-V3RoutineOwnerComment([string]$Url,[ValidateRange(1,3600)][int]$ReadBudgetSeconds=300) {
- $clock=[Diagnostics.Stopwatch]::StartNew()
- for($attempt=0;$attempt -lt 4;$attempt++){
-  $remaining=[int][Math]::Floor($ReadBudgetSeconds-$clock.Elapsed.TotalSeconds)
-  if($remaining -lt 1){throw 'V3_ROUTINE_OWNER_READ_BUDGET_HOLD'}
-  try{return Invoke-RestMethod -Uri $Url -Method Get -TimeoutSec ([Math]::Min(30,$remaining)) -MaximumRedirection 0 -Headers @{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}}
-  catch [Net.WebException] {
-   $e=$_.Exception;$status=0
-   if($null -ne $e.Response){$status=[int]$e.Response.StatusCode}
-   if($attempt -ge 3){throw}
-   $remaining=[int][Math]::Floor($ReadBudgetSeconds-$clock.Elapsed.TotalSeconds)
-   $delay=@(5,15,30)[$attempt]
-   if($status -in @(403,429) -and $null -ne $e.Response){
-    $h=$e.Response.Headers
-    $quota=Get-V3RoutineOwnerRateLimitDelay $status ([string]$h['X-RateLimit-Remaining']) ([string]$h['X-RateLimit-Reset']) ([string]$h['Retry-After']) ([datetimeoffset]::UtcNow.ToUnixTimeSeconds()) ($remaining-1)
-    if($quota -lt 1){throw}
-    $delay=[Math]::Max($delay,$quota)
-    Write-Host ('GitHub-Lesekontingent: begrenzte Wartezeit '+$delay+' s; keine produktive Wiederholung.')
-   }elseif(-not (Test-V3RoutineOwnerReadTransient ([string]$e.Status) $status)){throw}
-   if($delay -ge $remaining){throw}
-   Start-Sleep -Seconds $delay
-  }
- }
- throw 'V3_ROUTINE_OWNER_READ_RETRY_EXHAUSTED'
+function Read-V3RoutineOwnerComment([string]$Url,[ValidateRange(1,3600)][int]$ReadBudgetSeconds=300,[Diagnostics.Stopwatch]$ReviewClock,[scriptblock]$QuotaWait) {
+ Invoke-V3ReleaseGitHubRead -Url $Url -TimeoutSec 30 -ReviewClock $ReviewClock -RetryTransient -QuotaWait $QuotaWait -ReadBudgetSeconds $ReadBudgetSeconds
 }
 function Assert-V3RoutineOwnerDecision([string]$Id,$Expected) {
  if($Id -cnotmatch '^[1-9][0-9]{0,18}$'){throw 'V3_ROUTINE_EXACT_OWNER_COMMENT_REQUIRED'}
@@ -1975,6 +1984,7 @@ function Read-V3RoutinePreparationOnNotebook([string]$Root,[string]$Commit,[stri
  $clock=[Diagnostics.Stopwatch]::StartNew()
  $read=$false
  $reviewNotice=$false
+ $quotaWait=New-V3RoutineQuotaWaitCallback $share $Id $Commit 'notebook' $clock
  do{
   if(-not $reviewNotice -and (Test-Path -LiteralPath (Join-Path $prep 'transition.review.request.json') -PathType Leaf)){
    Write-Host ('NOTEBOOK: unabhaengiger Originalreview wird im bestehenden Verfahren eingeholt. Datei: '+(Join-Path $prep 'transition.review.request.json'))
@@ -2012,7 +2022,8 @@ function Read-V3RoutinePreparationOnNotebook([string]$Root,[string]$Commit,[stri
     }
     $old=Read-V3ReleaseJson -ObjectScopedKeys $raw.plan
     $spec=Read-V3ReleaseJson -ObjectScopedKeys $raw.spec
-    $pin=Assert-V3ReleaseAuthorityAdmission $raw.admission ([string]$q.files.admission) ([string]$q.previous.repo_sha) -AllowPaperRoutineAdmission
+    $pin=Assert-V3ReleaseAuthorityAdmission $raw.admission ([string]$q.files.admission) ([string]$q.previous.repo_sha) -AllowPaperRoutineAdmission -QuotaWait $quotaWait
+    $clock.Start()
     $header=Read-V3ReleaseJson $raw.approval
     $inventory=@{}
     foreach($field in $header.artifacts.PSObject.Properties){$inventory[$field.Name]=[string]$field.Value}
@@ -2045,12 +2056,14 @@ function Read-V3RoutinePreparationOnNotebook([string]$Root,[string]$Commit,[stri
     throw
    }
   }
+  Update-V3RoutinePreparationClock $clock $share $Id $Commit 'minipc'
   Start-Sleep -Milliseconds 500
  }while($clock.Elapsed.TotalSeconds -lt $Wait)
  throw 'V3_ROUTINE_PREPARATION_HANDOFF_TIMEOUT_NO_REPLAY'
 }
 function Get-V3RoutinePretransitionCloudReader($Original,[byte[]]$OldPlan,[byte[]]$OldSpec,[byte[]]$OldApproval,$Transition,[string]$Commit,[string]$Id,[int]$Wait) {
- $prep=(Get-V3RoutineHandoffDirectory 'MiniPC' $Id)+'-READONLY-PREPARATION'
+ $share=Get-V3RoutineHandoffDirectory 'MiniPC' $Id
+ $prep=$share+'-READONLY-PREPARATION'
  if(Test-Path -LiteralPath $prep){throw 'V3_ROUTINE_PREPARATION_HANDOFF_REPLAY_HOLD'}
  [void](New-Item -ItemType Directory -Path $prep -ErrorAction Stop)
  $raw=[ordered]@{plan=$OldPlan;spec=$OldSpec;approval=$OldApproval;
@@ -2063,7 +2076,7 @@ function Get-V3RoutinePretransitionCloudReader($Original,[byte[]]$OldPlan,[byte[
  Write-V3RoutineNewBytes (Join-Path $prep 'preparation.request.json') (ConvertTo-V3RoutineBytes @{
   release_id=$Id;release_commit=$Commit;series_id=[string]$Transition.series_id;previous=$Transition.previous;files=$pins})
  Write-Host 'MINIPC: unabhaengige aktuelle Vorgaenger-Cloud-Lesung angefordert'
- $marker=Wait-V3RoutineMarker $prep 'reader.ready.json' $Wait
+ $marker=Wait-V3RoutineMarker $prep 'reader.ready.json' $Wait -PreparationShare $share -PreparationId $Id -PreparationCommit $Commit
  if([string]$marker.release_id -cne $Id -or [string]$marker.status -cne 'CURRENT_SIGNED_CLOUD_IDENTITY'){throw 'V3_ROUTINE_PREPARATION_CURRENT_READER_PENDING'}
  $rr=Read-V3RoutineSharedBytes $prep 'reader.json' 4096 ([string]$marker.reader_sha256)
  $rc=Read-V3RoutineSharedBytes $prep 'reader.cms' 32768 ([string]$marker.cms_sha256)
@@ -2125,7 +2138,7 @@ function Publish-V3RoutineComponentReviewInputs($Request,[string]$Research,[stri
  }
  Publish-V3RoutineComponentReviewInput (Join-Path $Prep 'transition.review.template.json') $template (Get-V3ReleaseSha256 $template)
 }
-function Receive-V3RoutineIndependentOriginalReview($Result,[string]$Id,[int]$Wait) {
+function Receive-V3RoutineIndependentOriginalReview($Result,[string]$Id,[int]$Wait,[string]$Commit) {
  $path=[string]$Result.independent_review_request_path
  $pin=[string]$Result.independent_review_request_sha256
  $raw=Read-V3SameSeriesTradingBytes $path 65536
@@ -2142,7 +2155,9 @@ function Receive-V3RoutineIndependentOriginalReview($Result,[string]$Id,[int]$Wa
   $reviewPath=Join-Path $research ('routine-current-review-'+$pin+'.json')
   $sourcePath=Join-Path $research ('routine-current-review-'+$pin+'.source.json')
  }
- $prep=(Get-V3RoutineHandoffDirectory 'MiniPC' $Id)+'-READONLY-PREPARATION'
+ $share=Get-V3RoutineHandoffDirectory 'MiniPC' $Id
+ $prep=$share+'-READONLY-PREPARATION'
+ $quotaWait=New-V3RoutineQuotaWaitCallback $share $Id $Commit 'minipc'
  if($componentScoped){Publish-V3RoutineComponentReviewInputs $request $research $prep $pin}
  $shared=Join-Path $prep 'transition.review.request.json'
  if(Test-Path -LiteralPath $shared){
@@ -2159,7 +2174,7 @@ function Receive-V3RoutineIndependentOriginalReview($Result,[string]$Id,[int]$Wa
    if([string]$source.review_request_sha256 -cne $pin -or [string]$source.comment_id -cnotmatch '^[1-9][0-9]{0,18}$'){
     throw 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_PIN_HOLD'
    }
-   $comment=Read-V3RoutineOwnerComment ('https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+[string]$source.comment_id)
+   $comment=Read-V3RoutineOwnerComment ('https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+[string]$source.comment_id) -ReviewClock $clock -QuotaWait $quotaWait
    $bytes=Assert-V3RoutineIndependentReviewComment $comment $pin
    if((Get-V3ReleaseSha256 $bytes) -cne [string]$source.review_sha256){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_CHANGED_HOLD'}
   }elseif($clock.Elapsed.TotalSeconds -ge $nextPoll){
@@ -2168,7 +2183,7 @@ function Receive-V3RoutineIndependentOriginalReview($Result,[string]$Id,[int]$Wa
    $url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/353/comments?per_page=3&page=1&since='+[uri]::EscapeDataString($since)
    $readBudget=[int][Math]::Floor($Wait-$clock.Elapsed.TotalSeconds)
    if($readBudget -lt 1){return $false}
-   $rows=@(Read-V3RoutineOwnerComment $url ([Math]::Min(3600,$readBudget)))
+   $rows=@(Read-V3RoutineOwnerComment $url ([Math]::Min(3600,$readBudget)) -ReviewClock $clock -QuotaWait $quotaWait)
    if($rows.Count -gt 3){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_WINDOW_HOLD'}
    $matches=@()
    foreach($row in $rows){
@@ -2349,7 +2364,9 @@ function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit,[s
   previous_fence_sha256=(Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Get-V3PaperFencePath)));
   previous_writer_action_sha256=(Get-V3PaperTaskActionSha256 $task.Actions[0])}
  $p=[pscustomobject]$plan
- $original=Get-V3RoutineOriginalPredecessor $p $transition $oldRoot
+ $quotaWait=$null
+ if($Id){$quotaWait=New-V3RoutineQuotaWaitCallback (Get-V3RoutineHandoffDirectory 'MiniPC' $Id) $Id $Commit 'minipc'}
+ $original=Get-V3RoutineOriginalPredecessor $p $transition $oldRoot -QuotaWait $quotaWait
  $failed=$task.State -ceq 'Ready'
  if($failed -and -not $Id){
   return Get-V3RoutineFailedPredecessorObservation $original $p $transition $Root $Commit
@@ -2481,7 +2498,7 @@ print(json.dumps(result,separators=(',',':')))
  $result=$wire[0]|ConvertFrom-Json -ErrorAction Stop
  if($Id -and $null -ne $result.PSObject.Properties['independent_review_request_path']){
   $alreadyValidated=[string]$result.status -ceq 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY'
-  if(Receive-V3RoutineIndependentOriginalReview $result $Id $Wait){
+  if(Receive-V3RoutineIndependentOriginalReview $result $Id $Wait -Commit $Commit){
    if(-not $alreadyValidated){
     $wire=@($code | & $py -I -B - @argv)
     if($LASTEXITCODE -ne 0 -or $wire.Count -ne 1){throw 'V3_ROUTINE_PREPARATION_REVIEWED_EVIDENCE_HOLD'}

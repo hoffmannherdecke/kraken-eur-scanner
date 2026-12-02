@@ -171,10 +171,16 @@ try {
   param($Body)
   $script:TestOriginalDecision=[pscustomobject]@{id='1000000000';user=[pscustomobject]@{login='hoffmannherdecke';id='331995561'};
    issue_url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/99';body=$Body}
-  function script:Invoke-RestMethod {param($Uri,$Method,$TimeoutSec,$MaximumRedirection,$Headers)
-   if($Uri -cne 'https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/1000000000' -or
-      $Method -cne 'Get' -or $MaximumRedirection -ne 0){throw 'TEST_UNBOUNDED_ADMISSION_REQUEST'}
-   return $script:TestOriginalDecision
+  $script:TestOriginalReadCount=0
+  function script:Invoke-RestMethod {throw 'TEST_LEGACY_TRANSPORT_MUST_NOT_CONTACT_NETWORK'}
+  function script:Invoke-WebRequest {
+   param([switch]$UseBasicParsing,$Uri,$Method,$TimeoutSec,$MaximumRedirection,$Headers,$ErrorAction)
+   if(-not $UseBasicParsing -or $Uri -cne 'https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/1000000000' -or
+      $Method -cne 'Get' -or $MaximumRedirection -ne 0 -or $TimeoutSec -lt 1 -or $TimeoutSec -gt 10 -or
+      $Headers.Accept -cne 'application/vnd.github+json' -or $ErrorAction -cne 'Stop'){throw 'TEST_UNBOUNDED_ADMISSION_REQUEST'}
+   $script:TestOriginalReadCount++
+   $bytes=[Text.UTF8Encoding]::new($false,$true).GetBytes(($script:TestOriginalDecision|ConvertTo-Json -Depth 10 -Compress))
+   return [pscustomobject]@{Headers=@{'X-RateLimit-Remaining'='50'};RawContentStream=[IO.MemoryStream]::new($bytes)}
   }
  } $decision
  $accepted=Assert-V3ReleaseAuthorityAdmission $admissionBytes $admissionHash ('1'*40)
@@ -185,7 +191,12 @@ try {
  & $authModule {$script:TestOriginalDecision.user.login='hoffmannherdecke';$script:TestOriginalDecision.issue_url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/353'}
  $denied=$false;try{$null=Assert-V3ReleaseAuthorityAdmission $admissionBytes $admissionHash ('1'*40)}catch{$denied=$true}
  if(-not $denied){throw 'RELEASE_ADMISSION_WRONG_OWNER_ACCEPTED'};$checks++
- & $authModule {Remove-Item Function:Invoke-RestMethod}
+ & $authModule {
+  if($script:TestOriginalReadCount -ne 3){throw 'RELEASE_ORIGINAL_ADMISSION_READ_COUNT_HOLD'}
+  Remove-Item Function:Invoke-WebRequest
+  Remove-Item Function:Invoke-RestMethod
+  Remove-Variable -Name V3RoutineOwnerReadQuota -Scope Global -ErrorAction SilentlyContinue
+ }
  # Unsigned/default execution is inventory only on every platform.
  $wire=& (Join-Path $root 'tools/v3-one-time-release.ps1')
  $inventory=($wire -join "`n")|ConvertFrom-Json

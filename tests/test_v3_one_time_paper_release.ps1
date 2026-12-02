@@ -1583,12 +1583,24 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
   Need ($raw.Contains('$observationSeconds=Get-V3PaperStartObservationSeconds') -and
    $raw.Contains('$startObservation.Elapsed.TotalSeconds -lt $observationSeconds')) 'V3_START_OBSERVATION_DIVERGED'
  }
- foreach($status in @(408,429,500,502,503,504)){
+ # The shared classifier now lives in the authorization module. Exercise its
+ # original function, with 429 handled separately by the quota classifier.
+ $tokens=$null;$errors=$null
+ $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'tools/v3-one-time-release-authorization.psm1'),[ref]$tokens,[ref]$errors)
+ Need (@($errors).Count -eq 0) 'ROUTINE_AUTHORIZATION_PARSE_HOLD'
+ foreach($name in @('Test-V3RoutineOwnerReadTransient','Get-V3RoutineOwnerRateLimitDelay')){
+  $f=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true))
+  Need ($f.Count -eq 1) ('ROUTINE_SHARED_CLASSIFIER_MISSING '+$name)
+  . ([scriptblock]::Create($f[0].Extent.Text))
+ }
+ foreach($status in @(408,500,502,503,504)){
   Need (Test-V3RoutineOwnerReadTransient 'ProtocolError' $status) 'ROUTINE_TRANSIENT_HTTP_NOT_RECOVERABLE'
  }
- foreach($status in @(301,401,403,404,409)){
+ foreach($status in @(301,401,403,404,409,429)){
   Need (-not (Test-V3RoutineOwnerReadTransient 'ProtocolError' $status)) 'ROUTINE_UNSAFE_HTTP_RETRY'
  }
+ Need ((Get-V3RoutineOwnerRateLimitDelay 429 '' '' '90' 1000 300) -eq 90) 'ROUTINE_QUOTA_HTTP_NOT_RECOVERABLE'
+ Need ((Get-V3RoutineOwnerRateLimitDelay 429 '' '' '' 1000 300) -eq -1) 'ROUTINE_UNPROVEN_QUOTA_RETRY'
  foreach($kind in @('Timeout','ConnectFailure','NameResolutionFailure')){
   Need (Test-V3RoutineOwnerReadTransient $kind 0) 'ROUTINE_TRANSIENT_NETWORK_NOT_RECOVERABLE'
  }
