@@ -1,0 +1,244 @@
+"""Generate paired A/P1/P2 replay observations and apply the existing R7 economic scorer.
+
+Inputs: existing R7 export ZIP, pinned R7 source root, versioned trial and,
+when available, locally retained original decision quotes as JSON:
+{"kind":"R7_ORIGINAL_DECISION_QUOTES_V1","series_id":"...",
+ "candidates":{"<candidate_id>":[{"at_utc":"...","observed_at_utc":"...",
+                                  "bid":1.0,"ask":1.01}, ...]}}
+Quotes are supplied in original decision order and are never inferred from candles.
+Default maturity is 120 min. The replay compares exit policies on the same initial
+scout fill, models immediate acknowledgment of simulated receipts, and does not
+simulate Stage2. It creates no real or production receipts.
+"""
+import argparse
+import hashlib
+import importlib
+import json
+import os
+import runpy
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ARMS = ("A", "P1", "P2")
+MINUTE = timedelta(minutes=1)
+QUOTE_AGE_SECONDS = 60
+
+
+def check_quotes(native, tape, start, horizon, pair):
+    previous = start
+    path = []
+    end = start + horizon
+    for quote in tape:
+        at = native.clock(quote["at_utc"])
+        if at <= previous:
+            return path, "QUOTE_TIMESTAMPS_NOT_STRICTLY_INCREASING"
+        if at - previous > MINUTE:
+            return path, "QUOTE_COVERAGE_GAP_OVER_60_SECONDS"
+        native.clock(quote["observed_at_utc"])
+        native._quote(quote, at.isoformat(), at.isoformat(), pair, QUOTE_AGE_SECONDS)
+        path.append((at, quote))
+        if at >= end:
+            return path, None
+        previous = at
+    return path, "MATURE_DECISION_QUOTE_PATH_MISSING"
+
+
+def candle_evidence(native, index, start, at, size):
+    closed = [(minute, row) for minute, (captured, row) in index.items()
+              if start <= minute and minute + MINUTE <= at and captured <= at]
+    if not closed:
+        return None
+    closed.sort(key=lambda item:item[0])
+    tail = closed[-size:]
+    if (len(tail) != size or at - tail[-1][0] - MINUTE > timedelta(minutes=native.CAPTURE_CADENCE_MINUTES+2)
+            or any(b[0]-a[0] != MINUTE for a,b in zip(tail,tail[1:]))):
+        return None
+    return [row for _,row in tail]
+
+
+def replay(native, api, fill, index, frames, profile):
+    state = api["position"](fill, native)
+    entry_at = state["last_transition_at"]
+    prior = entry_at
+    realized = fees = capital = 0.0
+    stops = partials = 0
+    partial_net = None
+    minimum = peak = 0.0
+    factor = (1-native.SLIPPAGE)*(1-native.FEE)
+    horizon = frames[-1][0]
+    entry_cost = state["cost"]
+    fees += fill["data"]["paper_entry_fee_eur"]
+    pair = fill["pair"]
+    policy = {"candidate_id":fill["candidate_id"],**profile} if profile is not None else None
+    regime = None
+    reason = "HORIZON_MARK"
+    for at, row in frames:
+        quote = native._quote(row,at.isoformat(),at.isoformat(),pair,QUOTE_AGE_SECONDS)
+        capital += state["cost"] * (at-prior).total_seconds()/60
+        prior = at
+        marked = realized + state["qty"]*quote["bid"]*factor-state["cost"]
+        minimum,peak = min(minimum,marked),max(peak,marked)
+        receipt = native._trade_receipt(state,quote,at.isoformat())
+        if receipt is None and policy is not None:
+            size = max(policy["atr_period"],policy["momentum_period"])+1
+            first_minute = entry_at.replace(second=0,microsecond=0)
+            if first_minute < entry_at:
+                first_minute += MINUTE
+            if at >= first_minute+size*MINUTE:
+                bars = candle_evidence(native,index,entry_at,at,size)
+                if bars is None:
+                    # Allow ordinary witness latency during initial warm-up only.
+                    if at < first_minute+(size+native.CAPTURE_CADENCE_MINUTES)*MINUTE:
+                        continue
+                    return None,"CAUSAL_CANDLE_WINDOW_MISSING"
+                assembled = {"kind":"KRAKEN_CLOSED_1M_PATH_CAPTURE_V1","source":"KRAKEN_SPOT_EUR_PUBLIC",
+                             "pair":pair,"no_future_backfill":True,"historical_late_backfill_excluded":True,
+                             "source_snapshots_with_conflicts":False,"max_original_snapshot_lag_minutes":15,
+                             "captured_at_utc":at.isoformat(),"closed_bars":bars}
+                result = native.strategic_protection(state,quote,at.isoformat(),policy,assembled)
+                if regime is None:
+                    regime = result.get("evidence",{}).get("regime")
+                receipt = result.get("receipt")
+        if receipt is None:
+            continue
+        data = receipt["data"]
+        state["last_transition_at"] = at
+        if data.get("exit_policy_sha256"):
+            state["protection_policy_sha256"] = data["exit_policy_sha256"]
+        if receipt["phase"] == "PAPER_STOP_UPDATE":
+            stops += 1
+            state.update(stop=data["validated_stop_eur"],protection_sequence=data["protection_sequence"])
+        elif receipt["phase"] == "PAPER_PARTIAL_EXIT":
+            partials += 1
+            partial_net = data["position_net_pnl_eur"]
+            realized += partial_net
+            fees += data["paper_exit_fee_eur"]
+            state.update(qty=data["position_remaining_qty"],cost=data["position_remaining_cost_eur"],partial=receipt)
+        elif receipt["phase"] == "PAPER_EXIT":
+            realized += data["position_net_pnl_eur"]
+            fees += data["paper_exit_fee_eur"]
+            marked = realized
+            state.update(qty=0,cost=0)
+            reason = data["paper_exit_reason"]
+            break
+        else:
+            raise ValueError("Unexpected transition in exit-policy replay")
+    return {"net_eur":marked,"peak_net_eur":max(peak,marked),"minimum_net_eur":min(minimum,marked),
+            "fees_eur":fees,"capital_eur_minutes":capital,"exit_reason":reason,
+            "holding_minutes":(prior-entry_at).total_seconds()/60,
+            "horizon_at_utc":horizon.isoformat(),"remaining_qty":state["qty"],
+            "remaining_cost_eur":state["cost"],"last_stop_eur":state["stop"],
+            "entry_cost_eur":entry_cost,"realized_net_eur":realized,"stop_updates":stops,
+            "partial_count":partials,"partial_net_eur":partial_net,"first_regime":regime},None
+
+
+def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon):
+    cases = []
+    for cid, records in sorted(grouped.items()):
+        entries = [(eid,row) for eid,row in records if row["phase"] == "PAPER_FILL" and row["result"] == "PAPER_FILLED"]
+        if not entries:
+            continue
+        case = {"case_id":cid,"complete":False}
+        cases.append(case)
+        if len(entries) != 1 or entries[0][0] not in acked:
+            case["exclusion"] = "UNCONFIRMED_OR_AMBIGUOUS_SCOUT_FILL"
+            continue
+        _,fill = entries[0]
+        start = native.clock(fill["known_at_utc"])
+        if any(row["phase"] == "PAPER_STAGE2" and native.clock(row["known_at_utc"]) <= start+horizon+MINUTE
+               for _,row in records):
+            case["exclusion"] = "STAGE2_CHANGED_ENTRY_BASIS"
+            continue
+        try:
+            tape = tapes.get(cid, [])
+            if not tape:
+                case["exclusion"] = "COMPLETE_ORIGINAL_DECISION_QUOTE_TAPE_NOT_SUPPLIED"
+                continue
+            frames, error = check_quotes(native,tape,start,horizon,fill["pair"])
+        except (ValueError,TypeError,KeyError,OverflowError):
+            frames,error = [],"INVALID_OR_STALE_ORIGINAL_QUOTE"
+        coverage_error = error
+        if not frames or (coverage_error and coverage_error not in {
+                "QUOTE_COVERAGE_GAP_OVER_60_SECONDS","MATURE_DECISION_QUOTE_PATH_MISSING"}):
+            case["exclusion"] = coverage_error
+            continue
+        arms = {}
+        # The digest binds both decision quotes and causal candle evidence.
+        indexes = all_bars[fill["pair"]]
+        path_binding = api["fingerprint"]({"fill":fill,"quotes":[row for _,row in frames],
+            "candles":[[minute.isoformat(),captured.isoformat(),row]
+                       for minute,(captured,row) in sorted(indexes.items())
+                       if minute >= start and captured <= frames[-1][0]]})
+        for name in ARMS:
+            outcome,error = replay(native,api,fill,indexes,frames,trial["exit_policies"].get(name))
+            if error:
+                case["exclusion"] = error
+                break
+            arms[name] = {**outcome,"quote_path_sha256":path_binding}
+        else:
+            if coverage_error and any(arm["exit_reason"] == "HORIZON_MARK" for arm in arms.values()):
+                case["exclusion"] = coverage_error
+                continue
+            case["coverage"] = "COMPLETE_TO_ALL_TERMINALS" if coverage_error else "COMPLETE_TO_HORIZON"
+            # Regime is descriptive, determined from the first shared eligible policy decision.
+            case.update(complete=True,pair=fill["pair"],fill_at_utc=fill["known_at_utc"],
+                        regime=arms["P1"]["first_regime"] or arms["P2"]["first_regime"] or "UNOBSERVED",
+                        quote_path_sha256=path_binding,arms=arms)
+    return {"kind":"R7_MATCHED_PAPER_OBSERVATIONS_V1","trial_sha256":api["fingerprint"](trial),
+            "horizon_minutes":horizon.total_seconds()/60,
+            "ack_model":"IMMEDIATE_FOR_COUNTERFACTUAL_RECEIPTS",
+            "cohort":"UNCHANGED_SCOUT_ENTRY_WITHOUT_STAGE2",
+            "exposure_scope":"PER_POSITION_NO_REINVESTMENT","cases":cases}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("archive",type=Path)
+    parser.add_argument("source_root",type=Path)
+    parser.add_argument("--trial",type=Path,required=True)
+    parser.add_argument("--quotes",type=Path)
+    parser.add_argument("--horizon-minutes",type=int,choices=(30,60,120,360,1440,4320),default=120)
+    parser.add_argument("--output",type=Path)
+    args = parser.parse_args()
+    here = Path(__file__).resolve().parent
+    api = runpy.run_path(str(here/"R7-Originaldaten-Vergleich-v2.py"))
+    scorer = runpy.run_path(str(here/"R7-Paper-Lernvergleich-v3.py"))
+    trial = api["read_trial"](args.trial)
+    root = args.source_root.resolve()
+    module = root/"paper_evaluator"/"v3_paper_position_protection_v1.py"
+    raw = module.read_bytes().replace(b"\r\n",b"\n")
+    blob = hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()
+    if blob != trial["native_position_module_git_blob"]:
+        raise ValueError("R7 native source blob mismatch")
+    sys.dont_write_bytecode = True
+    sys.path.insert(0,str(root))
+    native = importlib.import_module("paper_evaluator.v3_paper_position_protection_v1")
+    if Path(native.__file__).resolve() != module:
+        raise ValueError("Unexpected R7 module source")
+    manifest, grouped, bars, acked, _ = api["read_evidence"](args.archive,trial)
+    tapes = {}
+    quote_hash = None
+    if args.quotes:
+        raw = args.quotes.read_bytes()
+        doc = json.loads(raw)
+        if doc["kind"] != "R7_ORIGINAL_DECISION_QUOTES_V1" or doc["series_id"] != manifest["runtime"]["series_id"]:
+            raise ValueError("Quote tape series or format mismatch")
+        if set(doc["candidates"])-set(grouped):
+            raise ValueError("Quote tape contains unknown candidates")
+        tapes = doc["candidates"]
+        quote_hash = hashlib.sha256(raw).hexdigest()
+    matched = observations(native,api,grouped,bars,acked,tapes,trial,timedelta(minutes=args.horizon_minutes))
+    result = {"observations":matched,"economic_report":scorer["evaluate"](matched),
+              "source_commit":trial["source_commit"],"native_source_blob":blob,
+              "archive_sha256":hashlib.sha256(args.archive.read_bytes()).hexdigest(),
+              "input_quote_tape_sha256":quote_hash}
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    output = args.output or Path(os.environ["USERPROFILE"])/"Downloads"/f"R7-Wirtschaftsreplay-{stamp}.json"
+    with output.open("x",encoding="utf-8") as handle:
+        json.dump(result,handle,indent=2,allow_nan=False)
+    print(output)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,254 @@
+"""Isolated R7 integration hooks. Call observed_sweep in the existing sweep
+and evaluate_aftercare from the existing aftercare callback, after journal/ACK
+export and outside the protection decision. Nothing runs on import.
+"""
+import argparse
+import hashlib
+import importlib
+import json
+import os
+import runpy
+import sys
+import tempfile
+import zipfile
+from datetime import timedelta
+from functools import lru_cache
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+@lru_cache(maxsize=4)
+def components(filename):
+    return runpy.run_path(str(HERE/filename))
+
+
+def observed_sweep(native, observation_dir, **kwargs):
+    try:
+        adapter = components("R7-Paper-Beobachtung.py")
+        target = Path(observation_dir).resolve(strict=True)
+        protected = [Path(kwargs[key]).resolve() for key in ("journal", "capture_dir", "ack_file")]
+        if not target.is_dir() or any(target == p or p in target.parents or target in p.parents for p in protected):
+            raise ValueError("Dedicated observation directory required")
+        budget = 30_000
+        for _ in target.glob("*.json"):
+            budget -= 1
+            if budget == 0:
+                raise ValueError("Observation capacity exhausted")
+    except Exception:
+        return {**native.run_position_sweep(**kwargs), "quote_observation_status":"UNAVAILABLE"}
+
+    def record(quote):
+        nonlocal budget
+        if budget <= 0:
+            raise OSError("Observation capacity exhausted")
+        budget -= 1
+        raw = adapter["encode"](quote)
+        adapter["write_once"](target/(hashlib.sha256(raw).hexdigest()+".json"),raw)
+
+    return native.run_position_sweep(**kwargs,quote_observer=record)
+
+
+def evaluate_native_aftercare(native, trial, runtime_identity, journal, ack_file,
+                              observation_dir, snapshot_dir, output, horizon_minutes, *, latest_only=False):
+    """Call from existing aftercare after journal/ACK reconciliation. No manual export."""
+    if runtime_identity["repo_sha"] != trial["source_commit"]:
+        raise ValueError("Trial does not match the deployed source identity")
+    series = runtime_identity["series_id"]
+    ack = ack_file.read_bytes()
+    if json.loads(ack)["series_id"] != series:
+        raise ValueError("ACK series mismatch")
+    initial_files = sorted(journal.glob("*.json"))
+    with tempfile.TemporaryDirectory(prefix="r7-native-aftercare-") as directory:
+        archive = Path(directory)/"native.zip"
+        count = 0
+        with zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED) as z:
+            for path in initial_files:
+                raw = path.read_bytes()
+                if json.loads(raw)["series_id"] == series:
+                    z.writestr("journal/"+path.name,raw)
+                    count += 1
+            if ack_file.read_bytes() != ack or sorted(journal.glob("*.json")) != initial_files:
+                raise RuntimeError("Journal or ACK changed during aftercare read")
+            z.writestr("ack.json",ack)
+            z.writestr("manifest.json",json.dumps({
+                "runtime":runtime_identity,"packet_position_execution_contract_count":0,
+                "original_sha256":{"ack":hashlib.sha256(ack).hexdigest()},
+                "journal_count":count,"capture_count":0}))
+        return evaluate_aftercare(native,trial,archive,observation_dir,snapshot_dir,output,horizon_minutes,latest_only=latest_only)
+
+
+def optional_aftercare(evaluate, *args, **kwargs):
+    """Report evaluation failure independently from protection and ACK."""
+    try:
+        report = evaluate(*args, **kwargs)
+    except Exception as error:
+        return {"status":"UNAVAILABLE","failure_class":type(error).__name__}
+    return {"status":"COMPLETE","report":str(report)}
+
+
+def parameter_check(native, trial, envelope, series, strategy_hash, profile):
+    """Check a caller-supplied execution contract structurally; issue no authorization."""
+    expected = trial["exit_policies"][profile]
+    validated = native.validate_position_execution_contract(envelope, series, strategy_hash)
+    if validated is None or validated["exit_policy"] != expected:
+        raise ValueError("Execution contract does not match the selected trial profile")
+    api = components("R7-Originaldaten-Vergleich-v2.py")
+    return {"profile":profile, "policy_sha256":api["fingerprint"](expected),
+            "contract_sha256":api["fingerprint"](validated),
+            "scope":"STRUCTURAL_CHECK_ONLY", "operator_modes":[
+                "PaperSignPositionParameters","PaperStagePositionParameters"]}
+
+
+def retain_completed_quotes(adapter, augmented, grouped, acked, matched, output, capture_dir,
+                            series, retention, now):
+    """Retire completed cases or permanently censored quotes after the retention deadline."""
+    if not isinstance(retention, dict) or set(retention) - {"minimum_hours", "maximum_case_reports", "maximum_incomplete_hours"}:
+        raise ValueError("Invalid Paper research retention configuration")
+    minimum = retention["minimum_hours"]
+    maximum = retention["maximum_case_reports"]
+    incomplete_hours = retention.get("maximum_incomplete_hours", max(168, minimum))
+    if type(incomplete_hours) is not int or not minimum <= incomplete_hours <= 1440:
+        raise ValueError("Incomplete observation retention outside bounds")
+    if type(minimum) is not int or not 72 <= minimum <= 720 or type(maximum) is not int or not 1 <= maximum <= 4096:
+        raise ValueError("Paper research retention outside bounds")
+    if len(list(output.glob("R7-Wirkungsfall-*.json"))) >= maximum:
+        return
+    eligible = {}
+    for case in matched["cases"]:
+        cid = case["case_id"]
+        records = grouped[cid]
+        fills = [row for _,row in records if row["phase"] == "PAPER_FILL" and row["result"] == "PAPER_FILLED"]
+        if len(fills) != 1:
+            continue
+        closed = any(row["phase"] == "PAPER_EXIT" and row["result"] == "CLOSED" and eid in acked
+                     for eid, row in records)
+        age = now - adapter["instant"](fills[0]["known_at_utc"])
+        if closed and age >= timedelta(hours=minimum if case["complete"] else incomplete_hours):
+            eligible[cid] = case
+    if not eligible:
+        return
+    evidence = {cid: [] for cid in eligible}
+    with zipfile.ZipFile(augmented) as archive:
+        for member in archive.infolist():
+            if not member.filename.startswith("quotes/"):
+                continue
+            raw = archive.read(member)
+            row = json.loads(raw)
+            cid = row["candidate_id"]
+            if cid in evidence:
+                evidence[cid].append((Path(member.filename).name, raw))
+    available = maximum - len(list(output.glob("R7-Wirkungsfall-*.json")))
+    for cid, files in evidence.items():
+        if not files or available <= 0:
+            continue
+        case = eligible[cid]
+        # Preserve the compact per-arm results and the exact evidence bindings.
+        compact = adapter["encode"]({"kind":"R7_PAPER_WIRKUNGSFALL_V1","series_id":series,
+                    "trial_sha256":matched["trial_sha256"],"horizon_minutes":matched["horizon_minutes"],
+                    "case":case,"retired_quote_sha256":[Path(name).stem for name,_ in files]})
+        if len(compact) > 524288:
+            continue
+        key = hashlib.sha256(compact).hexdigest()
+        path = output / f"R7-Wirkungsfall-{key}.json"
+        publish_report(path,compact)
+        for name, raw in files:
+            quote = capture_dir / name
+            if quote.is_file() and not quote.is_symlink() and quote.read_bytes() == raw:
+                quote.unlink()
+        available -= 1
+
+
+def publish_report(path, raw):
+    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        except BaseException:
+            handle.close()
+            temp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(temp,path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, output, horizon_minutes, *, latest_only=False):
+    adapter = components("R7-Paper-Beobachtung.py")
+    api = components("R7-Originaldaten-Vergleich-v2.py")
+    replay = components("R7-Paper-Wirtschaftsreplay.py")
+    scorer = components("R7-Paper-Lernvergleich-v3.py")
+    if horizon_minutes not in (30,60,120,360,1440,4320):
+        raise ValueError("Unsupported comparison horizon")
+    with tempfile.TemporaryDirectory(prefix="r7-aftercare-") as directory:
+        augmented = Path(directory)/"verified.zip"
+        adapter["augment"](archive,snapshot_dir,augmented)
+        manifest, grouped, bars, acked, _ = api["read_evidence"](augmented,trial)
+        series = manifest["runtime"]["series_id"]
+        if observation_dir.resolve() == snapshot_dir.resolve():
+            tape = adapter["archived_quote_tape"](augmented,series)
+        else:
+            tape = adapter["quote_tape"](observation_dir,series)
+        tapes = tape["candidates"]
+        matched = replay["observations"](native,api,grouped,bars,acked,tapes,trial,
+                                          timedelta(minutes=horizon_minutes))
+        result = {"kind":"R7_PAPER_AFTERCARE_ECONOMICS_V1","series_id":series,
+                  "native_git_blob":trial["native_position_module_git_blob"],
+                  "source_commit":trial["source_commit"],
+                  "journal_evidence_sha256":api["fingerprint"]({cid:sorted(rows) for cid,rows in grouped.items()}),
+                  "ack_evidence_sha256":manifest["original_sha256"]["ack"],
+                  "decision_quotes_sha256":api["fingerprint"](tapes),
+                  "verified_supplemental_snapshots":manifest["byte_verified_supplemental_snapshots"],
+                  "observations":matched,"economic_report":scorer["evaluate"](matched)}
+        raw = adapter["encode"](result)
+        path = output/("R7-Wirkung-aktuell.json" if latest_only else
+                       "R7-Wirkung-"+hashlib.sha256(raw).hexdigest()+".json")
+        publish_report(path,raw)
+        retention = trial.get("observation_retention")
+        if latest_only and retention and observation_dir.resolve() == snapshot_dir.resolve():
+            from datetime import datetime, timezone
+            retain_completed_quotes(adapter,augmented,grouped,acked,matched,output,snapshot_dir,
+                                    series,retention,datetime.now(timezone.utc))
+        return path
+
+
+def native_from(root,trial):
+    root = root.resolve(strict=True)
+    module = root/"paper_evaluator"/"v3_paper_position_protection_v1.py"
+    raw = module.read_bytes().replace(b"\r\n",b"\n")
+    blob = hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()
+    if blob != trial["native_position_module_git_blob"]:
+        raise ValueError("R7 native Git blob mismatch")
+    sys.dont_write_bytecode = True
+    sys.path.insert(0,str(root))
+    native = importlib.import_module("paper_evaluator.v3_paper_position_protection_v1")
+    if Path(native.__file__).resolve() != module:
+        raise ValueError("Unexpected native module path")
+    return native
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive",type=Path)
+    parser.add_argument("observations",type=Path)
+    parser.add_argument("snapshots",type=Path)
+    parser.add_argument("source_root",type=Path)
+    parser.add_argument("--trial",type=Path,required=True)
+    parser.add_argument("--output-dir",type=Path)
+    parser.add_argument("--horizon-minutes",type=int,default=120)
+    args = parser.parse_args()
+    api = components("R7-Originaldaten-Vergleich-v2.py")
+    trial = api["read_trial"](args.trial)
+    output = args.output_dir or Path(os.environ["USERPROFILE"])/"Downloads"
+    for directory in (args.observations,args.snapshots,output):
+        if not directory.is_dir():
+            raise ValueError(f"Existing directory required: {directory}")
+    print(evaluate_aftercare(native_from(args.source_root,trial),trial,args.archive,
+                             args.observations,args.snapshots,output,args.horizon_minutes))
+
+
+if __name__ == "__main__":
+    main()

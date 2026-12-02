@@ -1265,7 +1265,7 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
         capture:Callable=capture_public_1m,
         fetch:Callable=fetch_public_entry_evidence,
         ticker:Callable=evaluate.kraken_ticker,position_sweep:bool=False,
-        execution_contract:dict|None=None,require_shared_paper_budget:bool=False)->dict[str,Any]:
+        execution_contract:dict|None=None,require_shared_paper_budget:bool=False,observe_position_quotes:bool=False)->dict[str,Any]:
     """One *post-CAS* non-CANARY Paper followup using the SAME OS owner lock.
 
     The deploy-time owner must inject a trusted, fresh Supabase Cloud readback
@@ -1295,6 +1295,10 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
             # Same original OS lock, fresh exact Cloud pins and native release
             # authority. Only the research-final gate is separated from open
             # position protection. No extra native phase or independent owner.
+            observer = None
+            if observe_position_quotes:
+                from paper_evaluator.v3_paper_position_protection_v1 import quote_capture_observer
+                observer = quote_capture_observer(capture_dir)
             return run_position_sweep(
                 series_id=series_id,journal=journal,capture_dir=capture_dir,ack_file=ack_file,
                 clock_now=clock_now,ticker=ticker,capture=capture,
@@ -1304,6 +1308,7 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
                     _released_planner_capability=_RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK,
                     _position_protection_only=True),
                 _capability=_LOCKED_SWEEP_CAPABILITY,
+                quote_observer=observer,observe_after_exit=observe_position_quotes,
                 **({"require_shared_paper_budget":True,"shared_budget_projection":shared_paper_budget(original,series_id,clock_now())} if require_shared_paper_budget else {}),
                 **({"execution_contract":contract} if contract is not None else {}))
         # Reuse the ORIGINAL strict restart/HTTP reservation + P4 + immutable
