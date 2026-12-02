@@ -2216,6 +2216,162 @@ def validate_experimental_paper_packet(root: Path, revision: str,
     return errors
 
 
+def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
+                                        prior_sha: str, identity: dict) -> dict:
+    """Prepare exact retained bytes, never invent a current original witness.
+
+    Caller is the native read-only preparation operator, which authenticates
+    the predecessor CMS and packet first. An independent current physical /
+    Cloud / review envelope and its actual regression output are still needed.
+    Files are create-new or byte-identical; no old proof or stage is rewritten.
+    """
+    import copy
+
+    def need(condition, reason):
+        if not condition:
+            raise ValueError("V3_ROUTINE_PREPARATION_HOLD: " + reason)
+
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+    def digest(raw):
+        return hashlib.sha256(raw).hexdigest()
+
+    def safe(path):
+        path = Path(path)
+        need(not any(p.is_symlink() or getattr(p, "is_junction", lambda: False)()
+                     for p in (path, *path.parents)), "unsafe path")
+        return path
+
+    def read(path, limit, pin=None):
+        path = safe(path)
+        need(path.is_file() and 0 < path.stat().st_size <= limit, "missing or unbounded evidence: " + path.name)
+        raw = path.read_bytes()
+        need(0 < len(raw) <= limit and (pin is None or digest(raw) == pin), "evidence digest: " + path.name)
+        return raw
+
+    def once(path, raw):
+        path = safe(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            need(read(path, 1048576) == raw, "immutable file differs: " + path.name)
+        else:
+            with path.open("xb") as stream:
+                stream.write(raw)
+
+    def manifest(root, expected):
+        raw = read(root / "v3-paper-inactive-source-manifest.json", 131072, expected["manifest_sha256"])
+        data = json.loads(raw)
+        rows = data["source_manifest"]
+        need(data["source_git_sha"] == expected["repo_sha"] and 20 <= len(rows) <= 256, "stage inventory")
+        out = {}
+        for row in rows:
+            rel, pin = row["relative_path"], row["sha256"]
+            need(isinstance(rel, str) and re.fullmatch(r"[A-Za-z0-9_./-]+", rel)
+                 and not rel.startswith("/") and ".." not in rel.split("/") and "//" not in rel
+                 and rel not in out and SHA.fullmatch(pin), "stage path")
+            read(root / rel, 1048576, pin)
+            out[rel] = pin
+        return out
+
+    stage = safe(stage).absolute()
+    commit, series = identity["repo_sha"], identity["successor_series_id"]
+    need(re.fullmatch(r"[a-f0-9]{40}", commit) is not None
+         and stage.name == "V3Paper-INACTIVE-" + commit[:12]
+         and stage.parent.name == "Staging"
+         and series == "PAPER-V3-20261124T140152Z", "stage or series")
+    need(identity.get("paper_release_authorized") is False
+         and identity.get("cloud_cas_performed") is False, "readonly identity")
+    need(digest(canonical(identity["code_identity"])) == identity["code_fingerprint_sha256"]
+         and digest(canonical(identity["strategy_identity"])) == identity["strategy_fingerprint_sha256"],
+         "native identity digests")
+    nxt = dict(repo_sha=commit, bundle_sha256=identity["code_fingerprint_sha256"],
+               strategy_sha256=identity["strategy_fingerprint_sha256"],
+               manifest_sha256=identity["code_identity"]["source_manifest_sha256"])
+    old_raw = read(prior_packet_path, 65536, prior_sha)
+    prior = json.loads(old_raw)
+    need(old_raw == canonical(prior), "canonical signed predecessor packet")
+    prev = prior["same_series_runtime_transition"]["next"]
+    transition = dict(kind="V3_SAME_SERIES_RUNTIME_TRANSITION_V1", series_id=series,
+                      previous=prev, next=nxt, previous_release_packet_sha256=prior_sha,
+                      rollback_bundle_sha256=prev["bundle_sha256"])
+    need(_r7_routine_anchor(prior, transition, series) is not None, "original predecessor proof lineage")
+    old_stage = stage.parent / ("V3Paper-INACTIVE-" + prev["repo_sha"][:12])
+    a, b = manifest(old_stage, prev), manifest(stage, nxt)
+    delta = {p: {"previous_sha256": a.get(p), "next_sha256": b.get(p)}
+             for p in sorted(set(a) | set(b)) if a.get(p) != b.get(p)}
+    need(delta and set(delta).issubset(_R7_ROUTINE_ALLOWED_DELTA)
+         and all(v["previous_sha256"] and v["next_sha256"] for v in delta.values()),
+         "changed physical or strategy scope requires its own current proof")
+    prior_root = safe(Path(prior_packet_path).absolute().parent)
+    need(prior_root.parent == stage.parent, "original evidence root")
+    root = safe(stage.parent / ("V3R7-NACHWEISE-" + commit[:12]))
+    need(root != prior_root, "separate successor evidence root")
+    cas_id = "V3_SINGLE_WRITER_FENCE_CLOUD_CAS_DRYRUN"
+    retained = []
+    for row in prior["experimental_paper_technical_proofs"]:
+        name = row["id"]
+        if name == cas_id:
+            continue
+        rel = Path(row["evidence_path"])
+        need(not rel.is_absolute() and rel.parts[0] == "research" and ".." not in rel.parts
+             and row["sha256"] == _R7_ROUTINE_ORIGINALS[name]
+             and row["status"] == "VERIFIED_PHYSICAL_OR_CLOUD_E2E", "original proof row")
+        once(root / rel, read(prior_root / rel, 65536, row["sha256"]))
+        retained.append(row)
+    need(len(retained) == 5, "five original scopes")
+    once(root / "research/same-series-previous-release-packet.json", old_raw)
+    transition_bytes = canonical(transition)
+    transition_path = root / "transition.DRAFT-NOT-AUTHORIZED.json"
+    once(transition_path, transition_bytes)
+    packet = copy.deepcopy(prior)
+    packet.pop("historical_proof_reuse", None)
+    packet.update(routine_original_scope_reuse=_R7_ROUTINE_REUSE_KIND,
+                  same_series_runtime_transition=transition,
+                  code_fingerprint_sha256=nxt["bundle_sha256"],
+                  strategy_fingerprint_sha256=nxt["strategy_sha256"],
+                  physical_single_writer_cutover_ack_obtained=False)
+    draft = copy.deepcopy(packet)
+    draft.update(status="HOLD_CURRENT_TRANSITION_WITNESS_REQUIRED",
+                 explicit_human_release_decision="PENDING_EXACT_PACKAGE_APPROVAL",
+                 physical_single_writer_cutover_dry_run_passed=False,
+                 experimental_paper_technical_proofs=retained)
+    once(root / "release-packet.DRAFT-NOT-VALIDATED.json", canonical(draft))
+    result = dict(kind="V3_R7_ROUTINE_EVIDENCE_PREPARATION_V1",
+                  status="HOLD_CURRENT_TRANSITION_WITNESS_REQUIRED",
+                  transition=transition, transition_path=str(transition_path),
+                  transition_sha256=digest(transition_bytes),
+                  source_delta=delta, source_delta_sha256=digest(canonical(delta)),
+                  retained_original_proofs=len(retained), evidence_directory=str(root),
+                  production_mutated=False, cloud_changed=False,
+                  writer_started=False, start_authorized=False)
+    # This file is supplied by the existing independent original witness and
+    # review process, not minted from previous PASS booleans by this helper.
+    witness_rel = "research/routine-current-transition.json"
+    witness = safe(root / witness_rel)
+    if not witness.exists():
+        return result
+    raw = read(witness, 65536)
+    error = _same_series_runtime_transition_error(cas_id, raw, packet, series)
+    need(error is None, error or "current transition")
+    for row in packet["experimental_paper_technical_proofs"]:
+        if row["id"] == cas_id:
+            row.update(status="VERIFIED_PHYSICAL_OR_CLOUD_E2E", evidence_path=witness_rel,
+                       sha256=digest(raw))
+    packet["physical_single_writer_cutover_dry_run_passed"] = True
+    errors = validate_experimental_paper_packet(root, prior["strategy_revision"], packet,
+                                                postcas_runtime_series=series)
+    if errors:
+        result.update(status="HOLD_EXISTING_SIX_PROOF_VALIDATOR", validator_errors=errors)
+        return result
+    packet_raw = canonical(packet)
+    packet_path = root / "release-packet.VALIDATED-NOT-SIGNED.json"
+    once(packet_path, packet_raw)
+    result.update(status="VALIDATED_UNSIGNED_COMBINED_RELEASE_READY",
+                  packet_path=str(packet_path), packet_sha256=digest(packet_raw), validator_errors=[])
+    return result
+
+
 def native_source_closure_readonly_main(argv:list[str]|None=None)->int:
     """Emit source-stage observations without touching Windows/Cloud/runtime."""
     parser=argparse.ArgumentParser(
