@@ -218,9 +218,14 @@ if($Mode -ceq 'Resume'){
  }elseif($null -ne $prepared -and $completed -ceq 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY' -and $PrecommitSha256){
   $Mode='Update'
  }else{
+  $nextMode='Resume'
   if($nextPhase){$action='RESUME_WITH_EXISTING_SIGNED_PHASE'}
+  elseif($completed -cin @('ROLLBACK_ARCHIVE_RECORDED','RESTORE_COMPLETED')){
+   $nextMode='Restart'
+   $action='VERIFY_RESTORED_RUNTIME; USE_RESTART_ONLY_IF_NATIVE_CHECKS_PERMIT'
+  }
   [ordered]@{release_id=$ReleaseId;release_commit=$ReleaseCommit;last_local_record=$completed;
-   next_action=$action;next_phase=$nextPhase;readback_mode='Resume';readback_phase='PaperResume';
+   next_action=$action;next_mode=$nextMode;next_phase=$nextPhase;readback_mode='Resume';readback_phase='PaperResume';
    native_markers=$markers;epoch_attempts=$epochMarkers.Count;production_replayed=$false} | ConvertTo-Json -Compress
   return
  }
