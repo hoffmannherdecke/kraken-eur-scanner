@@ -589,6 +589,13 @@ function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transiti
   throw 'V3_REBIND_PROOF_FILE_BINDING_HOLD'
  }
  $packetObject=Read-V3ReleaseJson -ObjectScopedKeys $packet
+ # Same existing six-proof validator; no synthetic PASS and no runtime dispatch.
+ $code="import sys,json,hashlib; from pathlib import Path; r=Path(sys.argv[1]); sys.path.insert(0,str(r)); from tools import v3_experimental_paper_technical_gate as g; p=Path(sys.argv[2]); t=Path(sys.argv[3]); pb=p.read_bytes(); tb=t.read_bytes(); o=json.loads(pb); v=json.loads(tb); c=lambda x:json.dumps(x,sort_keys=True,separators=(',',':'),allow_nan=False).encode('utf-8'); assert sys.flags.optimize==0 and Path(g.__file__).resolve()==(r/'tools/v3_experimental_paper_technical_gate.py').resolve() and hashlib.sha256(pb).hexdigest()==sys.argv[4] and hashlib.sha256(tb).hexdigest()==sys.argv[5] and tb==c(v) and hashlib.sha256(c(o)).hexdigest()==sys.argv[6] and o['same_series_runtime_transition']==v and 'historical_proof_reuse' not in o; e=g.validate_experimental_paper_packet(p.parent,'V3-EXPERIMENTAL-PAPER-20261011-ALL-LESSONS-001',o,postcas_runtime_series=v['series_id']); print(json.dumps({'errors':e,'manual_review_exempt':not e and o.get('routine_manual_review_exempt') is True})); sys.exit(2 if e else 0)"
+ $wire=@(& $py -I -B -c $code $PackageRoot $Plan.release_packet_path $Plan.transition_path $Plan.release_packet_file_sha256 $Plan.transition_sha256 $Plan.release_packet_sha256)
+ if($LASTEXITCODE -ne 0 -or $wire.Count -ne 1){throw 'V3_REBIND_SIX_PROOF_VALIDATOR_HOLD'}
+ $result=$wire[0]|ConvertFrom-Json -ErrorAction Stop
+ if($null -eq $result.errors -or @($result.errors).Count -ne 0){throw 'V3_REBIND_SIX_PROOF_VALIDATOR_HOLD'}
+ if($result.manual_review_exempt -isnot [bool]){throw 'V3_REBIND_SIX_PROOF_VALIDATOR_HOLD'}
  $generalFailed=($null -ne $Plan.PSObject.Properties['previous_failed_writer'] -and
   [string]$Plan.previous_failed_writer.kind -ceq 'V3_ORIGINAL_BOUND_FAILED_PREDECESSOR_V1')
  $packetFailed=$null -ne $packetObject.PSObject.Properties['failed_predecessor_recovery']
@@ -627,10 +634,7 @@ function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transiti
   $requestRaw=Read-V3SameSeriesTradingBytes (Join-Path $research $requestName) 65536
   $requestPin=Get-V3ReleaseSha256 $requestRaw
   if($componentScoped -and $requestPin -cne $rp){throw 'V3_COMPONENT_SCOPE_REVIEW_REQUEST_DRIFT_HOLD'}
-  # The hash-bound packet is fully validated below before any native effect.
-  # The Python gate rederives exemption eligibility from both staged inventories.
-  $exemption=$packetObject.PSObject.Properties['routine_manual_review_exempt']
-  if(-not $componentScoped -or $null -eq $exemption -or $exemption.Value -isnot [bool] -or -not $exemption.Value){
+  if(-not $result.manual_review_exempt){
    $source=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3SameSeriesTradingBytes (Join-Path $research $sourceName) 4096)
    if([string]$source.kind -cne 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1' -or
       [string]$source.review_request_sha256 -cne $requestPin -or [string]$source.comment_id -cnotmatch '^[1-9][0-9]{0,18}$'){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_PIN_HOLD'}
@@ -657,12 +661,6 @@ function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transiti
    if([string]$reader.$key -cne [string]$Transition.previous.$key){throw 'V3_ROUTINE_ORIGINAL_READER_RUNTIME_HOLD'}
   }
  }
- # Same existing six-proof validator; no synthetic PASS and no runtime dispatch.
- $code="import sys,json,hashlib; from pathlib import Path; r=Path(sys.argv[1]); sys.path.insert(0,str(r)); from tools import v3_experimental_paper_technical_gate as g; p=Path(sys.argv[2]); t=Path(sys.argv[3]); pb=p.read_bytes(); tb=t.read_bytes(); o=json.loads(pb); v=json.loads(tb); c=lambda x:json.dumps(x,sort_keys=True,separators=(',',':'),allow_nan=False).encode('utf-8'); assert sys.flags.optimize==0 and Path(g.__file__).resolve()==(r/'tools/v3_experimental_paper_technical_gate.py').resolve() and hashlib.sha256(pb).hexdigest()==sys.argv[4] and hashlib.sha256(tb).hexdigest()==sys.argv[5] and tb==c(v) and hashlib.sha256(c(o)).hexdigest()==sys.argv[6] and o['same_series_runtime_transition']==v and 'historical_proof_reuse' not in o; e=g.validate_experimental_paper_packet(p.parent,'V3-EXPERIMENTAL-PAPER-20261011-ALL-LESSONS-001',o,postcas_runtime_series=v['series_id']); print(json.dumps({'errors':e})); sys.exit(2 if e else 0)"
- $wire=@(& $py -I -B -c $code $PackageRoot $Plan.release_packet_path $Plan.transition_path $Plan.release_packet_file_sha256 $Plan.transition_sha256 $Plan.release_packet_sha256)
- if($LASTEXITCODE -ne 0 -or $wire.Count -ne 1){throw 'V3_REBIND_SIX_PROOF_VALIDATOR_HOLD'}
- $result=$wire[0]|ConvertFrom-Json -ErrorAction Stop
- if($null -eq $result.errors -or @($result.errors).Count -ne 0){throw 'V3_REBIND_SIX_PROOF_VALIDATOR_HOLD'}
  if((Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes $Plan.release_packet_path)) -cne [string]$Plan.release_packet_file_sha256 -or
     (Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes $Plan.transition_path 16384)) -cne [string]$Plan.transition_sha256){
   throw 'V3_REBIND_PROOF_DRIFT_HOLD'
