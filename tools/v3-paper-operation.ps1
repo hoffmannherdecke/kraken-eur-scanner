@@ -68,13 +68,13 @@ Need ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator
 $trading='C:\Users\ADMIN\Trading'
 $stage=Join-Path $trading ('Staging\V3Paper-INACTIVE-'+$ReleaseCommit.Substring(0,12))
 $routes=@{
- Start=@('PaperRoutineRestart','PaperActivate','PaperResume')
+ Start=@('PaperRoutineRestart','PaperActivate')
  Stop=@('PaperStop','PaperSameSeriesStop')
  Restart=@('PaperRoutineRestart')
  Install=@('Stage','PaperPrepare','PaperOpenEpoch','PaperSealEpoch','InstallPaperCas','PaperCas','PaperActivate')
  Reinstall=@('PaperSameSeriesChain')
  Parameters=@('PaperStagePositionParameters')
- Restore=@('PaperSameSeriesRestore','PaperPostArchiveRestore')
+ Restore=@('PaperSameSeriesRestore','PaperPostArchiveRestore','PaperResume')
  Rollback=@('PaperRollback')
 }
 if($routes.ContainsKey($Mode)){
