@@ -69,7 +69,7 @@ $trading='C:\Users\ADMIN\Trading'
 $stage=Join-Path $trading ('Staging\V3Paper-INACTIVE-'+$ReleaseCommit.Substring(0,12))
 $routes=@{
  Start=@('PaperRoutineRestart','PaperActivate')
- Stop=@('PaperStop','PaperSameSeriesStop')
+ Stop=@('PaperRoutineStop','PaperStop','PaperSameSeriesStop')
  Restart=@('PaperRoutineRestart')
  Install=@('Stage','PaperPrepare','PaperOpenEpoch','PaperSealEpoch','InstallPaperCas','PaperCas','PaperActivate')
  Reinstall=@('PaperSameSeriesChain')
@@ -106,7 +106,7 @@ if($routes.ContainsKey($Mode)){
  if($AdmissionJson){$params.AuthorityAdmissionJson=$AdmissionJson;$params.ExpectedAuthorityAdmissionSha256=$AdmissionSha256}
  if($ChainPlanSha256){$params.ExpectedChainPlanSha256=$ChainPlanSha256}
  if($nativeMode -ceq 'PaperSameSeriesChain'){$params.ChainWaitSeconds=$WaitSeconds}
- if($nativeMode -in @('PaperRoutineRestart','PaperStagePositionParameters')){
+ if($nativeMode -in @('PaperRoutineRestart','PaperRoutineStop','PaperStagePositionParameters')){
   & $operator @params
   return
  }
