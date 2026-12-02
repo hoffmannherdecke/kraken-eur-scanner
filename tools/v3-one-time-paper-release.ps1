@@ -497,8 +497,10 @@ function Get-V3PaperAftercareRestartDiagnostic($Observed,$Lifecycle,$CloudSync,[
    if($checked -lt $started){
     # Do not accept the previous process's heartbeat as current health.
     # A recent, exact-task restart attempt permits waiting only, not a phase.
+    # The historical heartbeat may be older than one reporting interval;
+    # the bounded waiting window starts at the actual scheduler restart.
     $out[$role]='RESTART_EVIDENCE_EXPIRED'
-    if($restartAge -le 180 -and ($started-$checked).TotalSeconds -le 180 -and
+    if($restartAge -le 180 -and
        [string]$row.heartbeat_status -ceq 'HEALTHY'){$out[$role]='RESTART_WAIT'}
     continue
    }
