@@ -157,7 +157,7 @@ class WriterControlFlow(unittest.TestCase):
             def check_deadline(deadline):
                 self.assertIsNone(deadline)
 
-            env = load(LAUNCHER, ["_owner_http_retry_at", "_native_guard_retry_at", "_aftercare_guard_retry_at", "_run_repeated_paper"],
+            env = load(LAUNCHER, ["_owner_http_retry_at", "_native_guard_retry_at", "_aftercare_guard_retry_at", "_publish_optional_position_report", "_terminal_writer_failure_detail", "_run_repeated_paper"],
                 _OriginalhostReadbackHold=ReadbackHold,
                 TransientCloudReadUnavailable=type("CloudRead", (Exception,), {}),
                 TransientCloudReceiptAckUnavailable=type("CloudAck", (Exception,), {}),
@@ -1019,6 +1019,64 @@ class R7ScannerExpiryContinuity(unittest.TestCase):
         self.assertTrue(self.accepted())
 
 
+class OptionalProjectionIsolation(unittest.TestCase):
+    def setUp(self):
+        self.env = load(LAUNCHER, ["_publish_optional_position_report",
+                                   "_terminal_writer_failure_detail"])
+        self.report = self.env["_publish_optional_position_report"]
+
+    def test_reporting_failure_never_fabricates_a_projection(self):
+        calls = []
+        def unavailable(path, value):
+            calls.append((path, value))
+            raise OSError("projection unavailable")
+        self.assertFalse(self.report(Path("state"), {"positions": []}, unavailable))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0].name, "v3-paper-position-protection.json")
+        self.assertFalse(self.report(Path("state"), {"oversized": "x"*1000001},
+                                     lambda *_: self.fail("oversized projection written")))
+        self.assertTrue(self.report(Path("state"), {"positions": []},
+                                    lambda path, value: calls.append((path, value))))
+        self.assertEqual(len(calls), 2)
+
+    def test_integrity_errors_not_reclassified_as_reporting_failure(self):
+        for value in (float("nan"), object()):
+            with self.assertRaises((ValueError, TypeError)):
+                self.report(Path("state"), {"invalid": value},
+                            lambda *_: self.fail("invalid report written"))
+        def unsafe(*_):
+            raise ValueError("integrity boundary")
+        with self.assertRaisesRegex(ValueError, "integrity boundary"):
+            self.report(Path("state"), {"positions": []}, unsafe)
+
+    def test_terminal_failure_diagnostic_is_not_authority(self):
+        site = {"file": "worker.py", "function": "run", "line": 10}
+        result = self.env["_terminal_writer_failure_detail"](
+            ValueError("private secret must not appear"), "FIRST_SCANNER_MODEL_P4",
+            site, "VALUEERROR")
+        self.assertEqual(result["failure_site"], site)
+        self.assertEqual(result["phase"], "FIRST_SCANNER_MODEL_P4")
+        self.assertFalse(result["recovery_authorized"])
+        self.assertFalse(result["automatic_replay"])
+        self.assertNotIn("private secret", json.dumps(result))
+
+    def test_actual_cycle_keeps_new_intake_held_if_report_unavailable(self):
+        tree = ast.parse(LAUNCHER.read_bytes())
+        fn = next(n for n in tree.body if getattr(n, "name", "") == "_run_repeated_paper")
+        branch = next(n for n in ast.walk(fn) if isinstance(n, ast.If)
+                      and ast.unparse(n.test) == "not position_report_ok"
+                      and any(isinstance(c, ast.If) for c in n.body))
+        for protection in (True, False):
+            env = dict(position_report_ok=False, scanner_ready=True,
+                       cycle_status="POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD",
+                       protection_ok=protection)
+            exec(compile(ast.Module(body=[branch], type_ignores=[]),
+                         "actual cycle reporting hold", "exec"), env)
+            self.assertFalse(env["scanner_ready"])
+            self.assertEqual(env["cycle_status"],
+                             "POSITION_REPORT_UNAVAILABLE_INTAKE_HELD" if protection else
+                             "POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD")
+
 
 class R7ScannerNoEntryContinuity(unittest.TestCase):
     def make_case(self, mutate=None, source_error=None):
@@ -1195,6 +1253,7 @@ class R7ScannerNoEntryContinuity(unittest.TestCase):
             self.assertIsNone(self.run_disposition(case))
             p.unlink()
         self.assertEqual(self.run_disposition(case), "SCANNER_INELIGIBLE_NO_REPLAY")
+
 
 
 if __name__ == "__main__":

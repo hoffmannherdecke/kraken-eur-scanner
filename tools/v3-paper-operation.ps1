@@ -18,7 +18,7 @@ $ErrorActionPreference='Stop'
 function Need([bool]$Ok,[string]$Message) { if(-not $Ok){throw $Message} }
 function Assert-V3EntryTaskMode([string]$Operation,[string]$State,[bool]$HasPlan,[bool]$HasId,[bool]$HasAdmission) {
  if($Operation -ceq 'Prepare'){
-  Need ($State -ceq 'Running' -and -not $HasPlan -and -not $HasAdmission -and -not $HasId) 'V3_ENTRY_PREPARE_REQUIRES_RUNNING_PREDECESSOR'
+  Need ($State -cin @('Running','Ready') -and -not $HasPlan -and -not $HasAdmission -and -not $HasId) 'V3_ENTRY_PREPARE_REQUIRES_SUPPORTED_PREDECESSOR'
  }
  if($Operation -ceq 'Update'){
   Need ($State -cin @('Running','Ready')) 'V3_ENTRY_NATIVE_PREDECESSOR_STATE_HOLD'
