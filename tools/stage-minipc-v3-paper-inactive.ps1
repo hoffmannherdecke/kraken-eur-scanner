@@ -83,6 +83,7 @@ $operatorSource=@(
  'tools/paper_series_transition_guard.py'
 )
 $economicsSource=@(
+ 'tools/mistral-transfer.psm1',
  'tools/r7_strategy/R7-Paper-Nachbetrachtung.py',
  'tools/r7_strategy/R7-Paper-Beobachtung.py',
  'tools/r7_strategy/R7-Originaldaten-Vergleich-v2.py',

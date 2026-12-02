@@ -143,6 +143,7 @@ try {
   })
   if($launchers.Count -ne 1){throw 'V3_ORIGINAL_SINGLE_OWNER_LAUNCHER_NOT_PINNED'}
   $economicsPaths=@(
+      'tools/mistral-transfer.psm1',
       'tools/r7_strategy/R7-Paper-Nachbetrachtung.py',
       'tools/r7_strategy/R7-Paper-Beobachtung.py',
       'tools/r7_strategy/R7-Originaldaten-Vergleich-v2.py',
