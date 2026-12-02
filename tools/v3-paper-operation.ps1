@@ -75,6 +75,7 @@ if($Mode -ceq 'Resume'){
  }
  $prefix=Join-Path (Join-Path $trading 'State') $ReleaseId
  $local=Join-Path $trading ('Staging\V3Routine-'+$ReleaseId)
+ $rollbackArchive=Join-Path (Split-Path $prefix -Parent) ('v3-experimental-paper-old-intake-fence.json.'+$ReleaseId+'.rollback')
  $suffixes=@('epoch.attempted','install.attempted','prepare.attempted','seal.attempted',
   'stop.attempted','stop.completed','same-series.stop.attempted','same-series.stop.completed',
   'cas.attempted','cas.returned','same-series.prepare.attempted','same-series.prepare.completed',
@@ -86,7 +87,8 @@ if($Mode -ceq 'Resume'){
  $action='CHECK_EXISTING_PREPARATION'
  if($hasEffects){
   $action='SIGNED_PAPER_RESUME_READBACK_REQUIRED_NO_REPLAY'
-  if('same-series.restore.completed' -cin $markers){$completed='RESTORE_COMPLETED'}
+  if('rollback.attempted' -cin $markers -and (Test-Path -LiteralPath $rollbackArchive -PathType Leaf)){$completed='ROLLBACK_ARCHIVE_RECORDED'}
+  elseif('same-series.restore.completed' -cin $markers){$completed='RESTORE_COMPLETED'}
   elseif('same-series.prepare.completed' -cin $markers){$completed='DISABLED_SUCCESSOR_PREPARED'}
   elseif('cas.returned' -cin $markers){$completed='CAS_RETURN_RECORDED'}
   elseif('same-series.stop.completed' -cin $markers -or 'stop.completed' -cin $markers){$completed='STOP_COMPLETED'}
@@ -145,9 +147,48 @@ if($Mode -ceq 'Resume'){
   }
  }
  if($Phase){
-  Need ($hasEffects -and ($Phase -ceq 'PaperResume' -or ($nextPhase -and $Phase -ceq $nextPhase))) 'V3_ENTRY_RESUME_PHASE_UNCONFIRMED_NO_REPLAY'
-  Need ($ApprovalJson -and $ApprovalCms -and $AdmissionJson -and $PaperPlanJson -and $HostReceiptJson -and
-   $HostReceiptCms -and -not $PrecommitSha256) 'V3_ENTRY_RESUME_EXISTING_SIGNED_PHASE_INPUTS_REQUIRED'
+  $terminalBoundary=@('activate.attempted','rollback.attempted','same-series.restore.attempted','same-series.restore.completed') |
+   Where-Object {$_ -cin $markers}
+  $initialPhase=''
+  if($Phase -cin @('InstallPaperCas','PaperPrepare','PaperStop','PaperSealEpoch','PaperCas','PaperRollback')){
+   Need ($HostReceiptJson -and $HostReceiptCms) 'V3_ENTRY_RESUME_EXISTING_SIGNED_READER_REQUIRED'
+   $receiptItem=Get-Item -LiteralPath $HostReceiptJson -Force
+   Need (-not $receiptItem.PSIsContainer -and $receiptItem.Length -gt 0 -and $receiptItem.Length -le 65536 -and
+    -not [bool]($receiptItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_RESUME_READER_FILE_HOLD'
+   $receipt=Get-Content -LiteralPath $HostReceiptJson -Raw | ConvertFrom-Json
+   if(@($terminalBoundary).Count -eq 0 -and 'cas.attempted' -cnotin $markers -and 'cas.returned' -cnotin $markers -and
+      'same-series.stop.attempted' -cnotin $markers -and 'same-series.prepare.attempted' -cnotin $markers){
+    switch -CaseSensitive ([string]$receipt.state){
+     'INSTALL_APPROVED_OLD_ONLY_NO_ATTEMPTS' {
+      if('install.attempted' -cnotin $markers -and 'prepare.attempted' -cnotin $markers -and
+         'stop.attempted' -cnotin $markers -and 'seal.attempted' -cnotin $markers){$initialPhase='InstallPaperCas'}
+     }
+     'PRESTOP_INHIBITED_OLD_ONLY_NO_ATTEMPTS' {
+      if('stop.attempted' -cnotin $markers -and 'seal.attempted' -cnotin $markers){
+       if('prepare.attempted' -cnotin $markers){$initialPhase='PaperPrepare'}
+       elseif(Test-Path -LiteralPath ($prefix+'.v3-disabled.xml') -PathType Leaf){$initialPhase='PaperStop'}
+      }
+     }
+     'STOP_CONFIRMED_INTENT_COMMITTED' {
+      if('stop.completed' -cin $markers -and 'seal.attempted' -cnotin $markers){$initialPhase='PaperSealEpoch'}
+     }
+     'SEALED_INTENT_INHIBIT_STOP_CONFIRMED' {
+      if('stop.completed' -cin $markers -and 'seal.attempted' -cin $markers){$initialPhase='PaperCas'}
+     }
+     'PRECAS_ABORT_SEALED_OLD_ONLY_ZERO_ATTEMPTS' {
+      if('prepare.attempted' -cin $markers -and
+         ('stop.attempted' -cnotin $markers -or 'stop.completed' -cin $markers) -and
+         -not (Test-Path -LiteralPath $rollbackArchive)){$initialPhase='PaperRollback'}
+     }
+    }
+   }
+  }
+  $openEpoch=$Phase -ceq 'PaperOpenEpoch' -and -not $hasEffects -and $null -eq $prepared
+  $restoreBeforeCas=$Phase -ceq 'PaperSameSeriesRestore' -and $nextPhase -ceq 'PaperSameSeriesRebind'
+  Need ($openEpoch -or $restoreBeforeCas -or ($initialPhase -and $Phase -ceq $initialPhase) -or
+   ($hasEffects -and ($Phase -ceq 'PaperResume' -or ($nextPhase -and $Phase -ceq $nextPhase)))) 'V3_ENTRY_RESUME_PHASE_UNCONFIRMED_NO_REPLAY'
+  Need ($ApprovalJson -and $ApprovalCms -and $AdmissionJson -and $PaperPlanJson -and
+   ($openEpoch -or ($HostReceiptJson -and $HostReceiptCms)) -and -not $PrecommitSha256) 'V3_ENTRY_RESUME_EXISTING_SIGNED_PHASE_INPUTS_REQUIRED'
   $approvalItem=Get-Item -LiteralPath $ApprovalJson -Force
   Need (-not $approvalItem.PSIsContainer -and $approvalItem.Length -gt 0 -and $approvalItem.Length -le 1048576 -and
    -not [bool]($approvalItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_RESUME_APPROVAL_FILE_HOLD'
@@ -173,7 +214,8 @@ $routes=@{
  Install=@('Stage','PaperPrepare','PaperOpenEpoch','PaperSealEpoch','InstallPaperCas','PaperCas','PaperActivate')
  Reinstall=@('PaperSameSeriesChain')
  Parameters=@('PaperStagePositionParameters')
- Resume=@('PaperResume','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperActivate')
+ Resume=@('PaperResume','PaperOpenEpoch','InstallPaperCas','PaperPrepare','PaperStop','PaperSealEpoch','PaperCas',
+  'PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperActivate','PaperRollback','PaperSameSeriesRestore')
  Restore=@('PaperSameSeriesRestore','PaperPostArchiveRestore','PaperResume')
  Rollback=@('PaperRollback')
 }
