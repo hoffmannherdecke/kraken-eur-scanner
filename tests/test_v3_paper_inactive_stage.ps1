@@ -62,6 +62,29 @@ if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-Stri
   if($caught -cne $case.error){throw ('V3_ENTRY_WRONG_DISPATCH '+$case.error+' got '+$caught)}
  }
 }
+# Feed recorded and interrupted transitions through the same continuation
+# selector used by local markers and by the signed Cloud readback.
+& {
+ $resume=@($entryAst.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+  $n.Name -ceq 'Get-V3EntryCommittedResumePhase'},$true))
+ if($resume.Count -ne 1){throw 'V3_ENTRY_RESUME_SELECTOR_MISSING'}
+ . ([scriptblock]::Create($resume[0].Extent.Text))
+ $same=@('same-series.stop.attempted','same-series.stop.completed','cas.attempted')
+ $initial=@('stop.attempted','stop.completed','cas.attempted')
+ foreach($case in @(
+  @{markers=$same;expected='PaperSameSeriesPrepareStart'},
+  @{markers=$same+@('cas.returned','same-series.prepare.attempted','same-series.prepare.completed');expected='PaperActivate'},
+  @{markers=$same+@('same-series.prepare.attempted');expected=''},
+  @{markers=$same+@('activate.attempted');expected=''},
+  @{markers=$initial;expected='PaperActivate'},
+  @{markers=$initial+@('same-series.stop.completed');expected=''},
+  @{markers=$initial+@('rollback.attempted');expected=''},
+  @{markers=@('stop.attempted','stop.completed','cas.returned');expected=''}
+ )){
+  $selected=Get-V3EntryCommittedResumePhase $case.markers
+  if([string]$selected -cne $case.expected){throw ('V3_ENTRY_RESUME_SELECTOR_DRIFT '+($case.markers -join ','))}
+ }
+}
 # Execute the actual direct Notebook dispatch against an inert local operator.
 & {
  $f=@($entryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and
