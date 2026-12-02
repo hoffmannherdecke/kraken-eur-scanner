@@ -55,7 +55,7 @@ function nativePaperAccountingLedger(a,provenance){
  const fields=['total_buy_cost_eur','open_cost_eur','cash_released_eur','realized_net_pnl_eur'];
  if(!fields.slice(0,3).every(k=>nonnegative(a[k]))||!number(a.realized_net_pnl_eur))return null;
  let purchase=0,remaining=0,released=0,realized=0,openCount=0,closedCount=0,profitableClosedCount=0;
- const positions=[];
+ const positions=[],positionRows=[];
  for(const [id,r] of Object.entries(a.positions)){
   if(!id||!object(r)||typeof r.pair!=='string'||!r.pair.endsWith('/EUR')||r.trade_cloud_acked!==true||!number(r.buy_cost_eur)||r.buy_cost_eur<=0||![r.remaining_cost_eur,r.remaining_qty,r.cash_released_eur].every(nonnegative)||!number(r.realized_net_pnl_eur)||r.remaining_cost_eur>r.buy_cost_eur||!same(r.buy_cost_eur,r.remaining_cost_eur+r.cash_released_eur-r.realized_net_pnl_eur))return null;
   if(r.position_status==='OPEN'){
@@ -66,6 +66,7 @@ function nativePaperAccountingLedger(a,provenance){
    if(r.remaining_qty!==0||r.remaining_cost_eur!==0)return null;
    closedCount++;if(r.realized_net_pnl_eur>0)profitableClosedCount++;
   }else return null;
+  positionRows.push({candidateId:id,pair:r.pair,status:r.position_status,remainingQty:r.remaining_qty,remainingCostEur:r.remaining_cost_eur,buyCostEur:r.buy_cost_eur,realizedNetEur:r.realized_net_pnl_eur,cashReleasedEur:r.cash_released_eur,partialFilled:r.partial_filled===true,stage2Filled:r.stage2_filled===true});
   purchase+=r.buy_cost_eur;remaining+=r.remaining_cost_eur;released+=r.cash_released_eur;realized+=r.realized_net_pnl_eur;
  }
  if(!same(purchase,a.total_buy_cost_eur)||!same(remaining,a.open_cost_eur)||!same(released,a.cash_released_eur)||!same(realized,a.realized_net_pnl_eur)||!same(a.total_buy_cost_eur,a.open_cost_eur+a.cash_released_eur-a.realized_net_pnl_eur))return null;
@@ -79,7 +80,7 @@ function nativePaperAccountingLedger(a,provenance){
  }
  const [purchaseCost,remainingCost,netProceeds,realizedNet]=fields.map(k=>toCents(a[k]));
  if([purchaseCost,remainingCost,netProceeds,realizedNet].some(v=>v===null))return null;
- return {verified:true,accountingKind:a.kind,seriesId:p.seriesId,observedAtMs:p.observedAtMs,purchaseCost,remainingCost,netProceeds,realizedNet,nativeBudget,nativeAvailable,nativeSpendable,openCount,closedCount,profitableClosedCount,positions};
+ return {verified:true,accountingKind:a.kind,seriesId:p.seriesId,observedAtMs:p.observedAtMs,purchaseCost,remainingCost,netProceeds,realizedNet,nativeBudget,nativeAvailable,nativeSpendable,openCount,closedCount,profitableClosedCount,positions,positionRows};
 }
 // Existing read-only Cloud snapshot seam. The supplied adapters must validate the
 // authoritative contract, including all identities and completeness.
@@ -111,6 +112,63 @@ function evaluatePaperFinanceSnapshot(snapshot, adapters, policy) {
  try{if(typeof adapters?.valuation==='function')valuation=adapters.valuation(snapshot,ledger);}catch{}
  return calculatePaperFinance({seriesId,readAtMs,budget,ledger,valuation,maxLedgerAgeMs:policy?.maxLedgerAgeMs,maxQuoteAgeMs:policy?.maxQuoteAgeMs});
 }
+
+// App transport boundary for the unchanged native journal contract. The existing
+// authenticated read interface must supply this envelope from an actual original
+// host projection, not reconstruct it from the 180-day receipt list.
+// Missing, old, partial, foreign or unverified projections remain unavailable.
+const PAPER_FINANCE_LEDGER_AGE_MS=150000;
+const PAPER_FINANCE_QUOTE_AGE_MS=90000;
+function paperNativeQuoteValuation(ledger,cache,costs,now,maxAge=PAPER_FINANCE_QUOTE_AGE_MS){
+ if(!ledger?.verified||!Array.isArray(ledger.positions)||ledger.openCount!==ledger.positions.length||!Number.isFinite(now)||!Number.isFinite(maxAge)||maxAge<0)return null;
+ if(ledger.openCount===0)return {verified:true,seriesId:ledger.seriesId,ledgerObservedAtMs:ledger.observedAtMs,coveredOpenCount:0,grossValue:0,estimatedExitFees:0,oldestQuoteAtMs:now,newestQuoteAtMs:now,marks:[]};
+ const at=Date.parse(cache?.at);
+ if(!cache||cache.stale===true||!Array.isArray(cache.rows)||!Number.isFinite(at)||at>now||now-at>maxAge)return null;
+ const rate=n=>typeof n==='number'&&Number.isFinite(n)&&n>=0&&n<1;
+ const knownCosts=costs?.verified===true&&rate(costs.fee_rate)&&rate(costs.slippage_rate);
+ const round=v=>Number.isFinite(v)&&Number.isSafeInteger(Math.round(v*100))?Math.round(v*100):null;
+ let gross=0,net=0;const marks=[];
+ for(const p of ledger.positions){
+  const matches=cache.rows.filter(q=>q?.pair===p.pair);
+  const q=matches[0];
+  if(matches.length!==1||q.available!==true||typeof q.bid!=='number'||!Number.isFinite(q.bid)||q.bid<=0||!Number.isFinite(p.remainingQty)||p.remainingQty<=0)return null;
+  const g=p.remainingQty*q.bid,n=knownCosts?g*(1-costs.slippage_rate)*(1-costs.fee_rate):null;
+  if(!Number.isFinite(g)||g<=0||knownCosts&&!Number.isFinite(n))return null;
+  gross+=g;if(knownCosts)net+=n;
+  marks.push({candidateId:p.candidateId,pair:p.pair,bid:q.bid,grossEur:g,netEur:n,at:cache.at});
+ }
+ const grossValue=round(gross),estimatedExitFees=knownCosts&&grossValue!==null&&round(net)!==null?grossValue-round(net):null;
+ if(grossValue===null||knownCosts&&(!Number.isSafeInteger(estimatedExitFees)||estimatedExitFees<0))return null;
+ return {verified:true,seriesId:ledger.seriesId,ledgerObservedAtMs:ledger.observedAtMs,coveredOpenCount:ledger.openCount,grossValue,estimatedExitFees,oldestQuoteAtMs:at,newestQuoteAtMs:at,marks};
+}
+function paperFinanceHistoryPoints(snapshot,envelope,readAtMs){
+ const h=envelope?.history,s=snapshot?.series?.[0];
+ const started=Date.parse(s?.started_at);
+ if(!h||h.verified!==true||h.complete!==true||h.series_id!==s?.series_id||!Number.isFinite(started)||!Array.isArray(h.points)||h.points.length<2||h.points.length>500)return null;
+ const result=[];let last=-Infinity;
+ for(const p of h.points){
+  const at=Date.parse(p?.observed_at),equity=p?.equity_eur,budget=p?.budget_eur;
+  if(!Number.isFinite(at)||at<started||at>readAtMs||at<=last||typeof equity!=='number'||!Number.isFinite(equity)||typeof budget!=='number'||!Number.isFinite(budget)||budget<=0)return null;
+  result.push({at,equity,budget});last=at;
+ }
+ return result[0].at===started?result:null;
+}
+function paperFinanceSnapshotModel(snapshot,quoteCache,now=Date.now(),policy={}){
+ const s=snapshot?.series,readAt=Date.parse(snapshot?.read_at),e=snapshot?.paper_position_accounting;
+ const ledgerAge=policy.maxLedgerAgeMs??PAPER_FINANCE_LEDGER_AGE_MS,quoteAge=policy.maxQuoteAgeMs??PAPER_FINANCE_QUOTE_AGE_MS;
+ const observed=Date.parse(e?.observed_at);
+ if(!Array.isArray(s)||s.length!==1||s[0]?.status!=='active'||!Number.isFinite(now)||!Number.isFinite(ledgerAge)||ledgerAge<0||!Number.isFinite(quoteAge)||quoteAge<0||!Number.isFinite(readAt)||readAt>now||now-readAt>ledgerAge||!e||e.verified!==true||e.source!=='LOCAL_ORIGINAL_JOURNAL'||e.series_id!==s[0].series_id||e.read_at!==snapshot.read_at||!Number.isFinite(observed)||observed>readAt||now-observed>ledgerAge)return null;
+ const ledger=nativePaperAccountingLedger(e.accounting,{verified:true,seriesId:e.series_id,observedAtMs:observed});
+ if(!ledger)return null;
+ const budget=readPaperBudgetCents(snapshot),valuation=paperNativeQuoteValuation(ledger,quoteCache,e.execution_costs,now,quoteAge);
+ const result=calculatePaperFinance({seriesId:e.series_id,readAtMs:now,budget,ledger,valuation,maxLedgerAgeMs:ledgerAge,maxQuoteAgeMs:quoteAge});
+ if(result.bound===null||result.realized===null)return null;
+ const netValue=ledger.openCount===0?0:valuation&&Number.isSafeInteger(valuation.estimatedExitFees)&&result.unrealized!==null?result.value-valuation.estimatedExitFees:null;
+ const outcome=Number.isSafeInteger(result.realized)&&Number.isSafeInteger(result.unrealized)&&Number.isSafeInteger(result.realized+result.unrealized)?result.realized+result.unrealized:null;
+ const total=outcome!==null&&result.available!==null&&Number.isSafeInteger(budget+outcome)&&netValue!==null&&Math.abs((result.available+netValue)-(budget+outcome))<=2?budget+outcome:null;
+ return {ledger,result,budget,netValue,outcome,total,spendable:result.available!==null?ledger.nativeSpendable:null,observedAt:e.observed_at,quoteAt:valuation&&ledger.openCount?quoteCache.at:null,marks:valuation?.marks??[],history:paperFinanceHistoryPoints(snapshot,e,readAt)};
+}
+
 // Original purchase quantity only; not a current position or realized profit.
 function paperEntryMark(e,q,at,now){
  const positive=x=>typeof x==='number'&&Number.isFinite(x)&&x>0;
@@ -121,4 +179,4 @@ function paperEntryMark(e,q,at,now){
  if(![cost,value,delta,percent,net].every(Number.isFinite)||cost<=0||value<=0||estimatedExitFee!==null&&!Number.isFinite(estimatedExitFee))return null;
  return {bid:q.bid,value,delta,percent,net,estimatedExitFee,estimatedNet:estimatedExitFee===null?null:net-estimatedExitFee,at};
 }
-if(typeof module!=='undefined'&&module.exports)module.exports={calculatePaperFinance,evaluatePaperFinanceSnapshot,readPaperBudgetCents,paperPurchaseBudgetRemainder,paperEntryMark,nativePaperAccountingLedger};
+if(typeof module!=='undefined'&&module.exports)module.exports={calculatePaperFinance,evaluatePaperFinanceSnapshot,readPaperBudgetCents,paperPurchaseBudgetRemainder,paperEntryMark,nativePaperAccountingLedger,paperNativeQuoteValuation,paperFinanceSnapshotModel,paperFinanceHistoryPoints};

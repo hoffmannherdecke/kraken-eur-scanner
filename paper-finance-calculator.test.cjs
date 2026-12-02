@@ -50,10 +50,10 @@ test('invalid or unknown budget never falls back to 800',()=>{for(const bad of [
 test('budget wrong series, invalid series syntax or time rejected',()=>{for(const f of [s=>s.paper_budget.series_id='PAPER-V3-other',s=>{s.series[0].series_id='PAPER-V3-invalid';s.paper_budget.series_id=s.series[0].series_id;},s=>s.paper_budget.read_at='old',s=>s.paper_budget.real_money=true]){const s=snapshot();f(s);assert.equal(readPaperBudgetCents(s),null);}});
 test('UI uses dynamic configured budget and current purchases',()=>{const s=snapshot();assert.ok(uiText(s).some(t=>t.includes('548,50')));s.paper_budget.amount_eur=1000;assert.ok(uiText(s).some(t=>t.includes('748,50')));assert.ok(uiText(s,true,{...purchases,entry_cash_out_eur:301.50}).some(t=>t.includes('698,50')));});
 test('invalid purchase remainder stays unknown',()=>{for(const x of [null,undefined,-1,Infinity,Number.MAX_SAFE_INTEGER])assert.equal(paperPurchaseBudgetRemainder(80000,x),null);assert.ok(!uiText(snapshot(),true,null).some(t=>t.includes('548,50')));});
-test('no canonical adapter means all position results remain unknown',()=>{const s=snapshot();s.ledger=base().ledger;s.valuation=base().valuation;s.paper_positions={verified:true};assert.ok(Object.values(ui.paperFinancePositionView(s,true)).every(x=>x===null));const view=ui.paperFinanceSummary(s,true,purchases);const cells=flatten(view).filter(x=>x.className==='paper-finance-unknown-item');assert.equal(cells.length,10);assert.ok(cells.every(x=>x.children[1].txt===unknownText));});
+test('no canonical adapter means all position results remain unknown',()=>{const s=snapshot();s.ledger=base().ledger;s.valuation=base().valuation;s.paper_positions={verified:true};assert.ok(Object.values(ui.paperFinancePositionView(s,true)).every(x=>x===null));const view=ui.paperFinanceSummary(s,true,purchases);const cells=flatten(view).filter(x=>x.className==='paper-finance-unknown-item');assert.equal(cells.length,11);assert.ok(cells.slice(1).every(x=>x.children[1].txt===unknownText));});
 test('stale Cloud snapshot cannot produce current positions',()=>{assert.equal(ui.paperFinancePositionView(snapshot(),false),null);assert.ok(uiText(snapshot(),false).some(t=>t.includes('nicht aktuell')));});
 test('existing purchase display survives missing budget',()=>{const s=snapshot();delete s.paper_budget;const t=uiText(s);assert.ok(t.some(v=>v.includes('251,50')));assert.ok(t.includes('Budgetkonfiguration fehlt oder ist ungültig'));});
-test('production loads calculator before trade view and never test file',()=>{const a=htmlSource.indexOf('src="./paper-finance-calculator.js?v=0.18.22"'),b=htmlSource.indexOf('src="./trade-view.js?v=0.18.22"');assert.ok(a>=0&&b>a);assert.ok(htmlSource.includes('Version 0.18.22'));assert.ok(!/<script[^>]+(?:test\.cjs|fixture)/i.test(htmlSource));});
+test('production loads calculator before trade view and never test file',()=>{const a=htmlSource.indexOf('src="./paper-finance-calculator.js?v=0.18.27"'),b=htmlSource.indexOf('src="./trade-view.js?v=0.18.27"');assert.ok(a>=0&&b>a);assert.ok(htmlSource.includes('Version 0.18.27'));assert.ok(!/<script[^>]+(?:test\.cjs|fixture)/i.test(htmlSource));});
 
 const {paperEntryMark}=require('./paper-finance-calculator.js');
 const quoteAt=new Date(100000).toISOString(),entry={pair:'TEST/EUR',qty:100,ask_eur:.5,fee_eur:.3},bid={pair:'TEST/EUR',available:true,bid:.55};
@@ -67,7 +67,7 @@ const receiptSource=fs.readFileSync(path.join(__dirname,'receipt-overview.js'),'
 const quoteApi=new Function('$','document',quoteSource+'\nreturn {quotePairs,quoteRows};')(()=>({addEventListener(){}}),{querySelectorAll:()=>[]});
 test('receipt pairs prioritized and bounded, market behavior preserved',()=>{const s={series:[{status:'active'}],decisions:[{pair:'OLD/EUR'}]};assert.deepEqual(quoteApi.quotePairs(s),['BTC/EUR','ETH/EUR','SOL/EUR','OLD/EUR']);const p=Array.from({length:20},(_,i)=>'C'+i+'/EUR');assert.deepEqual(quoteApi.quotePairs(s,['INVALID',p[0],...p]),p.slice(0,15));});
 test('quote data rejects crossed bid and ask',()=>{const map=new Map([['TEST/EUR','TESTEUR']]);assert.equal(quoteApi.quoteRows({error:[],result:{TESTEUR:{c:['.5'],b:['.55'],a:['.54']}}},['TEST/EUR'],map)[0].available,false);});
-test('both receipt views use current state, one shared quote feed and no tests loaded',()=>{assert.ok(tradeSource.includes('paperTradeReceiptCard(d,finance,current)'));assert.ok(receiptSource.includes('paperTradeReceiptCard(d,finance,current)'));assert.ok(quoteSource.includes('paperEntryMark(s.entry,q,cache.at,Date.now())'));assert.ok(quoteSource.includes("krakenPublic('Ticker'"));assert.ok(htmlSource.includes('quotes-view.js?v=0.18.22'));assert.ok(htmlSource.includes('receipt-overview.js?v=0.18.22'));});
+test('both receipt views use current state, one shared quote feed and no tests loaded',()=>{assert.ok(tradeSource.includes('paperTradeReceiptCard(d,finance,current)'));assert.ok(receiptSource.includes('paperTradeReceiptCard(d,finance,current)'));assert.ok(quoteSource.includes('paperEntryMark(s.entry,q,cache.at,Date.now())'));assert.ok(quoteSource.includes("krakenPublic('Ticker'"));assert.ok(htmlSource.includes('quotes-view.js?v=0.18.27'));assert.ok(htmlSource.includes('receipt-overview.js?v=0.18.23'));});
 
 // Native original-journal accounting contract fixtures; never production data.
 const {nativePaperAccountingLedger:nativeLedger}=require('./paper-finance-calculator.js');
@@ -126,3 +126,57 @@ test('native fractional EUR totals are rounded independently without changing na
  Object.assign(a,{total_buy_cost_eur:100.604,open_cost_eur:50.306,cash_released_eur:49.704,realized_net_pnl_eur:-.594,available_cash_eur:749.1,spendable_cash_eur:749.1});
  const r=calc({...base(),ledger:nativeLedger(a,provenance),valuation:null});assert.equal(r.realized,-59);assert.equal(r.available,74910);assert.equal(r.bound,5031);
 });
+
+// Real transport is never inferred from partial Cloud receipts. The following
+// synthetic envelopes exercise the App's new authenticated read boundary only.
+const {paperFinanceSnapshotModel:fullFinance,paperNativeQuoteValuation:nativeValuation,paperFinanceHistoryPoints:historyPoints}=require('./paper-finance-calculator.js');
+const nativeTransport=()=>{
+ const s=snapshot();s.series[0].started_at=new Date(5000).toISOString();
+ s.paper_position_accounting={verified:true,source:'LOCAL_ORIGINAL_JOURNAL',series_id:sid,read_at:s.read_at,observed_at:new Date(9500).toISOString(),accounting:nativeAccounting(),execution_costs:{verified:true,fee_rate:.006,slippage_rate:.0008}};
+ return s;
+};
+const nativeCache=()=>({at:new Date(9900).toISOString(),rows:[{pair:'TEST/EUR',available:true,bid:2.4}]});
+test('native transport displays net rest-position value, realized and unrealized results without double counting',()=>{
+ const m=fullFinance(nativeTransport(),nativeCache(),10000,policy);
+ assert.equal(m.netValue,5959);assert.equal(m.result.realized,-60);assert.equal(m.result.unrealized,929);assert.equal(m.outcome,869);assert.equal(m.total,80869);assert.equal(m.spendable,74910);assert.equal(m.ledger.positionRows[0].remainingQty,25);
+});
+test('missing, foreign, stale or unverified native transport never yields current financial results',()=>{
+ assert.equal(fullFinance(snapshot(),nativeCache(),10000,policy),null);
+ for(const patch of [{verified:false},{source:'RECEIPTS_ONLY'},{series_id:'PAPER-V3-20000102T000000Z'},{read_at:'old'},{observed_at:new Date(8000).toISOString()},{observed_at:new Date(10001).toISOString()}]){
+  const s=nativeTransport();Object.assign(s.paper_position_accounting,patch);assert.equal(fullFinance(s,nativeCache(),10000,policy),null);
+ }
+ const s=nativeTransport();s.paper_position_accounting.accounting.cloud_trade_ack_complete=false;assert.equal(fullFinance(s,nativeCache(),10000,policy),null);
+});
+test('missing, stale, duplicate or incomplete quotes preserve native cash and cost but never imply current net asset value',()=>{
+ for(const cache of [null,{...nativeCache(),stale:true},{...nativeCache(),at:new Date(9000).toISOString()},{...nativeCache(),rows:[]},{...nativeCache(),rows:[...nativeCache().rows,...nativeCache().rows]}]){
+  const m=fullFinance(nativeTransport(),cache,10000,policy);
+  assert.equal(m.result.available,74910);assert.equal(m.result.bound,5030);assert.equal(m.result.realized,-60);assert.equal(m.netValue,null);assert.equal(m.total,null);assert.equal(m.outcome,null);
+ }
+});
+test('unknown Paper exit cost policy is not replaced with guessed rates',()=>{
+ const s=nativeTransport();delete s.paper_position_accounting.execution_costs;
+ const m=fullFinance(s,nativeCache(),10000,policy);assert.equal(m.result.value,6000);assert.equal(m.netValue,null);assert.equal(m.result.unrealized,null);assert.equal(m.total,null);
+});
+test('budget mismatch retains independently verified results but blocks total asset and return',()=>{
+ const s=nativeTransport();s.paper_budget.amount_eur=900;
+ const m=fullFinance(s,nativeCache(),10000,policy);
+ assert.equal(m.spendable,null);assert.equal(m.result.returnPct,null);assert.equal(m.total,null);assert.equal(m.result.realized,-60);
+});
+test('historical capital curve requires actual complete same-series equity observations from series start',()=>{
+ const s=nativeTransport(),e=s.paper_position_accounting;assert.equal(historyPoints(s,e,10000),null);
+ e.history={verified:true,complete:true,series_id:sid,points:[{observed_at:new Date(5000).toISOString(),equity_eur:800,budget_eur:800},{observed_at:new Date(9000).toISOString(),equity_eur:798,budget_eur:800}]};
+ assert.equal(historyPoints(s,e,10000).length,2);
+ for(const patch of [{complete:false},{verified:false},{series_id:'other'},{points:[e.history.points[1]]},{points:[...e.history.points,{...e.history.points[1]}]}])assert.equal(historyPoints(s,{...e,history:{...e.history,...patch}},10000),null);
+});
+test('remaining-position quote valuation uses all open positions, not original purchase quantities',()=>{
+ const l=nativeLedger(nativeAccounting(),provenance);
+ const m=nativeValuation(l,nativeCache(),{verified:true,fee_rate:.006,slippage_rate:.0008},10000,500);
+ assert.equal(m.grossValue,6000);assert.equal(m.estimatedExitFees,41);assert.equal(m.coveredOpenCount,1);
+});
+test('finance UI presents central net result and preserves details without fabricating a historical chart',()=>{
+ const p=ui.paperFinanceSummary(nativeTransport(),true,purchases,nativeCache(),10000),t=texts(p);
+ assert.ok(t.includes('Aktuelles Gesamtergebnis'));
+ assert.ok(t.some(v=>v.includes('8,69')));assert.ok(t.some(v=>v.includes('808,69')));assert.ok(t.some(v=>v.includes('749,10')));assert.ok(t.some(v=>v.includes('59,59')));
+ assert.ok(t.some(v=>v.includes('Historische Nettovermögensstände seit Serienstart nicht belegt')));
+});
+

@@ -37,7 +37,7 @@ const receiptQuoteSources=new WeakMap();
 function receiptQuotePairs(){
  return [...new Set([...document.querySelectorAll('.paper-entry-mark')].filter(n=>!n.closest('[hidden]')&&receiptQuoteSources.get(n)?.current).map(n=>receiptQuoteSources.get(n).entry.pair))].slice(0,15);
 }
-function activeQuotePairs(){return quotePairs(data,$('market').hidden?receiptQuotePairs():[]);}
+function activeQuotePairs(){const finance=typeof paperFinanceOpenPairs==='function'?paperFinanceOpenPairs():[];return quotePairs(data,$('market').hidden?[...finance,...receiptQuotePairs()]:[]);}
 function renderReceiptQuoteCard(node){
  const s=receiptQuoteSources.get(node),cache=quotesLast;
  const q=cache?.rows.find(r=>r.pair===s?.entry.pair);
@@ -61,6 +61,7 @@ function makeReceiptQuoteCard(entry,current){
 }
 function paintReceiptQuoteCards(){
  if(document.hidden)return;
+ if(typeof paperFinanceRefreshVisible==='function')paperFinanceRefreshVisible();
  for(const node of document.querySelectorAll('.paper-entry-mark'))if(!node.closest('[hidden]'))renderReceiptQuoteCard(node);
 }
 const quotePrice=x=>new Intl.NumberFormat('de-DE',{maximumSignificantDigits:9}).format(x)+' €';
@@ -73,7 +74,7 @@ function resetQuotes(){
  quotesGeneration++;chartGeneration++;quotesBusy=false;chartBusy=false;quotesAttempt=0;quotesSelection='';quotesLast=null;
  $('quote-note').textContent='Abruf bei sichtbarer Marktansicht.';$('quote-list').replaceChildren();$('quote-chart').replaceChildren();$('quote-pair').replaceChildren();$('quote-chart-btn').disabled=true;
 }
-function quoteVisible(){return !!data&&healthConnected&&!document.hidden&&(!$('market').hidden||receiptQuotePairs().length>0);}
+function quoteVisible(){return !!data&&healthConnected&&!document.hidden&&(!$('market').hidden||receiptQuotePairs().length>0||(typeof paperFinanceOpenPairs==='function'&&paperFinanceOpenPairs().length>0));}
 function quoteRender(rows,at,stale=false){
  const items=rows.map(r=>{
  const p=panel(el('h3',r.pair));
