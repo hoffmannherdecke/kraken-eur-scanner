@@ -6,6 +6,23 @@ $script=Join-Path $repo 'tools/stage-minipc-v3-paper-inactive.ps1'
 $tokens=$null;$errors=$null
 [void][System.Management.Automation.Language.Parser]::ParseFile($script,[ref]$tokens,[ref]$errors)
 if(@($errors).Count -gt 0){throw ('V3_STAGE_PARSE_FAILED '+($errors|Out-String))}
+# Exercise the exact staged regression program against the checked-out source,
+# not a second hand-written list or a real device. It uses only offline fixtures.
+$stageAst=[System.Management.Automation.Language.Parser]::ParseFile($script,[ref]$tokens,[ref]$errors)
+$programs=@($stageAst.FindAll({param($n)
+ $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+ $n.Value.StartsWith('import sys,types,unittest,io,json,os,subprocess')
+},$true))
+if($programs.Count -ne 1){throw 'V3_ROUTINE_REGRESSION_PROGRAM_MISSING'}
+$regPython=Get-Command -Name python -CommandType Application -ErrorAction Stop | Select-Object -First 1
+$regOut=@($programs[0].Value | & ([string]$regPython.Source) -I -B - $repo)
+if($LASTEXITCODE -ne 0 -or $regOut.Count -ne 1){throw ('V3_ROUTINE_REGRESSION_PROGRAM_FAILED '+($regOut -join [Environment]::NewLine))}
+$regResult=$regOut[0]|ConvertFrom-Json
+if($regResult.tests_run -le 3 -or $regResult.tests_run -ne $regResult.expected -or
+   $regResult.errors -ne 0 -or $regResult.failures -ne 0 -or $regResult.skipped -ne 0 -or
+   $regResult.log -notmatch 'R7ScannerNoEntryContinuity' -or
+   $regResult.log -notmatch 'R7EconomicEvidenceTests'){throw 'V3_ROUTINE_REGRESSION_COVERAGE_HOLD'}
+Write-Host ('V3_ROUTINE_BOUND_REGRESSION_PASS TESTS='+$regResult.tests_run)
 # The only added support-runner task is a bounded, credential-stripped,
 # offline unittest at the protected-main SHA. Never execute it in CI.
 $taskSource=Join-Path $repo 'tools/minipc_runner_tasks/v3_paper_offline_probe.ps1'
