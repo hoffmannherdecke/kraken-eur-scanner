@@ -803,7 +803,16 @@ try{
  function Get-V3PaperReleaseInventory {return @{'paper_evaluator/v3_paper_minipc_native_launcher_v1.py'=('e'*64)}}
  function Open-V3ReleasePackageReadLease {return @()}
  function Assert-V3ReleaseAuthorityAdmission {return 'd'*64}
- function Read-V3ReleaseLocalBytes {return ,[byte[]](123,125)}
+ # This fixture mocks the native authority boundary. Its scoped import mock
+ # intentionally does not restore module exports between legacy dispatches.
+ function Read-V3ReleaseJson([byte[]]$Bytes,[switch]$ObjectScopedKeys){return ([Text.Encoding]::UTF8.GetString($Bytes)|ConvertFrom-Json -ErrorAction Stop)}
+ function Assert-V3PaperRoutineAdmissionCmsBinding($Admission,$Auth){
+  if([string]$Admission.kind -cne 'V3_INDEPENDENT_RELEASE_AUTHORITY_ADMISSION_V1'){throw 'FIXTURE_LEGACY_ADMISSION_REQUIRED'}
+ }
+ function Read-V3ReleaseLocalBytes([string]$Path) {
+  if($Path -ceq 'fixture-admission.json'){return ,([Text.Encoding]::UTF8.GetBytes('{"kind":"V3_INDEPENDENT_RELEASE_AUTHORITY_ADMISSION_V1"}'))}
+  return ,[byte[]](123,125)
+ }
  function Assert-V3OneTimeReleaseAuthorization {
   param($Scope)
   if($Scope -ceq 'V3_PAPER_RUNTIME_REPEATED'){
@@ -842,7 +851,7 @@ try{
   claims=@{release_id='test';bindings=@{plan_sha256=('b'*64);runtime_spec_sha256=('c'*64);reader_certificate_sha256=('d'*64)}}}
  $script:plan=@{kind='V3_ONE_TIME_PAPER_RELEASE_PLAN_V1';repo_sha=('a'*40);series_id='PAPER-V3-20261106T120000Z';bundle_sha256=('b'*64);strategy_sha256=('c'*64)}
  $script:receipt=@{state='UNKNOWN'};$script:effects=@()
- $common=@{PackageRoot=$root;ExpectedReleaseCommit=('a'*40)}
+ $common=@{PackageRoot=$root;ExpectedReleaseCommit=('a'*40);AuthorityAdmissionJson='fixture-admission.json'}
  $oldPlan=$script:plan
  $script:plan=[pscustomobject]($script:plan.Clone())
  $script:plan | Add-Member NoteProperty supersession ([pscustomobject]@{
@@ -1524,4 +1533,74 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
  }
  Need ($stageSource.Contains('+ $operatorSource')) 'V3_STANDARD_STAGE_REQUIRED_INVENTORY_CHANGED'
  Write-Output 'V3_STANDARD_STAGE_SAME_SERIES_PAIR_PASS'
+}
+
+
+# Pure authorization fixtures: no private key, Cloud or GitHub traffic.
+# The separate signer may be revoked; it can never authorize a package alone.
+& {
+ Microsoft.PowerShell.Core\Import-Module -Name (Join-Path $root 'tools/v3-one-time-release-authorization.psm1') -Force -Scope Local -ErrorAction Stop
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ $cert='a'*64;$commit='b'*40;$id='V3-ONETIME-'+('c'*32)
+ $series='PAPER-V3-20261124T140152Z';$prepin='d'*64
+ $signerUrl='https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-123'
+ $packageUrl='https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-456'
+ $pre=[pscustomobject]@{series_id=$series;transition_sha256=('1'*64);release_packet_sha256=('2'*64)}
+ $t=[pscustomobject]@{next=[pscustomobject]@{manifest_sha256=('3'*64);bundle_sha256=('4'*64);strategy_sha256=('5'*64)}}
+ $oldAuth=[pscustomobject]@{claims=[pscustomobject]@{bindings=[pscustomobject]@{start_authority=[pscustomobject]@{maintenance_receipt_sha256=('6'*64)}}}}
+ $signer=Get-V3PaperRoutineSignerDecision $cert
+ $signerActual=Read-V3ReleaseJson (ConvertTo-V3RoutineBytes $signer)
+ Assert-V3ReleaseExactAdmissionFields $signerActual $signer
+ Need (-not $signer.Contains('release_commit')) 'ROUTINE_SIGNER_NOT_SEPARATE'
+ $signerActual.authorized=$false
+ Reject {Assert-V3ReleaseExactAdmissionFields $signerActual $signer} 'V3_RELEASE_ROUTINE_ADMISSION_VALUE_HOLD'
+ $expected=Get-V3RoutinePreapprovalFields $pre $t $oldAuth $prepin $commit $id $cert $signerUrl
+ $record=[ordered]@{};foreach($k in $expected.Keys){$record[$k]=$expected[$k]}
+ $record['original_approval_url']=$packageUrl
+ $bytes=ConvertTo-V3RoutineBytes $record
+ $a=Read-V3ReleaseJson $bytes
+ $hash=Get-V3ReleaseSha256 $bytes
+ Assert-V3RoutinePreapproval $a $pre $t $oldAuth $prepin $commit $id $cert
+ Reject {Assert-V3ReleaseAuthorityAdmission $bytes $hash $commit} 'V3_RELEASE_ROUTINE_ADMISSION_SCOPE_HOLD'
+ Reject {Assert-V3ReleaseAuthorityAdmission $bytes ('0'*64) $commit -AllowPaperRoutineAdmission} 'V3_RELEASE_INDEPENDENT_ADMISSION_HASH_HOLD'
+ Reject {Assert-V3RoutinePreapproval $a $pre $t $oldAuth ('0'*64) $commit $id $cert} 'V3_RELEASE_ROUTINE_ADMISSION_VALUE_HOLD'
+ $a.paper_only=$false
+ Reject {Get-V3PaperRoutinePackageDecision $a $commit} 'V3_RELEASE_ROUTINE_PACKAGE_ADMISSION_HOLD'
+ $a.paper_only=$true;$a.real_money_actions=$true
+ Reject {Get-V3PaperRoutinePackageDecision $a $commit} 'V3_RELEASE_ROUTINE_PACKAGE_ADMISSION_HOLD'
+ $a.real_money_actions=$false;$a.signer_admission_url=$packageUrl
+ Reject {Get-V3PaperRoutinePackageDecision $a $commit} 'V3_RELEASE_ROUTINE_SEPARATE_OWNER_DECISIONS_HOLD'
+ $a.signer_admission_url=$signerUrl
+ $owner=[pscustomobject]@{id=456;user=[pscustomobject]@{login='hoffmannherdecke';id=331995561};
+  issue_url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/99';body=($expected|ConvertTo-Json -Compress)}
+ Assert-V3RoutineCommentIdentityAndBody $owner '456' $expected
+ $owner.user.id=1
+ Reject {Assert-V3RoutineCommentIdentityAndBody $owner '456' $expected} 'V3_ROUTINE_EXACT_OWNER_IDENTITY_HOLD'
+ $owner.user.id=331995561
+ $auth=[pscustomobject]@{claims=[pscustomobject]@{release_id=$id;release_commit=$commit;scope='V3_PAPER_SAME_SERIES_STOP';
+  bindings=[pscustomobject]@{plan_sha256=$prepin}}}
+ Assert-V3PaperRoutineAdmissionCmsBinding $a $auth
+ $auth.claims.bindings.plan_sha256='0'*64
+ Reject {Assert-V3PaperRoutineAdmissionCmsBinding $a $auth} 'V3_RELEASE_ROUTINE_CMS_PRECOMMIT_HOLD'
+ $auth.claims.bindings.plan_sha256=$prepin;$auth.claims.scope='CLOUD_ABORT_INSTALL'
+ Reject {Assert-V3PaperRoutineAdmissionCmsBinding $a $auth} 'V3_RELEASE_ROUTINE_CMS_TRANSITION_HOLD'
+ $auth.claims.scope='V3_PAPER_ACTIVATE'
+ $auth.claims.bindings=[pscustomobject]@{same_series_precommit_plan_sha256=$prepin;
+  same_series_runtime_transition_binding=[pscustomobject]@{transition_sha256=$pre.transition_sha256;release_packet_sha256=$pre.release_packet_sha256};
+  same_series_prepared_receipt_sha256=('7'*64)}
+ Assert-V3PaperRoutineAdmissionCmsBinding $a $auth
+ $auth.claims.bindings.same_series_prepared_receipt_sha256=''
+ Reject {Assert-V3PaperRoutineAdmissionCmsBinding $a $auth} 'V3_RELEASE_ROUTINE_CMS_PREPARED_RECEIPT_HOLD'
+ $auth.claims.bindings.same_series_prepared_receipt_sha256='7'*64
+ $auth.claims.scope='V3_PAPER_RUNTIME_UNTIL_REVOKED'
+ $auth.claims.bindings|Add-Member NoteProperty start_authority ([pscustomobject]@{approved_six_proof_release_packet_sha256=$pre.release_packet_sha256;
+  successor_series_assignment=[pscustomobject]@{independent_decision_reference=$packageUrl;successor_series_id=$series;
+   repo_sha=$commit;code_fingerprint_sha256=$t.next.bundle_sha256;strategy_fingerprint_sha256=$t.next.strategy_sha256}})
+ Assert-V3PaperRoutineAdmissionCmsBinding $a $auth
+ $auth.claims.bindings.start_authority.successor_series_assignment.independent_decision_reference=$signerUrl
+ Reject {Assert-V3PaperRoutineAdmissionCmsBinding $a $auth} 'V3_RELEASE_ROUTINE_CMS_START_AUTHORITY_HOLD'
+ $src=[IO.File]::ReadAllText((Join-Path $root 'tools/v3-one-time-paper-same-series.ps1'))
+ Need ($src.Contains("Wait-V3RoutineMarker " + '$C.share' + " 'prepared.completed.json'") -and
+       -not $src.Contains("Wait-V3RoutineMarker " + '$C.share' + " 'prepare.completed.json'")) 'ROUTINE_PREPARED_MARKER_NAME_DRIFT'
+ Write-Output 'V3_ROUTINE_SEPARATE_SIGNER_EXACT_PREAPPROVAL_OFFLINE_PASS'
 }

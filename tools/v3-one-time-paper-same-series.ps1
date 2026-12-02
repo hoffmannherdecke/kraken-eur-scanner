@@ -254,7 +254,7 @@ function Assert-V3SameSeriesFailedActivation($Context,$Plan,$Transition,$Reader,
  try{
   # Reauthenticate the retained prior unbounded authority, not a fresh start.
   $admission=Read-V3SameSeriesTradingBytes $boot.admission_json
-  $pin=Assert-V3ReleaseAuthorityAdmission $admission $Plan.previous_admission_sha256 $old.repo_sha
+  $pin=Assert-V3ReleaseAuthorityAdmission $admission $Plan.previous_admission_sha256 $old.repo_sha -AllowPaperRoutineAdmission
   $raw=Read-V3SameSeriesTradingBytes $boot.approval_json
   if((Get-V3ReleaseSha256 $raw) -cne [string]$Plan.previous_runtime_approval_sha256){throw 'V3_REBIND_FAILED_ACTIVATION_PRIOR_AUTHORITY_HOLD'}
   $runtime=Assert-V3OneTimeReleaseAuthorization -Payload $raw -Cms (Read-V3SameSeriesTradingBytes $boot.approval_cms 32768) -ReviewedAuthorityCertificateSha256 $pin -Scope 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -ExpectedReleaseCommit $old.repo_sha -ExpectedArtifacts $inv
@@ -941,7 +941,7 @@ function Invoke-V3SameSeriesPrecommitRestore($Context,$Plan,$Transition,$Reader,
  $leases=Open-V3ReleasePackageReadLease $oldRoot $inv
  try{
   $admission=Read-V3SameSeriesTradingBytes $boot.admission_json
-  $pin=Assert-V3ReleaseAuthorityAdmission $admission $Plan.previous_admission_sha256 $old.repo_sha -UseExistingCadenceRead
+  $pin=Assert-V3ReleaseAuthorityAdmission $admission $Plan.previous_admission_sha256 $old.repo_sha -UseExistingCadenceRead -AllowPaperRoutineAdmission
   $raw=Read-V3SameSeriesTradingBytes $boot.approval_json
   if((Get-V3ReleaseSha256 $raw) -cne [string]$Plan.previous_runtime_approval_sha256){throw 'V3_RESTORE_ORIGINAL_RUNTIME_APPROVAL_HOLD'}
   $params=@{Payload=$raw;Cms=(Read-V3SameSeriesTradingBytes $boot.approval_cms 32768);
@@ -1115,6 +1115,61 @@ function Get-V3RoutinePredecessorTaskState($Plan) {
  }
  return 'Ready'
 }
+# The personal package decision is fixed before any STOP. The later
+# prepared receipt remains bound by the exact CMS and original native guard.
+function Get-V3RoutinePreapprovalFields($Pre,$Transition,$OldAuth,[string]$PrePin,[string]$Commit,[string]$Id,[string]$Pin,[string]$SignerUrl) {
+ return [ordered]@{
+  kind='V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2';release_commit=$Commit;certificate_sha256=$Pin;signer_admission_url=$SignerUrl;
+  release_id=$Id;series_id=[string]$Pre.series_id;precommit_plan_sha256=$PrePin;
+  transition_sha256=[string]$Pre.transition_sha256;release_packet_sha256=[string]$Pre.release_packet_sha256;
+  manifest_sha256=[string]$Transition.next.manifest_sha256;bundle_sha256=[string]$Transition.next.bundle_sha256;
+  strategy_sha256=[string]$Transition.next.strategy_sha256;
+  previous_maintenance_receipt_sha256=[string]$OldAuth.claims.bindings.start_authority.maintenance_receipt_sha256;
+  runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';expires_at_utc=$null;
+  existing_maintenance_continuity_accepted=$true;paper_only=$true;real_money_actions=$false
+ }
+}
+function Assert-V3RoutinePreapproval($Admission,$Pre,$Transition,$OldAuth,[string]$PrePin,[string]$Commit,[string]$Id,[string]$Pin) {
+ if([string]$Admission.kind -cne 'V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2'){return}
+ $actual=Read-V3ReleaseJson (ConvertTo-V3RoutineBytes (Get-V3PaperRoutinePackageDecision $Admission $Commit))
+ $expected=Get-V3RoutinePreapprovalFields $Pre $Transition $OldAuth $PrePin $Commit $Id $Pin $Admission.signer_admission_url
+ Assert-V3ReleaseExactAdmissionFields $actual $expected
+}
+function Get-V3RoutinePreapprovedOwnerRef($C) {
+ if([string]$C.admission.kind -cne 'V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2'){return ''}
+ return [string]$C.admission.original_approval_url
+}
+# Only the fixed issue, recent bounded window, and at most three comments.
+# The displayed JSON must be published personally; no bot posts as owner.
+function Read-V3RoutinePersonalComment($Expected) {
+ $since=[datetime]::UtcNow.AddMinutes(-2).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+ $json=$Expected|ConvertTo-Json -Depth 6
+ Write-Host 'Persoenlichen folgenden Freigabetext jetzt in Issue 99 veroeffentlichen:'
+ Write-Host $json
+ try{Set-Clipboard -Value $json -ErrorAction Stop;Write-Host 'Freigabetext in Zwischenablage.'}catch{}
+ $answer=(Read-Host 'Nach Veroeffentlichung Enter; nur falls noetig exakten Kommentarlink eingeben').Trim()
+ $base='https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-'
+ if($answer){
+  if($answer -cnotmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-([1-9][0-9]{0,18})$'){throw 'V3_ROUTINE_EXACT_OWNER_COMMENT_REQUIRED'}
+  $id=$Matches[1]
+  $o=Read-V3RoutineOwnerComment ('https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+$id)
+  Assert-V3RoutineCommentIdentityAndBody $o $id $Expected
+  return ($base+$id)
+ }
+ $uri='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/99/comments?per_page=3&page=1&since='+[uri]::EscapeDataString($since)
+ $rows=@(Read-V3RoutineOwnerComment $uri)
+ if($rows.Count -gt 3){throw 'V3_ROUTINE_COMMENT_WINDOW_HOLD'}
+ $found=@()
+ foreach($o in $rows){
+  try{
+   $id=[string]$o.id
+   Assert-V3RoutineCommentIdentityAndBody $o $id $Expected
+   $found+=$id
+  }catch{}
+ }
+ if($found.Count -ne 1){throw 'V3_ROUTINE_EXACT_RECENT_OWNER_COMMENT_NOT_UNIQUE_HOLD'}
+ return ($base+$found[0])
+}
 function New-V3RoutineReleaseContext($Raw,[string]$PrePin,[string]$Commit,[string]$Id,[string]$Root,[string]$AdmissionPin,[string]$Share,[int]$Wait) {
  # All inputs are exact original bytes; Notebook re-derives successor
  # plans rather than signing arbitrary plans or bindings received over SMB.
@@ -1139,7 +1194,8 @@ function New-V3RoutineReleaseContext($Raw,[string]$PrePin,[string]$Commit,[strin
  foreach($key in @('repo_sha','bundle_sha256','strategy_sha256')){
   if([string]$old.$key -cne [string]$t.previous.$key){throw 'V3_ROUTINE_OLD_PLAN_IDENTITY_HOLD'}
  }
- $pin=Assert-V3ReleaseAuthorityAdmission $Raw.admission $AdmissionPin $Commit
+ $admission=Read-V3ReleaseJson $Raw.admission
+ $pin=Assert-V3ReleaseAuthorityAdmission $Raw.admission $AdmissionPin $Commit -AllowPaperRoutineAdmission
  # Only the existing same authority may carry forward original maintenance.
  # A changed certificate follows the separately reviewed existing release path.
  $oldHeader=Read-V3ReleaseJson $Raw.oldapproval
@@ -1151,6 +1207,7 @@ function New-V3RoutineReleaseContext($Raw,[string]$PrePin,[string]$Commit,[strin
     [string]$oldAuth.claims.bindings.reader_certificate_sha256 -cnotmatch '^[a-f0-9]{64}$'){
   throw 'V3_ROUTINE_OLD_SIGNED_SPEC_HOLD'
  }
+ Assert-V3RoutinePreapproval $admission $pre $t $oldAuth $PrePin $Commit $Id $pin
  Assert-V3PaperRuntimeSpec $spec $old
  if([string]$spec.kind -cne 'V3_NATIVE_UNBOUNDED_PAPER_RUNTIME_SPEC_V1'){throw 'V3_ROUTINE_OLD_RUNTIME_SCOPE_HOLD'}
  $manifest=Read-V3SameSeriesStage $Root $t.next
@@ -1159,7 +1216,7 @@ function New-V3RoutineReleaseContext($Raw,[string]$PrePin,[string]$Commit,[strin
  $local='C:\Users\ADMIN\Trading\Staging\V3Routine-'+$Id
  $stage='C:\Users\ADMIN\Trading\Staging\V3Paper-INACTIVE-'+$Commit.Substring(0,12)
  return [pscustomobject]@{id=$Id;commit=$Commit;series=[string]$pre.series_id;pre=$pre;prepin=$PrePin;transition=$t;
-  raw=$Raw;old=$old;oldauth=$oldAuth;pin=$pin;readerpin=[string]$oldAuth.claims.bindings.reader_certificate_sha256;
+  raw=$Raw;old=$old;oldauth=$oldAuth;admission=$admission;pin=$pin;readerpin=[string]$oldAuth.claims.bindings.reader_certificate_sha256;
   inventory=$inventory;local=$local;stage=$stage;share=$Share;wait=$Wait;admissionpin=$AdmissionPin;
   chain=(Get-V3RoutinePhaseRows $local $Commit $Id $pre.series_id)}
 }
@@ -1296,7 +1353,11 @@ function Assert-V3RoutineOwnerDecision([string]$Id,$Expected) {
  if($Id -cnotmatch '^[1-9][0-9]{0,18}$'){throw 'V3_ROUTINE_EXACT_OWNER_COMMENT_REQUIRED'}
  $url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+$Id
  $o=Read-V3RoutineOwnerComment $url
- if([string]$o.id -cne $Id -or [string]$o.user.login -cne 'hoffmannherdecke' -or [string]$o.user.id -cne '331995561' -or
+ Assert-V3RoutineCommentIdentityAndBody $o $Id $Expected
+ return ('https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-'+$Id)
+}
+function Assert-V3RoutineCommentIdentityAndBody($o,[string]$Id,$Expected) {
+ if($Id -cnotmatch '^[1-9][0-9]{0,18}$' -or [string]$o.id -cne $Id -or [string]$o.user.login -cne 'hoffmannherdecke' -or [string]$o.user.id -cne '331995561' -or
     [string]$o.issue_url -cne 'https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/99'){
   throw 'V3_ROUTINE_EXACT_OWNER_IDENTITY_HOLD'
  }
@@ -1308,7 +1369,6 @@ function Assert-V3RoutineOwnerDecision([string]$Id,$Expected) {
      ($v -is [bool] -and ($q.Value -isnot [bool] -or $q.Value -ne $v)) -or
      ($null -ne $v -and $v -isnot [bool] -and [string]$q.Value -cne [string]$v)){throw 'V3_ROUTINE_OWNER_VALUE_HOLD'}
  }
- return ('https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-'+$Id)
 }
 function Get-V3RoutineStartAuthority($C,$Prepared,[string]$Ref,[string]$AckPin) {
  $old=$C.oldauth.claims.bindings.start_authority
@@ -1394,7 +1454,10 @@ function Receive-V3RoutinePhase($C,$Row) {
   Write-V3RoutineNewBytes $Row.plan_json $data.planbytes
   $owner=Wait-V3RoutineMarker $C.share 'owner.ready.json' $C.wait
   if([string]$owner.release_id -cne $C.id){throw 'V3_ROUTINE_OWNER_MARKER_HOLD'}
-  $ref=Assert-V3RoutineOwnerDecision ([string]$owner.comment_id) (Get-V3RoutineOwnerDecision $C $data.prepared)
+  $ref=Get-V3RoutinePreapprovedOwnerRef $C
+  if($ref){
+   if($ref -cne ('https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-'+[string]$owner.comment_id)){throw 'V3_ROUTINE_PREAPPROVED_OWNER_REFERENCE_HOLD'}
+  }else{$ref=Assert-V3RoutineOwnerDecision ([string]$owner.comment_id) (Get-V3RoutineOwnerDecision $C $data.prepared)}
   # This is a new current-source ACK of the retained original maintenance,
   # not a newly invented BIOS, reboot or historical proof.
   $task=Assert-V3SameSeriesWriterDisabled
@@ -1447,20 +1510,30 @@ function Invoke-V3RoutineNotebook($C,[string]$Root,[string]$Ca) {
  if(-not (Test-Path -LiteralPath $actor -PathType Container) -or (Test-Path -LiteralPath $dir)){throw 'V3_ROUTINE_NOTEBOOK_CUSTODY_OR_REPLAY_HOLD'}
  [void](New-Item -ItemType Directory -Path $dir -ErrorAction Stop)
  Write-Host ('PAPER only: '+$C.series+' / '+$C.commit+' / exact precommit '+$C.prepin)
- if((Read-Host 'Persoenliche Freigabe STOP, gleichseriengebundene Cloud-Neubindung und deaktivierte Vorbereitung? JA') -cne 'JA'){
+ $question=if(Get-V3RoutinePreapprovedOwnerRef $C){'Persoenliche Freigabe aller exakt gebundenen Paper-Phasen einschliesslich Aktivierung? JA'}else{'Persoenliche Freigabe STOP, gleichseriengebundene Cloud-Neubindung und deaktivierte Vorbereitung? JA'}
+ if((Read-Host $question) -cne 'JA'){
   throw 'V3_ROUTINE_PERSONAL_APPROVAL_REQUIRED'
  }
  $readerPath=Join-Path $Root 'tools/v3-notebook-cas-audit-original-readonly-witness-INACTIVE.ps1'
  foreach($row in $C.chain.phases){
   $mode=[string]$row.mode
+  $phaseClock=[Diagnostics.Stopwatch]::StartNew()
+  Write-Host ('NOTEBOOK '+$mode+': warte auf Originalbelege/Anforderung')
   if($mode -ceq 'PaperActivate'){
-   $null=Wait-V3RoutineMarker $C.share 'prepare.completed.json' $C.wait
+   $null=Wait-V3RoutineMarker $C.share 'prepared.completed.json' $C.wait
    $data=Get-V3RoutinePhaseData $C $mode
-   Write-Host 'Exakten folgenden Startentscheid als persoenlichen Kommentar in Issue 99 veroeffentlichen:'
-   Write-Host ((Get-V3RoutineOwnerDecision $C $data.prepared)|ConvertTo-Json -Depth 6)
-   $id=(Read-Host 'Kommentar-ID oder Link zur ausdruecklichen finalen Aktivierung UND Dauerbetriebsfreigabe').Trim()
-   if($id -cmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-([1-9][0-9]{0,18})$'){$id=$Matches[1]}
-   $ref=Assert-V3RoutineOwnerDecision $id (Get-V3RoutineOwnerDecision $C $data.prepared)
+   $ref=Get-V3RoutinePreapprovedOwnerRef $C
+   if($ref){
+    $null=Assert-V3ReleaseAuthorityAdmission $C.raw.admission $C.admissionpin $C.commit -AllowPaperRoutineAdmission
+    $id=([regex]::Match($ref,'issuecomment-([1-9][0-9]{0,18})$')).Groups[1].Value
+    Write-Host 'NOTEBOOK: vorab erteilte Paketfreigabe verifiziert; Originalbeleg wird CMS-gebunden.'
+   }else{
+    Write-Host 'Exakten folgenden Startentscheid als persoenlichen Kommentar in Issue 99 veroeffentlichen:'
+    Write-Host ((Get-V3RoutineOwnerDecision $C $data.prepared)|ConvertTo-Json -Depth 6)
+    $id=(Read-Host 'Kommentar-ID oder Link zur ausdruecklichen finalen Aktivierung UND Dauerbetriebsfreigabe').Trim()
+    if($id -cmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-([1-9][0-9]{0,18})$'){$id=$Matches[1]}
+    $ref=Assert-V3RoutineOwnerDecision $id (Get-V3RoutineOwnerDecision $C $data.prepared)
+   }
    Write-V3RoutineNewBytes (Join-Path $C.share 'owner.ready.json') (ConvertTo-V3RoutineBytes @{release_id=$C.id;comment_id=$id})
   }
   $request=Wait-V3RoutineMarker $C.share ($mode+'.request.json') $C.wait
@@ -1486,6 +1559,7 @@ function Invoke-V3RoutineNotebook($C,[string]$Root,[string]$Ca) {
   }
   $readerPlan=Join-Path $dir ($mode+'.reader-plan.json')
   Write-V3RoutineNewBytes $readerPlan $data.readbytes
+  Write-Host ('NOTEBOOK '+$mode+': unabhaengige Cloud-Lesung')
   $wire=@(& $readerPath -PaperReleaseSignedCurrent -ReviewedNotebookCertificateSha256 $C.readerpin -PaperPlanJson $readerPlan -PaperReleaseId $C.id -CaFile $Ca)
   $rows=@(foreach($line in $wire){try{$obj=([string]$line|ConvertFrom-Json -ErrorAction Stop);if($obj.kind -ceq 'V3_NOTEBOOK_SIGNED_PRECOMMIT_READER_TRANSFER_V1'){$obj}}catch{}})
   if($rows.Count -ne 1 -or [string]$rows[0].certificate_sha256 -cne $C.readerpin){throw 'V3_ROUTINE_NATIVE_READER_OUTPUT_HOLD'}
@@ -1504,12 +1578,14 @@ function Invoke-V3RoutineNotebook($C,[string]$Root,[string]$Ca) {
    $signed=New-V3RoutineCms $C 'V3_PAPER_RUNTIME_UNTIL_REVOKED' $runtime $certs[0]
    $files['runtime-approval.json']=$signed.raw;$files['runtime-approval.cms']=$signed.cms
   }
+  Write-Host ('NOTEBOOK '+$mode+': CMS und gepruefte Uebergabe')
   $signed=New-V3RoutineCms $C $data.scope $data.bindings $certs[0]
   $files['approval.json']=$signed.raw;$files['approval.cms']=$signed.cms
   if(([datetimeoffset]::UtcNow-[datetimeoffset]$receipt.observed_at_utc).TotalSeconds -gt 75){throw 'V3_ROUTINE_SIGNATURE_READER_STALE_HOLD'}
   $pins=[ordered]@{}
   foreach($name in $files.Keys){Write-V3RoutineNewBytes (Join-Path $C.share ($mode+'.'+$name)) $files[$name];$pins[$name]=Get-V3ReleaseSha256 $files[$name]}
   Write-V3RoutineNewBytes (Join-Path $C.share ($mode+'.ready.json')) (ConvertTo-V3RoutineBytes @{release_id=$C.id;mode=$mode;files=$pins})
+  Write-Host ('NOTEBOOK '+$mode+' uebergeben nach '+[math]::Round($phaseClock.Elapsed.TotalSeconds,1)+' s')
  }
  $done=Wait-V3RoutineMarker $C.share 'activation.completed.json' $C.wait
  if([string]$done.kind -cne 'V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1' -or [string]$done.release_commit -cne $C.commit -or
@@ -1517,7 +1593,7 @@ function Invoke-V3RoutineNotebook($C,[string]$Root,[string]$Ca) {
  return @{kind='V3_PAPER_ROUTINE_NOTEBOOK_HANDOFF_RETURNED_V1';release_id=$C.id;native_start_readback=$done;paper_operational_claimed=$false}
 }
 function Invoke-V3RoutineCoordinatedRelease([string]$Role,[string]$Root,[string]$Commit,[string]$Id,[string]$PrePin,[string]$AdmissionPin,
- [string]$PrePath,[string]$AdmissionPath,[Security.SecureString]$Password,[string]$Ca,[int]$Wait) {
+ [string]$PrePath,[string]$AdmissionPath,[Security.SecureString]$Password,[string]$Ca,[int]$Wait,[string]$SignerAdmissionUrl='') {
  $share=Get-V3RoutineHandoffDirectory $Role $Id
  $started=$false;$leases=$null
  try{
@@ -1540,10 +1616,39 @@ function Invoke-V3RoutineCoordinatedRelease([string]$Role,[string]$Root,[string]
    $raw.oldspec=Read-V3SameSeriesTradingBytes $inputs['runtime-spec']
    $raw.oldapproval=Read-V3SameSeriesTradingBytes $inputs['approval-json']
    $raw.oldcms=Read-V3SameSeriesTradingBytes $inputs['approval-cms'] 32768
-   $raw.admission=Read-V3SameSeriesTradingBytes $AdmissionPath
+   $oldAdmissionBytes=Read-V3SameSeriesTradingBytes $inputs['admission-json']
+   $oldPin=Assert-V3ReleaseAuthorityAdmission $oldAdmissionBytes $inputs['admission-sha256'] $old.repo_sha -AllowPaperRoutineAdmission
+   if($AdmissionPath){
+    $raw.admission=Read-V3SameSeriesTradingBytes $AdmissionPath
+   }else{
+    # Authenticate original predecessor and its signed context before
+    # constructing the exact personal package approval. No host effect.
+    $oldHeader=Read-V3ReleaseJson $raw.oldapproval
+    $oldInventory=@{}
+    foreach($field in $oldHeader.artifacts.PSObject.Properties){$oldInventory[$field.Name]=[string]$field.Value}
+    $oldAuth=Assert-V3OneTimeReleaseAuthorization -Payload $raw.oldapproval -Cms $raw.oldcms -ReviewedAuthorityCertificateSha256 $oldPin -Scope 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -ExpectedReleaseCommit $old.repo_sha -ExpectedArtifacts $oldInventory
+    Assert-V3PaperRoutineAdmissionCmsBinding (Read-V3ReleaseJson $oldAdmissionBytes) $oldAuth
+    $transition=Read-V3ReleaseJson -ObjectScopedKeys $raw.transition
+    $priorAdmission=Read-V3ReleaseJson $oldAdmissionBytes
+    if(-not $SignerAdmissionUrl -and [string]$priorAdmission.kind -ceq 'V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2'){
+     $SignerAdmissionUrl=[string]$priorAdmission.signer_admission_url
+    }
+    # Reuse the same admitted key. New key enrollment is not part of this path.
+    if(-not $SignerAdmissionUrl){
+     Write-Host 'Einmalige dauerhafte Notebook-Schluesselzulassung (kein Paketentscheid).'
+     $SignerAdmissionUrl=Read-V3RoutinePersonalComment (Get-V3PaperRoutineSignerDecision $oldPin)
+    }
+    Assert-V3PaperRoutineSignerAdmission $SignerAdmissionUrl $oldPin
+    $expected=Get-V3RoutinePreapprovalFields $pre $transition $oldAuth $PrePin $Commit $Id $oldPin $SignerAdmissionUrl
+    $url=Read-V3RoutinePersonalComment $expected
+    $expected['original_approval_url']=$url
+    $raw.admission=ConvertTo-V3RoutineBytes $expected
+    $AdmissionPin=Get-V3ReleaseSha256 $raw.admission
+    Write-Host ('Paketfreigabe exakt zugeordnet: '+$url)
+   }
    $c=New-V3RoutineReleaseContext $raw $PrePin $Commit $Id $Root $AdmissionPin $share $Wait
    $leases=Open-V3ReleasePackageReadLease $Root $c.inventory
-   $oldPin=Assert-V3ReleaseAuthorityAdmission (Read-V3SameSeriesTradingBytes $inputs['admission-json']) $inputs['admission-sha256'] $old.repo_sha
+   Assert-V3PaperRoutineAdmissionCmsBinding (Read-V3ReleaseJson $oldAdmissionBytes) $c.oldauth
    if($oldPin -cne $c.pin -or $Root -cne $c.stage){throw 'V3_ROUTINE_RETAINED_AUTHORITY_OR_STAGE_HOLD'}
    Import-Module (Join-Path $Root 'tools/v3-one-time-originalhost-release.psm1') -Force
    Import-Module (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Scope Local
@@ -1575,9 +1680,17 @@ function Invoke-V3RoutineCoordinatedRelease([string]$Role,[string]$Root,[string]
   $h=Wait-V3RoutineMarker $share 'handoff.ready.json' $Wait
   $started=$true
   if([string]$h.release_id -cne $Id -or [string]$h.release_commit -cne $Commit -or
-     [string]$h.precommit_sha256 -cne $PrePin -or [string]$h.admission_sha256 -cne $AdmissionPin){throw 'V3_ROUTINE_HANDOFF_IDENTITY_HOLD'}
+     [string]$h.precommit_sha256 -cne $PrePin -or [string]$h.admission_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+     ($AdmissionPin -and [string]$h.admission_sha256 -cne $AdmissionPin)){throw 'V3_ROUTINE_HANDOFF_IDENTITY_HOLD'}
   foreach($key in @('pre','transition','oldplan','oldspec','oldapproval','oldcms','admission')){
    $raw[$key]=Read-V3RoutineSharedBytes $share ($key+'.bin')
+  }
+  if(-not $AdmissionPin){
+   # A peer hash alone is not authority: the new format is independently
+   # authenticated against both original owner comments and the pinned plan.
+   $admission=Read-V3ReleaseJson $raw.admission
+   if([string]$admission.kind -cne 'V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2'){throw 'V3_ROUTINE_LEGACY_ADMISSION_PIN_REQUIRED'}
+   $AdmissionPin=[string]$h.admission_sha256
   }
   $c=New-V3RoutineReleaseContext $raw $PrePin $Commit $Id $Root $AdmissionPin $share $Wait
   $leases=Open-V3ReleasePackageReadLease $Root $c.inventory

@@ -253,24 +253,13 @@ function Read-V3ExistingCadenceOwnerComment([string]$CommentId) {
  }finally{if($null -ne $pythonLease){$pythonLease.Dispose()};$guardLease.Dispose()}
 }
 
-function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha256,[string]$ReleaseCommit,[switch]$UseExistingCadenceRead) {
- if($ExpectedSha256 -cnotmatch '^[a-f0-9]{64}$' -or
-    (Get-V3ReleaseSha256 $Bytes) -cne $ExpectedSha256){throw 'V3_RELEASE_INDEPENDENT_ADMISSION_HASH_HOLD'}
- $a=Read-V3ReleaseJson $Bytes
- $fields=@('kind','certificate_sha256','release_commit','independent_key_custody_accepted','original_approval_url')
- if(@($a.PSObject.Properties).Count -ne $fields.Count -or
-    @($a.PSObject.Properties.Name|Where-Object {$_ -cnotin $fields}).Count -or
-    [string]$a.kind -cne 'V3_INDEPENDENT_RELEASE_AUTHORITY_ADMISSION_V1' -or
-    [string]$a.certificate_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
-    $ReleaseCommit -cnotmatch '^[a-f0-9]{40}$' -or [string]$a.release_commit -cne $ReleaseCommit -or
-    $a.independent_key_custody_accepted -isnot [bool] -or $a.independent_key_custody_accepted -ne $true -or
-    [string]$a.original_approval_url -cnotmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-[0-9]+$'){
-  throw 'V3_RELEASE_INDEPENDENT_AUTHORITY_NOT_ADMITTED'
- }
+# Same fixed owner/issue lookup and existing diagnostic transport for both formats.
+function Read-V3ReleaseOriginalOwnerDecision([string]$OriginalUrl,[switch]$UseExistingCadenceRead) {
+ if($OriginalUrl -cnotmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-[1-9][0-9]{0,18}$'){throw 'V3_RELEASE_ORIGINAL_OWNER_URL_HOLD'}
  # A file digest and a local accepted=true flag are NOT original authority.
  # Re-read the existing #99 decision itself from GitHub over authenticated
  # HTTPS. No redirects, arbitrary URL, token, secondary owner or new service.
- $id=([regex]::Match([string]$a.original_approval_url,'issuecomment-([0-9]+)$')).Groups[1].Value
+ $id=([regex]::Match($OriginalUrl,'issuecomment-([0-9]+)$')).Groups[1].Value
  $url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+$id
  if($UseExistingCadenceRead){
   # Only the existing credential owner's fixed GET mode. No fallback to
@@ -335,7 +324,126 @@ function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha2
     [string]$original.issue_url -cne 'https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/99'){
   throw 'V3_RELEASE_ORIGINAL_OWNER_IDENTITY_HOLD'
  }
- $decision=Read-V3ReleaseJson ([Text.Encoding]::UTF8.GetBytes([string]$original.body))
+ return Read-V3ReleaseJson ([Text.Encoding]::UTF8.GetBytes([string]$original.body))
+}
+function Assert-V3ReleaseExactAdmissionFields($Actual,$Expected) {
+ if($Actual -isnot [pscustomobject] -or @($Actual.PSObject.Properties).Count -ne $Expected.Count -or
+    @($Actual.PSObject.Properties.Name|Where-Object {$_ -cnotin @($Expected.Keys)}).Count){throw 'V3_RELEASE_ROUTINE_ADMISSION_FIELDS_HOLD'}
+ foreach($key in $Expected.Keys){
+  $p=$Actual.PSObject.Properties[$key];$v=$Expected[$key]
+  if($null -eq $p -or ($null -eq $v -and $null -ne $p.Value) -or
+     ($v -is [bool] -and ($p.Value -isnot [bool] -or $p.Value -ne $v)) -or
+     ($v -is [string] -and ($p.Value -isnot [string] -or $p.Value -cne $v))){
+   throw 'V3_RELEASE_ROUTINE_ADMISSION_VALUE_HOLD'
+  }
+ }
+}
+function Get-V3PaperRoutineSignerDecision([string]$Certificate) {
+ if($Certificate -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_RELEASE_ROUTINE_SIGNER_PIN_HOLD'}
+ return [ordered]@{kind='V3_PAPER_ROUTINE_SIGNER_ADMISSION_V1';certificate_sha256=$Certificate;
+  scope='V3_PAPER_SAME_SERIES_SIGNING_ONLY';authorized=$true;expires_at_utc=$null;
+  paper_only=$true;real_money_actions=$false}
+}
+function Assert-V3PaperRoutineSignerAdmission([string]$Url,[string]$Certificate) {
+ $decision=Read-V3ReleaseOriginalOwnerDecision $Url
+ Assert-V3ReleaseExactAdmissionFields $decision (Get-V3PaperRoutineSignerDecision $Certificate)
+}
+# Flat package-specific owner decision. The independent durable signer
+# admission is not a package approval; the owner must still approve these
+# exact bytes and the new CMS must bind the actual later prepared receipt.
+function Get-V3PaperRoutinePackageDecision($Admission,[string]$ReleaseCommit) {
+ $fields=@('kind','release_commit','certificate_sha256','signer_admission_url','release_id','series_id',
+  'precommit_plan_sha256','transition_sha256','release_packet_sha256','manifest_sha256','bundle_sha256',
+  'strategy_sha256','previous_maintenance_receipt_sha256','runtime_scope','expires_at_utc',
+  'existing_maintenance_continuity_accepted','paper_only','real_money_actions')
+ $actual=@($Admission.PSObject.Properties.Name)
+ if($actual.Count -ne ($fields.Count+1) -or @($actual|Where-Object {$_ -cnotin ($fields+@('original_approval_url'))}).Count -or
+    [string]$Admission.kind -cne 'V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2' -or
+    [string]$Admission.release_commit -cne $ReleaseCommit -or $ReleaseCommit -cnotmatch '^[a-f0-9]{40}$' -or
+    [string]$Admission.release_id -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$' -or
+    [string]$Admission.series_id -cnotmatch '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$' -or
+    [string]$Admission.runtime_scope -cne 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -or
+    $null -ne $Admission.expires_at_utc -or
+    $Admission.existing_maintenance_continuity_accepted -isnot [bool] -or -not $Admission.existing_maintenance_continuity_accepted -or
+    $Admission.paper_only -isnot [bool] -or -not $Admission.paper_only -or
+    $Admission.real_money_actions -isnot [bool] -or $Admission.real_money_actions){
+  throw 'V3_RELEASE_ROUTINE_PACKAGE_ADMISSION_HOLD'
+ }
+ foreach($key in @('certificate_sha256','precommit_plan_sha256','transition_sha256','release_packet_sha256',
+                  'manifest_sha256','bundle_sha256','strategy_sha256','previous_maintenance_receipt_sha256')){
+  if($Admission.$key -isnot [string] -or [string]$Admission.$key -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_RELEASE_ROUTINE_PACKAGE_HASH_HOLD'}
+ }
+ foreach($key in @('signer_admission_url','original_approval_url')){
+  if($Admission.$key -isnot [string] -or [string]$Admission.$key -cnotmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-[1-9][0-9]{0,18}$'){
+   throw 'V3_RELEASE_ROUTINE_PACKAGE_REFERENCE_HOLD'
+  }
+ }
+ if($Admission.signer_admission_url -ceq $Admission.original_approval_url){throw 'V3_RELEASE_ROUTINE_SEPARATE_OWNER_DECISIONS_HOLD'}
+ $out=[ordered]@{}
+ foreach($field in $fields){$out[$field]=$Admission.$field}
+ return $out
+}
+# Called only after mathematical CMS, artifact, scope and release verification.
+# Legacy records retain their original semantics. New grants are never valid
+# for Cloud DDL, initial activation, generic restore, or other authority scopes.
+function Assert-V3PaperRoutineAdmissionCmsBinding($Admission,$Auth) {
+ if([string]$Admission.kind -cne 'V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2'){return}
+ $a=$Auth.claims;$b=$a.bindings
+ if([string]$a.release_id -cne [string]$Admission.release_id -or [string]$a.release_commit -cne [string]$Admission.release_commit){
+  throw 'V3_RELEASE_ROUTINE_CMS_PACKAGE_HOLD'
+ }
+ if([string]$a.scope -cin @('V3_PAPER_SAME_SERIES_STOP','V3_PAPER_SAME_SERIES_REBIND')){
+  if([string]$b.plan_sha256 -cne [string]$Admission.precommit_plan_sha256){throw 'V3_RELEASE_ROUTINE_CMS_PRECOMMIT_HOLD'}
+  return
+ }
+ if([string]$a.scope -cnotin @('V3_PAPER_SAME_SERIES_PREPARE_START','V3_PAPER_ACTIVATE','V3_PAPER_RUNTIME_UNTIL_REVOKED') -or
+    [string]$b.same_series_precommit_plan_sha256 -cne [string]$Admission.precommit_plan_sha256 -or
+    [string]$b.same_series_runtime_transition_binding.transition_sha256 -cne [string]$Admission.transition_sha256 -or
+    [string]$b.same_series_runtime_transition_binding.release_packet_sha256 -cne [string]$Admission.release_packet_sha256){
+  throw 'V3_RELEASE_ROUTINE_CMS_TRANSITION_HOLD'
+ }
+ if([string]$a.scope -cin @('V3_PAPER_ACTIVATE','V3_PAPER_RUNTIME_UNTIL_REVOKED') -and
+    [string]$b.same_series_prepared_receipt_sha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_RELEASE_ROUTINE_CMS_PREPARED_RECEIPT_HOLD'}
+ if([string]$a.scope -ceq 'V3_PAPER_RUNTIME_UNTIL_REVOKED'){
+  $s=$b.start_authority;$x=$s.successor_series_assignment
+  if([string]$s.approved_six_proof_release_packet_sha256 -cne [string]$Admission.release_packet_sha256 -or
+     [string]$x.independent_decision_reference -cne [string]$Admission.original_approval_url -or
+     [string]$x.successor_series_id -cne [string]$Admission.series_id -or
+     [string]$x.repo_sha -cne [string]$Admission.release_commit -or
+     [string]$x.code_fingerprint_sha256 -cne [string]$Admission.bundle_sha256 -or
+     [string]$x.strategy_fingerprint_sha256 -cne [string]$Admission.strategy_sha256){
+   throw 'V3_RELEASE_ROUTINE_CMS_START_AUTHORITY_HOLD'
+  }
+ }
+}
+function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha256,[string]$ReleaseCommit,[switch]$UseExistingCadenceRead,[switch]$AllowPaperRoutineAdmission) {
+ if($ExpectedSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+    (Get-V3ReleaseSha256 $Bytes) -cne $ExpectedSha256){throw 'V3_RELEASE_INDEPENDENT_ADMISSION_HASH_HOLD'}
+ $a=Read-V3ReleaseJson $Bytes
+ if([string]$a.kind -ceq 'V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2'){
+  if(-not $AllowPaperRoutineAdmission){throw 'V3_RELEASE_ROUTINE_ADMISSION_SCOPE_HOLD'}
+  $expected=Get-V3PaperRoutinePackageDecision $a $ReleaseCommit
+  # The running, separately released runtime checks its own revocable package
+  # decision via the existing cadence, not a second GET on every worker cycle.
+  # Fresh signing/installation checks the currently authorized signer as well.
+  if(-not $UseExistingCadenceRead){
+   Assert-V3PaperRoutineSignerAdmission $a.signer_admission_url $a.certificate_sha256
+  }
+  $decision=Read-V3ReleaseOriginalOwnerDecision $a.original_approval_url -UseExistingCadenceRead:$UseExistingCadenceRead
+  Assert-V3ReleaseExactAdmissionFields $decision $expected
+  return [string]$a.certificate_sha256
+ }
+ $fields=@('kind','certificate_sha256','release_commit','independent_key_custody_accepted','original_approval_url')
+ if(@($a.PSObject.Properties).Count -ne $fields.Count -or
+    @($a.PSObject.Properties.Name|Where-Object {$_ -cnotin $fields}).Count -or
+    [string]$a.kind -cne 'V3_INDEPENDENT_RELEASE_AUTHORITY_ADMISSION_V1' -or
+    [string]$a.certificate_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+    $ReleaseCommit -cnotmatch '^[a-f0-9]{40}$' -or [string]$a.release_commit -cne $ReleaseCommit -or
+    $a.independent_key_custody_accepted -isnot [bool] -or $a.independent_key_custody_accepted -ne $true -or
+    [string]$a.original_approval_url -cnotmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-[0-9]+$'){
+  throw 'V3_RELEASE_INDEPENDENT_AUTHORITY_NOT_ADMITTED'
+ }
+ $decision=Read-V3ReleaseOriginalOwnerDecision ([string]$a.original_approval_url) -UseExistingCadenceRead:$UseExistingCadenceRead
  $decisionFields=@('kind','release_commit','certificate_sha256','independent_key_custody_accepted')
  if(@($decision.PSObject.Properties).Count -ne $decisionFields.Count -or
     @($decision.PSObject.Properties.Name|Where-Object {$_ -cnotin $decisionFields}).Count -or
@@ -366,7 +474,7 @@ function Open-V3ReleasePackageReadLease([string]$PackageRoot,[hashtable]$Invento
  }catch{foreach($stream in $streams){$stream.Dispose()};throw}
 }
 
-Export-ModuleMember -Function Get-V3ReleaseSha256,Read-V3ReleaseJson,Assert-V3ReleaseCms,Assert-V3OneTimeReleaseAuthorization,Read-V3ReleaseLocalBytes,Get-V3OneTimeReleaseArtifactInventory,Assert-V3ReleaseAuthorityAdmission,Open-V3ReleasePackageReadLease
+Export-ModuleMember -Function Get-V3ReleaseSha256,Read-V3ReleaseJson,Assert-V3ReleaseCms,Assert-V3OneTimeReleaseAuthorization,Read-V3ReleaseLocalBytes,Get-V3OneTimeReleaseArtifactInventory,Assert-V3ReleaseAuthorityAdmission,Open-V3ReleasePackageReadLease,Get-V3PaperRoutineSignerDecision,Assert-V3PaperRoutineSignerAdmission,Get-V3PaperRoutinePackageDecision,Assert-V3ReleaseExactAdmissionFields,Assert-V3PaperRoutineAdmissionCmsBinding
 
 # Existing signed issuer-prestop reader receipt is the only accepted source.
 # Its original exact UTF-8 bytes are durable evidence; freshness is separately

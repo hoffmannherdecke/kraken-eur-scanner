@@ -1404,7 +1404,11 @@ function Invoke-V3OneTimePaperRelease {
  $leases=Open-V3ReleasePackageReadLease $PackageRoot $inventory
  $mutex=$null;$held=$false;$intakePair=$null
  try{
-  $pin=Assert-V3ReleaseAuthorityAdmission (Read-V3ReleaseLocalBytes $AuthorityAdmissionJson) $ExpectedAuthorityAdmissionSha256 $ExpectedReleaseCommit -UseExistingCadenceRead:($Mode -in @('PaperHostReadback','PaperRuntimeBootstrap'))
+  $admissionBytes=Read-V3ReleaseLocalBytes $AuthorityAdmissionJson
+  $admission=Read-V3ReleaseJson $admissionBytes
+  $routineMode=$Mode -cin @('PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperActivate',
+   'PaperHostReadback','PaperRuntimeBootstrap','PaperStagePositionParameters')
+  $pin=Assert-V3ReleaseAuthorityAdmission $admissionBytes $ExpectedAuthorityAdmissionSha256 $ExpectedReleaseCommit -UseExistingCadenceRead:($Mode -in @('PaperHostReadback','PaperRuntimeBootstrap')) -AllowPaperRoutineAdmission:$routineMode
   $repeated=$false
   if($Mode -in @('PaperHostReadback','PaperRuntimeBootstrap')){
    # This untrusted discriminator selects the signature scope only.
@@ -1418,6 +1422,7 @@ function Invoke-V3OneTimePaperRelease {
   if($RequireFreshAftercare -and -not $repeated){throw 'V3_PAPER_AFTERCARE_RECHECK_SCOPE_HOLD'}
   $auth=Assert-V3OneTimeReleaseAuthorization -Payload (Read-V3ReleaseLocalBytes $ApprovalJson) -Cms (Read-V3ReleaseLocalBytes $ApprovalCms 32768) `
    -ReviewedAuthorityCertificateSha256 $pin -Scope $scope -ExpectedReleaseCommit $ExpectedReleaseCommit -ExpectedArtifacts $inventory
+  Assert-V3PaperRoutineAdmissionCmsBinding $admission $auth
   if($Mode -cin @('PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesRestore')){
    if(-not $inventory.ContainsKey('tools/v3-one-time-paper-same-series.ps1') -or
       -not $inventory.ContainsKey('supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql')){
@@ -1864,6 +1869,7 @@ function Invoke-V3OneTimePaperRelease {
    $runtime=Assert-V3OneTimeReleaseAuthorization -Payload (Read-V3ReleaseLocalBytes $boot.approval_json) `
     -Cms (Read-V3ReleaseLocalBytes $boot.approval_cms 32768) -ReviewedAuthorityCertificateSha256 $pin `
     -Scope $runtimeScope -ExpectedReleaseCommit $ExpectedReleaseCommit -ExpectedArtifacts $inventory
+   Assert-V3PaperRoutineAdmissionCmsBinding $admission $runtime
    $runtimeBindings=$runtime.claims.bindings
    if([string]$runtime.claims.release_id -cne [string]$auth.claims.release_id -or
       [string]$runtimeBindings.plan_sha256 -cne [string]$b.plan_sha256 -or
