@@ -351,7 +351,8 @@ runpy.run_module("paper_evaluator.v3_paper_minipc_native_launcher_v1",run_name="
         (Fingerprint $logPath) -ceq $meta.output_sha256) 'existing regression evidence differs'
  }else{
   $program=@'
-import sys,types,unittest,io,json
+import sys,types,unittest,io,json,os,subprocess
+from pathlib import Path
 root=sys.argv[1]
 sys.path.insert(0,root)
 tests=types.ModuleType("tests")
@@ -359,18 +360,40 @@ tests.__path__=[root+"/tests"]
 sys.modules["tests"]=tests
 names=[
  "tests.test_v3_paper_native_owner_launcher_v1.R7AftercareRestartRecoveryTests.test_strict_marker_only_and_bounded_attempts",
- "tests.test_v3_experimental_paper_technical_gate.R7RoutinePreparationTests.test_exact_prior_scope_and_no_generic_recovery",
- "tests.test_v3_experimental_paper_technical_gate.R7RoutinePreparationTests.test_independent_original_envelope_requires_exact_review",
+ "tests.test_v3_experimental_paper_technical_gate.R7RoutinePreparationTests",
+ "tests.test_v3_owner_read_resilience_v1.R7ScannerNoEntryContinuity",
 ]
+# Run only established offline fixtures; the complete protected CI is not repeated.
+# The same actual test IDs and result log are available to the independent review.
+class R7EconomicEvidenceTests(unittest.TestCase):
+    def offline(self,name):
+        env={k:v for k,v in os.environ.items()
+             if not any(x in k.upper() for x in ("SECRET","TOKEN","PASSWORD","API_KEY","PRIVATE_KEY"))
+             and not k.upper().startswith("PG")}
+        path=Path(root)/"tools"/"r7_strategy"/name
+        p=subprocess.run([sys.executable,"-I","-B",str(path),root],cwd=root,
+                         env=env,capture_output=True,timeout=120)
+        self.assertEqual(p.returncode,0,name+" offline regression failed")
+        self.assertTrue(p.stdout.strip(),name+" produced no result")
+    def test_observation_failure_isolation_and_stop(self):
+        self.offline("R7-Fehlerisolierung-Test.py")
+    def test_native_sweep_observation_aftercare_report(self):
+        self.offline("R7-Paper-Nachbetrachtung-Test.py")
+suite=unittest.defaultTestLoader.loadTestsFromNames(names)
+suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(R7EconomicEvidenceTests))
+expected=suite.countTestCases()
+if not 3 <= expected <= 256:
+    raise RuntimeError("bounded targeted evidence count required")
 buf=io.StringIO()
-result=unittest.TextTestRunner(stream=buf,verbosity=2).run(unittest.defaultTestLoader.loadTestsFromNames(names))
-print(json.dumps(dict(log=buf.getvalue(),tests_run=result.testsRun,failures=len(result.failures),errors=len(result.errors),skipped=len(result.skipped))))
-sys.exit(0 if result.wasSuccessful() and result.testsRun==len(names) and not result.skipped else 1)
+result=unittest.TextTestRunner(stream=buf,verbosity=2).run(suite)
+print(json.dumps(dict(log=buf.getvalue(),tests_run=result.testsRun,expected=expected,
+                      failures=len(result.failures),errors=len(result.errors),skipped=len(result.skipped))))
+sys.exit(0 if result.wasSuccessful() and result.testsRun==expected and not result.skipped else 1)
 '@
   $out=@($program | & $native -I -B - $source)
   if($LASTEXITCODE -ne 0 -or $out.Count -ne 1){throw ('V3_ROUTINE_TARGETED_REGRESSION_HOLD: '+($out -join [Environment]::NewLine))}
   $reg=$out[0]|ConvertFrom-Json -ErrorAction Stop
-  Need ($reg.tests_run -eq 3 -and $reg.failures -eq 0 -and $reg.errors -eq 0 -and $reg.skipped -eq 0) 'targeted regression failed'
+  Need ($reg.tests_run -eq $reg.expected -and $reg.tests_run -ge 3 -and $reg.tests_run -le 256 -and $reg.failures -eq 0 -and $reg.errors -eq 0 -and $reg.skipped -eq 0) 'targeted regression failed'
   Need (([string](& git -C $source rev-parse HEAD)).Trim() -ceq $ExpectedSourceSha -and $LASTEXITCODE -eq 0) 'regression source drift'
   $dirty=@(& git -C $source status --porcelain --untracked-files=normal)
   Need ($LASTEXITCODE -eq 0 -and -not $dirty.Count) 'regression source modified'
@@ -378,7 +401,7 @@ sys.exit(0 if result.wasSuccessful() and result.testsRun==len(names) and not res
   Need ($raw.Length -gt 0 -and $raw.Length -le 262144) 'bounded regression output'
   $stream=[IO.File]::Open($logPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
   try{$stream.Write($raw,0,$raw.Length);$stream.Flush($true)}finally{$stream.Dispose()}
-  $meta=[ordered]@{source_commit=$ExpectedSourceSha;manifest_sha256=$pin;output_sha256=(Fingerprint $logPath);tests_run=3;production_mutated=$false;real_money_actions=$false}
+  $meta=[ordered]@{source_commit=$ExpectedSourceSha;manifest_sha256=$pin;output_sha256=(Fingerprint $logPath);tests_run=[int]$reg.tests_run;production_mutated=$false;real_money_actions=$false}
   $raw=[Text.UTF8Encoding]::new($false,$true).GetBytes(($meta|ConvertTo-Json -Compress))
   $stream=[IO.File]::Open($metaPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
   try{$stream.Write($raw,0,$raw.Length);$stream.Flush($true)}finally{$stream.Dispose()}
