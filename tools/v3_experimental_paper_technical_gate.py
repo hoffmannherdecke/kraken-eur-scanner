@@ -2111,8 +2111,10 @@ def _r7_component_scope_error(root, packet, series, by_id):
                 return "current original bytes differ"
         native = json.loads(base64.b64decode(request["current_native_original_b64"], validate=True))
         reader = json.loads(base64.b64decode(request["current_reader_original_b64"], validate=True))
-        if exempt != _r7_manual_review_exempt(packet, delta, old_stage, stage, native):
-            return "manual-review mode does not match actual staged scope"
+        # A valid independent review remains usable when the same scope
+        # could also qualify without one.
+        if exempt and not _r7_manual_review_exempt(packet, delta, old_stage, stage, native):
+            return "manual-review exemption does not match actual staged scope"
         failed = "failed_predecessor_recovery" in packet
         if (combined.get("kind") != "V3_ROUTINE_CURRENT_PRETRANSITION_OBSERVATIONS_V1"
                 or combined.get("release_commit") != successor["repo_sha"]
