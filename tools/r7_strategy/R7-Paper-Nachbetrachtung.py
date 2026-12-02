@@ -102,11 +102,14 @@ def parameter_check(native, trial, envelope, series, strategy_hash, profile):
 
 def retain_completed_quotes(adapter, augmented, grouped, acked, matched, output, capture_dir,
                             series, retention, now):
-    """Retire only evaluated bytes for ACK-confirmed closed cases past capture."""
-    if not isinstance(retention, dict) or set(retention) != {"minimum_hours", "maximum_case_reports"}:
+    """Retire completed cases or permanently censored quotes after the retention deadline."""
+    if not isinstance(retention, dict) or set(retention) - {"minimum_hours", "maximum_case_reports", "maximum_incomplete_hours"}:
         raise ValueError("Invalid Paper research retention configuration")
     minimum = retention["minimum_hours"]
     maximum = retention["maximum_case_reports"]
+    incomplete_hours = retention.get("maximum_incomplete_hours", max(168, minimum))
+    if type(incomplete_hours) is not int or not minimum <= incomplete_hours <= 1440:
+        raise ValueError("Incomplete observation retention outside bounds")
     if type(minimum) is not int or not 72 <= minimum <= 720 or type(maximum) is not int or not 1 <= maximum <= 4096:
         raise ValueError("Paper research retention outside bounds")
     if len(list(output.glob("R7-Wirkungsfall-*.json"))) >= maximum:
@@ -114,12 +117,14 @@ def retain_completed_quotes(adapter, augmented, grouped, acked, matched, output,
     eligible = {}
     for case in matched["cases"]:
         cid = case["case_id"]
-        if not case["complete"]:
-            continue
         records = grouped[cid]
+        fills = [row for _,row in records if row["phase"] == "PAPER_FILL" and row["result"] == "PAPER_FILLED"]
+        if len(fills) != 1:
+            continue
         closed = any(row["phase"] == "PAPER_EXIT" and row["result"] == "CLOSED" and eid in acked
                      for eid, row in records)
-        if closed and now >= adapter["instant"](case["fill_at_utc"]) + timedelta(hours=minimum):
+        age = now - adapter["instant"](fills[0]["known_at_utc"])
+        if closed and age >= timedelta(hours=minimum if case["complete"] else incomplete_hours):
             eligible[cid] = case
     if not eligible:
         return
