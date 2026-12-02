@@ -2001,6 +2001,82 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         self.assert_degraded_heartbeat_level_contract()
         self.assert_combined_temporary_readback_recovery()
         self.assert_kraken_public_budget_deferral()
+        self.assert_cloud_500_read_and_ack_recovery()
+        self.assert_work_progress_and_freshness()
+
+    def assert_cloud_500_read_and_ack_recovery(self):
+        from paper_evaluator import v3_paper_cloud_receipt_sync_v1 as relay
+        from urllib.error import HTTPError
+        sid = "PAPER-V3-20261124T140152Z"
+        def http_error(code):
+            return HTTPError("https://example.invalid", code, "fixture", {}, None)
+        good = dict(ok=True, kind="V3_PAPER_ACTIVE_SERIES_READONLY_V1", series_id=sid,
+                    status="active", strategy_revision=relay.REVISION, read_only=True,
+                    orders=False, real_money_actions=False, cloud_cas_performed=False,
+                    physical_release_proofs_credited=0, observed_at_utc="2026-12-02T18:00:00Z", config={})
+        with patch.object(relay.time, "sleep"):
+            with patch.object(relay, "_post_to_existing_relay", side_effect=[http_error(500), good]) as post:
+                self.assertEqual(relay.read_active_paper_series(series_id=sid, token="x"*24)["series_id"], sid)
+                self.assertEqual(post.call_count, 2)
+            with patch.object(relay, "_post_to_existing_relay", side_effect=http_error(500)) as post:
+                with self.assertRaises(relay.TransientCloudReadUnavailable):
+                    relay.read_active_paper_series(series_id=sid, token="x"*24)
+                self.assertEqual(post.call_count, 2)
+            for code in (401, 403, 409):
+                with patch.object(relay, "_post_to_existing_relay", side_effect=http_error(code)) as post:
+                    with self.assertRaises(ValueError) as caught:
+                        relay.read_active_paper_series(series_id=sid, token="x"*24)
+                    self.assertIs(type(caught.exception), ValueError)
+                    post.assert_called_once()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); journal = root / "journal"; journal.mkdir()
+            row = dict(series_id=sid, revision=relay.REVISION, real_money_actions=False,
+                       candidate_id="fixture", phase="PAPER_EXIT", event_key="TERMINAL")
+            eid = hashlib.sha256("|".join(row[k] for k in ("series_id","candidate_id","phase","event_key")).encode()).hexdigest()
+            (journal / (eid+".json")).write_text(json.dumps(row), encoding="utf-8")
+            ack = root / "ack.json"
+            kwargs = dict(journal=journal, series_id=sid, ack_file=ack, token="x"*24,
+                          _released_cloud_sync_capability=relay._RELEASED_CLOUD_SYNC_NATIVE_OWNER)
+            with patch.object(relay, "_post_to_existing_relay", side_effect=http_error(500)) as post:
+                with self.assertRaises(relay.TransientCloudReceiptAckUnavailable):
+                    relay.sync_once(**kwargs)
+                post.assert_called_once()
+                first = post.call_args.args[2]
+                self.assertFalse(ack.exists())
+            with patch.object(relay, "_post_to_existing_relay", return_value=dict(ok=True, accepted_receipts=1, series_id=sid)) as post:
+                self.assertEqual(relay.sync_once(**kwargs)["status"], "V3_RECEIPTS_CLOUD_ACK_VERIFIED")
+                self.assertEqual(post.call_args.args[2], first)
+                self.assertEqual(json.loads(ack.read_text())["acked"], [eid])
+
+    def assert_work_progress_and_freshness(self):
+        import ast
+        tree = ast.parse(Path(launcher.__file__).read_text(encoding="utf-8"))
+        outer = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_run_repeated_paper")
+        names = {"record_work_progress", "sweep_quotes_fresh"}
+        functions = [n for n in outer.body if isinstance(n, ast.FunctionDef) and n.name in names]
+        self.assertEqual({n.name for n in functions}, names)
+        base = datetime(2026, 12, 2, 18, 0, tzinfo=timezone.utc)
+        clock = [base]; progress = {}
+        env = dict(work_progress=progress, _originalhost_wall_clock_utc=lambda: clock[0], utc=datetime.fromisoformat)
+        exec(compile(ast.Module(body=functions, type_ignores=[]), "<actual-work-progress>", "exec"), env)
+        record = env["record_work_progress"]; fresh = env["sweep_quotes_fresh"]
+        record("FOLLOWUP_6H24H72H", {"position_checks_complete":False}, True)
+        record("CLOUD_RECEIPT_ACK", {"status":"UNKNOWN", "count":1})
+        self.assertEqual(progress, {})
+        record("FOLLOWUP_6H24H72H", {"position_checks_complete":True}, True)
+        record("CLOUD_RECEIPT_ACK", {"status":"NO_UNSYNCED_V3_RECEIPTS", "count":0})
+        self.assertNotIn("ack_batch_verified_at_utc", progress)
+        clock[0] += timedelta(seconds=1)
+        record("CLOUD_RECEIPT_ACK", {"status":"V3_RECEIPTS_CLOUD_ACK_VERIFIED", "count":1})
+        self.assertEqual(progress["position_sweep_completed_at_utc"], base.isoformat())
+        self.assertEqual(progress["ack_batch_verified_at_utc"], clock[0].isoformat())
+        sweep = {"positions":[{"remaining_qty":1,"last_valid_quote_at_utc":base.isoformat()}]}
+        clock[0] = base + timedelta(seconds=60)
+        self.assertTrue(fresh(sweep))
+        clock[0] += timedelta(seconds=1)
+        self.assertFalse(fresh(sweep))
+        sweep["positions"][0]["remaining_qty"] = 0
+        self.assertTrue(fresh(sweep))
 
     def assert_kraken_public_budget_deferral(self):
         from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capture
@@ -2073,7 +2149,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                    repo_sha="a"*40, bundle_sha256="b"*64, strategy_sha256="c"*64),
                    approval_sha="d"*64, deadline=None, unbounded=True,
                    UNBOUNDED_SCOPE=launcher.UNBOUNDED_SCOPE, parameter_selection=None,
-                   _originalhost_wall_clock_utc=lambda: now,
+                   work_progress={}, _originalhost_wall_clock_utc=lambda: now,
                    _replace_json=lambda path, value: rows.append(value))
         exec(compile(ast.Module(body=[fn], type_ignores=[]), "<actual-heartbeat>", "exec"), env)
         for status in ("DEGRADED_SCANNER_INPUT", "DEGRADED_FOLLOWUP_SOURCE",
