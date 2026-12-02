@@ -282,20 +282,23 @@ function Get-V3RoutineOwnerQuota($Headers,[datetimeoffset]$Now) {
  }
  return [pscustomobject]@{remaining=$remaining;reset=$reset;retry=$retry}
 }
-function Wait-V3RoutineOwnerQuota([datetimeoffset]$Until,[Diagnostics.Stopwatch]$ReviewClock) {
+function Wait-V3RoutineOwnerQuota([datetimeoffset]$Until,[Diagnostics.Stopwatch]$ReviewClock,[scriptblock]$QuotaWait) {
  # Pause only the unsigned review-discovery clock, never a CMS/fence deadline.
  $running=$null -ne $ReviewClock -and $ReviewClock.IsRunning
  if($running){$ReviewClock.Stop()}
  try{
   $seconds=[Math]::Ceiling(($Until-[datetimeoffset]::UtcNow).TotalSeconds)
-  if($seconds -gt 0){Write-Verbose ('GitHub GET wartet bis '+$Until.UtcDateTime.ToString('o'))}
+  if($seconds -gt 0){
+   if($null -ne $QuotaWait){$null=& $QuotaWait $Until}
+   Write-Verbose ('GitHub GET wartet bis '+$Until.UtcDateTime.ToString('o'))
+  }
   while($seconds -gt 0){
    Start-Sleep -Seconds ([int][Math]::Min(60,$seconds))
    $seconds=[Math]::Ceiling(($Until-[datetimeoffset]::UtcNow).TotalSeconds)
   }
  }finally{if($running){$ReviewClock.Start()}}
 }
-function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostics.Stopwatch]$ReviewClock,[switch]$RetryTransient) {
+function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostics.Stopwatch]$ReviewClock,[switch]$RetryTransient,[scriptblock]$QuotaWait) {
  if($Url -cnotmatch '^https://api\.github\.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/(comments/[1-9][0-9]{0,18}|(99|353)/comments\?per_page=3&page=1&since=[A-Za-z0-9%:+-]+)$'){throw 'V3_RELEASE_GITHUB_READ_URL_HOLD'}
  $attempt=0;$limited=0
  $isDiscovery=$Url -cmatch '/issues/(99|353)/comments\?'
@@ -305,9 +308,9 @@ function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostic
    $quota=$quotaVar.Value;$now=[datetimeoffset]::UtcNow
    if($null -ne $quota.reset -and $quota.reset -gt $now -and
       ($quota.remaining -eq 0 -or ($isDiscovery -and $null -ne $quota.remaining -and $quota.remaining -le 5))){
-    Wait-V3RoutineOwnerQuota ($quota.reset.AddSeconds(2)) $ReviewClock
+    Wait-V3RoutineOwnerQuota ($quota.reset.AddSeconds(2)) $ReviewClock $QuotaWait
    }
-   if($null -ne $quota.retry -and $quota.retry -gt [datetimeoffset]::UtcNow){Wait-V3RoutineOwnerQuota ($quota.retry.AddSeconds(2)) $ReviewClock}
+   if($null -ne $quota.retry -and $quota.retry -gt [datetimeoffset]::UtcNow){Wait-V3RoutineOwnerQuota ($quota.retry.AddSeconds(2)) $ReviewClock $QuotaWait}
   }
   try{
    $response=Invoke-WebRequest -UseBasicParsing -Uri $Url -Method Get -TimeoutSec $TimeoutSec -MaximumRedirection 0 -Headers @{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'} -ErrorAction Stop
@@ -333,7 +336,7 @@ function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostic
      if($quota.reset -gt $until){$until=$quota.reset};$hint=$true}
     if(-not $hint){$until=$now.AddSeconds([Math]::Min(900,60*[Math]::Pow(2,[Math]::Min(4,$limited-1))))}
     $quota.retry=$until;$global:V3RoutineOwnerReadQuota=$quota
-    Wait-V3RoutineOwnerQuota ($until.AddSeconds(2)) $ReviewClock
+    Wait-V3RoutineOwnerQuota ($until.AddSeconds(2)) $ReviewClock $QuotaWait
     continue
    }
    if(-not $RetryTransient -or $attempt -ge 3 -or -not (Test-V3RoutineOwnerReadTransient $webStatus $status)){throw}
@@ -345,7 +348,7 @@ function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostic
 Export-ModuleMember -Function Invoke-V3ReleaseGitHubRead
 
 # Same fixed owner/issue lookup and existing diagnostic transport for both formats.
-function Read-V3ReleaseOriginalOwnerDecision([string]$OriginalUrl,[switch]$UseExistingCadenceRead) {
+function Read-V3ReleaseOriginalOwnerDecision([string]$OriginalUrl,[switch]$UseExistingCadenceRead,[scriptblock]$QuotaWait) {
  if($OriginalUrl -cnotmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-[1-9][0-9]{0,18}$'){throw 'V3_RELEASE_ORIGINAL_OWNER_URL_HOLD'}
  # A file digest and a local accepted=true flag are NOT original authority.
  # Re-read the existing #99 decision itself from GitHub over authenticated
@@ -358,7 +361,7 @@ function Read-V3ReleaseOriginalOwnerDecision([string]$OriginalUrl,[switch]$UseEx
   $original=Read-V3ExistingCadenceOwnerComment $id
  }else{
  try{
- $original=Invoke-V3ReleaseGitHubRead -Url $url -TimeoutSec 10
+ $original=Invoke-V3ReleaseGitHubRead -Url $url -TimeoutSec 10 -QuotaWait $QuotaWait
  }catch{
   $ownerError=$_
   try{
@@ -434,8 +437,8 @@ function Get-V3PaperRoutineSignerDecision([string]$Certificate) {
   scope='V3_PAPER_SAME_SERIES_SIGNING_ONLY';authorized=$true;expires_at_utc=$null;
   paper_only=$true;real_money_actions=$false}
 }
-function Assert-V3PaperRoutineSignerAdmission([string]$Url,[string]$Certificate) {
- $decision=Read-V3ReleaseOriginalOwnerDecision $Url
+function Assert-V3PaperRoutineSignerAdmission([string]$Url,[string]$Certificate,[scriptblock]$QuotaWait) {
+ $decision=Read-V3ReleaseOriginalOwnerDecision $Url -QuotaWait $QuotaWait
  Assert-V3ReleaseExactAdmissionFields $decision (Get-V3PaperRoutineSignerDecision $Certificate)
 }
 # Flat package-specific owner decision. The independent durable signer
@@ -506,7 +509,7 @@ function Assert-V3PaperRoutineAdmissionCmsBinding($Admission,$Auth) {
   }
  }
 }
-function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha256,[string]$ReleaseCommit,[switch]$UseExistingCadenceRead,[switch]$AllowPaperRoutineAdmission) {
+function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha256,[string]$ReleaseCommit,[switch]$UseExistingCadenceRead,[switch]$AllowPaperRoutineAdmission,[scriptblock]$QuotaWait) {
  if($ExpectedSha256 -cnotmatch '^[a-f0-9]{64}$' -or
     (Get-V3ReleaseSha256 $Bytes) -cne $ExpectedSha256){throw 'V3_RELEASE_INDEPENDENT_ADMISSION_HASH_HOLD'}
  $a=Read-V3ReleaseJson $Bytes
@@ -517,9 +520,9 @@ function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha2
   # decision via the existing cadence, not a second GET on every worker cycle.
   # Fresh signing/installation checks the currently authorized signer as well.
   if(-not $UseExistingCadenceRead){
-   Assert-V3PaperRoutineSignerAdmission $a.signer_admission_url $a.certificate_sha256
+   Assert-V3PaperRoutineSignerAdmission $a.signer_admission_url $a.certificate_sha256 -QuotaWait $QuotaWait
   }
-  $decision=Read-V3ReleaseOriginalOwnerDecision $a.original_approval_url -UseExistingCadenceRead:$UseExistingCadenceRead
+  $decision=Read-V3ReleaseOriginalOwnerDecision $a.original_approval_url -UseExistingCadenceRead:$UseExistingCadenceRead -QuotaWait $QuotaWait
   Assert-V3ReleaseExactAdmissionFields $decision $expected
   return [string]$a.certificate_sha256
  }
@@ -533,7 +536,7 @@ function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha2
     [string]$a.original_approval_url -cnotmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-[0-9]+$'){
   throw 'V3_RELEASE_INDEPENDENT_AUTHORITY_NOT_ADMITTED'
  }
- $decision=Read-V3ReleaseOriginalOwnerDecision ([string]$a.original_approval_url) -UseExistingCadenceRead:$UseExistingCadenceRead
+ $decision=Read-V3ReleaseOriginalOwnerDecision ([string]$a.original_approval_url) -UseExistingCadenceRead:$UseExistingCadenceRead -QuotaWait $QuotaWait
  $decisionFields=@('kind','release_commit','certificate_sha256','independent_key_custody_accepted')
  if(@($decision.PSObject.Properties).Count -ne $decisionFields.Count -or
     @($decision.PSObject.Properties.Name|Where-Object {$_ -cnotin $decisionFields}).Count -or
