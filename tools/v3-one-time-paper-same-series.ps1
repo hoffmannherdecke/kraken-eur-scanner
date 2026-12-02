@@ -1798,6 +1798,13 @@ function Get-V3RoutinePretransitionCloudReader($Original,[byte[]]$OldPlan,[byte[
 }
 function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit,[string]$Id='', [int]$Wait=1800) {
  Assert-V3PaperOriginalHost 'PaperSameSeriesRebind' $Root $Commit
+ # Preparation now uses the same native XML/fence guards as the actual
+ # operator; load the exact module once in this function's scope.
+ $modulePath=Join-Path $Root 'tools/v3-one-time-originalhost-release.psm1'
+ Import-Module $modulePath -Scope Local -ErrorAction Stop
+ Import-Module (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Scope Local -ErrorAction Stop
+ $native=@(Get-Module v3-one-time-originalhost-release)
+ if($native.Count -ne 1 -or [string]$native[0].Path -cne $modulePath){throw 'V3_ROUTINE_PREPARATION_NATIVE_MODULE_IDENTITY_HOLD'}
  $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
  if($task.State -cne 'Running' -or @($task.Actions).Count -ne 1){throw 'V3_ROUTINE_PREPARATION_RUNNING_PREDECESSOR_REQUIRED'}
  $oldRoot=[string]$task.Actions[0].WorkingDirectory
@@ -2153,8 +2160,9 @@ function Invoke-V3RoutineCoordinatedRelease([string]$Role,[string]$Root,[string]
    $leases=Open-V3ReleasePackageReadLease $Root $c.inventory
    Assert-V3PaperRoutineAdmissionCmsBinding (Read-V3ReleaseJson $oldAdmissionBytes) $c.oldauth
    if($oldPin -cne $c.pin -or $Root -cne $c.stage){throw 'V3_ROUTINE_RETAINED_AUTHORITY_OR_STAGE_HOLD'}
-   Import-Module (Join-Path $Root 'tools/v3-one-time-originalhost-release.psm1') -Force
-   Import-Module (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Scope Local
+   Import-Module (Join-Path $Root 'tools/v3-one-time-originalhost-release.psm1') -Scope Local -ErrorAction Stop
+   Import-Module (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Scope Local -ErrorAction Stop
+   if(@(Get-Module v3-one-time-originalhost-release).Count -ne 1){throw 'V3_ROUTINE_NATIVE_MODULE_IDENTITY_HOLD'}
    $oldContext=[pscustomobject]@{plan=$old;commit=$old.repo_sha;fence=(Get-V3PaperFencePath);authorization=$c.oldauth}
    $oldSpec=Read-V3ReleaseJson -ObjectScopedKeys $raw.oldspec
    $oldReceipt=Read-V3PaperIndependentReceipt $oldContext $inputs['host-receipt'] $inputs['host-cms'] $c.oldauth.claims.bindings.host_receipt_sha256
