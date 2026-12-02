@@ -92,6 +92,13 @@ param([string]$Mode,[string]$ReleaseCommit,[int]$WaitSeconds,[switch]$IsolatedPr
   $got=$out[0]|ConvertFrom-Json
   if($got.Mode -cne 'Update' -or $got.ReleaseCommit -cne ('d'*40) -or $got.WaitSeconds -ne 123 -or $got.IsolatedProcess -ne $true){throw 'V3_ENTRY_NATIVE_ARGUMENT_REQUIRED_DRIFT'}
   foreach($key in $opt.Keys){if($got.$key -cne $opt[$key]){throw ('V3_ENTRY_NATIVE_ARGUMENT_DRIFT '+$key)}}
+  # The same entry must also support Prepare without any optional inputs.
+  $plain=@(New-V3EntryIsolatedArguments $fixture 'Prepare' ('d'*40) 123 @{})
+  $out=@(& $exe @plain)
+  if($LASTEXITCODE -ne 0 -or $out.Count -ne 1){throw 'V3_ENTRY_NATIVE_PREPARE_ARGUMENT_TRANSPORT_FAILED'}
+  $got=$out[0]|ConvertFrom-Json
+  if($got.Mode -cne 'Prepare' -or $got.IsolatedProcess -ne $true -or $got.ReleaseId -or $got.CaFile -or $got.PrecommitPlan -or $got.AdmissionJson){throw 'V3_ENTRY_NATIVE_OPTIONAL_ARGUMENT_LEAK'}
+
  }finally{Remove-Item -LiteralPath $temp -Recurse -Force}
 }
 # Actual native read-only observation identity checks. No host calls.
