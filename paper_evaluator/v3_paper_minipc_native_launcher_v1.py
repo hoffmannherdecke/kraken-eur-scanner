@@ -2807,6 +2807,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         operating_level = {
             "HEALTHY": 1,
             "DEGRADED_SCANNER_INPUT": 3,
+            "DEGRADED_FOLLOWUP_SOURCE": 3,
             "DEGRADED_CLOUD_READ": 3,
             "DEGRADED_CLOUD_ACK": 3,
             "DEGRADED_AUTHORITY_READ": 3,
