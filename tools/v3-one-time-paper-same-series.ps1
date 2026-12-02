@@ -1648,6 +1648,143 @@ function Invoke-V3RoutineNotebook($C,[string]$Root,[string]$Ca) {
     [string]$done.series_id -cne $C.series -or [int]$done.writer_pid -le 0){throw 'V3_ROUTINE_FINAL_READBACK_HOLD'}
  return @{kind='V3_PAPER_ROUTINE_NOTEBOOK_HANDOFF_RETURNED_V1';release_id=$C.id;native_start_readback=$done;paper_operational_claimed=$false}
 }
+# Automatic unsigned preparation from the actual running scheduled task.
+# Never infer the prior authority from the latest GitHub commit or old report.
+function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit) {
+ Assert-V3PaperOriginalHost 'PaperSameSeriesRebind' $Root $Commit
+ $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
+ if($task.State -cne 'Running' -or @($task.Actions).Count -ne 1){throw 'V3_ROUTINE_PREPARATION_RUNNING_PREDECESSOR_REQUIRED'}
+ $oldRoot=[string]$task.Actions[0].WorkingDirectory
+ if($oldRoot -cnotmatch '^C:\\Users\\ADMIN\\Trading\\Staging\\V3Paper-INACTIVE-[a-f0-9]{12}$'){throw 'V3_ROUTINE_PREPARATION_PRIOR_STAGE_HOLD'}
+ $inputs=Get-V3PaperRoutineTaskInputs $task $oldRoot 'Running'
+ $specRaw=Read-V3SameSeriesTradingBytes $inputs['runtime-spec']
+ $spec=Read-V3ReleaseJson -ObjectScopedKeys $specRaw
+ $oldRaw=Read-V3SameSeriesTradingBytes $spec.paper_plan
+ $old=Read-V3ReleaseJson -ObjectScopedKeys $oldRaw
+ $approval=Read-V3SameSeriesTradingBytes $inputs['approval-json']
+ $prior=Read-V3SameSeriesTradingBytes $spec.release_packet
+ $packet=Read-V3ReleaseJson -ObjectScopedKeys $prior
+ $previous=$packet.same_series_runtime_transition.next
+ if([string]$old.repo_sha -cne $inputs['expected-source-sha'] -or
+    [string]$old.repo_sha -cne [string]$previous.repo_sha -or
+    $oldRoot -cne ('C:\Users\ADMIN\Trading\Staging\V3Paper-INACTIVE-'+([string]$old.repo_sha).Substring(0,12)) -or
+    [string]$old.runtime_bootstrap.approval_json -cne $inputs['approval-json'] -or
+    [string]$old.runtime_bootstrap.approval_cms -cne $inputs['approval-cms'] -or
+    [string]$old.runtime_bootstrap.admission_json -cne $inputs['admission-json']){throw 'V3_ROUTINE_PREPARATION_PRIOR_TASK_BINDING_HOLD'}
+ $transition=[pscustomobject]@{series_id=[string]$old.series_id;previous=$previous;previous_release_packet_sha256=(Get-V3ReleaseSha256 $prior)}
+ $plan=[ordered]@{kind='V3_PAPER_SAME_SERIES_TRANSITION_PLAN_V1';repo_sha=$Commit;series_id=[string]$old.series_id;cloud_install_required=$false;
+  historical_cas_commit=[string]$old.same_series_runtime_transition_binding.historical_cas_commit;
+  previous_plan_path=[string]$spec.paper_plan;previous_plan_sha256=(Get-V3ReleaseSha256 $oldRaw);
+  previous_runtime_spec_path=$inputs['runtime-spec'];previous_runtime_spec_sha256=(Get-V3ReleaseSha256 $specRaw);
+  previous_runtime_approval_sha256=(Get-V3ReleaseSha256 $approval);previous_admission_sha256=$inputs['admission-sha256'];
+  previous_fence_sha256=(Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Get-V3PaperFencePath)));
+  previous_writer_action_sha256=(Get-V3PaperTaskActionSha256 $task.Actions[0])}
+ $p=[pscustomobject]$plan
+ $original=Get-V3RoutineOriginalPredecessor $p $transition $oldRoot
+ $previousId=[string]$original.auth.claims.release_id
+ $priorPrePath=Join-Path ('C:\Users\ADMIN\Trading\Staging\V3Routine-'+$previousId) 'precommit.json'
+ $priorPre=Read-V3PaperPinnedJson $priorPrePath $original.auth.claims.bindings.same_series_precommit_plan_sha256
+ foreach($key in @('reader_definition_sha256','rebind_definition_sha256','python_executable_sha256')){
+  if([string]$priorPre.$key -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_ROUTINE_PREPARATION_PRIOR_DEFINITION_PIN_HOLD'}
+  $plan[$key]=[string]$priorPre.$key
+ }
+ $py='C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe'
+ if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $py 104857600)) -cne $plan.python_executable_sha256){throw 'V3_ROUTINE_PREPARATION_INTERPRETER_HOLD'}
+ $directory=Join-Path (Split-Path $Root -Parent) ('V3R7-NACHWEISE-'+$Commit.Substring(0,12))
+ $identityPath=Join-Path $directory 'runtime-identity.json'
+ if(-not (Test-Path -LiteralPath $identityPath -PathType Leaf)){
+  Write-Host 'MINIPC: native inaktive Runtime-Identitaet'
+  $wire=@(& $py -I -B (Join-Path $Root 'paper_evaluator/v3_paper_minipc_native_launcher_v1.py') --runtime-identity-readonly --expected-source-sha $Commit --proposed-v3-series $old.series_id)
+  if($LASTEXITCODE -ne 0 -or $wire.Count -ne 1){throw 'V3_ROUTINE_PREPARATION_NATIVE_IDENTITY_HOLD'}
+  [void](New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop)
+  Write-V3RoutineNewBytes $identityPath ([Text.UTF8Encoding]::new($false,$true).GetBytes([string]$wire[0]))
+ }
+ $code=@'
+import sys,json
+from pathlib import Path
+root=Path(sys.argv[1])
+sys.path.insert(0,str(root))
+from tools import v3_experimental_paper_technical_gate as g
+assert Path(g.__file__).resolve()==(root/'tools/v3_experimental_paper_technical_gate.py').resolve()
+identity=json.loads(Path(sys.argv[4]).read_bytes())
+result=g.prepare_r7_routine_release_evidence(root,Path(sys.argv[2]),sys.argv[3],identity)
+print(json.dumps(result,separators=(',',':')))
+'@
+ Write-Host 'MINIPC: Originalnachweise und exakte Releasebindung'
+ $wire=@($code | & $py -I -B - $Root $spec.release_packet $transition.previous_release_packet_sha256 $identityPath)
+ if($LASTEXITCODE -ne 0 -or $wire.Count -ne 1){throw 'V3_ROUTINE_PREPARATION_EVIDENCE_HOLD'}
+ $result=$wire[0]|ConvertFrom-Json -ErrorAction Stop
+ if([string]$result.transition.next.repo_sha -cne $Commit -or
+    [string]$result.transition.previous.repo_sha -cne [string]$old.repo_sha){throw 'V3_ROUTINE_PREPARATION_TRANSITION_HOLD'}
+ if([string]$result.status -cne 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY'){return $result}
+ $plan['transition_path']=[string]$result.transition_path
+ $plan['transition_sha256']=[string]$result.transition_sha256
+ $plan['release_packet_path']=[string]$result.packet_path
+ $plan['release_packet_file_sha256']=[string]$result.packet_sha256
+ $plan['release_packet_sha256']=[string]$result.packet_sha256
+ $path=Join-Path $directory 'same-series-stop-plan.UNSIGNED.json'
+ $raw=ConvertTo-V3RoutineBytes $plan
+ if(Test-Path -LiteralPath $path -PathType Leaf){
+  if((Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes $path)) -cne (Get-V3ReleaseSha256 $raw)){throw 'V3_ROUTINE_PREPARATION_PLAN_IMMUTABLE_HOLD'}
+ }else{Write-V3RoutineNewBytes $path $raw}
+ Set-V3RoutineField $result 'precommit_plan_path' $path
+ Set-V3RoutineField $result 'precommit_plan_sha256' (Get-V3ReleaseSha256 $raw)
+ return $result
+}
+
+# The existing Mistral handoff carries the bounded package as exact bytes.
+# The Notebook independently verifies the actual owner V2 decision before
+# executing any transferred source. No new transport or persistent worker.
+function Publish-V3RoutinePackage($C,[string]$Root) {
+ if([string]$C.admission.kind -cne 'V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2'){return}
+ $manifest=Read-V3ReleaseLocalBytes (Join-Path $Root 'v3-paper-inactive-source-manifest.json') 131072
+ $pin=[string]$C.transition.next.manifest_sha256
+ if((Get-V3ReleaseSha256 $manifest) -cne $pin){throw 'V3_ROUTINE_PACKAGE_TRANSFER_MANIFEST_HOLD'}
+ $files=Read-V3SameSeriesStage $Root $C.transition.next
+ $destination=Join-Path $C.share 'package'
+ [void](New-Item -ItemType Directory -Path $destination -ErrorAction Stop)
+ foreach($rel in @($files.Keys|Sort-Object)){
+  $bytes=Read-V3ReleaseLocalBytes (Join-Path $Root $rel) 1048576
+  if((Get-V3ReleaseSha256 $bytes) -cne $files[$rel]){throw 'V3_ROUTINE_PACKAGE_TRANSFER_BYTES_HOLD'}
+  $target=Join-Path $destination $rel
+  [void](New-Item -ItemType Directory -Path (Split-Path $target -Parent) -Force -ErrorAction Stop)
+  Write-V3RoutineNewBytes $target $bytes
+ }
+ Write-V3RoutineNewBytes (Join-Path $destination 'v3-paper-inactive-source-manifest.json') $manifest
+ Write-Host 'MINIPC: exakt gebundenes Notebook-Paket automatisch bereitgestellt'
+}
+function Import-V3RoutineNotebookPackage([string]$Commit,[string]$Id,[string]$PrePin,[string]$AdmissionPin,[int]$Wait) {
+ $share=Get-V3RoutineHandoffDirectory 'Notebook' $Id
+ $h=Wait-V3RoutineMarker $share 'handoff.ready.json' $Wait
+ if([string]$h.release_id -cne $Id -or [string]$h.release_commit -cne $Commit -or
+    [string]$h.precommit_sha256 -cnotmatch '^[a-f0-9]{64}$' -or [string]$h.admission_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+    ($PrePin -and $PrePin -cne [string]$h.precommit_sha256) -or
+    ($AdmissionPin -and $AdmissionPin -cne [string]$h.admission_sha256)){throw 'V3_ROUTINE_NOTEBOOK_PACKAGE_HANDOFF_HOLD'}
+ $bytes=Read-V3RoutineSharedBytes $share 'admission.bin' 65536 ([string]$h.admission_sha256)
+ $a=Read-V3ReleaseJson $bytes
+ if([string]$a.kind -cne 'V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2' -or
+    [string]$a.release_id -cne $Id -or [string]$a.precommit_plan_sha256 -cne [string]$h.precommit_sha256){throw 'V3_ROUTINE_NOTEBOOK_PACKAGE_APPROVAL_HOLD'}
+ $null=Assert-V3ReleaseAuthorityAdmission $bytes ([string]$h.admission_sha256) $Commit -AllowPaperRoutineAdmission
+ $source=Join-Path $share 'package'
+ $identity=[pscustomobject]@{repo_sha=$Commit;manifest_sha256=[string]$a.manifest_sha256}
+ $files=Read-V3SameSeriesStage $source $identity
+ $root=Join-Path (Join-Path $env:USERPROFILE 'Downloads') ('V3Paper-INACTIVE-'+$Commit.Substring(0,12))
+ [void](New-Item -ItemType Directory -Path $root -Force -ErrorAction Stop)
+ if([bool]((Get-Item -LiteralPath $root -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'V3_ROUTINE_NOTEBOOK_PACKAGE_PATH_HOLD'}
+ foreach($rel in @($files.Keys|Sort-Object)+@('v3-paper-inactive-source-manifest.json')){
+  $pin=if($rel -ceq 'v3-paper-inactive-source-manifest.json'){$identity.manifest_sha256}else{$files[$rel]}
+  $raw=Read-V3ReleaseLocalBytes (Join-Path $source $rel) 1048576
+  if((Get-V3ReleaseSha256 $raw) -cne $pin){throw 'V3_ROUTINE_NOTEBOOK_PACKAGE_BYTES_HOLD'}
+  $target=Join-Path $root $rel
+  [void](New-Item -ItemType Directory -Path (Split-Path $target -Parent) -Force -ErrorAction Stop)
+  if(Test-Path -LiteralPath $target -PathType Leaf){
+   if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $target 1048576)) -cne $pin){throw 'V3_ROUTINE_NOTEBOOK_EXISTING_PACKAGE_DRIFT_HOLD'}
+  }else{Write-V3RoutineNewBytes $target $raw}
+ }
+ $null=Read-V3SameSeriesStage $root $identity
+ return [pscustomobject]@{root=$root;prepin=[string]$h.precommit_sha256;admissionpin=[string]$h.admission_sha256}
+}
+
 function Invoke-V3RoutineCoordinatedRelease([string]$Role,[string]$Root,[string]$Commit,[string]$Id,[string]$PrePin,[string]$AdmissionPin,
  [string]$PrePath,[string]$AdmissionPath,[Security.SecureString]$Password,[string]$Ca,[int]$Wait,[string]$SignerAdmissionUrl='') {
  $share=Get-V3RoutineHandoffDirectory $Role $Id
@@ -1729,6 +1866,7 @@ function Invoke-V3RoutineCoordinatedRelease([string]$Role,[string]$Root,[string]
    foreach($key in @('pre','transition','oldplan','oldspec','oldapproval','oldcms','admission')){
     Write-V3RoutineNewBytes (Join-Path $share ($key+'.bin')) $raw[$key]
    }
+   Publish-V3RoutinePackage $c $Root
    Write-V3RoutineNewBytes (Join-Path $share 'handoff.ready.json') (ConvertTo-V3RoutineBytes @{release_id=$Id;release_commit=$Commit;precommit_sha256=$PrePin;admission_sha256=$AdmissionPin})
    Write-Host ('Existing Mistral handoff ready: '+$Id)
    return Invoke-V3PaperSignedPhaseChain $c.chain $Commit $Root (Join-Path $c.local 'authority-admission.json') $AdmissionPin $Password $Ca $Wait -Coordinator $c
