@@ -1996,6 +1996,8 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         malformed = launcher._originalhost_native_diagnostics(
             'V3_NATIVE_AFTERCARE_DIAGNOSTIC_V1 {"lifecycle":"RESTART_WAIT","cloudsync":"READY","extra":true}')
         self.assertNotIn("aftercare_diagnostic", malformed)
+        # Also prove preservation of terminal evidence in the selected stage test.
+        self.exercise_loop([self.failure(), "late"])
 
     def exercise_loop(self, outcomes, expect_effect=False):
         from datetime import timedelta
@@ -2006,6 +2008,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         now = datetime(2026, 12, 1, 7, 45, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             root = Path(tmp)
+            (root / "State").mkdir()
             capture = root / "capture"
             capture.mkdir()
             journal = root / "journal"
@@ -2056,6 +2059,9 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             def publish(path, payload):
                 if payload.get("kind") == "V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1":
                     statuses.append((payload["status"], payload.get("cycle_status")))
+                    path.write_text(json.dumps(payload), encoding="utf-8")
+                elif payload.get("kind") == "V3_ORIGINALHOST_LOCAL_ERROR_V2":
+                    path.write_text(json.dumps(payload), encoding="utf-8")
 
             for name, value in (
                     ("ORIGINALHOST_TRADING_ROOT", str(root)),
@@ -2070,9 +2076,19 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             stack.enter_context(patch.object(launcher.time, "sleep",
                                             lambda seconds: clock.__setitem__(0, clock[0]+seconds)))
             expected = StopAfterProof if expect_effect else launcher._OriginalhostReadbackHold
-            with self.assertRaises(expected):
+            with self.assertRaises(expected) as caught:
                 launcher._run_repeated_paper(args=object(), spec=spec,
                                              params=params, packet=packet, token="fixture")
+            if not expect_effect:
+                hb_raw = (root / "State/v3-paper-single-writer-heartbeat.json").read_bytes()
+                hb = json.loads(hb_raw)
+                error = json.loads((root / "State/v3-paper-originalhost-readback-error.json").read_bytes())
+                self.assertEqual(error["terminal_heartbeat_sha256"], hashlib.sha256(hb_raw).hexdigest())
+                self.assertEqual(error["failure"], hb["failure_detail"])
+                self.assertEqual(error["native"], caught.exception.native_diagnostics)
+                self.assertIsNone(error["retry_at_utc"])
+                if "late" in outcomes:
+                    self.assertEqual(error["native"], outcomes[0].native_diagnostics)
         return trace, statuses, calls, clock[0]
 
     def test_staggered_restarts_require_full_fresh_readback_before_effect(self):
