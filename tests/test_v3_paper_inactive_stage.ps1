@@ -142,9 +142,21 @@ try {
     $_.relative_path -ceq 'paper_evaluator/v3_paper_minipc_native_launcher_v1.py'
   })
   if($launchers.Count -ne 1){throw 'V3_ORIGINAL_SINGLE_OWNER_LAUNCHER_NOT_PINNED'}
+  $economicsPaths=@(
+      'tools/r7_strategy/R7-Paper-Nachbetrachtung.py',
+      'tools/r7_strategy/R7-Paper-Beobachtung.py',
+      'tools/r7_strategy/R7-Originaldaten-Vergleich-v2.py',
+      'tools/r7_strategy/R7-Paper-Wirtschaftsreplay.py',
+      'tools/r7_strategy/R7-Paper-Lernvergleich-v3.py',
+      'tools/r7_strategy/R7-Parametervergleich-P1-P2-v1.json'
+  )
+  foreach($required in $economicsPaths){
+    if($manifestPaths -cnotcontains $required){throw ('Missing staged economics source '+$required)}
+  }
   foreach($file in @($stored.source_manifest)){
     $relative=[string]$file.relative_path
     if($closurePaths -cnotcontains $relative -and
+       $economicsPaths -cnotcontains $relative -and
        $relative -notmatch '^(paper_evaluator|market_data)/[a-zA-Z0-9_]+\.py$' -and
        $relative -cne 'paper_context.py' -and
        $relative -cne 'research/v3/v3-experimental-paper-all-lessons-bundle-20261011.json' -and
