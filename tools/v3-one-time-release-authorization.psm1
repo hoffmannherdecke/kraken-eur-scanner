@@ -193,6 +193,7 @@ function Get-V3OneTimeReleaseArtifactInventory([string]$PackageRoot) {
 }
 
 function Read-V3ExistingCadenceOwnerComment([string]$CommentId) {
+ if($env:GITHUB_ACTIONS -eq 'true' -or $env:V3_GITHUB_OFFLINE -eq '1'){throw 'V3_RELEASE_GITHUB_OFFLINE_TRANSPORT_HOLD'}
  if($env:COMPUTERNAME -ine 'MINI-PC' -or
     [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne 'S-1-5-18' -or
     $CommentId -cnotmatch '^[1-9][0-9]{0,18}$'){throw 'V3_RELEASE_CADENCE_OWNER_SCOPE_HOLD'}
@@ -321,7 +322,10 @@ function Wait-V3RoutineOwnerQuota([datetimeoffset]$Until,[Diagnostics.Stopwatch]
   if($running){$ReviewClock.Start()}
  }
 }
-function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostics.Stopwatch]$ReviewClock,[switch]$RetryTransient,[scriptblock]$QuotaWait,[ValidateRange(1,3600)][int]$ReadBudgetSeconds=300) {
+function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostics.Stopwatch]$ReviewClock,[switch]$RetryTransient,[scriptblock]$QuotaWait,[ValidateRange(1,3600)][int]$ReadBudgetSeconds=300,[scriptblock]$OfflineTransport) {
+ $offline=$env:GITHUB_ACTIONS -eq 'true' -or $env:V3_GITHUB_OFFLINE -eq '1'
+ if($offline -and $null -eq $OfflineTransport){throw 'V3_RELEASE_GITHUB_OFFLINE_TRANSPORT_HOLD'}
+ if(-not $offline -and $null -ne $OfflineTransport){throw 'V3_RELEASE_GITHUB_TEST_TRANSPORT_OUTSIDE_OFFLINE_HOLD'}
  if($Url -cnotmatch '^https://api\.github\.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/(comments/[1-9][0-9]{0,18}|(99|353)/comments\?per_page=3&page=1&since=[A-Za-z0-9%:+-]+)$'){throw 'V3_RELEASE_GITHUB_READ_URL_HOLD'}
  $budgetClock=[Diagnostics.Stopwatch]::StartNew()
  $isDiscovery=$Url -cmatch '/issues/(99|353)/comments\?'
@@ -340,7 +344,9 @@ function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostic
   $remaining=[int][Math]::Floor($ReadBudgetSeconds-$budgetClock.Elapsed.TotalSeconds)
   if($remaining -lt 1){throw 'V3_ROUTINE_OWNER_READ_BUDGET_HOLD'}
   try{
-   $response=Invoke-WebRequest -UseBasicParsing -Uri $Url -Method Get -TimeoutSec ([Math]::Min($TimeoutSec,$remaining)) -MaximumRedirection 0 -Headers @{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'} -ErrorAction Stop
+   $request=@{UseBasicParsing=$true;Uri=$Url;Method='Get';TimeoutSec=[Math]::Min($TimeoutSec,$remaining);
+    MaximumRedirection=0;Headers=@{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'};ErrorAction='Stop'}
+   $response=if($offline){& $OfflineTransport $request}else{Invoke-WebRequest @request}
    $global:V3RoutineOwnerReadQuota=Get-V3RoutineOwnerQuota $response.Headers ([datetimeoffset]::UtcNow)
    $wire=[Text.UTF8Encoding]::new($false,$true).GetString($response.RawContentStream.ToArray())
    return ($wire|ConvertFrom-Json -ErrorAction Stop)
