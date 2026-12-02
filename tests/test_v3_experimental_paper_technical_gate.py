@@ -2196,6 +2196,45 @@ class R7AffectedComponentScopeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             g._r7_component_prior_proof(prior, name, Path("stage"))
 
+    def test_retained_new_transition_original_must_match_prior_packet_pin(self):
+        g = technical_gate
+        _, evidence, _, _ = self.fixture()
+        series = "PAPER-V3-20261124T140152Z"
+        identity = dict(repo_sha="a"*40, bundle_sha256="b"*64,
+                        strategy_sha256="c"*64, manifest_sha256="d"*64)
+        old_transition = dict(kind="V3_SAME_SERIES_RUNTIME_TRANSITION_V1", series_id=series,
+                              next=identity)
+        host = dict(transition=old_transition)
+        cloud = dict(transition=old_transition)
+        work = dict(transition=old_transition, independent_original_receipts_verified=True,
+                    same_series_transition_reviewed=True,
+                    verified_receipt_sha256={"MINIPC_PHYSICAL":g._routine_digest(host),
+                                            "SUPABASE_CLOUD":g._routine_digest(cloud)})
+        original = dict(kind=g.PROOF_KIND, proof_id=g._R7_CAS_PROOF_ID,
+                        fixture_only=False, real_e2e_fixture_only=False,
+                        source_originals=[dict(origin=k, original_record=v, original_sha256=g._routine_digest(v))
+                                          for k,v in (("MINIPC_PHYSICAL",host),("SUPABASE_CLOUD",cloud),("WORK",work))])
+        raw = g._routine_canonical(original)
+        pin = hashlib.sha256(raw).hexdigest()
+        evidence["transition_scope"] = dict(mode="CURRENT_ORIGINAL", sha256=pin)
+        prior = dict(affected_component_evidence=evidence, same_series_runtime_transition=old_transition)
+        transition = dict(series_id=series, previous=identity,
+                          previous_release_packet_sha256=g._routine_digest(prior))
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); research=root/"research"; research.mkdir()
+            (research/("routine-transition-original-"+pin+".json")).write_bytes(raw)
+            (research/"same-series-previous-release-packet.json").write_bytes(g._routine_canonical(prior))
+            scope=dict(mode="RETAINED_PRIOR_SCOPE",sha256=pin)
+            originals, packet_pin, proof_pin=g._r7_component_transition_originals(root,root,transition,scope)
+            self.assertEqual(originals["MINIPC_PHYSICAL"]["original_record"],host)
+            self.assertEqual(packet_pin,transition["previous_release_packet_sha256"])
+            self.assertEqual(proof_pin,pin)
+            evidence["transition_scope"]["sha256"]="0"*64
+            transition["previous_release_packet_sha256"]=g._routine_digest(prior)
+            (research/"same-series-previous-release-packet.json").write_bytes(g._routine_canonical(prior))
+            with self.assertRaises(ValueError):
+                g._r7_component_transition_originals(root,root,transition,scope)
+
     def test_fresh_proof_cannot_relabel_prior_or_foreign_original(self):
         g = technical_gate
         name = next(n for n in PROOFS if n != g._R7_CAS_PROOF_ID)
@@ -2348,6 +2387,7 @@ class R7RoutinePreparationTests(unittest.TestCase):
             # The previous fixture uses synthetic opaque strings, not real
             # six-proof originals. Mock only provenance/content validation.
             with (patch.object(g,"_R7_ROUTINE_ORIGINALS",pins),
+                  patch.object(g,"_r7_component_inventory",return_value={}),
                   patch.object(g,"_pr692_original_proof_pins",return_value=("c"*64,"d"*64)),
                   patch.object(g,"_evidence_content_error",return_value=None)):
                 result=g.prepare_r7_routine_release_evidence(stage,prior_file,self.pin(prior),identity)
