@@ -1938,15 +1938,32 @@ def _r7_component_transition_originals(stage, root, transition, scope):
     return originals, normal_packet_pin, hashlib.sha256(proof_raw).hexdigest()
 
 
-def _r7_manual_review_exempt(packet, delta):
-    """Reuse exact staged bytes for a healthy Paper runtime transition."""
+def _r7_manual_review_exempt(packet, delta, old_stage, stage):
+    """Compare exact staged Python syntax and source positions before reusing scope."""
     transition = packet["same_series_runtime_transition"]
     evidence = packet["affected_component_evidence"]
-    return (delta == {}
-            and "failed_predecessor_recovery" not in packet
-            and transition["previous"]["strategy_sha256"] == transition["next"]["strategy_sha256"]
-            and all(row["mode"] == "RETAINED" for row in evidence["proofs"].values())
-            and evidence["transition_scope"]["mode"] in ("RETAINED_NORMAL_SCOPE", "RETAINED_PRIOR_SCOPE"))
+    if ("failed_predecessor_recovery" in packet
+            or transition["previous"]["strategy_sha256"] != transition["next"]["strategy_sha256"]
+            or any(row["mode"] != "RETAINED" for row in evidence["proofs"].values())
+            or evidence["transition_scope"]["mode"] not in ("RETAINED_NORMAL_SCOPE", "RETAINED_PRIOR_SCOPE")):
+        return False
+    if delta and not _r7_manifest_delta_well_formed(delta):
+        return False
+    for path, pair in delta.items():
+        if (not path.endswith(".py")
+                or path in {"tools/v3_experimental_paper_technical_gate.py", "tools/paper_series_transition_guard.py"}
+                or not all(pair.values())):
+            return False
+        try:
+            before = _r7_component_read(old_stage / path, old_stage, 1048576, pair["previous_sha256"])
+            after = _r7_component_read(stage / path, stage, 1048576, pair["next_sha256"])
+            left = ast.parse(before, filename=path, type_comments=True)
+            right = ast.parse(after, filename=path, type_comments=True)
+            if ast.dump(left, include_attributes=True) != ast.dump(right, include_attributes=True):
+                return False
+        except (OSError, SyntaxError, ValueError):
+            return False
+    return True
 
 
 def _r7_component_scope_error(root, packet, series, by_id):
@@ -1983,7 +2000,7 @@ def _r7_component_scope_error(root, packet, series, by_id):
         delta = {p: {"previous_sha256": a.get(p), "next_sha256": b.get(p)}
                  for p in sorted(set(a) | set(b)) if a.get(p) != b.get(p)}
         exempt = packet.get("routine_manual_review_exempt") is True
-        if exempt != _r7_manual_review_exempt(packet, delta):
+        if exempt != _r7_manual_review_exempt(packet, delta, old_stage, stage):
             return "manual-review mode does not match actual staged scope"
         if (not exempt and not _r7_manifest_delta_well_formed(delta)) or _routine_digest(delta) != evidence["source_delta_sha256"]:
             return "actual complete source delta mismatch"
@@ -2866,7 +2883,7 @@ def _routine_original_envelope(request, review):
     if review is None:
         if (request.get("kind") != "V3_ROUTINE_INDEPENDENT_REVIEW_REQUEST_V1"
                 or request.get("independent_review_present") is not False
-                or request.get("source_delta") != {}):
+                or not isinstance(request.get("source_delta"), dict)):
             raise ValueError("V3_ROUTINE_INDEPENDENT_REVIEW_REQUIRED")
         return dict(kind=PROOF_KIND, proof_id=_R7_CAS_PROOF_ID,
                     cutover_witness_mode=request["transition"]["kind"], fixture_only=False,
@@ -3214,7 +3231,7 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
         request_path = safe(root / ("research/routine-current-transition-originals-" + request_pin + ".json"))
         review_path = safe(root / ("research/routine-current-review-" + request_pin + ".json"))
         once(request_path, request_raw)
-        exempt = _r7_manual_review_exempt(packet, delta)
+        exempt = _r7_manual_review_exempt(packet, delta, old_stage, stage)
         if not exempt:
             template_path = root / ("research/routine-current-review-template-" + request_pin + ".json")
             once(template_path, canonical(_r7_component_review_template(request, request_pin, digest(lograw))))
