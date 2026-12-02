@@ -853,33 +853,57 @@ def quote_capture_observer(capture_dir):
 
 
 def _observe_closed_positions(*, inv, series_id, capture_dir, ticker, authorize_candidate,
-                              clock_now, max_quote_age_seconds, observer, monotonic, deadline):
-    """Observe one closed Paper candidate per sweep within the research budget."""
+                              clock_now, max_quote_age_seconds, observer, monotonic, deadline,
+                              quote_cache=None):
+    """Reuse open-position quotes and fetch at most one additional pair."""
     now = clock(clock_now())
-    due = []
-    for cid in inv["closed"]:
+    groups = defaultdict(list)
+    for cid in sorted(inv["closed"]):
+        if monotonic() >= deadline:
+            return
         rows = inv["by"][cid]
         fill = _one(rows, "PAPER_FILL")
         terminal = _one(rows, "PAPER_EXIT")
         if not (clock(terminal["known_at_utc"]) < now <= clock(fill["known_at_utc"]) + timedelta(hours=72)):
             continue
-        due.append((cid, fill))
-    if not due or monotonic() >= deadline:
-        return
-    due.sort()
-    # Rotate through candidates without maintaining a second state store.
-    cid, fill = due[int(now.timestamp() // 60) % len(due)]
-    source = candidate_capture(capture_dir, series_id, cid, fill["pair"], fill["event_time_utc"])
-    if authorize_candidate(source).get("can_tick") is not True or monotonic() >= deadline:
-        return
-    started = clock_now()
-    raw = ticker(source["altname"])
-    finished = clock_now()
-    quote = _quote(raw, started, finished, fill["pair"], max_quote_age_seconds)
-    observer({"kind": "R7_ACCEPTED_SWEEP_QUOTE_V1", "series_id": series_id,
-              "candidate_id": cid, "pair": fill["pair"], "at_utc": finished,
-              "observed_at_utc": quote["observed_at"].isoformat(),
-              "bid": quote["bid"], "ask": quote["ask"]})
+        try:
+            source = candidate_capture(capture_dir, series_id, cid, fill["pair"], fill["event_time_utc"])
+            if authorize_candidate(source).get("can_tick") is True:
+                groups[fill["pair"], source["altname"]].append(cid)
+        except Exception:
+            continue
+    cached = quote_cache or {}
+    missing = [key for key in groups if key not in cached or
+               not 0 <= (now-cached[key]["observed_at"]).total_seconds() <= max_quote_age_seconds]
+    chosen = missing[int(now.timestamp() // 60) % len(missing)] if missing else None
+    for (pair, alias), candidates in groups.items():
+        if monotonic() >= deadline:
+            return
+        key = (pair, alias)
+        if key in missing and key != chosen:
+            continue
+        try:
+            if key == chosen:
+                started = clock_now()
+                raw = ticker(alias)
+                finished = clock_now()
+                quote = _quote(raw, started, finished, pair, max_quote_age_seconds)
+            else:
+                quote = cached[key]
+                finished = clock_now()
+            age = (clock(finished)-quote["observed_at"]).total_seconds()
+            if not 0 <= age <= max_quote_age_seconds:
+                continue
+            for cid in candidates:
+                try:
+                    observer({"kind": "R7_ACCEPTED_SWEEP_QUOTE_V1", "series_id": series_id,
+                              "candidate_id": cid, "pair": pair, "at_utc": finished,
+                              "observed_at_utc": quote["observed_at"].isoformat(),
+                              "bid": quote["bid"], "ask": quote["ask"]})
+                except Exception:
+                    continue
+        except Exception:
+            continue
 
 
 def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_file: Path,
@@ -1138,7 +1162,8 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             _observe_closed_positions(inv=after, series_id=series_id, capture_dir=capture_dir,
                                       ticker=ticker, authorize_candidate=authorize_candidate,
                                       clock_now=clock_now, max_quote_age_seconds=max_quote_age_seconds,
-                                      observer=quote_observer, monotonic=monotonic, deadline=research_deadline)
+                                      observer=quote_observer, monotonic=monotonic, deadline=research_deadline,
+                                      quote_cache=cache)
         except Exception:
             observation_failures += 1
     return {"kind": "V3_NATIVE_POSITION_PROTECTION_CANDIDATE_V1", "series_id": series_id,

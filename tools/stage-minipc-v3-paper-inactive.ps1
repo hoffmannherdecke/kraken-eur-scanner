@@ -82,13 +82,21 @@ $operatorSource=@(
  'tools/v3_experimental_paper_technical_gate.py',
  'tools/paper_series_transition_guard.py'
 )
-$tracked=@(& git -C $source ls-files --cached -- paper_evaluator market_data $coreSupport $bundle $relay $operatorSource 2>$null)
+$economicsSource=@(
+ 'tools/r7_strategy/R7-Paper-Nachbetrachtung.py',
+ 'tools/r7_strategy/R7-Paper-Beobachtung.py',
+ 'tools/r7_strategy/R7-Originaldaten-Vergleich-v2.py',
+ 'tools/r7_strategy/R7-Paper-Wirtschaftsreplay.py',
+ 'tools/r7_strategy/R7-Paper-Lernvergleich-v3.py',
+ 'tools/r7_strategy/R7-Parametervergleich-P1-P2-v1.json'
+)
+$tracked=@(& git -C $source ls-files --cached -- paper_evaluator market_data $coreSupport $bundle $relay $operatorSource $economicsSource 2>$null)
 Need ($LASTEXITCODE -eq 0) 'tracked source inventory unavailable'
 $selected=@($tracked | Where-Object {
   $_ -cmatch '^(paper_evaluator|market_data)/[A-Za-z0-9_]+\.py$' -or
   $_ -cin @('tools/v3_experimental_paper_technical_gate.py',
              'tools/paper_series_transition_guard.py') -or
-  $_ -ceq $coreSupport -or $_ -ceq $bundle -or $_ -ceq $relay -or $_ -cin $operatorSource
+  $_ -ceq $coreSupport -or $_ -ceq $bundle -or $_ -ceq $relay -or $_ -cin $operatorSource -or $_ -cin $economicsSource
 } | Sort-Object -Unique)
 # Reuse the existing original V3 technical gate's verified local Python
 # source closure, not a manually chosen subset. This is SOURCE ONLY.
@@ -141,7 +149,7 @@ $must=@(
  'tools/paper_series_transition_guard.py',
  'market_data/__init__.py',
  $coreSupport,$bundle,$relay
-) + $operatorSource
+) + $operatorSource + $economicsSource
 foreach($required in $must){Need ($selected -ccontains $required) 'required tracked V3 dependency absent'}
 Need ($selected.Count -ge 20 -and $selected.Count -le 350) 'source allowlist count outside bounded range'
 

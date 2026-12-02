@@ -87,12 +87,11 @@ def observe_sweep(native, observation_dir, **kwargs):
     return sweep
 
 
-def quote_tape(directory, series_id, *, native_capture=False):
+def _quote_records(blobs, series_id):
     grouped = defaultdict(dict)
-    for path in sorted(directory.glob("*.quote") if native_capture else directory.glob("*.json")):
-        raw = path.read_bytes()
-        if path.stem != hashlib.sha256(raw).hexdigest():
-            raise ValueError("Observation hash mismatch")
+    for name, raw in blobs:
+        if len(raw) > 4096 or name != hashlib.sha256(raw).hexdigest():
+            raise ValueError("Observation hash or size mismatch")
         rec = json.loads(raw)
         if rec["kind"] != "R7_ACCEPTED_SWEEP_QUOTE_V1" or rec["series_id"] != series_id:
             raise ValueError("Foreign observation")
@@ -104,6 +103,19 @@ def quote_tape(directory, series_id, *, native_capture=False):
         grouped[cid][at] = quote
     return {"kind":"R7_ORIGINAL_DECISION_QUOTES_V1","series_id":series_id,
             "candidates":{cid:[by_at[at] for at in sorted(by_at)] for cid,by_at in sorted(grouped.items())}}
+
+
+def quote_tape(directory, series_id, *, native_capture=False):
+    pattern = "*.quote" if native_capture else "*.json"
+    return _quote_records(((p.stem,p.read_bytes()) for p in sorted(directory.glob(pattern))),series_id)
+
+
+def archived_quote_tape(archive, series_id):
+    with zipfile.ZipFile(archive) as original:
+        members = [m for m in original.infolist() if m.filename.startswith("quotes/")]
+        if len(members) > 7200 or any(m.file_size > 4096 for m in members):
+            raise ValueError("Archived quote capacity exceeded")
+        return _quote_records(((Path(m.filename).stem,original.read(m)) for m in members),series_id)
 
 
 def augment(old, source, out):
@@ -130,8 +142,24 @@ def augment(old, source, out):
             name = "capture_dir/"+path.name
             if name not in names:
                 additions.append((name,raw))
-        manifest["capture_count"] += len(additions)
-        manifest["byte_verified_supplemental_snapshots"] = len(additions)
+        quotes = [name for name in names if name.startswith("quotes/")]
+        for path in sorted(source.glob("*.quote")):
+            name = "quotes/"+path.name
+            if name in names:
+                continue
+            if len(quotes) >= 7200 or path.is_symlink() or path.stat().st_size > 4096:
+                raise ValueError("Quote archive capacity or source invalid")
+            raw = path.read_bytes()
+            row = json.loads(raw)
+            if row["series_id"] != manifest["runtime"]["series_id"]:
+                continue
+            _quote_records(((path.stem,raw),),row["series_id"])
+            quotes.append(name)
+            additions.append((name,raw))
+        manifest["quote_count"] = len(quotes)
+        snapshot_additions = sum(name.startswith("capture_dir/") for name,_ in additions)
+        manifest["capture_count"] += snapshot_additions
+        manifest["byte_verified_supplemental_snapshots"] = snapshot_additions
         with out.open("xb") as handle, zipfile.ZipFile(handle,"w",zipfile.ZIP_DEFLATED) as result:
             for name in original.namelist():
                 if name != "manifest.json":

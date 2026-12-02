@@ -111,8 +111,12 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
         augmented = Path(directory)/"verified.zip"
         adapter["augment"](archive,snapshot_dir,augmented)
         manifest, grouped, bars, acked, _ = api["read_evidence"](augmented,trial)
-    series = manifest["runtime"]["series_id"]
-    tapes = adapter["quote_tape"](observation_dir,series,native_capture=observation_dir.resolve()==snapshot_dir.resolve())["candidates"]
+        series = manifest["runtime"]["series_id"]
+        if observation_dir.resolve() == snapshot_dir.resolve():
+            tape = adapter["archived_quote_tape"](augmented,series)
+        else:
+            tape = adapter["quote_tape"](observation_dir,series)
+    tapes = tape["candidates"]
     matched = replay["observations"](native,api,grouped,bars,acked,tapes,trial,
                                       timedelta(minutes=horizon_minutes))
     result = {"kind":"R7_PAPER_AFTERCARE_ECONOMICS_V1","series_id":series,
