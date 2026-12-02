@@ -1805,3 +1805,54 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
  Reject {Assert-V3RoutineIndependentReviewComment $comment $pin} 'V3_ROUTINE_INDEPENDENT_REVIEW_BINDING_HOLD'
  Write-Output 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_OFFLINE_PASS'
 }
+
+# One local export of original review inputs, never a successful review.
+& {
+ Microsoft.PowerShell.Core\Import-Module -Name (Join-Path $root 'tools/v3-one-time-release-authorization.psm1') -Force -Scope Local -ErrorAction Stop
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ $dir=Join-Path ([IO.Path]::GetTempPath()) ('review-bundle-'+[guid]::NewGuid().ToString('N'))
+ $prep=Join-Path $dir 'prep';$download=Join-Path $dir 'Downloads'
+ [void](New-Item -ItemType Directory -Path $prep,$download -Force)
+ try{
+  $id='V3-ONETIME-'+('a'*32);$commit='b'*40;$series='PAPER-V3-20261124T140152Z'
+  $pre=@{release_id=$id;release_commit=$commit;series_id=$series}
+  [IO.File]::WriteAllBytes((Join-Path $prep 'preparation.request.json'),(ConvertTo-V3RoutineBytes $pre))
+  $proofRaw=ConvertTo-V3RoutineBytes @{kind='SYNTHETIC_OFFLINE_FIXTURE';value=1}
+  $proofPin=Get-V3ReleaseSha256 $proofRaw
+  $proofs=[ordered]@{}
+  foreach($n in 1..5){$proofs['FIXTURE_'+$n]=@{mode='RETAINED';sha256=('c'*64)}}
+  $proofs['FIXTURE_1']=@{mode='CURRENT_ORIGINAL';sha256=$proofPin}
+  $proofPath=Join-Path $prep ('proof-'+$proofPin+'.json')
+  [IO.File]::WriteAllBytes($proofPath,$proofRaw)
+  $request=[ordered]@{kind='V3_ROUTINE_INDEPENDENT_REVIEW_REQUEST_V1';independent_review_present=$false;
+   transition=@{next=@{repo_sha=$commit};series_id=$series};
+   affected_component_evidence=@{kind='V3_AFFECTED_COMPONENT_EVIDENCE_V1';proofs=$proofs;
+    transition_scope=@{mode='RETAINED_NORMAL_SCOPE';sha256=('d'*64)}}}
+  $requestRaw=ConvertTo-V3RoutineBytes $request
+  $pin=Get-V3ReleaseSha256 $requestRaw
+  [IO.File]::WriteAllBytes((Join-Path $prep 'transition.review.request.json'),$requestRaw)
+  $template=[ordered]@{kind='V3_ROUTINE_INDEPENDENT_ORIGINAL_REVIEW_V1';review_request_sha256=$pin;
+   independent_original_receipts_verified=$null;same_series_transition_reviewed=$null;retained_scope_reuse_reviewed=$null}
+  $templateRaw=ConvertTo-V3RoutineBytes $template
+  $templatePath=Join-Path $prep 'transition.review.template.json'
+  [IO.File]::WriteAllBytes($templatePath,$templateRaw)
+  $path=Export-V3RoutineNotebookReviewBundle $prep $commit $id $download
+  $utf8=[Text.UTF8Encoding]::new($false,$true)
+  $bundle=Read-V3ReleaseJson -ObjectScopedKeys ([IO.File]::ReadAllBytes($path))
+  Need ($bundle.release_id -ceq $id -and $bundle.release_commit -ceq $commit -and $bundle.review_request_sha256 -ceq $pin) 'REVIEW_BUNDLE_BINDING_MISSING'
+  Need ((Get-V3ReleaseSha256 ($utf8.GetBytes($bundle.request_original_utf8))) -ceq $pin) 'REVIEW_BUNDLE_REQUEST_BYTES_CHANGED'
+  Need ((Get-V3ReleaseSha256 ($utf8.GetBytes($bundle.template_original_utf8))) -ceq (Get-V3ReleaseSha256 $templateRaw)) 'REVIEW_BUNDLE_TEMPLATE_BYTES_CHANGED'
+  Need ((Get-V3ReleaseSha256 ($utf8.GetBytes($bundle.current_proof_originals_utf8.$proofPin))) -ceq $proofPin) 'REVIEW_BUNDLE_PROOF_BYTES_CHANGED'
+  Need ($bundle.independent_review_required -eq $true -and $bundle.recovery_authorized -eq $false -and $bundle.production_mutated -eq $false) 'REVIEW_BUNDLE_FALSE_AUTHORITY'
+  Need ((Export-V3RoutineNotebookReviewBundle $prep $commit $id $download) -ceq $path) 'REVIEW_BUNDLE_NOT_IDEMPOTENT'
+  Need (@(Get-ChildItem -LiteralPath $download -File).Count -eq 1) 'REVIEW_BUNDLE_MULTIPLE_EXPORTS'
+  Reject {Export-V3RoutineNotebookReviewBundle $prep ('f'*40) $id $download} 'V3_REVIEW_BUNDLE_PREPARATION_HOLD'
+  $template.independent_original_receipts_verified=$true
+  [IO.File]::WriteAllBytes($templatePath,(ConvertTo-V3RoutineBytes $template))
+  Reject {Export-V3RoutineNotebookReviewBundle $prep $commit $id $download} 'V3_REVIEW_BUNDLE_TEMPLATE_HOLD'
+  [IO.File]::WriteAllBytes($templatePath,$templateRaw)
+  [IO.File]::WriteAllBytes($proofPath,[byte[]](123,125))
+  Reject {Export-V3RoutineNotebookReviewBundle $prep $commit $id $download} 'V3_ROUTINE_HANDOFF_DIGEST_HOLD'
+  Write-Output 'V3_ROUTINE_REVIEW_BUNDLE_OFFLINE_PASS'
+ }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
+}
