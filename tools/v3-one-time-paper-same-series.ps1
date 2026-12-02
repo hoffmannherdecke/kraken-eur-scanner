@@ -1569,21 +1569,44 @@ function Test-V3RoutineOwnerReadTransient([string]$WebStatus,[int]$HttpStatus) {
  if($HttpStatus -ne 0){return ($HttpStatus -in @(408,429,500,502,503,504))}
  return ($WebStatus -cin @('NameResolutionFailure','ConnectFailure','ReceiveFailure','SendFailure','ConnectionClosed','KeepAliveFailure','Timeout','ProxyNameResolutionFailure'))
 }
-function Read-V3RoutineOwnerComment([string]$Url) {
+# A plain 403 is never retryable. Only explicit exhausted quota or a
+# rate-limit response with a valid reset/retry header can defer a read.
+function Get-V3RoutineOwnerRateLimitDelay([int]$Status,[string]$Remaining,[string]$Reset,[string]$RetryAfter,[long]$NowEpoch,[int]$Budget) {
+ if($Status -notin @(403,429) -or $Budget -lt 1){return -1}
+ $delay=[long]0
+ if($Remaining -ceq '0'){
+  $epoch=[long]0
+  if($Reset -cnotmatch '^[0-9]{1,12}$' -or -not [long]::TryParse($Reset,[ref]$epoch) -or $epoch -lt $NowEpoch){return -1}
+  $delay=$epoch-$NowEpoch+2
+ }elseif($Status -eq 403){return -1}
+ if($RetryAfter){
+  $retry=[long]0
+  if($RetryAfter -cnotmatch '^[0-9]{1,5}$' -or -not [long]::TryParse($RetryAfter,[ref]$retry) -or $retry -lt 1){return -1}
+  $delay=[Math]::Max($delay,$retry)
+ }
+ if($delay -lt 1 -or $delay -gt $Budget){return -1}
+ return [int]$delay
+}
+function Read-V3RoutineOwnerComment([string]$Url,[ValidateRange(1,3600)][int]$ReadBudgetSeconds=300) {
+ $clock=[Diagnostics.Stopwatch]::StartNew()
  for($attempt=0;$attempt -lt 4;$attempt++){
-  try{return Invoke-RestMethod -Uri $Url -Method Get -TimeoutSec 30 -MaximumRedirection 0 -Headers @{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}}
+  $remaining=[int][Math]::Floor($ReadBudgetSeconds-$clock.Elapsed.TotalSeconds)
+  if($remaining -lt 1){throw 'V3_ROUTINE_OWNER_READ_BUDGET_HOLD'}
+  try{return Invoke-RestMethod -Uri $Url -Method Get -TimeoutSec ([Math]::Min(30,$remaining)) -MaximumRedirection 0 -Headers @{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}}
   catch [Net.WebException] {
    $e=$_.Exception;$status=0
    if($null -ne $e.Response){$status=[int]$e.Response.StatusCode}
-   if($attempt -ge 3 -or -not (Test-V3RoutineOwnerReadTransient ([string]$e.Status) $status)){throw}
+   if($attempt -ge 3){throw}
+   $remaining=[int][Math]::Floor($ReadBudgetSeconds-$clock.Elapsed.TotalSeconds)
    $delay=@(5,15,30)[$attempt]
-   if($status -eq 429 -and $null -ne $e.Response){
-    $retry=[int]0
-    if([int]::TryParse([string]$e.Response.Headers['Retry-After'],[ref]$retry) -and $retry -gt 0){
-     if($retry -gt 300){throw}
-     $delay=[Math]::Max($delay,$retry)
-    }else{throw}
-   }
+   if($status -in @(403,429) -and $null -ne $e.Response){
+    $h=$e.Response.Headers
+    $quota=Get-V3RoutineOwnerRateLimitDelay $status ([string]$h['X-RateLimit-Remaining']) ([string]$h['X-RateLimit-Reset']) ([string]$h['Retry-After']) ([datetimeoffset]::UtcNow.ToUnixTimeSeconds()) ($remaining-1)
+    if($quota -lt 1){throw}
+    $delay=[Math]::Max($delay,$quota)
+    Write-Host ('GitHub-Lesekontingent: begrenzte Wartezeit '+$delay+' s; keine produktive Wiederholung.')
+   }elseif(-not (Test-V3RoutineOwnerReadTransient ([string]$e.Status) $status)){throw}
+   if($delay -ge $remaining){throw}
    Start-Sleep -Seconds $delay
   }
  }
@@ -2080,7 +2103,9 @@ function Receive-V3RoutineIndependentOriginalReview($Result,[string]$Id,[int]$Wa
    # Three recent original comments only, no paging or history sweep.
    $since=[datetime]::UtcNow.AddMinutes(-4).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
    $url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/353/comments?per_page=3&page=1&since='+[uri]::EscapeDataString($since)
-   $rows=@(Read-V3RoutineOwnerComment $url)
+   $readBudget=[int][Math]::Floor($Wait-$clock.Elapsed.TotalSeconds)
+   if($readBudget -lt 1){return $false}
+   $rows=@(Read-V3RoutineOwnerComment $url ([Math]::Min(3600,$readBudget)))
    if($rows.Count -gt 3){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_WINDOW_HOLD'}
    $matches=@()
    foreach($row in $rows){
