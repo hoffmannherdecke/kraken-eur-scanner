@@ -13,6 +13,42 @@ $taskTokens=$null;$taskErrors=$null
 [void][System.Management.Automation.Language.Parser]::ParseFile(
   $taskSource,[ref]$taskTokens,[ref]$taskErrors)
 if(@($taskErrors).Count -gt 0){throw ('V3_REVIEWED_OFFLINE_TASK_PARSE_FAILED '+($taskErrors|Out-String))}
+# Single-entry wrapper: parse and exercise the real pure predecessor dispatch
+# without loading any runtime, reading credentials or touching scheduled tasks.
+$entryPath=Join-Path $repo 'tools/v3-paper-operation.ps1'
+$entryTokens=$null;$entryErrors=$null
+$entryAst=[System.Management.Automation.Language.Parser]::ParseFile($entryPath,[ref]$entryTokens,[ref]$entryErrors)
+if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-String))}
+& {
+ foreach($name in @('Need','Assert-V3EntryTaskMode')){
+  $functions=@($entryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true))
+  if($functions.Count -ne 1){throw ('V3_ENTRY_FUNCTION_MISSING '+$name)}
+  . ([scriptblock]::Create($functions[0].Extent.Text))
+ }
+ Assert-V3EntryTaskMode 'Stage' 'Ready' $false $false $false
+ Assert-V3EntryTaskMode 'Prepare' 'Running' $false $false $false
+ Assert-V3EntryTaskMode 'Update' 'Running' $false $false $false
+ Assert-V3EntryTaskMode 'Update' 'Ready' $true $true $true
+ foreach($case in @(
+   @{mode='Prepare';state='Ready';plan=$false;id=$false;admission=$false;error='V3_ENTRY_PREPARE_REQUIRES_RUNNING_PREDECESSOR'},
+   @{mode='Update';state='Ready';plan=$false;id=$true;admission=$false;error='V3_ENTRY_FAILED_PREDECESSOR_REQUIRES_VALIDATED_RECOVERY_PLAN_AND_RELEASE_ID'},
+   @{mode='Update';state='Ready';plan=$true;id=$false;admission=$false;error='V3_ENTRY_FAILED_PREDECESSOR_REQUIRES_VALIDATED_RECOVERY_PLAN_AND_RELEASE_ID'},
+   @{mode='Update';state='Disabled';plan=$true;id=$true;admission=$true;error='V3_ENTRY_NATIVE_PREDECESSOR_STATE_HOLD'},
+   @{mode='Update';state='Running';plan=$false;id=$true;admission=$true;error='V3_ENTRY_ADMISSION_REQUIRES_PRECOMMIT_PLAN'}
+  )){
+  $caught=$null
+  try{Assert-V3EntryTaskMode $case.mode $case.state $case.plan $case.id $case.admission}catch{$caught=$_.Exception.Message}
+  if($caught -cne $case.error){throw ('V3_ENTRY_WRONG_DISPATCH '+$case.error+' got '+$caught)}
+ }
+}
+$entrySource=Get-Content -LiteralPath $entryPath -Raw
+foreach($forbidden in @('Start-ScheduledTask','Stop-ScheduledTask','Disable-ScheduledTask','Register-ScheduledTask','Set-ScheduledTask','Invoke-Expression','-ExecutionPolicy Bypass','Remove-Item','Invoke-RestMethod','Invoke-WebRequest')){
+ if($entrySource.IndexOf($forbidden,[StringComparison]::OrdinalIgnoreCase) -ge 0){throw ('V3_ENTRY_EFFECT_BYPASS '+$forbidden)}
+}
+foreach($required in @('PaperRoutineUpdate','PaperRoutineUpdateNotebook','PaperRoutinePrepare','-CanonicalGitBytes','-NoProfile','RemoteSigned','V3_ENTRY_EXISTING_STAGE_EVIDENCE_HOLD','V3_ENTRY_NATIVE_HOLD_NO_AUTOMATIC_REPLAY','Read-Host')){
+ if(-not $entrySource.Contains($required)){throw ('V3_ENTRY_REQUIRED_BOUNDARY_MISSING '+$required)}
+}
+
 $source=Get-Content -LiteralPath $script -Raw
 foreach($forbidden in @('Start-ScheduledTask','Stop-ScheduledTask',
     'Disable-ScheduledTask','Register-ScheduledTask','Set-ScheduledTask',
