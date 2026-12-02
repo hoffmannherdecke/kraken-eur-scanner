@@ -1604,3 +1604,48 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
        -not $src.Contains("Wait-V3RoutineMarker " + '$C.share' + " 'prepare.completed.json'")) 'ROUTINE_PREPARED_MARKER_NAME_DRIFT'
  Write-Output 'V3_ROUTINE_SEPARATE_SIGNER_EXACT_PREAPPROVAL_OFFLINE_PASS'
 }
+
+
+# Bounded offline package transport fixture, no real share or owner request.
+& {
+ Microsoft.PowerShell.Core\Import-Module -Name (Join-Path $root 'tools/v3-one-time-release-authorization.psm1') -Force -Scope Local -ErrorAction Stop
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ $dir=Join-Path ([IO.Path]::GetTempPath()) ('routine-package-'+[guid]::NewGuid().ToString('N'))
+ [void][IO.Directory]::CreateDirectory($dir)
+ $oldProfile=$env:USERPROFILE
+ try{
+  $source=Join-Path $dir 'source';$share=Join-Path $dir 'share'
+  [void][IO.Directory]::CreateDirectory((Join-Path $source 'tools'))
+  [void][IO.Directory]::CreateDirectory($share)
+  [void][IO.Directory]::CreateDirectory((Join-Path $dir 'Downloads'))
+  $env:USERPROFILE=$dir
+  $commit='a'*40;$id='V3-ONETIME-'+('b'*32);$prepin='c'*64
+  $payload=[Text.Encoding]::UTF8.GetBytes('offline fixture')
+  $rel='tools/v3-one-time-release.ps1'
+  [IO.File]::WriteAllBytes((Join-Path $source $rel),$payload)
+  $manifest=ConvertTo-V3RoutineBytes @{source_git_sha=$commit;source_manifest=@(@{relative_path=$rel;sha256=(Get-V3ReleaseSha256 $payload)})}
+  [IO.File]::WriteAllBytes((Join-Path $source 'v3-paper-inactive-source-manifest.json'),$manifest)
+  $manifestPin=Get-V3ReleaseSha256 $manifest
+  $a=[pscustomobject]@{kind='V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2';release_id=$id;precommit_plan_sha256=$prepin;manifest_sha256=$manifestPin}
+  $c=[pscustomobject]@{admission=$a;share=$share;transition=[pscustomobject]@{next=[pscustomobject]@{repo_sha=$commit;manifest_sha256=$manifestPin}}}
+  Publish-V3RoutinePackage $c $source
+  $bytes=ConvertTo-V3RoutineBytes $a;$admissionPin=Get-V3ReleaseSha256 $bytes
+  Write-V3RoutineNewBytes (Join-Path $share 'admission.bin') $bytes
+  Write-V3RoutineNewBytes (Join-Path $share 'handoff.ready.json') (ConvertTo-V3RoutineBytes @{release_id=$id;release_commit=$commit;precommit_sha256=$prepin;admission_sha256=$admissionPin})
+  function Get-V3RoutineHandoffDirectory {return $share}
+  function Assert-V3ReleaseAuthorityAdmission {return 'd'*64}
+  $got=Import-V3RoutineNotebookPackage $commit $id '' '' 1
+  Need ($got.prepin -ceq $prepin -and $got.admissionpin -ceq $admissionPin) 'ROUTINE_NOTEBOOK_AUTOMATIC_PINS_HOLD'
+  Need ((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Join-Path $got.root $rel))) -ceq (Get-V3ReleaseSha256 $payload)) 'ROUTINE_NOTEBOOK_PACKAGE_BYTES_HOLD'
+  $again=Import-V3RoutineNotebookPackage $commit $id $prepin $admissionPin 1
+  Need ($again.root -ceq $got.root) 'ROUTINE_NOTEBOOK_EXACT_EXISTING_PACKAGE_NOT_REUSED'
+  Reject {Get-V3RoutineSafePackageTarget $got.root 'tools/../wrong'} 'V3_ROUTINE_PACKAGE_RELATIVE_PATH_HOLD'
+  Reject {Import-V3RoutineNotebookPackage $commit $id ('0'*64) $admissionPin 1} 'V3_ROUTINE_NOTEBOOK_PACKAGE_HANDOFF_HOLD'
+  [IO.File]::WriteAllBytes((Join-Path $got.root $rel),[byte[]]@(1))
+  Reject {Import-V3RoutineNotebookPackage $commit $id $prepin $admissionPin 1} 'V3_ROUTINE_NOTEBOOK_EXISTING_PACKAGE_DRIFT_HOLD'
+  Write-Output 'V3_ROUTINE_EXACT_PACKAGE_AUTOMATIC_TRANSPORT_OFFLINE_PASS'
+ }finally{
+  $env:USERPROFILE=$oldProfile
+  Remove-Item -LiteralPath $dir -Recurse -Force
+ }
+}
