@@ -32,16 +32,16 @@ def check_quotes(native, tape, start, horizon, pair):
     for quote in tape:
         at = native.clock(quote["at_utc"])
         if at <= previous:
-            return [], "QUOTE_TIMESTAMPS_NOT_STRICTLY_INCREASING"
+            return path, "QUOTE_TIMESTAMPS_NOT_STRICTLY_INCREASING"
         if at - previous > MINUTE:
-            return [], "QUOTE_COVERAGE_GAP_OVER_60_SECONDS"
+            return path, "QUOTE_COVERAGE_GAP_OVER_60_SECONDS"
         native.clock(quote["observed_at_utc"])
         native._quote(quote, at.isoformat(), at.isoformat(), pair, QUOTE_AGE_SECONDS)
         path.append((at, quote))
         if at >= end:
             return path, None
         previous = at
-    return [], "MATURE_DECISION_QUOTE_PATH_MISSING"
+    return path, "MATURE_DECISION_QUOTE_PATH_MISSING"
 
 
 def candle_evidence(native, index, start, at, size):
@@ -158,8 +158,10 @@ def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon):
             frames, error = check_quotes(native,tape,start,horizon,fill["pair"])
         except (ValueError,TypeError,KeyError,OverflowError):
             frames,error = [],"INVALID_OR_STALE_ORIGINAL_QUOTE"
-        if error:
-            case["exclusion"] = error
+        coverage_error = error
+        if not frames or (coverage_error and coverage_error not in {
+                "QUOTE_COVERAGE_GAP_OVER_60_SECONDS","MATURE_DECISION_QUOTE_PATH_MISSING"}):
+            case["exclusion"] = coverage_error
             continue
         arms = {}
         # The digest binds both decision quotes and causal candle evidence.
@@ -175,6 +177,10 @@ def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon):
                 break
             arms[name] = {**outcome,"quote_path_sha256":path_binding}
         else:
+            if coverage_error and any(arm["exit_reason"] == "HORIZON_MARK" for arm in arms.values()):
+                case["exclusion"] = coverage_error
+                continue
+            case["coverage"] = "COMPLETE_TO_ALL_TERMINALS" if coverage_error else "COMPLETE_TO_HORIZON"
             # Regime is descriptive, determined from the first shared eligible policy decision.
             case.update(complete=True,pair=fill["pair"],fill_at_utc=fill["known_at_utc"],
                         regime=arms["P1"]["first_regime"] or arms["P2"]["first_regime"] or "UNOBSERVED",
