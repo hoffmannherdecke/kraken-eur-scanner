@@ -282,38 +282,49 @@ function Get-V3RoutineOwnerQuota($Headers,[datetimeoffset]$Now) {
  }
  return [pscustomobject]@{remaining=$remaining;reset=$reset;retry=$retry}
 }
-function Wait-V3RoutineOwnerQuota([datetimeoffset]$Until,[Diagnostics.Stopwatch]$ReviewClock,[scriptblock]$QuotaWait) {
- # Pause only the unsigned review-discovery clock, never a CMS/fence deadline.
- $running=$null -ne $ReviewClock -and $ReviewClock.IsRunning
+function Wait-V3RoutineOwnerQuota([datetimeoffset]$Until,[Diagnostics.Stopwatch]$ReviewClock,[scriptblock]$QuotaWait,[Diagnostics.Stopwatch]$BudgetClock,[int]$ReadBudgetSeconds) {
+ # Only unsigned preparation may pause its clock; signed/native phase budgets
+ # remain elapsed wall-clock budgets. Never authorize a native replay.
+ $seconds=[Math]::Ceiling(($Until-[datetimeoffset]::UtcNow).TotalSeconds)
+ if($seconds -le 0){return}
+ if($seconds -gt 86405){throw 'V3_ROUTINE_OWNER_READ_BUDGET_HOLD'}
+ $unsigned=$null -ne $QuotaWait
+ if(-not $unsigned -and $seconds -ge ($ReadBudgetSeconds-$BudgetClock.Elapsed.TotalSeconds)){throw 'V3_ROUTINE_OWNER_READ_BUDGET_HOLD'}
+ $running=$unsigned -and $null -ne $ReviewClock -and $ReviewClock.IsRunning
  if($running){$ReviewClock.Stop()}
+ if($unsigned){$BudgetClock.Stop()}
  try{
-  $seconds=[Math]::Ceiling(($Until-[datetimeoffset]::UtcNow).TotalSeconds)
-  if($seconds -gt 0){
-   if($null -ne $QuotaWait){$null=& $QuotaWait $Until}
-   Write-Verbose ('GitHub GET wartet bis '+$Until.UtcDateTime.ToString('o'))
-  }
+  if($unsigned){$null=& $QuotaWait $Until}
+  Write-Verbose ('GitHub GET wartet bis '+$Until.UtcDateTime.ToString('o'))
   while($seconds -gt 0){
    Start-Sleep -Seconds ([int][Math]::Min(60,$seconds))
    $seconds=[Math]::Ceiling(($Until-[datetimeoffset]::UtcNow).TotalSeconds)
   }
- }finally{if($running){$ReviewClock.Start()}}
+ }finally{
+  if($unsigned){$BudgetClock.Start()}
+  if($running){$ReviewClock.Start()}
+ }
 }
-function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostics.Stopwatch]$ReviewClock,[switch]$RetryTransient,[scriptblock]$QuotaWait) {
+function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostics.Stopwatch]$ReviewClock,[switch]$RetryTransient,[scriptblock]$QuotaWait,[ValidateRange(1,3600)][int]$ReadBudgetSeconds=300) {
  if($Url -cnotmatch '^https://api\.github\.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/(comments/[1-9][0-9]{0,18}|(99|353)/comments\?per_page=3&page=1&since=[A-Za-z0-9%:+-]+)$'){throw 'V3_RELEASE_GITHUB_READ_URL_HOLD'}
- $attempt=0;$limited=0
+ $budgetClock=[Diagnostics.Stopwatch]::StartNew()
  $isDiscovery=$Url -cmatch '/issues/(99|353)/comments\?'
- while($true){
+ for($attempt=0;$attempt -lt 4;$attempt++){
   $quotaVar=Get-Variable -Name V3RoutineOwnerReadQuota -Scope Global -ErrorAction SilentlyContinue
   if($null -ne $quotaVar -and $null -ne $quotaVar.Value){
    $quota=$quotaVar.Value;$now=[datetimeoffset]::UtcNow
    if($null -ne $quota.reset -and $quota.reset -gt $now -and
       ($quota.remaining -eq 0 -or ($isDiscovery -and $null -ne $quota.remaining -and $quota.remaining -le 5))){
-    Wait-V3RoutineOwnerQuota ($quota.reset.AddSeconds(2)) $ReviewClock $QuotaWait
+    Wait-V3RoutineOwnerQuota ($quota.reset.AddSeconds(2)) $ReviewClock $QuotaWait $budgetClock $ReadBudgetSeconds
    }
-   if($null -ne $quota.retry -and $quota.retry -gt [datetimeoffset]::UtcNow){Wait-V3RoutineOwnerQuota ($quota.retry.AddSeconds(2)) $ReviewClock $QuotaWait}
+   if($null -ne $quota.retry -and $quota.retry -gt [datetimeoffset]::UtcNow){
+    Wait-V3RoutineOwnerQuota ($quota.retry.AddSeconds(2)) $ReviewClock $QuotaWait $budgetClock $ReadBudgetSeconds
+   }
   }
+  $remaining=[int][Math]::Floor($ReadBudgetSeconds-$budgetClock.Elapsed.TotalSeconds)
+  if($remaining -lt 1){throw 'V3_ROUTINE_OWNER_READ_BUDGET_HOLD'}
   try{
-   $response=Invoke-WebRequest -UseBasicParsing -Uri $Url -Method Get -TimeoutSec $TimeoutSec -MaximumRedirection 0 -Headers @{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'} -ErrorAction Stop
+   $response=Invoke-WebRequest -UseBasicParsing -Uri $Url -Method Get -TimeoutSec ([Math]::Min($TimeoutSec,$remaining)) -MaximumRedirection 0 -Headers @{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'} -ErrorAction Stop
    $global:V3RoutineOwnerReadQuota=Get-V3RoutineOwnerQuota $response.Headers ([datetimeoffset]::UtcNow)
    $wire=[Text.UTF8Encoding]::new($false,$true).GetString($response.RawContentStream.ToArray())
    return ($wire|ConvertFrom-Json -ErrorAction Stop)
@@ -328,22 +339,26 @@ function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostic
    $now=[datetimeoffset]::UtcNow;$quota=Get-V3RoutineOwnerQuota $headers $now
    $details=if($null -ne $_.ErrorDetails){[string]$_.ErrorDetails.Message}else{''}
    $rateLimited=$status -eq 429 -or ($status -eq 403 -and
-     ($quota.remaining -eq 0 -or $null -ne $quota.retry -or $details -match '(?i)secondary rate limit|API rate limit exceeded'))
+     ($quota.remaining -eq 0 -or $details -match '(?i)secondary rate limit|API rate limit exceeded'))
    if($rateLimited){
-    $limited++;$until=$now;$hint=$false
+    $until=$now;$hint=$false
     if($null -ne $quota.retry -and $quota.retry -gt $now){$until=$quota.retry;$hint=$true}
     if(($quota.remaining -eq 0 -or ($status -eq 429 -and $null -eq $quota.remaining)) -and $null -ne $quota.reset -and $quota.reset -gt $now){
-     if($quota.reset -gt $until){$until=$quota.reset};$hint=$true}
-    if(-not $hint){$until=$now.AddSeconds([Math]::Min(900,60*[Math]::Pow(2,[Math]::Min(4,$limited-1))))}
+     if($quota.reset -gt $until){$until=$quota.reset};$hint=$true
+    }
+    if(-not $hint){$until=$now.AddSeconds([Math]::Min(900,60*[Math]::Pow(2,$attempt)))}
     $quota.retry=$until;$global:V3RoutineOwnerReadQuota=$quota
-    Wait-V3RoutineOwnerQuota ($until.AddSeconds(2)) $ReviewClock $QuotaWait
+    if($attempt -ge 3){throw}
+    Wait-V3RoutineOwnerQuota ($until.AddSeconds(2)) $ReviewClock $QuotaWait $budgetClock $ReadBudgetSeconds
     continue
    }
    if(-not $RetryTransient -or $attempt -ge 3 -or -not (Test-V3RoutineOwnerReadTransient $webStatus $status)){throw}
-   $delay=@(5,15,30)[$attempt];$attempt++
+   $delay=@(5,15,30)[$attempt]
+   if($delay -ge ($ReadBudgetSeconds-$budgetClock.Elapsed.TotalSeconds)){throw}
    Start-Sleep -Seconds $delay
   }
  }
+ throw 'V3_ROUTINE_OWNER_READ_RETRY_EXHAUSTED'
 }
 Export-ModuleMember -Function Invoke-V3ReleaseGitHubRead
 
