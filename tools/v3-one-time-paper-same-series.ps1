@@ -471,6 +471,35 @@ function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transiti
   $original=Get-V3RoutineOriginalPredecessor $Plan $Transition $oldRoot
   $retained=Read-V3SameSeriesTradingBytes (Join-Path (Split-Path $Plan.release_packet_path -Parent) 'research\same-series-previous-release-packet.json')
   if((Get-V3ReleaseSha256 $retained) -cne (Get-V3ReleaseSha256 $original.packet)){throw 'V3_ROUTINE_PRIOR_ORIGINAL_PACKET_COPY_HOLD'}
+  # Direct native invocation must not bypass the separately published WORK
+  # review. The current effectful phase still has its own fresh signed reader.
+  $research=Join-Path (Split-Path $Plan.release_packet_path -Parent) 'research'
+  $requestRaw=Read-V3SameSeriesTradingBytes (Join-Path $research 'routine-current-transition-originals.json') 65536
+  $requestPin=Get-V3ReleaseSha256 $requestRaw
+  $source=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3SameSeriesTradingBytes (Join-Path $research 'routine-current-review.source.json') 4096)
+  if([string]$source.kind -cne 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1' -or
+     [string]$source.review_request_sha256 -cne $requestPin -or [string]$source.comment_id -cnotmatch '^[1-9][0-9]{0,18}$'){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_PIN_HOLD'}
+  $originalReview=Read-V3RoutineOwnerComment ('https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+[string]$source.comment_id)
+  $reviewRaw=Assert-V3RoutineIndependentReviewComment $originalReview $requestPin
+  if((Get-V3ReleaseSha256 $reviewRaw) -cne [string]$source.review_sha256 -or
+     (Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes (Join-Path $research 'routine-current-review.json') 65536)) -cne [string]$source.review_sha256){
+   throw 'V3_ROUTINE_INDEPENDENT_REVIEW_CHANGED_HOLD'
+  }
+  $request=Read-V3ReleaseJson -ObjectScopedKeys $requestRaw
+  $readerBytes=[Convert]::FromBase64String([string]$request.current_reader_original_b64)
+  $readerCms=[Convert]::FromBase64String([string]$request.current_reader_cms_original_b64)
+  if($readerBytes.Length -lt 1 -or $readerBytes.Length -gt 4096 -or $readerCms.Length -lt 1 -or $readerCms.Length -gt 32768){throw 'V3_ROUTINE_ORIGINAL_READER_SIZE_HOLD'}
+  Assert-V3ReleaseCms $readerBytes $readerCms ([string]$original.auth.claims.bindings.reader_certificate_sha256)
+  $reader=Read-V3ReleaseJson -ObjectScopedKeys $readerBytes
+  if([string]$reader.kind -cne 'V3_PAPER_RELEASE_EPOCH_READER_V1' -or
+     [string]$reader.plan_sha256 -cne [string]$Plan.previous_plan_sha256 -or
+     [string]$reader.successor_series_id -cne [string]$Transition.series_id -or
+     [string]$reader.state -cne 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE'){
+   throw 'V3_ROUTINE_ORIGINAL_READER_BINDING_HOLD'
+  }
+  foreach($key in @('repo_sha','bundle_sha256','strategy_sha256')){
+   if([string]$reader.$key -cne [string]$Transition.previous.$key){throw 'V3_ROUTINE_ORIGINAL_READER_RUNTIME_HOLD'}
+  }
  }
  # Same existing six-proof validator; no synthetic PASS and no runtime dispatch.
  $code="import sys,json,hashlib; from pathlib import Path; r=Path(sys.argv[1]); sys.path.insert(0,str(r)); from tools import v3_experimental_paper_technical_gate as g; p=Path(sys.argv[2]); t=Path(sys.argv[3]); pb=p.read_bytes(); tb=t.read_bytes(); o=json.loads(pb); v=json.loads(tb); c=lambda x:json.dumps(x,sort_keys=True,separators=(',',':'),allow_nan=False).encode('utf-8'); assert sys.flags.optimize==0 and Path(g.__file__).resolve()==(r/'tools/v3_experimental_paper_technical_gate.py').resolve() and hashlib.sha256(pb).hexdigest()==sys.argv[4] and hashlib.sha256(tb).hexdigest()==sys.argv[5] and tb==c(v) and hashlib.sha256(c(o)).hexdigest()==sys.argv[6] and o['same_series_runtime_transition']==v and 'historical_proof_reuse' not in o; e=g.validate_experimental_paper_packet(p.parent,'V3-EXPERIMENTAL-PAPER-20261011-ALL-LESSONS-001',o,postcas_runtime_series=v['series_id']); print(json.dumps({'errors':e})); sys.exit(2 if e else 0)"
