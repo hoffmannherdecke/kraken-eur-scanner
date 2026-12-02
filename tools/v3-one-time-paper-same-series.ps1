@@ -1812,8 +1812,9 @@ function Invoke-V3RoutineNotebook($C,[string]$Root,[string]$Ca) {
  if(-not (Test-Path -LiteralPath $actor -PathType Container) -or (Test-Path -LiteralPath $dir)){throw 'V3_ROUTINE_NOTEBOOK_CUSTODY_OR_REPLAY_HOLD'}
  [void](New-Item -ItemType Directory -Path $dir -ErrorAction Stop)
  Write-Host ('PAPER only: '+$C.series+' / '+$C.commit+' / exact precommit '+$C.prepin)
- $question=if(Get-V3RoutinePreapprovedOwnerRef $C){'Persoenliche Freigabe aller exakt gebundenen Paper-Phasen einschliesslich Aktivierung? JA'}else{'Persoenliche Freigabe STOP, gleichseriengebundene Cloud-Neubindung und deaktivierte Vorbereitung? JA'}
- if((Read-Host $question) -cne 'JA'){
+ if(Get-V3RoutinePreapprovedOwnerRef $C){
+  Write-Host 'NOTEBOOK: exakt gebundene Paketfreigabe liegt vor; direkte CMS-Signierung.'
+ }elseif((Read-Host 'Persoenliche Freigabe STOP, gleichseriengebundene Cloud-Neubindung und deaktivierte Vorbereitung? JA') -cne 'JA'){
   throw 'V3_ROUTINE_PERSONAL_APPROVAL_REQUIRED'
  }
  $readerPath=Join-Path $Root 'tools/v3-notebook-cas-audit-original-readonly-witness-INACTIVE.ps1'
