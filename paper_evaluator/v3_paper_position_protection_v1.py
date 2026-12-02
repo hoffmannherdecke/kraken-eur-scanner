@@ -829,7 +829,8 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                        max_quote_age_seconds: int = 60, capture_budget_seconds: float = 10.0,
                        stage2_policies: dict | None = None, partial_policies: dict | None = None,
                        initial_budget_eur=None, exit_policies: dict | None = None, execution_contract: dict | None = None,
-                       require_shared_paper_budget: bool=False, shared_budget_projection: dict | None=None, monotonic=time.monotonic) -> dict:
+                       require_shared_paper_budget: bool=False, shared_budget_projection: dict | None=None, monotonic=time.monotonic,
+                       quote_observer: Callable | None = None) -> dict:
     """One call from the existing authenticated/locked FOLLOWUP wrapper.
 
     All positions are attempted before any research capture. No model or Cloud
@@ -883,6 +884,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                 "research": {"status": "SKIPPED_INCOMPLETE_JOURNAL"},
                 "paper_only": True, "orders": False, "real_money_actions": False}
     results, cache, eligible = [], {}, []
+    decision_quotes = {}
     # Only independently supplied, reconciled starting capital may fund an
     # additional optional buy. Never recycle unacknowledged sale proceeds.
     spendable = account(inv)["spendable_cash_eur"]
@@ -933,6 +935,8 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             if not fresh(q, decision_at):
                 raise ValueError("quote stale at decision")
             r = _trade_receipt(p, q, decision_at)
+            if quote_observer is not None:
+                decision_quotes[cid] = (f["pair"], decision_at, q)
             state.update(checked_at_utc=decision_at, last_valid_quote_at_utc=q["observed_at"].isoformat(),
                          bid_eur=q["bid"], stage2_status=_stage2_state(p, clock(decision_at)), status="HOLD_VALID")
             if r is not None:
@@ -1054,6 +1058,21 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
     accounting=account(after)
     cash=accounting["spendable_cash_eur"]
     budget_ready=not require_shared_paper_budget or (cash is not None and cash>=SCOUT_EUR*(1+FEE))
+    observation_failures = 0
+    if quote_observer is not None:
+        for state in results:
+            cid = state["candidate_id"]
+            if cid not in decision_quotes or state["status"] == "POSITION_CHECK_UNKNOWN":
+                continue
+            pair, at, quote = decision_quotes[cid]
+            try:
+                quote_observer({"kind": "R7_ACCEPTED_SWEEP_QUOTE_V1", "series_id": series_id,
+                                "candidate_id": cid, "pair": pair, "at_utc": at,
+                                "observed_at_utc": quote["observed_at"].isoformat(),
+                                "bid": quote["bid"], "ask": quote["ask"]})
+            except Exception:
+                # The optional observer must never overturn the completed protection sweep.
+                observation_failures += 1
     return {"kind": "V3_NATIVE_POSITION_PROTECTION_CANDIDATE_V1", "series_id": series_id,
             "checked_at_utc": final.isoformat(), "positions": results,
             "position_checks_complete": complete, "strategy_checks_complete": strategy_complete,
@@ -1061,4 +1080,5 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             "open_positions_after": len(after["positions"]), "conflicts": after["conflicts"],
             "pending_trade_acks": trade_pending, "new_receipts": new_receipts,
             "research": research, "accounting": accounting,
+            **({"quote_observation_failures": observation_failures} if quote_observer is not None else {}),
             "paper_only": True, "orders": False, "real_money_actions": False}

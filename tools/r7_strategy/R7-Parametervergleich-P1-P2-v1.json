@@ -1,0 +1,38 @@
+{
+  "kind": "R7_OFFLINE_PARAMETER_COMPARISON_V1",
+  "version": 1,
+  "source_commit": "0d50d78bf16bf9b0e44bc2b0996b0bef319a0863",
+  "native_position_module_git_blob": "80f1dc671f6c61732aad9aca77e0fcb9798f544a",
+  "exit_policies": {
+    "P1": {
+      "break_even_r": 0.25,
+      "atr_period": 20,
+      "momentum_period": 15,
+      "momentum_band_atr": 1.5,
+      "time_review_minutes": 60,
+      "partial_r": 1.0,
+      "partial_fraction": 0.3,
+      "min_partial_eur": 15.0,
+      "atr_multiples": {
+        "RISING": 3.0,
+        "RANGE": 2.0,
+        "FALLING": 1.5
+      }
+    },
+    "P2": {
+      "break_even_r": 0.25,
+      "atr_period": 20,
+      "momentum_period": 15,
+      "momentum_band_atr": 1.5,
+      "time_review_minutes": 60,
+      "partial_r": 1.0,
+      "partial_fraction": 0.3,
+      "min_partial_eur": 15.0,
+      "atr_multiples": {
+        "RISING": 4.5,
+        "RANGE": 3.0,
+        "FALLING": 1.5
+      }
+    }
+  }
+}
