@@ -2718,7 +2718,22 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     def persist_readback_failure(exc, retry_at=None, *, terminal_detail=None):
         # Bounded local evidence, never authority or an input to a later phase.
         try:
+            terminal_pins = {}
+            if terminal_detail is not None:
+                # Read only the freshly written heartbeat of this lifetime-lock
+                # owner. Bind evidence to its exact bytes, never to inferred health.
+                with heartbeat.open("rb") as stream:
+                    original = stream.read(65537)
+                if not original or len(original) > 65536:
+                    return
+                terminal_pins = {
+                    "terminal_heartbeat_sha256": hashlib.sha256(original).hexdigest(),
+                    "release_repo_sha": spec["repo_sha"],
+                    "strategy_sha256": spec["strategy_sha256"],
+                    "paper_only": True, "orders": False, "real_money_actions": False,
+                }
             _replace_json(state / "v3-paper-originalhost-readback-error.json", {
+                **terminal_pins,
                 "kind": "V3_ORIGINALHOST_LOCAL_ERROR_V2",
                 "checked_at_utc": _originalhost_wall_clock_utc().isoformat(),
                 "series_id": series_id, "runtime_bundle_sha256": spec["bundle_sha256"],
