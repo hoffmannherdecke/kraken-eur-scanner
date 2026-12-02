@@ -322,7 +322,7 @@ function Wait-V3RoutineOwnerQuota([datetimeoffset]$Until,[Diagnostics.Stopwatch]
   if($running){$ReviewClock.Start()}
  }
 }
-function Invoke-V3MiniPCAuthenticatedGitHubGet([string]$Url,[int]$TimeoutSec) {
+function Invoke-V3InteractiveAuthenticatedGitHubGet([string]$Url,[int]$TimeoutSec) {
  $gh=Get-Command gh.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
  $endpoint=$Url.Substring('https://api.github.com/'.Length)
  $psi=[Diagnostics.ProcessStartInfo]::new()
@@ -397,11 +397,12 @@ function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostic
   try{
    $request=@{UseBasicParsing=$true;Uri=$Url;Method='Get';TimeoutSec=[Math]::Min($TimeoutSec,$remaining);
     MaximumRedirection=0;Headers=@{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'};ErrorAction='Stop'}
-   if(-not $offline -and $env:COMPUTERNAME -ieq 'MINI-PC' -and [Environment]::UserInteractive){
-    $response=Invoke-V3MiniPCAuthenticatedGitHubGet $Url $request.TimeoutSec
+   if(-not $offline){
+    if($env:OS -cne 'Windows_NT' -or -not [Environment]::UserInteractive){throw 'V3_RELEASE_GITHUB_INTERACTIVE_WINDOWS_REQUIRED'}
+    $response=Invoke-V3InteractiveAuthenticatedGitHubGet $Url $request.TimeoutSec
     $wire=$response.Body
    }else{
-    $response=if($offline){& $OfflineTransport $request}else{Invoke-WebRequest @request}
+    $response=& $OfflineTransport $request
     $wire=[Text.UTF8Encoding]::new($false,$true).GetString($response.RawContentStream.ToArray())
    }
    $global:V3RoutineOwnerReadQuota=Get-V3RoutineOwnerQuota $response.Headers ([datetimeoffset]::UtcNow)
