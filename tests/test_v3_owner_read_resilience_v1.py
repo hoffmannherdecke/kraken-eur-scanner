@@ -66,6 +66,9 @@ class RetryPolicy(unittest.TestCase):
                           for i in range(10)], [30,60,120,240,300,300,300,300,300,300])
         self.assertEqual(self.retry(failure(503, retry=600), NOW),
                          NOW + timedelta(seconds=601))
+        self.assertEqual(self.retry(failure(500), NOW, 0, jitter_seconds=3), NOW + timedelta(seconds=33))
+        self.assertEqual(self.retry(failure(500), NOW, 5, jitter_seconds=5), NOW + timedelta(seconds=300))
+        self.assertEqual(self.retry(failure(503, retry=600), NOW, jitter_seconds=5), NOW + timedelta(seconds=601))
         reset = int((NOW + timedelta(hours=1)).timestamp())
         self.assertEqual(self.retry(failure(500, reset=reset), NOW),
                          NOW + timedelta(seconds=30))
@@ -185,11 +188,15 @@ class WriterControlFlow(unittest.TestCase):
                     packet=dict(primary_decision_route="FREE",
                                 bounded_research_scope=dict(max_observation_days=None,max_candidates=None)),
                     token="offline-test")
-            self.assertEqual(attempts[:8], [0,30,90,210,450,750,1050,1350])
+            self.assertEqual(len(attempts[:8]), 8)
+            self.assertEqual(attempts[0], 0)
+            for previous, current, base in zip(attempts[:7], attempts[1:8], (30,60,120,240,300,300,300)):
+                self.assertGreaterEqual(current-previous, base-1e-5)
+                self.assertLessEqual(current-previous, min(300,base+5)+1e-5)
             self.assertEqual([p for _,p in actions],
                 ["FOLLOWUP_6H24H72H","CLOUD_RECEIPT_ACK","FOLLOWUP_6H24H72H","CLOUD_RECEIPT_ACK"])
-            self.assertTrue(all(t >= 1350 for t,_ in actions))
-            waiting = [(t,h) for t,h in heartbeats if t < 1350 and h["status"] != "STARTING"]
+            self.assertTrue(all(t >= attempts[7] for t,_ in actions))
+            waiting = [(t,h) for t,h in heartbeats if t < attempts[7] and h["status"] != "STARTING"]
             self.assertTrue(waiting)
             self.assertTrue(all(h["status"]=="DEGRADED_AUTHORITY_READ" and h["operating_level"]==3
                                 and h["expires_at_utc"] is None for _,h in waiting))
