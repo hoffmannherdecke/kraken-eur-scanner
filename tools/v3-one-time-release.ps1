@@ -209,7 +209,7 @@ function Invoke-V3PaperSignedPhaseChain {
   PaperSameSeriesRebind='V3_SAME_SERIES_CAS_RETURNED_INDEPENDENT_READER_REQUIRED';
   PaperSameSeriesPrepareStart='V3_SAME_SERIES_DISABLED_START_PREPARED_V1';
   PaperActivate='V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1'}
- $completed=@()
+ $completed=@();$timings=@()
  foreach($row in $rows){
   $phase=[string]$row.mode
   $phaseClock=[Diagnostics.Stopwatch]::StartNew()
@@ -274,6 +274,7 @@ function Invoke-V3PaperSignedPhaseChain {
    if($phase -ceq 'PaperSameSeriesRebind' -and $result.retry_authorized -ne $false){throw 'V3_CHAIN_REBIND_RESULT_HOLD'}
    if($null -ne $Coordinator){Publish-V3RoutineOriginalReceipt $Coordinator $phase $result}
    $completed+= $phase
+   $timings+= [pscustomobject]@{phase=$phase;native_seconds=[math]::Round($nativeClock.Elapsed.TotalSeconds,1);total_seconds=[math]::Round($phaseClock.Elapsed.TotalSeconds,1)}
    Write-Host ('V3_CHAIN_RETURNED '+$phase+' / native '+[math]::Round($nativeClock.Elapsed.TotalSeconds,1)+' s / phase total '+[math]::Round($phaseClock.Elapsed.TotalSeconds,1)+' s')
   }catch{
    # A dispatched operation may already have effects. Do not retry,
@@ -281,9 +282,11 @@ function Invoke-V3PaperSignedPhaseChain {
    throw ('V3_CHAIN_HOLD_NO_RETRY '+$phase+': '+$_.Exception.Message)
   }finally{foreach($lease in $leases){$lease.Dispose()}}
  }
+ $operation=$null
+ if($null -ne $Coordinator){$operation=Publish-V3RoutineOperationObservation $Coordinator $result $timings}
  return [pscustomobject]@{kind='V3_PAPER_SIGNED_PHASE_CHAIN_RETURNED_V1';release_id=$Plan.release_id;
   release_commit=$Commit;series_id=$Plan.series_id;completed_phases=$completed;
-  native_start_readback=$result;retry_authorized=$false;paper_operational_claimed=$false}
+  native_start_readback=$result;phase_timings=$timings;operation_observation=$operation;retry_authorized=$false;paper_operational_claimed=$false}
 }
 
 # Routine re-start of a previously healthy or exactly protected-deferred,
