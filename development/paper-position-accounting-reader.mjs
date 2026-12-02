@@ -46,7 +46,12 @@ export function appNativePositionAccounting(rows,series,at){
    if(!Number.isFinite(stamp)||stamp<=last||stamp<started||stamp>obs||!number(p.equity_eur)||!positive(p.budget_eur)){valid=false;break}
    points.push({observed_at:p.observed_at,equity_eur:p.equity_eur,budget_eur:p.budget_eur});last=stamp;
   }
-  if(valid&&date(points[0]?.observed_at)===started)history={verified:true,complete:true,series_id:sid,points};
+  if(valid){
+   const first=date(points[0]?.observed_at),end=date(points.at(-1)?.observed_at);
+   if(h.coverage==='OBSERVED_INTERVAL'){
+    if(first>started&&date(h.observed_from)===first&&date(h.observed_through)===end)history={verified:true,complete:true,series_id:sid,coverage:'OBSERVED_INTERVAL',observed_from:points[0].observed_at,observed_through:points.at(-1).observed_at,points};
+   }else if((h.coverage===undefined||h.coverage==='SERIES_START')&&first===started)history={verified:true,complete:true,series_id:sid,points};
+  }
  }
  return {verified:true,source:'LOCAL_ORIGINAL_JOURNAL',series_id:sid,read_at:at,observed_at:e.observed_at,accounting,execution_costs,history};
 }

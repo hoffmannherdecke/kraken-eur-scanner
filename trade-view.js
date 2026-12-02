@@ -48,9 +48,10 @@ function paperFinanceSigned(cents){
 function paperFinanceTone(cents){return Number.isSafeInteger(cents)?cents>0?' finance-profit':cents<0?' finance-loss':'':' finance-unavailable';}
 function paperFinancePercent(n){return typeof n==='number'&&Number.isFinite(n)?new Intl.NumberFormat('de-DE',{minimumFractionDigits:2,maximumFractionDigits:2,signDisplay:'exceptZero'}).format(n)+' %':'Nicht belegt';}
 const PAPER_FINANCE_QUOTE_PAIR_LIMIT=50;
-function paperFinanceHistoryChart(points){
+function paperFinanceHistoryChart(points,seriesStart){
+ const started=Date.parse(seriesStart),partial=!!points&&Number.isFinite(started)&&points[0].at>started;
  const wrap=el('div',undefined,'paper-finance-history');
- wrap.append(el('small','Kapitalentwicklung seit Beginn der Paper-Serie'));
+ wrap.append(el('small',partial?'Kapitalentwicklung · belegter Zeitraum':'Kapitalentwicklung seit Beginn der Paper-Serie'));
  if(!points){wrap.append(el('p','Historische Nettovermögensstände seit Serienstart nicht belegt.','paper-finance-empty-chart'));return wrap;}
  const layout=el('div',undefined,'paper-finance-chart-layout');
  const plot=el('div',undefined,'paper-finance-chart-plot');
@@ -74,8 +75,9 @@ function paperFinanceHistoryChart(points){
  plot.append(svg);layout.append(plot,axis);wrap.append(layout);
  const dates=el('div',undefined,'paper-finance-chart-dates');
  const day=new Intl.DateTimeFormat('de-DE',{day:'2-digit',month:'2-digit',year:'2-digit',timeZone:'Europe/Berlin'});
- const end=day.format(new Date(t1));dates.append(el('span','Serienstart'),el('span',end===day.format(new Date())?'Heute':end));
+ const end=day.format(new Date(t1));dates.append(el('span',partial?day.format(new Date(t0)):'Serienstart'),el('span',end===day.format(new Date())?'Heute':end));
  wrap.append(dates,el('small','Zeitgestempelte Nettovermögensstände · gestrichelt: jeweils belegtes Budget.'));
+ if(partial)wrap.append(el('small','Frühere Kapitalstände vor der ersten belegten Beobachtung fehlen. Keine Rückrechnung.','paper-finance-note'));
  return wrap;
 }
 function paperFinanceSummary(v,current,finance=paperFinanceModel(v),cache=typeof quotesLast==='undefined'?null:quotesLast,now=Date.now()){
@@ -108,7 +110,7 @@ function paperFinanceSummary(v,current,finance=paperFinanceModel(v),cache=typeof
   ['Frei verfügbares Kapital',eur(m?.spendable),null],
   ['Aktueller Positionswert (netto)',eur(m?.netValue),null]
  ]);
- p.append(primary,paperFinanceHistoryChart(m?.history));
+ p.append(primary,paperFinanceHistoryChart(m?.history,v?.series?.[0]?.started_at));
  const extra=el('div',undefined,'paper-finance-additional');
  extra.append(el('h4','Weitere Finanzkennzahlen'),appendRows(el('div',undefined,'paper-finance-unknown paper-finance-summary-grid'),[
   ['Aktuell gebundenes Kapital',eur(r?.bound),null],['Nettoverkaufserlöse',eur(m?.ledger.netProceeds),null],

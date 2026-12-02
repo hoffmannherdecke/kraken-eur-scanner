@@ -145,13 +145,18 @@ function paperFinanceHistoryPoints(snapshot,envelope,readAtMs){
  const h=envelope?.history,s=snapshot?.series?.[0];
  const started=Date.parse(s?.started_at);
  if(!h||h.verified!==true||h.complete!==true||h.series_id!==s?.series_id||!Number.isFinite(started)||!Array.isArray(h.points)||h.points.length<2||h.points.length>500)return null;
+ const limit=Math.min(readAtMs,Date.parse(envelope.observed_at??snapshot.read_at));
+ if(!Number.isFinite(limit))return null;
  const result=[];let last=-Infinity;
  for(const p of h.points){
   const at=Date.parse(p?.observed_at),equity=p?.equity_eur,budget=p?.budget_eur;
-  if(!Number.isFinite(at)||at<started||at>readAtMs||at<=last||typeof equity!=='number'||!Number.isFinite(equity)||typeof budget!=='number'||!Number.isFinite(budget)||budget<=0)return null;
+  if(!Number.isFinite(at)||at<started||at>limit||at<=last||typeof equity!=='number'||!Number.isFinite(equity)||typeof budget!=='number'||!Number.isFinite(budget)||budget<=0)return null;
   result.push({at,equity,budget});last=at;
  }
- return result[0].at===started?result:null;
+ if(h.coverage==='OBSERVED_INTERVAL'){
+  return result[0].at>started&&Date.parse(h.observed_from)===result[0].at&&Date.parse(h.observed_through)===result.at(-1).at?result:null;
+ }
+ return (h.coverage===undefined||h.coverage==='SERIES_START')&&result[0].at===started?result:null;
 }
 function paperFinanceSnapshotModel(snapshot,quoteCache,now=Date.now(),policy={}){
  const s=snapshot?.series,readAt=Date.parse(snapshot?.read_at),e=snapshot?.paper_position_accounting;
