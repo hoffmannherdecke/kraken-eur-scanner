@@ -1538,6 +1538,12 @@ function Receive-V3RoutinePhase($C,$Row) {
   Write-V3RoutineNewBytes (Join-Path $C.local 'maintenance-r7-existing-ack.json') $ack
   Write-V3RoutineNewBytes (Join-Path $C.share 'maintenance-r7-existing-ack.json') $ack
   $data|Add-Member NoteProperty startauthority (Get-V3RoutineStartAuthority $C $data.prepared $ref (Get-V3ReleaseSha256 $ack))
+  # The predecessor is stopped and successor still disabled; this is the
+  # last possible preactivation ACK baseline. Its absence is reporting-only.
+  try{
+   $ackSpec=Read-V3ReleaseJson -ObjectScopedKeys $data.post.specbytes
+   Set-V3RoutineField $C 'operation_ack_baseline' (Get-V3RoutineAckSnapshot $ackSpec $C.series)
+  }catch{Set-V3RoutineField $C 'operation_ack_baseline' $null}
  }
  $request=[ordered]@{release_id=$C.id;release_commit=$C.commit;mode=$mode;plan_sha256=$data.bindings.plan_sha256;
   action_sha256=$null;maintenance_sha256=$null}
@@ -1881,6 +1887,46 @@ function Import-V3RoutineNotebookPackage([string]$Commit,[string]$Id,[string]$Pr
 # release reader proves Cloud identity, not completed trading/ACK cycles.
 # Report that boundary explicitly and never stop/replay a successful start
 # because reporting is unavailable.
+# Observe only the actual immutable journal ACK ledger. The existing native
+# writer adds an event_id only after an exact authenticated relay acceptance.
+# No send, synthetic event, replay, database change or broad journal scan.
+function Get-V3RoutineAckSnapshot($Spec,[string]$Series) {
+ $path=[string]$Spec.ack_file
+ if(-not (Test-Path -LiteralPath $path -PathType Leaf)){throw 'V3_ROUTINE_ACK_LEDGER_NOT_PRESENT'}
+ $raw=Read-V3SameSeriesTradingBytes $path 1048576
+ $a=Read-V3ReleaseJson -ObjectScopedKeys $raw
+ if($a.schema -ne 1 -or [string]$a.series_id -cne $Series -or
+    [string]$a.revision -cne 'V3-EXPERIMENTAL-PAPER-20261011-ALL-LESSONS-001' -or
+    $a.acked -isnot [array]){throw 'V3_ROUTINE_ACK_LEDGER_IDENTITY_HOLD'}
+ $set=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+ foreach($id in $a.acked){
+  if($id -isnot [string] -or $id -cnotmatch '^[a-f0-9]{64}$' -or -not $set.Add($id)){throw 'V3_ROUTINE_ACK_LEDGER_EVENT_HOLD'}
+ }
+ return [pscustomobject]@{ids=$set;sha256=(Get-V3ReleaseSha256 $raw);count=$set.Count;observed_at_utc=[datetimeoffset]::UtcNow.ToString('o')}
+}
+function Get-V3RoutineAckDelta($Before,$After,$Spec,[string]$Series) {
+ foreach($id in $Before.ids){if(-not $After.ids.Contains($id)){throw 'V3_ROUTINE_ACK_LEDGER_REGRESSION_HOLD'}}
+ $new=@($After.ids|Where-Object {-not $Before.ids.Contains($_)}|Sort-Object)
+ $examples=@()
+ # One to three exact originals suffice to corroborate real ACK progress.
+ foreach($id in @($new|Select-Object -First 3)){
+  $bytes=Read-V3SameSeriesTradingBytes (Join-Path ([string]$Spec.journal) ($id+'.json')) 16000
+  $event=Read-V3ReleaseJson -ObjectScopedKeys $bytes
+  if([string]$event.kind -cne 'V3_EXPERIMENTAL_PAPER_CANDIDATE_EVENT_V1' -or
+     [string]$event.series_id -cne $Series -or
+     [string]$event.revision -cne 'V3-EXPERIMENTAL-PAPER-20261011-ALL-LESSONS-001' -or
+     $event.orders -isnot [bool] -or $event.orders -or
+     $event.real_money_actions -isnot [bool] -or $event.real_money_actions){throw 'V3_ROUTINE_ACK_ORIGINAL_SCOPE_HOLD'}
+  $key=([string]$event.series_id+'|'+[string]$event.candidate_id+'|'+[string]$event.phase+'|'+[string]$event.event_key)
+  if((Get-V3ReleaseSha256 ([Text.Encoding]::UTF8.GetBytes($key))) -cne $id){throw 'V3_ROUTINE_ACK_ORIGINAL_ID_HOLD'}
+  $examples+= [pscustomobject]@{event_id=$id;canonical_sha256=(Get-V3ReleaseSha256 $bytes)}
+ }
+ return [pscustomobject]@{kind='V3_ROUTINE_NATIVE_CLOUD_ACK_DELTA_V1';series_id=$Series;
+  before_sha256=$Before.sha256;after_sha256=$After.sha256;before_count=$Before.count;after_count=$After.count;
+  before_observed_at_utc=$Before.observed_at_utc;after_observed_at_utc=$After.observed_at_utc;
+  new_ack_count=$new.Count;sample_originals=$examples;relay_acceptance_observed=($examples.Count -gt 0);
+  no_forced_receipts=$true;real_money_actions=$false}
+}
 function Receive-V3RoutinePostActivationReader($C) {
  $ready=Wait-V3RoutineMarker $C.share 'operation.reader.ready.json' $C.wait
  if([string]$ready.release_id -cne $C.id -or [string]$ready.status -cne 'CURRENT_SIGNED_CLOUD_IDENTITY'){throw 'V3_ROUTINE_OPERATION_READER_PENDING'}
@@ -1919,9 +1965,19 @@ function Publish-V3RoutineOperationObservation($C,$Result,$Timings) {
   }else{$record['status']='NATIVE_START_OBSERVED_CURRENT_HEARTBEAT_UNCONFIRMED'}
  }catch{$record['status']='NATIVE_START_OBSERVED_CURRENT_HEARTBEAT_UNAVAILABLE'}
  try{
+  if($null -eq $C.PSObject.Properties['operation_ack_baseline'] -or $null -eq $C.operation_ack_baseline){throw 'V3_ROUTINE_ACK_BASELINE_PENDING'}
+  $spec=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3SameSeriesTradingBytes (Join-Path $C.local 'runtime-spec.json'))
+  $delta=Get-V3RoutineAckDelta $C.operation_ack_baseline (Get-V3RoutineAckSnapshot $spec $C.series) $spec $C.series
+  $record['native_cloud_ack_delta']=$delta
+  $record['cloud_ack_cycle_verified']=($delta.relay_acceptance_observed -and
+   $record.independent_postactivation_cloud_identity_verified -and $record.status -ceq 'NATIVE_START_AND_CURRENT_HEARTBEAT_OBSERVED')
+  if($record.cloud_ack_cycle_verified){$record.cloud_operation_proof_pending=$false}
+  $record['cloud_operation_status']=if($record.cloud_ack_cycle_verified){'CURRENT_CLOUD_IDENTITY_AND_NATIVE_RELAY_ACK_OBSERVED'}elseif($delta.new_ack_count -eq 0){'NO_NEW_ACK_OBSERVED_NOT_FORCED'}else{'ACK_PROGRESS_WITHOUT_COMPLETE_CURRENT_CORRELATION'}
+ }catch{$record['cloud_ack_cycle_verified']=$false;$record['cloud_operation_status']='CURRENT_ACK_OBSERVATION_PENDING'}
+ try{
   Write-V3RoutineNewBytes (Join-Path $C.local 'operation-observation.json') (ConvertTo-V3RoutineBytes $record)
   Write-V3RoutineNewBytes (Join-Path $C.share 'operation-observation.json') (ConvertTo-V3RoutineBytes $record)
-  Write-Host ('MINIPC: '+$record.status+'; aktuelle unabhaengige Cloud-Identitaet='+$record.independent_postactivation_cloud_identity_verified+'; tatsaechlicher Cloud-ACK-Betriebsnachweis separat erforderlich')
+  Write-Host ('MINIPC: '+$record.status+'; '+$record.cloud_operation_status+'; kein erneuter Start fuer Nachweise')
  }catch{Write-Warning 'V3_ROUTINE_OPERATION_OBSERVATION_PUBLISH_FAILED_NO_REPLAY'}
  return [pscustomobject]$record
 }
