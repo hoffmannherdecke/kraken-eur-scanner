@@ -37,7 +37,6 @@ $head=@(& git -C $source rev-parse HEAD)
 Need ($LASTEXITCODE -eq 0 -and $head.Count -eq 1 -and ([string]$head[0]).Trim() -ceq $ReleaseCommit) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
 $dirty=@(& git -C $source status --porcelain --untracked-files=normal)
 Need ($LASTEXITCODE -eq 0 -and $dirty.Count -eq 0) 'V3_ENTRY_CLEAN_CHECKOUT_REQUIRED'
-Need (([bool]$PrecommitPlan -eq [bool]$PrecommitSha256) -and ([bool]$AdmissionJson -eq [bool]$AdmissionSha256)) 'V3_ENTRY_EXACT_INPUT_PAIR_REQUIRED'
 if($Mode -ceq 'Notebook'){
  Need ($env:COMPUTERNAME -ine 'MINI-PC' -and [bool]$ReleaseId -and -not $PrecommitPlan -and -not $AdmissionJson) 'V3_ENTRY_INDEPENDENT_NOTEBOOK_AND_RELEASE_ID_REQUIRED'
  $params=@{Mode='PaperRoutineUpdateNotebook';PackageRoot=$source;ExpectedReleaseCommit=$ReleaseCommit;
@@ -48,6 +47,7 @@ if($Mode -ceq 'Notebook'){
  & (Join-Path $source 'tools/v3-one-time-release.ps1') @params
  return
 }
+Need (([bool]$PrecommitPlan -eq [bool]$PrecommitSha256) -and ([bool]$AdmissionJson -eq [bool]$AdmissionSha256)) 'V3_ENTRY_EXACT_INPUT_PAIR_REQUIRED'
 Need ($env:COMPUTERNAME -ceq 'MINI-PC') 'V3_ENTRY_ORIGINAL_MINIPC_REQUIRED'
 $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 Need ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'V3_ENTRY_EXISTING_ADMIN_OPERATOR_REQUIRED'
