@@ -1998,6 +1998,42 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         self.assertNotIn("aftercare_diagnostic", malformed)
         # Also prove preservation of terminal evidence in the selected stage test.
         self.exercise_loop([self.failure(), "late"])
+        self.assert_degraded_heartbeat_level_contract()
+
+    def assert_degraded_heartbeat_level_contract(self):
+        # Exercise the actual nested heartbeat publisher without invoking any
+        # native runtime, Task, authority provider or filesystem operation.
+        import ast
+        import os
+        tree = ast.parse(Path(launcher.__file__).read_text(encoding="utf-8"))
+        outer = next(n for n in tree.body
+                     if isinstance(n, ast.FunctionDef) and n.name == "_run_repeated_paper")
+        fn = next(n for n in outer.body
+                  if isinstance(n, ast.FunctionDef) and n.name == "publish")
+        rows = []
+        now = datetime(2026, 12, 2, 17, 0, tzinfo=timezone.utc)
+        env = dict(os=os, heartbeat=None, spec=dict(series_id="PAPER-V3-20261124T140152Z",
+                   repo_sha="a"*40, bundle_sha256="b"*64, strategy_sha256="c"*64),
+                   approval_sha="d"*64, deadline=None, unbounded=True,
+                   UNBOUNDED_SCOPE=launcher.UNBOUNDED_SCOPE, parameter_selection=None,
+                   _originalhost_wall_clock_utc=lambda: now,
+                   _replace_json=lambda path, value: rows.append(value))
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), "<actual-heartbeat>", "exec"), env)
+        for status in ("DEGRADED_SCANNER_INPUT", "DEGRADED_FOLLOWUP_SOURCE",
+                       "DEGRADED_CLOUD_READ", "DEGRADED_CLOUD_ACK",
+                       "DEGRADED_AUTHORITY_READ"):
+            with self.subTest(status=status):
+                env["publish"](status)
+                self.assertEqual(rows[-1]["operating_level"], 3)
+                self.assertEqual(rows[-1]["status"], status)
+                self.assertEqual(rows[-1]["checked_at_utc"], now.isoformat())
+                self.assertTrue(rows[-1]["paper_only"])
+                self.assertFalse(rows[-1]["orders"])
+                self.assertFalse(rows[-1]["real_money_actions"])
+        env["publish"]("HEALTHY", "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL")
+        self.assertEqual(rows[-1]["operating_level"], 2)
+        env["publish"]("HOLD")
+        self.assertEqual(rows[-1]["operating_level"], 4)
 
     def exercise_loop(self, outcomes, expect_effect=False):
         from datetime import timedelta
