@@ -16,6 +16,19 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 function Need([bool]$Ok,[string]$Message) { if(-not $Ok){throw $Message} }
+function Assert-V3EntryTaskMode([string]$Operation,[string]$State,[bool]$HasPlan,[bool]$HasId,[bool]$HasAdmission) {
+ if($Operation -ceq 'Prepare'){
+  Need ($State -ceq 'Running' -and -not $HasPlan -and -not $HasAdmission -and -not $HasId) 'V3_ENTRY_PREPARE_REQUIRES_RUNNING_PREDECESSOR'
+ }
+ if($Operation -ceq 'Update'){
+  Need ($State -cin @('Running','Ready')) 'V3_ENTRY_NATIVE_PREDECESSOR_STATE_HOLD'
+  if($State -ceq 'Ready'){
+   Need ($HasPlan -and $HasId) 'V3_ENTRY_FAILED_PREDECESSOR_REQUIRES_VALIDATED_RECOVERY_PLAN_AND_RELEASE_ID'
+  }
+  if($HasAdmission){Need $HasPlan 'V3_ENTRY_ADMISSION_REQUIRES_PRECOMMIT_PLAN'}
+ }
+}
+
 $source=Split-Path $PSScriptRoot -Parent
 $exe=Join-Path $PSHOME 'powershell.exe'
 if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){$exe=Join-Path $PSHOME 'pwsh.exe'}
@@ -57,16 +70,7 @@ Need (@($task.Actions).Count -eq 1) 'V3_ENTRY_SINGLE_ACTION_REQUIRED'
 $hb=Get-Content -LiteralPath (Join-Path $trading 'State\v3-paper-single-writer-heartbeat.json') -Raw | ConvertFrom-Json
 $series=[string]$hb.series_id
 Need ($series -cmatch '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$') 'V3_ENTRY_ORIGINAL_SERIES_REQUIRED'
-if($Mode -ceq 'Prepare'){
- Need ($task.State -ceq 'Running' -and -not $PrecommitPlan -and -not $AdmissionJson -and -not $ReleaseId) 'V3_ENTRY_PREPARE_REQUIRES_RUNNING_PREDECESSOR'
-}
-if($Mode -ceq 'Update'){
- Need ($task.State -cin @('Running','Ready')) 'V3_ENTRY_NATIVE_PREDECESSOR_STATE_HOLD'
- if($task.State -ceq 'Ready'){
-  Need ([bool]$PrecommitPlan -and [bool]$ReleaseId) 'V3_ENTRY_FAILED_PREDECESSOR_REQUIRES_VALIDATED_RECOVERY_PLAN_AND_RELEASE_ID'
- }
- if($AdmissionJson){Need ([bool]$PrecommitPlan) 'V3_ENTRY_ADMISSION_REQUIRES_PRECOMMIT_PLAN'}
-}
+Assert-V3EntryTaskMode $Mode ([string]$task.State) ([bool]$PrecommitPlan) ([bool]$ReleaseId) ([bool]$AdmissionJson)
 if($PrecommitPlan){
  Need ((Get-FileHash -LiteralPath $PrecommitPlan -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $PrecommitSha256) 'V3_ENTRY_PRECOMMIT_HASH_HOLD'
  $plan=Get-Content -LiteralPath $PrecommitPlan -Raw | ConvertFrom-Json
