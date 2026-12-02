@@ -604,17 +604,30 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook','PaperRoutineP
      ([bool]$AuthorityAdmissionJson -ne [bool]$ExpectedAuthorityAdmissionSha256) -or
      ($AuthorityAdmissionJson -and $RoutineSignerAdmissionUrl) -or
      ($AuthorityAdmissionJson -and -not $PaperPlanJson)){throw 'V3_ROUTINE_ORIGINAL_HOST_INPUTS_REQUIRED'}
-  if(-not $PaperPlanJson){
-   $prepared=Initialize-V3RoutineReleasePreparation $PackageRoot $ExpectedReleaseCommit
-   if([string]$prepared.status -cne 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY'){
-    $prepared | ConvertTo-Json -Depth 30 -Compress
-    return
-   }
-   $PaperPlanJson=[string]$prepared.precommit_plan_path
-   $ExpectedPrecommitPlanSha256=[string]$prepared.precommit_plan_sha256
-  }
   if(-not $RoutineReleaseId){$RoutineReleaseId='V3-ONETIME-'+[guid]::NewGuid().ToString('N')}
   Write-Host ('Gemeinsamer Release: '+$RoutineReleaseId+' / '+$ExpectedReleaseCommit)
+  if(-not $PaperPlanJson){
+   $prep=(Get-V3RoutineHandoffDirectory 'MiniPC' $RoutineReleaseId)+'-READONLY-PREPARATION'
+   if(Test-Path -LiteralPath $prep){throw 'V3_ROUTINE_PREPARATION_HANDOFF_REPLAY_HOLD'}
+   Write-Host 'NOTEBOOK jetzt einmalig mit demselben Release starten; die vorbereitende Cloud-Lesung erfolgt automatisch.'
+   try{
+    $prepared=Initialize-V3RoutineReleasePreparation $PackageRoot $ExpectedReleaseCommit $RoutineReleaseId $ChainWaitSeconds
+    Write-V3RoutineNewBytes (Join-Path $prep 'preparation.completed.json') (ConvertTo-V3RoutineBytes @{
+     release_id=$RoutineReleaseId;release_commit=$ExpectedReleaseCommit;status=[string]$prepared.status})
+    if([string]$prepared.status -cne 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY'){
+     $prepared | ConvertTo-Json -Depth 30 -Compress
+     return
+    }
+    $PaperPlanJson=[string]$prepared.precommit_plan_path
+    $ExpectedPrecommitPlanSha256=[string]$prepared.precommit_plan_sha256
+   }catch{
+    if(Test-Path -LiteralPath $prep -PathType Container){
+     try{Write-V3RoutineNewBytes (Join-Path $prep 'preparation.completed.json') (ConvertTo-V3RoutineBytes @{
+      release_id=$RoutineReleaseId;release_commit=$ExpectedReleaseCommit;status='PREPARATION_READONLY_FAILED'})}catch{}
+    }
+    throw
+   }
+  }
   $role='MiniPC'
  }else{
   if(-not $RoutineReleaseId -or $PaperPlanJson -or $AuthorityAdmissionJson -or $PostgresPassword -or $RoutineSignerAdmissionUrl){throw 'V3_ROUTINE_NOTEBOOK_INPUT_SCOPE_HOLD'}
@@ -624,6 +637,7 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook','PaperRoutineP
    if($LASTEXITCODE -ne 0 -or $head.Count -ne 1 -or ([string]$head[0]).Trim() -cne $ExpectedReleaseCommit){throw 'V3_ROUTINE_NOTEBOOK_BOOTSTRAP_SOURCE_HOLD'}
    $dirty=@(& git -C $PackageRoot status --porcelain --untracked-files=normal)
    if($LASTEXITCODE -ne 0 -or $dirty.Count){throw 'V3_ROUTINE_NOTEBOOK_BOOTSTRAP_DIRTY_HOLD'}
+   if(-not (Read-V3RoutinePreparationOnNotebook $PackageRoot $ExpectedReleaseCommit $RoutineReleaseId $CaFile $ChainWaitSeconds)){return}
    $local=Import-V3RoutineNotebookPackage $ExpectedReleaseCommit $RoutineReleaseId $ExpectedPrecommitPlanSha256 $ExpectedAuthorityAdmissionSha256 $ChainWaitSeconds
    $exe=Join-Path $PSHOME 'powershell.exe'
    if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){$exe=Join-Path $PSHOME 'pwsh.exe'}
