@@ -2519,6 +2519,7 @@ def _paper_economics_aftercare(*, sources, spec, params, state):
         if native is None:
             return
         trial["source_commit"] = spec["repo_sha"]
+        trial.setdefault("observation_retention", {"minimum_hours": 72, "maximum_case_reports": 2048})
         # The staged bootstrap already verified the full source bytes.
         raw = sources["paper_evaluator/v3_paper_position_protection_v1.py"]
         trial["native_position_module_git_blob"] = hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()

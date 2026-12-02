@@ -100,6 +100,77 @@ def parameter_check(native, trial, envelope, series, strategy_hash, profile):
                 "PaperSignPositionParameters","PaperStagePositionParameters"]}
 
 
+def retain_completed_quotes(adapter, augmented, grouped, acked, matched, output, capture_dir,
+                            series, retention, now):
+    """Retire only evaluated bytes for ACK-confirmed closed cases past capture."""
+    if not isinstance(retention, dict) or set(retention) != {"minimum_hours", "maximum_case_reports"}:
+        raise ValueError("Invalid Paper research retention configuration")
+    minimum = retention["minimum_hours"]
+    maximum = retention["maximum_case_reports"]
+    if type(minimum) is not int or not 72 <= minimum <= 720 or type(maximum) is not int or not 1 <= maximum <= 4096:
+        raise ValueError("Paper research retention outside bounds")
+    if len(list(output.glob("R7-Wirkungsfall-*.json"))) >= maximum:
+        return
+    eligible = {}
+    for case in matched["cases"]:
+        cid = case["case_id"]
+        if not case["complete"]:
+            continue
+        records = grouped[cid]
+        closed = any(row["phase"] == "PAPER_EXIT" and row["result"] == "CLOSED" and eid in acked
+                     for eid, row in records)
+        if closed and now >= adapter["instant"](case["fill_at_utc"]) + timedelta(hours=minimum):
+            eligible[cid] = case
+    if not eligible:
+        return
+    evidence = {cid: [] for cid in eligible}
+    with zipfile.ZipFile(augmented) as archive:
+        for member in archive.infolist():
+            if not member.filename.startswith("quotes/"):
+                continue
+            raw = archive.read(member)
+            row = json.loads(raw)
+            cid = row["candidate_id"]
+            if cid in evidence:
+                evidence[cid].append((Path(member.filename).name, raw))
+    available = maximum - len(list(output.glob("R7-Wirkungsfall-*.json")))
+    for cid, files in evidence.items():
+        if not files or available <= 0:
+            continue
+        case = eligible[cid]
+        # Preserve the compact per-arm results and the exact evidence bindings.
+        compact = adapter["encode"]({"kind":"R7_PAPER_WIRKUNGSFALL_V1","series_id":series,
+                    "trial_sha256":matched["trial_sha256"],"horizon_minutes":matched["horizon_minutes"],
+                    "case":case,"retired_quote_sha256":[Path(name).stem for name,_ in files]})
+        if len(compact) > 524288:
+            continue
+        key = hashlib.sha256(compact).hexdigest()
+        path = output / f"R7-Wirkungsfall-{key}.json"
+        publish_report(path,compact)
+        for name, raw in files:
+            quote = capture_dir / name
+            if quote.is_file() and not quote.is_symlink() and quote.read_bytes() == raw:
+                quote.unlink()
+        available -= 1
+
+
+def publish_report(path, raw):
+    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        except BaseException:
+            handle.close()
+            temp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(temp,path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, output, horizon_minutes, *, latest_only=False):
     adapter = components("R7-Paper-Beobachtung.py")
     api = components("R7-Originaldaten-Vergleich-v2.py")
@@ -116,36 +187,27 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
             tape = adapter["archived_quote_tape"](augmented,series)
         else:
             tape = adapter["quote_tape"](observation_dir,series)
-    tapes = tape["candidates"]
-    matched = replay["observations"](native,api,grouped,bars,acked,tapes,trial,
-                                      timedelta(minutes=horizon_minutes))
-    result = {"kind":"R7_PAPER_AFTERCARE_ECONOMICS_V1","series_id":series,
-              "native_git_blob":trial["native_position_module_git_blob"],
-              "source_commit":trial["source_commit"],
-              "journal_evidence_sha256":api["fingerprint"]({cid:sorted(rows) for cid,rows in grouped.items()}),
-              "ack_evidence_sha256":manifest["original_sha256"]["ack"],
-              "decision_quotes_sha256":api["fingerprint"](tapes),
-              "verified_supplemental_snapshots":manifest["byte_verified_supplemental_snapshots"],
-              "observations":matched,"economic_report":scorer["evaluate"](matched)}
-    raw = adapter["encode"](result)
-    path = output/("R7-Wirkung-aktuell.json" if latest_only else
-                   "R7-Wirkung-"+hashlib.sha256(raw).hexdigest()+".json")
-    # Publish a completely written report. Concurrent identical runs converge.
-    with tempfile.NamedTemporaryFile(dir=output,delete=False) as handle:
-        temp = Path(handle.name)
-        try:
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
-        except BaseException:
-            handle.close()
-            temp.unlink(missing_ok=True)
-            raise
-    try:
-        os.replace(temp,path)
-    finally:
-        temp.unlink(missing_ok=True)
-    return path
+        tapes = tape["candidates"]
+        matched = replay["observations"](native,api,grouped,bars,acked,tapes,trial,
+                                          timedelta(minutes=horizon_minutes))
+        result = {"kind":"R7_PAPER_AFTERCARE_ECONOMICS_V1","series_id":series,
+                  "native_git_blob":trial["native_position_module_git_blob"],
+                  "source_commit":trial["source_commit"],
+                  "journal_evidence_sha256":api["fingerprint"]({cid:sorted(rows) for cid,rows in grouped.items()}),
+                  "ack_evidence_sha256":manifest["original_sha256"]["ack"],
+                  "decision_quotes_sha256":api["fingerprint"](tapes),
+                  "verified_supplemental_snapshots":manifest["byte_verified_supplemental_snapshots"],
+                  "observations":matched,"economic_report":scorer["evaluate"](matched)}
+        raw = adapter["encode"](result)
+        path = output/("R7-Wirkung-aktuell.json" if latest_only else
+                       "R7-Wirkung-"+hashlib.sha256(raw).hexdigest()+".json")
+        publish_report(path,raw)
+        retention = trial.get("observation_retention")
+        if latest_only and retention and observation_dir.resolve() == snapshot_dir.resolve():
+            from datetime import datetime, timezone
+            retain_completed_quotes(adapter,augmented,grouped,acked,matched,output,snapshot_dir,
+                                    series,retention,datetime.now(timezone.utc))
+        return path
 
 
 def native_from(root,trial):
