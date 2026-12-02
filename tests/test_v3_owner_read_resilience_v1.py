@@ -90,6 +90,12 @@ class RetryPolicy(unittest.TestCase):
 
 class WriterControlFlow(unittest.TestCase):
     def test_outage_then_recovery_then_revocation(self):
+        self._run_outage_scenario(stop_requested=False)
+
+    def test_outage_then_recovery_then_controlled_stop_after_ack(self):
+        self._run_outage_scenario(stop_requested=True)
+
+    def _run_outage_scenario(self, *, stop_requested):
         # Same real loop, with no network, task, order, journal or Cloud access.
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -133,9 +139,19 @@ class WriterControlFlow(unittest.TestCase):
                                 not_before_utc=(NOW-timedelta(days=1)).isoformat(),
                                 expires_at_utc=None))
 
+            state = root / "State"
+            state.mkdir()
+            stop_path = state / f"v3-paper-routine-stop-{os.getpid()}.json"
+
             def dispatch(*, originalhost_release_readback, phase, **kwargs):
                 originalhost_release_readback()
                 actions.append((elapsed[0], phase))
+                if stop_requested and len(actions) == 1:
+                    stop_path.write_text(json.dumps({
+                        "kind": "V3_PAPER_ROUTINE_STOP_REQUEST_V1", "pid": os.getpid(),
+                        "series_id": series, "release_commit": spec["repo_sha"],
+                        "runtime_approval_sha256": approval, "requested_at_utc": clock().isoformat(),
+                    }), encoding="utf-8")
                 if kwargs.get("position_sweep") is True:
                     self.assertEqual(phase, "FOLLOWUP_6H24H72H")
                     return {"position_checks_complete": True, "new_intake_allowed_before_recheck": True,
@@ -147,6 +163,8 @@ class WriterControlFlow(unittest.TestCase):
                 return {"status": "OK"}
 
             def read_json(path):
+                if path == stop_path:
+                    return json.loads(path.read_text(encoding="utf-8"))
                 if path.name == "v2r4-ws-shadow-heartbeat.json":
                     return dict(kind="V2R4_WS_SHADOW_HEARTBEAT_V1", status="HEALTHY",
                                 paper_only=True, real_money_actions=False,
@@ -160,7 +178,7 @@ class WriterControlFlow(unittest.TestCase):
             def check_deadline(deadline):
                 self.assertIsNone(deadline)
 
-            env = load(LAUNCHER, ["_owner_http_retry_at", "_native_guard_retry_at", "_aftercare_guard_retry_at", "_publish_optional_position_report", "_terminal_writer_failure_detail", "_run_repeated_paper"],
+            env = load(LAUNCHER, ["_owner_http_retry_at", "_native_guard_retry_at", "_aftercare_guard_retry_at", "_publish_optional_position_report", "_terminal_writer_failure_detail", "_routine_stop_request_matches", "_run_repeated_paper"],
                 _OriginalhostReadbackHold=ReadbackHold,
                 TransientCloudReadUnavailable=type("CloudRead", (Exception,), {}),
                 TransientCloudReceiptAckUnavailable=type("CloudAck", (Exception,), {}),
@@ -180,7 +198,8 @@ class WriterControlFlow(unittest.TestCase):
                 _bounded_release_json=read_json, _replace_json=write_json,
                 prepare_next_scanner_input=lambda **kw: None,
                 utc=datetime.fromisoformat)
-            with self.assertRaises(ReadbackHold):
+            expectation = contextlib.nullcontext() if stop_requested else self.assertRaises(ReadbackHold)
+            with expectation:
                 env["_run_repeated_paper"](args=None, spec=spec,
                     params=dict(journal=journal, capture_dir=capture, ack_file=root/"ack.json", series_id=series,
                                 repo_sha=spec["repo_sha"], bundle_sha256=spec["bundle_sha256"],
@@ -202,8 +221,14 @@ class WriterControlFlow(unittest.TestCase):
                                 and h["expires_at_utc"] is None for _,h in waiting))
             # Float subtraction of accumulated simulated jitter may round up by a few ULPs.
             self.assertLessEqual(max(b[0]-a[0] for a,b in zip(waiting,waiting[1:])),30+1e-9)
-            self.assertTrue(any(h["status"]=="HEALTHY" for _,h in heartbeats))
-            self.assertEqual(heartbeats[-1][1]["status"],"HOLD")
+            if stop_requested:
+                self.assertEqual(heartbeats[-1][1]["status"], "STOPPED_BY_OPERATOR")
+                self.assertEqual(heartbeats[-1][1]["cycle_status"], "ROUTINE_STOP_JOURNAL_ACK_DRAINED")
+                self.assertFalse(stop_path.exists())
+                self.assertEqual(actions[-1][1], "CLOUD_RECEIPT_ACK")
+            else:
+                self.assertTrue(any(h["status"]=="HEALTHY" for _,h in heartbeats))
+                self.assertEqual(heartbeats[-1][1]["status"],"HOLD")
             self.assertEqual(pending,set())
 
 
