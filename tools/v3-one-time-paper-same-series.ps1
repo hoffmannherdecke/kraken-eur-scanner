@@ -1430,36 +1430,15 @@ function Get-V3RoutinePreapprovedOwnerRef($C) {
  if([string]$C.admission.kind -cne 'V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2'){return ''}
  return [string]$C.admission.original_approval_url
 }
-# Only the fixed issue, recent bounded window, and at most three comments.
-# The displayed JSON must be published personally; no bot posts as owner.
+# Verify only the exact original comment published by the owner.
 function Read-V3RoutinePersonalComment($Expected) {
- $since=[datetime]::UtcNow.AddMinutes(-2).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
  $json=$Expected|ConvertTo-Json -Depth 6
  Write-Host 'Persoenlichen folgenden Freigabetext jetzt in Issue 99 veroeffentlichen:'
  Write-Host $json
  try{Set-Clipboard -Value $json -ErrorAction Stop;Write-Host 'Freigabetext in Zwischenablage.'}catch{}
- $answer=(Read-Host 'Nach Veroeffentlichung Enter; nur falls noetig exakten Kommentarlink eingeben').Trim()
- $base='https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-'
- if($answer){
-  if($answer -cnotmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-([1-9][0-9]{0,18})$'){throw 'V3_ROUTINE_EXACT_OWNER_COMMENT_REQUIRED'}
-  $id=$Matches[1]
-  $o=Read-V3RoutineOwnerComment ('https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+$id)
-  Assert-V3RoutineCommentIdentityAndBody $o $id $Expected
-  return ($base+$id)
- }
- $uri='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/99/comments?per_page=3&page=1&since='+[uri]::EscapeDataString($since)
- $rows=@(Read-V3RoutineOwnerComment $uri)
- if($rows.Count -gt 3){throw 'V3_ROUTINE_COMMENT_WINDOW_HOLD'}
- $found=@()
- foreach($o in $rows){
-  try{
-   $id=[string]$o.id
-   Assert-V3RoutineCommentIdentityAndBody $o $id $Expected
-   $found+=$id
-  }catch{}
- }
- if($found.Count -ne 1){throw 'V3_ROUTINE_EXACT_RECENT_OWNER_COMMENT_NOT_UNIQUE_HOLD'}
- return ($base+$found[0])
+ $answer=(Read-Host 'Exakten Link des veroeffentlichten Kommentars eingeben').Trim()
+ if($answer -cnotmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-([1-9][0-9]{0,18})$'){throw 'V3_ROUTINE_EXACT_OWNER_COMMENT_REQUIRED'}
+ return (Assert-V3RoutineOwnerDecision $Matches[1] $Expected)
 }
 function New-V3RoutineReleaseContext($Raw,[string]$PrePin,[string]$Commit,[string]$Id,[string]$Root,[string]$AdmissionPin,[string]$Share,[int]$Wait) {
  # All inputs are exact original bytes; Notebook re-derives successor
