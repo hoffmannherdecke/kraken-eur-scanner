@@ -31,18 +31,28 @@ function Assert-V3EntryTaskMode([string]$Operation,[string]$State,[bool]$HasPlan
  }
 }
 
+function New-V3EntryIsolatedArguments([string]$ScriptPath,[string]$Operation,[string]$Commit,[int]$Wait,[hashtable]$OptionalValues) {
+ $argsList=@('-NoLogo','-NoProfile','-ExecutionPolicy','RemoteSigned','-File',$ScriptPath,
+  '-Mode',$Operation,'-ReleaseCommit',$Commit,'-WaitSeconds',[string]$Wait,'-IsolatedProcess')
+ foreach($key in @('ReleaseId','PrecommitPlan','PrecommitSha256','AdmissionJson','AdmissionSha256','CaFile')){
+  $value=$OptionalValues[$key]
+  # Separate append operations: Windows PowerShell must receive two tokens.
+  if($value){$argsList+=('-'+$key);$argsList+=([string]$value)}
+ }
+ return $argsList
+}
+
 $source=Split-Path $PSScriptRoot -Parent
 $exe=Join-Path $PSHOME 'powershell.exe'
 if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){$exe=Join-Path $PSHOME 'pwsh.exe'}
 Need (Test-Path -LiteralPath $exe -PathType Leaf) 'V3_ENTRY_LOCAL_POWERSHELL_REQUIRED'
 if(-not $IsolatedProcess){
  # Exact arguments only, never a generated command string or a password.
- $argsList=@('-NoLogo','-NoProfile','-ExecutionPolicy','RemoteSigned','-File',$PSCommandPath,
-  '-Mode',$Mode,'-ReleaseCommit',$ReleaseCommit,'-WaitSeconds',[string]$WaitSeconds,'-IsolatedProcess')
+ $optional=@{}
  foreach($key in @('ReleaseId','PrecommitPlan','PrecommitSha256','AdmissionJson','AdmissionSha256','CaFile')){
-  $value=Get-Variable -Name $key -ValueOnly
-  if($value){$argsList+=@('-'+$key,[string]$value)}
+  $optional[$key]=Get-Variable -Name $key -ValueOnly
  }
+ $argsList=@(New-V3EntryIsolatedArguments $PSCommandPath $Mode $ReleaseCommit $WaitSeconds $optional)
  & $exe @argsList
  if($LASTEXITCODE -ne 0){throw 'V3_ENTRY_NATIVE_HOLD_NO_AUTOMATIC_REPLAY'}
  return
