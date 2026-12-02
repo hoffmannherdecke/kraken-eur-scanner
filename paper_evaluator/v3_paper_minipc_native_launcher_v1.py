@@ -2743,6 +2743,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     aftercare_retry_attempt = 0
     aftercare_retry_deadline = None
     aftercare_recheck_pending = False
+    aftercare_retry_error = None
     owner_wait_cycle = "WAITING_FOR_OWNER_RATE_LIMIT_RESET"
     owner_wait_detail = None
     parameter_selection = None
@@ -2755,6 +2756,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             if aftercare_recheck_pending:
                 remaining = aftercare_retry_deadline - time.monotonic()
                 if remaining <= 0:
+                    if aftercare_retry_error is not None:
+                        raise aftercare_retry_error
                     raise _OriginalhostReadbackHold("AFTERCARE_RECOVERY_WINDOW_EXHAUSTED")
                 options["recovery_timeout"] = remaining
         report = authenticated_originalhost_release_provider(
@@ -2855,8 +2858,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 "runtime_approval_sha256": approval_sha, "pid": os.getpid(),
                 "phase": current_phase, "failure": (
                     terminal_detail if terminal_detail is not None else exc.detail),
-                "native": ({} if terminal_detail is not None
-                           else getattr(exc, "native_diagnostics", {})),
+                "native": (getattr(exc, "native_diagnostics", {})
+                           if type(exc) is _OriginalhostReadbackHold else {}),
                 "retry_at_utc": retry_at.isoformat() if retry_at is not None else None,
             })
         except OSError:
@@ -2900,6 +2903,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 _check_runtime_deadline(deadline)
                 moment = _originalhost_wall_clock_utc()
                 if aftercare_recheck_pending and time.monotonic() >= aftercare_retry_deadline:
+                    if aftercare_retry_error is not None:
+                        raise aftercare_retry_error
                     raise _OriginalhostReadbackHold("AFTERCARE_RECOVERY_WINDOW_EXHAUSTED")
                 if owner_retry_at is not None:
                     # Refresh before the bounded wait and before a potentially slow
@@ -3087,6 +3092,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     aftercare_retry_attempt = 0
                     aftercare_retry_deadline = None
                     aftercare_recheck_pending = False
+                    aftercare_retry_error = None
                     owner_wait_detail = None
                 except TransientCloudReadUnavailable as exc:
                     _check_runtime_deadline(deadline)
@@ -3108,6 +3114,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         if time.monotonic() + (aftercare_retry_at - now).total_seconds() >= aftercare_retry_deadline:
                             raise
                         aftercare_retry_attempt += 1
+                        aftercare_retry_error = exc
                         aftercare_recheck_pending = True
                         owner_retry_at = aftercare_retry_at
                         owner_wait_cycle = "WAITING_FOR_AFTERCARE_RESTART_RECOVERY"
@@ -3190,10 +3197,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                                    exc, current_phase, site, failure_class))
             publish("HOLD", "HOLD_" + current_phase + "_" + failure_class, site,
                     terminal_detail)
-            if type(exc) is _OriginalhostReadbackHold:
-                persist_readback_failure(exc)
-            else:
-                persist_readback_failure(exc, terminal_detail=terminal_detail)
+            # Bind every terminal failure to the final original heartbeat,
+            # including typed read-only errors and their structured diagnostics.
+            persist_readback_failure(exc, terminal_detail=terminal_detail)
             raise
 
 def main() -> int:
