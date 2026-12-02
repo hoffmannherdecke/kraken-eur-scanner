@@ -2063,7 +2063,7 @@ def _originalhost_native_diagnostics(stderr):
     return result
 
 
-def _owner_http_retry_at(exc, now, attempt=0):
+def _owner_http_retry_at(exc, now, attempt=0, *, jitter_seconds=0.0):
     """Retry only typed temporary failures at the read-only owner GET boundary."""
     if (type(exc) is not _OriginalhostReadbackHold
             or exc.detail.get("category") != "POWERSHELL_UNCLASSIFIED_ERROR"
@@ -2088,7 +2088,8 @@ def _owner_http_retry_at(exc, now, attempt=0):
     )
     if not (temporary_server or temporary_network):
         return None
-    delay = min(300, 30 * (2 ** min(max(attempt, 0), 4)))
+    # Preserve the old lower bound, maximum backoff and explicit server floor.
+    delay = min(300, 30 * (2 ** min(max(attempt, 0), 4)) + min(5.0, max(0.0, jitter_seconds)))
     return now + timedelta(seconds=max(delay, (http["retry_after_sec"] or 0) + 1))
 
 
@@ -2766,6 +2767,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     owner_wait_cycle = "WAITING_FOR_OWNER_RATE_LIMIT_RESET"
     owner_wait_detail = None
     parameter_selection = None
+    work_progress = {}
 
     def authorize(*, bootstrap=False):
         nonlocal deadline, approval_sha, aftercare_recheck_pending
@@ -2822,6 +2824,31 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         _check_runtime_deadline(deadline)
         return _originalhost_wall_clock_utc()
 
+    def sweep_quotes_fresh(sweep):
+        if sweep is None:
+            return True
+        moment = _originalhost_wall_clock_utc()
+        return all(
+            r["remaining_qty"] == 0 or (r.get("last_valid_quote_at_utc") is not None
+                and 0 <= (moment - utc(r["last_valid_quote_at_utc"])).total_seconds() <= 60)
+            for r in sweep["positions"])
+
+    def record_work_progress(phase, report, position_sweep=False):
+        # Evidence of returned work, not permission and not a heartbeat clock.
+        if not isinstance(report, dict):
+            return
+        if position_sweep and report.get("position_checks_complete") is True:
+            work_progress["position_sweep_completed_at_utc"] = _originalhost_wall_clock_utc().isoformat()
+        elif phase == "CLOUD_RECEIPT_ACK":
+            status = report.get("status")
+            count = report.get("count")
+            if status == "NO_UNSYNCED_V3_RECEIPTS" and type(count) is int and count == 0:
+                work_progress["ack_cycle_completed_at_utc"] = _originalhost_wall_clock_utc().isoformat()
+            elif status == "V3_RECEIPTS_CLOUD_ACK_VERIFIED" and type(count) is int and 0 < count <= 30:
+                stamp = _originalhost_wall_clock_utc().isoformat()
+                work_progress["ack_cycle_completed_at_utc"] = stamp
+                work_progress["ack_batch_verified_at_utc"] = stamp
+
     def publish(status, cycle_status=None, failure_site=None, failure_detail=None):
         operating_level = {
             "HEALTHY": 1,
@@ -2837,6 +2864,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             operating_level = 2
         _replace_json(heartbeat, {
             "operating_level": operating_level,
+            **({"work_progress": dict(work_progress)} if work_progress else {}),
             **({"failure_site": failure_site} if failure_site is not None else {}),
             **({"failure_detail": failure_detail} if failure_detail is not None else {}),
             "kind": "V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1", "status": status,
@@ -2905,12 +2933,14 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 report = {**report, "position_parameter_selection": parameter_selection}
             return report
 
-        return dispatch_from_original_windows_one_shot(
+        result = dispatch_from_original_windows_one_shot(
             originalhost_release_readback=phase_readback,
             release_root=Path(spec["release_root"]), release_packet=packet,
             original_cloud_relay_token=token, candidate=candidate,
             preflight=preflight, **{**params, "phase": phase,
                 **({"position_sweep": True, "observe_position_quotes": unbounded} if position_sweep else {})})
+        record_work_progress(phase, result, position_sweep)
+        return result
 
     # The fixed State lock excludes a second Task process for its whole
     # lifetime. Each phase additionally keeps its original journal lock and
@@ -2979,11 +3009,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         except Exception:
                             economics_worker = None
                     if sweep is not None:
-                        moment = _originalhost_wall_clock_utc()
-                        protection_ok = protection_ok and all(
-                            r["remaining_qty"]==0 or (r.get("last_valid_quote_at_utc") is not None and
-                                0<=(moment-utc(r["last_valid_quote_at_utc"])).total_seconds()<=60)
-                            for r in sweep["positions"])
+                        protection_ok = protection_ok and sweep_quotes_fresh(sweep)
                         intake_ok = intake_ok and protection_ok
                     cycle_status = "WAITING_FOR_FRESH_ELIGIBLE_SCANNER_INPUT"
                     scanner_ready = False
@@ -3074,6 +3100,12 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
 
                     # Bound work to one follow-up per cycle, rotating even across
                     # WAIT candidates. The captured original survives task restart.
+                    # A slow scanner or ACK must not start more optional work
+                    # after the existing position quote-freshness ceiling.
+                    if pending and protection_ok and not sweep_quotes_fresh(sweep):
+                        protection_ok = False
+                        scanner_ready = False
+                        cycle_status = "POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD"
                     if pending and protection_ok:
                         cid = min(pending, key=lambda item: (checked.get(item, 0), item))
                         path = _scanner_candidate_capture(capture_dir, series_id, cid)
@@ -3104,6 +3136,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         scanner_ready = False
                         if protection_ok:
                             cycle_status = "POSITION_REPORT_UNAVAILABLE_INTAKE_HELD"
+                    work_progress["authorized_cycle_completed_at_utc"] = _originalhost_wall_clock_utc().isoformat()
                     publish("DEGRADED_FOLLOWUP_SOURCE" if cycle_status == "FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE" else
                             "HEALTHY" if scanner_ready else "DEGRADED_SCANNER_INPUT", cycle_status)
                     # Only a successfully completed, freshly authorized cycle
@@ -3184,8 +3217,12 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         publish("DEGRADED_AUTHORITY_READ", owner_wait_cycle,
                                 failure_detail=owner_wait_detail)
                         continue
+                    # Small process/time-specific jitter, no extra attempt or sleep.
+                    # Do not jitter the separate strict Aftercare recovery window.
+                    jitter = 5.0 * int.from_bytes(hashlib.sha256(
+                        f"{os.getpid()}:{now.isoformat()}:{owner_retry_attempt}".encode()).digest()[:2], "big") / 65535
                     owner_retry_at = _owner_http_retry_at(
-                        exc, _originalhost_wall_clock_utc(), owner_retry_attempt)
+                        exc, _originalhost_wall_clock_utc(), owner_retry_attempt, jitter_seconds=jitter)
                     if owner_retry_at is None:
                         raise
                     owner_retry_attempt = min(4, owner_retry_attempt + 1)
