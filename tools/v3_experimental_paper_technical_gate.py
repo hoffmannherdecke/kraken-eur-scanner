@@ -3340,12 +3340,12 @@ def validate_experimental_paper_packet(root: Path, revision: str,
                     "79847897c37276f3c572d1bc509a367ae96a956dc30d91b880c167ad489b49c2")
         if retained_pins is None and postcas_pins is None:
             block("historical proof reuse stage or scope not verified")
-    # END PR692 ORIGINAL PROOF REUSE
     component_scoped = "affected_component_evidence" in packet
     if component_scoped:
         error = _r7_component_scope_error(root, packet, postcas_runtime_series, by_id)
         if error:
             block("affected-component evidence: " + error)
+    # END PR692 ORIGINAL PROOF REUSE
     for name in PROOFS:
         x=by_id.get(name)
         if not isinstance(x,dict):
