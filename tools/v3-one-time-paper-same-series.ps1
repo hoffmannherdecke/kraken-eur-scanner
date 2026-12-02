@@ -393,6 +393,53 @@ function Assert-V3SameSeriesFailedActivation($Context,$Plan,$Transition,$Reader,
  }finally{foreach($stream in $leases){$stream.Dispose()}}
 }
 
+# Routine retention authenticates the actual prior signed runtime, not a
+# copied proof packet merely labelled "previous". The existing current
+# physical/Cloud/review witness and all native effect gates remain mandatory.
+function Get-V3RoutineOriginalPredecessor($Plan,$Transition,[string]$OldRoot) {
+ $oldRaw=Read-V3SameSeriesTradingBytes $Plan.previous_plan_path
+ if((Get-V3ReleaseSha256 $oldRaw) -cne [string]$Plan.previous_plan_sha256){throw 'V3_ROUTINE_PRIOR_PLAN_PIN_HOLD'}
+ $old=Read-V3ReleaseJson -ObjectScopedKeys $oldRaw
+ $boot=$old.runtime_bootstrap
+ $inv=Get-V3PaperReleaseInventory $OldRoot
+ $files=Read-V3SameSeriesStage $OldRoot $Transition.previous
+ foreach($rel in $inv.Keys){
+  if(-not $files.ContainsKey($rel) -or $files[$rel] -cne $inv[$rel]){throw 'V3_ROUTINE_PRIOR_ARTIFACT_HOLD'}
+ }
+ $leases=Open-V3ReleasePackageReadLease $OldRoot $inv
+ try{
+  $admission=Read-V3SameSeriesTradingBytes $boot.admission_json
+  $pin=Assert-V3ReleaseAuthorityAdmission $admission $Plan.previous_admission_sha256 $old.repo_sha -AllowPaperRoutineAdmission
+  $raw=Read-V3SameSeriesTradingBytes $boot.approval_json
+  if((Get-V3ReleaseSha256 $raw) -cne [string]$Plan.previous_runtime_approval_sha256){throw 'V3_ROUTINE_PRIOR_CMS_PAYLOAD_HOLD'}
+  $auth=Assert-V3OneTimeReleaseAuthorization -Payload $raw -Cms (Read-V3SameSeriesTradingBytes $boot.approval_cms 32768) -ReviewedAuthorityCertificateSha256 $pin -Scope 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -ExpectedReleaseCommit $old.repo_sha -ExpectedArtifacts $inv
+  Assert-V3PaperRoutineAdmissionCmsBinding (Read-V3ReleaseJson $admission) $auth
+  $b=$auth.claims.bindings
+  if([string]$b.plan_sha256 -cne [string]$Plan.previous_plan_sha256 -or
+     [string]$b.runtime_spec_sha256 -cne [string]$Plan.previous_runtime_spec_sha256){throw 'V3_ROUTINE_PRIOR_SIGNED_PLAN_HOLD'}
+  $spec=Read-V3PaperPinnedJson $Plan.previous_runtime_spec_path $Plan.previous_runtime_spec_sha256
+  Assert-V3PaperRuntimeSpec $spec $old
+  if([string]$spec.kind -cne 'V3_NATIVE_UNBOUNDED_PAPER_RUNTIME_SPEC_V1' -or
+     [string]$spec.paper_plan -cne [string]$Plan.previous_plan_path -or
+     [string]$old.repo_sha -cne [string]$Transition.previous.repo_sha -or
+     [string]$old.bundle_sha256 -cne [string]$Transition.previous.bundle_sha256 -or
+     [string]$old.strategy_sha256 -cne [string]$Transition.previous.strategy_sha256 -or
+     [string]$old.series_id -cne [string]$Transition.series_id){throw 'V3_ROUTINE_PRIOR_RUNTIME_HOLD'}
+  $ctx=[pscustomobject]@{authorization=$auth;commit=$old.repo_sha;plan=$old;fence=(Get-V3PaperFencePath)}
+  $receipt=Read-V3PaperIndependentReceipt $ctx $boot.host_receipt $boot.host_cms $b.host_receipt_sha256
+  $null=Get-V3PaperRepeatedStart $ctx $spec $receipt
+  $activation=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ((Get-V3PaperStateBase $auth.claims.release_id)+'.activate.attempted.json'))
+  if([string]$activation.runtime_approval_sha256 -cne $auth.approval_sha256 -or
+     [string]$activation.post_cas_receipt_sha256 -cne [string]$b.host_receipt_sha256){throw 'V3_ROUTINE_PRIOR_ACTIVATION_HOLD'}
+  $packet=Read-V3SameSeriesTradingBytes $spec.release_packet
+  $sha=Get-V3ReleaseSha256 $packet
+  if($sha -cne [string]$Transition.previous_release_packet_sha256 -or
+     $sha -cne [string]$b.start_authority.runtime_release_packet_file_sha256 -or
+     $sha -cne [string]$b.start_authority.approved_six_proof_release_packet_sha256){throw 'V3_ROUTINE_PRIOR_SIGNED_PACKET_HOLD'}
+  return [pscustomobject]@{plan=$old;spec=$spec;auth=$auth;context=$ctx;packet=$packet;pin=$pin;admission=$admission}
+ }finally{foreach($lease in $leases){$lease.Dispose()}}
+}
+
 function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transition,[hashtable]$Inventory) {
  $gate='tools/v3_experimental_paper_technical_gate.py'
  $newFiles=Read-V3SameSeriesStage $PackageRoot $Transition.next
@@ -415,6 +462,15 @@ function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transiti
  if((Get-V3ReleaseSha256 $packet) -cne [string]$Plan.release_packet_file_sha256 -or
     (Get-V3ReleaseSha256 $transitionBytes) -cne [string]$Plan.transition_sha256){
   throw 'V3_REBIND_PROOF_FILE_BINDING_HOLD'
+ }
+ $packetObject=Read-V3ReleaseJson -ObjectScopedKeys $packet
+ if($null -ne $packetObject.PSObject.Properties['routine_original_scope_reuse']){
+  if([string]$packetObject.routine_original_scope_reuse -cne 'V3_R7_ROUTINE_ORIGINAL_SCOPE_REUSE_V1' -or
+     $null -ne $Plan.PSObject.Properties['previous_failed_writer'] -or
+     $null -ne $Plan.PSObject.Properties['previous_failed_activation']){throw 'V3_ROUTINE_NORMAL_TRANSITION_REQUIRED'}
+  $original=Get-V3RoutineOriginalPredecessor $Plan $Transition $oldRoot
+  $retained=Read-V3SameSeriesTradingBytes (Join-Path (Split-Path $Plan.release_packet_path -Parent) 'research\same-series-previous-release-packet.json')
+  if((Get-V3ReleaseSha256 $retained) -cne (Get-V3ReleaseSha256 $original.packet)){throw 'V3_ROUTINE_PRIOR_ORIGINAL_PACKET_COPY_HOLD'}
  }
  # Same existing six-proof validator; no synthetic PASS and no runtime dispatch.
  $code="import sys,json,hashlib; from pathlib import Path; r=Path(sys.argv[1]); sys.path.insert(0,str(r)); from tools import v3_experimental_paper_technical_gate as g; p=Path(sys.argv[2]); t=Path(sys.argv[3]); pb=p.read_bytes(); tb=t.read_bytes(); o=json.loads(pb); v=json.loads(tb); c=lambda x:json.dumps(x,sort_keys=True,separators=(',',':'),allow_nan=False).encode('utf-8'); assert sys.flags.optimize==0 and Path(g.__file__).resolve()==(r/'tools/v3_experimental_paper_technical_gate.py').resolve() and hashlib.sha256(pb).hexdigest()==sys.argv[4] and hashlib.sha256(tb).hexdigest()==sys.argv[5] and tb==c(v) and hashlib.sha256(c(o)).hexdigest()==sys.argv[6] and o['same_series_runtime_transition']==v and 'historical_proof_reuse' not in o; e=g.validate_experimental_paper_packet(p.parent,'V3-EXPERIMENTAL-PAPER-20261011-ALL-LESSONS-001',o,postcas_runtime_series=v['series_id']); print(json.dumps({'errors':e})); sys.exit(2 if e else 0)"
