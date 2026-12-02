@@ -1699,6 +1699,7 @@ function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit) {
   [void](New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop)
   Write-V3RoutineNewBytes $identityPath ([Text.UTF8Encoding]::new($false,$true).GetBytes([string]$wire[0]))
  }
+ $null=Read-V3SameSeriesTradingBytes $identityPath 131072
  $code=@'
 import sys,json
 from pathlib import Path
@@ -1735,6 +1736,19 @@ print(json.dumps(result,separators=(',',':')))
 # The existing Mistral handoff carries the bounded package as exact bytes.
 # The Notebook independently verifies the actual owner V2 decision before
 # executing any transferred source. No new transport or persistent worker.
+function Get-V3RoutineSafePackageTarget([string]$Root,[string]$Rel) {
+ if($Rel -cnotmatch '^[A-Za-z0-9_./-]+$' -or
+    @($Rel.Split('/')|Where-Object {$_ -cin @('','.','..')}).Count){throw 'V3_ROUTINE_PACKAGE_RELATIVE_PATH_HOLD'}
+ $path=$Root
+ $parts=$Rel.Split('/')
+ for($i=0;$i -lt $parts.Count-1;$i++){
+  $path=Join-Path $path $parts[$i]
+  if(-not (Test-Path -LiteralPath $path)){[void](New-Item -ItemType Directory -Path $path -ErrorAction Stop)}
+  $item=Get-Item -LiteralPath $path -Force -ErrorAction Stop
+  if(-not $item.PSIsContainer -or [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'V3_ROUTINE_PACKAGE_DIRECTORY_HOLD'}
+ }
+ return (Join-Path $path $parts[$parts.Count-1])
+}
 function Publish-V3RoutinePackage($C,[string]$Root) {
  if([string]$C.admission.kind -cne 'V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2'){return}
  $manifest=Read-V3ReleaseLocalBytes (Join-Path $Root 'v3-paper-inactive-source-manifest.json') 131072
@@ -1746,8 +1760,7 @@ function Publish-V3RoutinePackage($C,[string]$Root) {
  foreach($rel in @($files.Keys|Sort-Object)){
   $bytes=Read-V3ReleaseLocalBytes (Join-Path $Root $rel) 1048576
   if((Get-V3ReleaseSha256 $bytes) -cne $files[$rel]){throw 'V3_ROUTINE_PACKAGE_TRANSFER_BYTES_HOLD'}
-  $target=Join-Path $destination $rel
-  [void](New-Item -ItemType Directory -Path (Split-Path $target -Parent) -Force -ErrorAction Stop)
+  $target=Get-V3RoutineSafePackageTarget $destination $rel
   Write-V3RoutineNewBytes $target $bytes
  }
  Write-V3RoutineNewBytes (Join-Path $destination 'v3-paper-inactive-source-manifest.json') $manifest
@@ -1775,8 +1788,7 @@ function Import-V3RoutineNotebookPackage([string]$Commit,[string]$Id,[string]$Pr
   $pin=if($rel -ceq 'v3-paper-inactive-source-manifest.json'){$identity.manifest_sha256}else{$files[$rel]}
   $raw=Read-V3ReleaseLocalBytes (Join-Path $source $rel) 1048576
   if((Get-V3ReleaseSha256 $raw) -cne $pin){throw 'V3_ROUTINE_NOTEBOOK_PACKAGE_BYTES_HOLD'}
-  $target=Join-Path $root $rel
-  [void](New-Item -ItemType Directory -Path (Split-Path $target -Parent) -Force -ErrorAction Stop)
+  $target=Get-V3RoutineSafePackageTarget $root $rel
   if(Test-Path -LiteralPath $target -PathType Leaf){
    if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $target 1048576)) -cne $pin){throw 'V3_ROUTINE_NOTEBOOK_EXISTING_PACKAGE_DRIFT_HOLD'}
   }else{Write-V3RoutineNewBytes $target $raw}
@@ -1785,6 +1797,36 @@ function Import-V3RoutineNotebookPackage([string]$Commit,[string]$Id,[string]$Pr
  return [pscustomobject]@{root=$root;prepin=[string]$h.precommit_sha256;admissionpin=[string]$h.admission_sha256}
 }
 
+# Automatic factual post-activation observation. An authenticated current
+# release reader proves Cloud identity, not completed trading/ACK cycles.
+# Report that boundary explicitly and never stop/replay a successful start
+# because reporting is unavailable.
+function Publish-V3RoutineOperationObservation($C,$Result,$Timings) {
+ $record=[ordered]@{kind='V3_ROUTINE_ORIGINALHOST_OPERATION_OBSERVATION_V1';release_id=$C.id;release_commit=$C.commit;
+  series_id=$C.series;native_start_readback=$Result;phase_timings=$Timings;paper_operational_claimed=$false;
+  cloud_operation_proof_pending=$true;observed_at_utc=[datetimeoffset]::UtcNow.ToString('o')}
+ try{
+  $raw=Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json'
+  $hb=Read-V3ReleaseJson -ObjectScopedKeys $raw
+  $age=([datetimeoffset]::UtcNow-[datetimeoffset]::Parse([string]$hb.checked_at_utc)).TotalSeconds
+  if($hb.kind -ceq 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -and
+     [string]$hb.series_id -ceq $C.series -and [string]$hb.release_repo_sha -ceq $C.commit -and
+     [string]$hb.runtime_bundle_sha256 -ceq [string]$C.transition.next.bundle_sha256 -and
+     [string]$hb.strategy_sha256 -ceq [string]$C.transition.next.strategy_sha256 -and
+     [int]$hb.pid -eq [int]$Result.writer_pid -and $age -ge 0 -and $age -le 90 -and
+     $hb.paper_only -eq $true -and $hb.orders -eq $false -and $hb.real_money_actions -eq $false){
+   $record['heartbeat_sha256']=Get-V3ReleaseSha256 $raw
+   $record['heartbeat']=$hb
+   $record['status']='NATIVE_START_AND_CURRENT_HEARTBEAT_OBSERVED'
+  }else{$record['status']='NATIVE_START_OBSERVED_CURRENT_HEARTBEAT_UNCONFIRMED'}
+ }catch{$record['status']='NATIVE_START_OBSERVED_CURRENT_HEARTBEAT_UNAVAILABLE'}
+ try{
+  Write-V3RoutineNewBytes (Join-Path $C.local 'operation-observation.json') (ConvertTo-V3RoutineBytes $record)
+  Write-V3RoutineNewBytes (Join-Path $C.share 'operation-observation.json') (ConvertTo-V3RoutineBytes $record)
+  Write-Host ('MINIPC: '+$record.status+'; unabhaengiger Cloud-Betriebsnachweis noch separat erforderlich')
+ }catch{Write-Warning 'V3_ROUTINE_OPERATION_OBSERVATION_PUBLISH_FAILED_NO_REPLAY'}
+ return [pscustomobject]$record
+}
 function Invoke-V3RoutineCoordinatedRelease([string]$Role,[string]$Root,[string]$Commit,[string]$Id,[string]$PrePin,[string]$AdmissionPin,
  [string]$PrePath,[string]$AdmissionPath,[Security.SecureString]$Password,[string]$Ca,[int]$Wait,[string]$SignerAdmissionUrl='') {
  $share=Get-V3RoutineHandoffDirectory $Role $Id
