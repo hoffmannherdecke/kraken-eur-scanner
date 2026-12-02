@@ -1657,7 +1657,7 @@ def _r7_component_evidence_shape(evidence):
             return False
     scope = evidence["transition_scope"]
     return (isinstance(scope, dict) and set(scope) == {"mode", "sha256"}
-            and scope["mode"] in ("RETAINED_NORMAL_SCOPE", "CURRENT_ORIGINAL")
+            and scope["mode"] in ("RETAINED_NORMAL_SCOPE", "RETAINED_PRIOR_SCOPE", "CURRENT_ORIGINAL")
             and pin(scope["sha256"]))
 
 
@@ -1781,6 +1781,7 @@ def _r7_component_prior_proof(prior, name, stage):
         raise ValueError("legacy original envelope mismatch")
     if name in _SAME_SERIES_RETAINED_ORIGINALS:
         anchor_stage = Path(stage).parent / ("V3Paper-INACTIVE-" + _R7_FAILED_ACTIVATION_ANCHOR["repo_sha"][:12])
+        _r7_component_inventory(anchor_stage, _R7_FAILED_ACTIVATION_ANCHOR)
         pins = _pr692_original_proof_pins(pr699=True, postcas_reuse=True, stage_root=anchor_stage)
         if pins is None:
             raise ValueError("legacy original provenance not verified")
@@ -1881,18 +1882,38 @@ def _r7_component_transition_originals(stage, root, transition, scope):
     else:
         proof_raw = _r7_component_read(Path(root) / ("research/routine-transition-original-" + scope["sha256"] + ".json"),
                                        Path(root) / "research", 65536, scope["sha256"])
-        # Fresh proof is the existing three-original same-series envelope.
-        # It is validated as a dry run, never as the current signed start.
-        fresh_packet = dict(same_series_runtime_transition=transition,
-                            code_fingerprint_sha256=transition["next"]["bundle_sha256"],
-                            strategy_fingerprint_sha256=transition["next"]["strategy_sha256"],
-                            affected_component_evidence={})
-        error = _same_series_runtime_transition_error(_R7_CAS_PROOF_ID, proof_raw, fresh_packet,
-                                                       transition["series_id"])
-        if error:
-            raise ValueError(error)
-        source_transition = transition
-        normal_packet_pin = None
+        if scope["mode"] == "CURRENT_ORIGINAL":
+            # Fresh proof is the existing three-original same-series envelope.
+            # It is validated as a dry run, never as the current signed start.
+            fresh_packet = dict(same_series_runtime_transition=transition,
+                                code_fingerprint_sha256=transition["next"]["bundle_sha256"],
+                                strategy_fingerprint_sha256=transition["next"]["strategy_sha256"],
+                                affected_component_evidence={})
+            error = _same_series_runtime_transition_error(_R7_CAS_PROOF_ID, proof_raw, fresh_packet,
+                                                           transition["series_id"])
+            if error:
+                raise ValueError(error)
+            source_transition = transition
+            normal_packet_pin = None
+        else:
+            # The exact prior CMS-bound packet must have accepted this same
+            # original digest. Keep the actual original transition unchanged.
+            prior_raw = _r7_component_read(Path(root) / "research/same-series-previous-release-packet.json",
+                                           Path(root) / "research", 65536,
+                                           transition["previous_release_packet_sha256"])
+            prior = json.loads(prior_raw)
+            prior_evidence = prior.get("affected_component_evidence")
+            if (not _r7_component_evidence_shape(prior_evidence)
+                    or prior_evidence["transition_scope"]["mode"] not in ("CURRENT_ORIGINAL", "RETAINED_PRIOR_SCOPE")
+                    or prior_evidence["transition_scope"]["sha256"] != scope["sha256"]
+                    or prior["same_series_runtime_transition"]["next"] != transition["previous"]):
+                raise ValueError("retained current transition original was not prior approved")
+            source_transition = json.loads(proof_raw)["source_originals"][0]["original_record"]["transition"]
+            if (not isinstance(source_transition, dict)
+                    or source_transition.get("kind") != "V3_SAME_SERIES_RUNTIME_TRANSITION_V1"
+                    or source_transition.get("series_id") != transition["series_id"]):
+                raise ValueError("retained current transition original scope mismatch")
+            normal_packet_pin = transition["previous_release_packet_sha256"]
     proof = json.loads(proof_raw)
     originals = {row["origin"]: row for row in proof["source_originals"]}
     if (proof["kind"] != PROOF_KIND or proof["proof_id"] != _R7_CAS_PROOF_ID
@@ -2985,7 +3006,15 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
         transition_scope = dict(mode="CURRENT_ORIGINAL", sha256=digest(raw))
         once(root / ("research/routine-transition-original-" + transition_scope["sha256"] + ".json"), raw)
     else:
-        transition_scope = dict(mode="RETAINED_NORMAL_SCOPE", sha256=_R7_FAILED_ACTIVATION_PACKET_SHA256)
+        prior_evidence = prior.get("affected_component_evidence")
+        if (_r7_component_evidence_shape(prior_evidence)
+                and prior_evidence["transition_scope"]["mode"] in ("CURRENT_ORIGINAL", "RETAINED_PRIOR_SCOPE")):
+            pin = prior_evidence["transition_scope"]["sha256"]
+            rel = "research/routine-transition-original-" + pin + ".json"
+            once(root / rel, read(prior_root / rel, 65536, pin))
+            transition_scope = dict(mode="RETAINED_PRIOR_SCOPE", sha256=pin)
+        else:
+            transition_scope = dict(mode="RETAINED_NORMAL_SCOPE", sha256=_R7_FAILED_ACTIVATION_PACKET_SHA256)
     evidence = dict(kind=_R7_COMPONENT_EVIDENCE_KIND, source_delta_sha256=digest(canonical(delta)),
                     proofs=choices, transition_scope=transition_scope)
     need(_r7_component_evidence_shape(evidence), "component evidence shape")
@@ -2998,6 +3027,10 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
     packet.pop("failed_predecessor_recovery", None)
     packet.pop("routine_review_request_sha256", None)
     packet["affected_component_evidence"] = evidence
+    # Carry the selected exact original paths and pins into the final packet.
+    # Only the transition row is replaced by the independent current witness.
+    packet["experimental_paper_technical_proofs"] = [dict(row) for row in retained] + [
+        dict(row) for row in prior["experimental_paper_technical_proofs"] if row["id"] == cas_id]
     if failure is not None:
         packet["failed_predecessor_recovery"] = failure
     packet.update(routine_original_scope_reuse=_R7_ROUTINE_REUSE_KIND,
