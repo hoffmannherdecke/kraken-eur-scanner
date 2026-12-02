@@ -310,6 +310,15 @@ if($RoutineSeriesId){
  Need ($id.repo_sha -ceq $ExpectedSourceSha -and $id.successor_series_id -ceq $RoutineSeriesId -and
        $id.code_identity.source_manifest_sha256 -ceq $pin -and
        $id.paper_release_authorized -eq $false -and $id.cloud_cas_performed -eq $false) 'readonly runtime identity mismatch'
+ $evidence=Join-Path $stageParent ('V3R7-NACHWEISE-'+$ExpectedSourceSha.Substring(0,12))
+ if(-not (Test-Path -LiteralPath $evidence)){[void](New-Item -ItemType Directory -Path $evidence -ErrorAction Stop)}
+ $item=Get-Item -LiteralPath $evidence -Force -ErrorAction Stop
+ Need ($item.PSIsContainer -and -not [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'unsafe evidence root'
+ $identityFile=Join-Path $evidence 'runtime-identity.json'
+ $identityBytes=[Text.UTF8Encoding]::new($false,$true).GetBytes([string]$identity[0])
+ $stream=[IO.File]::Open($identityFile,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+ try{$stream.Write($identityBytes,0,$identityBytes.Length);$stream.Flush($true)}finally{$stream.Dispose()}
+ $report['runtime_identity_path']=$identityFile
  $report['manifest_sha256']=$pin
  $report['runtime_identity']=$id
  $report['identity_measurement_seconds']=[math]::Round($clock.Elapsed.TotalSeconds,1)
