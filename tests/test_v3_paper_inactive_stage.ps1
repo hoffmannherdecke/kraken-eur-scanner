@@ -27,10 +27,12 @@ if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-Stri
  }
  Assert-V3EntryTaskMode 'Stage' 'Ready' $false $false $false
  Assert-V3EntryTaskMode 'Prepare' 'Running' $false $false $false
+ Assert-V3EntryTaskMode 'Prepare' 'Ready' $false $false $false
  Assert-V3EntryTaskMode 'Update' 'Running' $false $false $false
  Assert-V3EntryTaskMode 'Update' 'Ready' $true $true $true
  foreach($case in @(
-   @{mode='Prepare';state='Ready';plan=$false;id=$false;admission=$false;error='V3_ENTRY_PREPARE_REQUIRES_RUNNING_PREDECESSOR'},
+   @{mode='Prepare';state='Disabled';plan=$false;id=$false;admission=$false;error='V3_ENTRY_PREPARE_REQUIRES_SUPPORTED_PREDECESSOR'},
+   @{mode='Prepare';state='Ready';plan=$true;id=$false;admission=$false;error='V3_ENTRY_PREPARE_REQUIRES_SUPPORTED_PREDECESSOR'},
    @{mode='Update';state='Ready';plan=$false;id=$true;admission=$false;error='V3_ENTRY_FAILED_PREDECESSOR_REQUIRES_VALIDATED_RECOVERY_PLAN_AND_RELEASE_ID'},
    @{mode='Update';state='Ready';plan=$true;id=$false;admission=$false;error='V3_ENTRY_FAILED_PREDECESSOR_REQUIRES_VALIDATED_RECOVERY_PLAN_AND_RELEASE_ID'},
    @{mode='Update';state='Disabled';plan=$true;id=$true;admission=$true;error='V3_ENTRY_NATIVE_PREDECESSOR_STATE_HOLD'},
@@ -41,6 +43,42 @@ if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-Stri
   if($caught -cne $case.error){throw ('V3_ENTRY_WRONG_DISPATCH '+$case.error+' got '+$caught)}
  }
 }
+# Actual native read-only observation identity checks. No host calls.
+$recoveryAst=[System.Management.Automation.Language.Parser]::ParseFile(
+ (Join-Path $repo 'tools/v3-one-time-paper-same-series.ps1'),[ref]$entryTokens,[ref]$entryErrors)
+if(@($entryErrors).Count){throw ('V3_RECOVERY_OBSERVATION_PARSE_FAILED '+($entryErrors|Out-String))}
+& {
+ foreach($name in @('Convert-V3SameSeriesFailureUtc','Assert-V3RoutineFailedObservationIdentity')){
+  $functions=@($recoveryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true))
+  if($functions.Count -ne 1){throw ('V3_RECOVERY_OBSERVATION_FUNCTION_MISSING '+$name)}
+  . ([scriptblock]::Create($functions[0].Extent.Text))
+ }
+ $last=[datetimeoffset]::Parse('2026-12-01T10:00:00Z')
+ $now=[datetimeoffset]::Parse('2026-12-02T10:00:00Z')
+ $tr=[pscustomobject]@{series_id='PAPER-V3-20261124T140152Z';previous=[pscustomobject]@{repo_sha=('a'*40);bundle_sha256=('b'*64);strategy_sha256=('c'*64)}}
+ $plan=[pscustomobject]@{previous_runtime_approval_sha256=('d'*64)}
+ $original=@{kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1';series_id=$tr.series_id;release_repo_sha=$tr.previous.repo_sha;
+  runtime_bundle_sha256=$tr.previous.bundle_sha256;strategy_sha256=$tr.previous.strategy_sha256;
+  runtime_approval_sha256=$plan.previous_runtime_approval_sha256;runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';
+  expires_at_utc=$null;paper_only=$true;orders=$false;real_money_actions=$false;pid=123;
+  checked_at_utc='2026-12-01T10:01:00Z';status='HOLD'}
+ foreach($status in @('HOLD','HEALTHY')){
+  # A crash can leave a last healthy heartbeat; this proves identity only.
+  $hb=$original.Clone();$hb.status=$status
+  $at=Assert-V3RoutineFailedObservationIdentity ([pscustomobject]$hb) $tr $plan $last $now
+  if($at -ne [datetimeoffset]::Parse('2026-12-01T10:01:00Z')){throw 'V3_RECOVERY_OBSERVATION_CLOCK_DRIFT'}
+ }
+ foreach($case in @(
+  @{key='series_id';value='foreign'},@{key='runtime_approval_sha256';value=('e'*64)},@{key='release_repo_sha';value=('e'*40)},
+  @{key='paper_only';value=$false},@{key='orders';value=$true},@{key='real_money_actions';value=$true},
+  @{key='pid';value=0},@{key='checked_at_utc';value='2026-11-30T10:00:00Z'},@{key='checked_at_utc';value='2026-12-03T10:00:00Z'}
+  )){
+  $hb=$original.Clone();$hb[$case.key]=$case.value;$caught=$false
+  try{$null=Assert-V3RoutineFailedObservationIdentity ([pscustomobject]$hb) $tr $plan $last $now}catch{$caught=$true}
+  if(-not $caught){throw ('V3_RECOVERY_OBSERVATION_UNSAFE_ACCEPT '+$case.key)}
+ }
+}
+
 $entrySource=Get-Content -LiteralPath $entryPath -Raw
 foreach($forbidden in @('Start-ScheduledTask','Stop-ScheduledTask','Disable-ScheduledTask','Register-ScheduledTask','Set-ScheduledTask','Invoke-Expression','-ExecutionPolicy Bypass','Remove-Item','Invoke-RestMethod','Invoke-WebRequest')){
  if($entrySource.IndexOf($forbidden,[StringComparison]::OrdinalIgnoreCase) -ge 0){throw ('V3_ENTRY_EFFECT_BYPASS '+$forbidden)}

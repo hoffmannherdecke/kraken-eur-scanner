@@ -2557,6 +2557,37 @@ def _paper_economics_aftercare(*, sources, spec, params):
         return
 
 
+def _publish_optional_position_report(state, sweep, replace_json):
+    """Reporting is not the immutable position ledger or execution authority.
+
+    Only an unavailable projection (capacity or ordinary OS write failure)
+    is isolated. Serialization/integrity errors still propagate. The caller
+    holds new intake while this projection is unavailable, but continues the
+    native protection and ACK sequence. No simulated report is published.
+    """
+    wire = json.dumps(sweep, allow_nan=False).encode()
+    if len(wire) > 1_000_000:
+        return False
+    try:
+        replace_json(state / "v3-paper-position-protection.json", sweep)
+    except OSError:
+        return False
+    return True
+
+
+def _terminal_writer_failure_detail(exc, phase, site, failure_class):
+    """Bounded diagnostic, never recovery authorization or raw exception text."""
+    return {
+        "kind": "V3_WRITER_TERMINAL_FAILURE_V1",
+        "category": "UNCLASSIFIED_TERMINAL_FAILURE",
+        "phase": phase,
+        "failure_class": failure_class,
+        "failure_site": site,
+        "recovery_authorized": False,
+        "automatic_replay": False,
+    }
+
+
 def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     """One existing Windows Task process, repeatedly using its locked phases."""
     if packet.get("primary_decision_route") != FREE_RULE_ROUTE:
@@ -2684,16 +2715,33 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             "paper_only": True, "orders": False, "real_money_actions": False,
         })
 
-    def persist_readback_failure(exc, retry_at=None):
+    def persist_readback_failure(exc, retry_at=None, *, terminal_detail=None):
         # Bounded local evidence, never authority or an input to a later phase.
         try:
+            terminal_pins = {}
+            if terminal_detail is not None:
+                # Read only the freshly written heartbeat of this lifetime-lock
+                # owner. Bind evidence to its exact bytes, never to inferred health.
+                with heartbeat.open("rb") as stream:
+                    original = stream.read(65537)
+                if not original or len(original) > 65536:
+                    return
+                terminal_pins = {
+                    "terminal_heartbeat_sha256": hashlib.sha256(original).hexdigest(),
+                    "release_repo_sha": spec["repo_sha"],
+                    "strategy_sha256": spec["strategy_sha256"],
+                    "paper_only": True, "orders": False, "real_money_actions": False,
+                }
             _replace_json(state / "v3-paper-originalhost-readback-error.json", {
+                **terminal_pins,
                 "kind": "V3_ORIGINALHOST_LOCAL_ERROR_V2",
                 "checked_at_utc": _originalhost_wall_clock_utc().isoformat(),
                 "series_id": series_id, "runtime_bundle_sha256": spec["bundle_sha256"],
                 "runtime_approval_sha256": approval_sha, "pid": os.getpid(),
-                "phase": current_phase, "failure": exc.detail,
-                "native": getattr(exc, "native_diagnostics", {}),
+                "phase": current_phase, "failure": (
+                    terminal_detail if terminal_detail is not None else exc.detail),
+                "native": ({} if terminal_detail is not None
+                           else getattr(exc, "native_diagnostics", {})),
                 "retry_at_utc": retry_at.isoformat() if retry_at is not None else None,
             })
         except OSError:
@@ -2761,6 +2809,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     protection_ok = True
                     intake_ok = True
                     sweep = None
+                    position_report_ok = True
                     if (inventory["positions"] or inventory["conflicts"] or inventory["pending_trade_event_ids"]
                             or inventory["acked_without_local"] or pending or packet.get("position_execution_contract") is not None
                             or packet.get("primary_decision_route")==FREE_RULE_ROUTE):
@@ -2769,9 +2818,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         intake_ok = protection_ok and sweep.get("new_intake_allowed_before_recheck") is True
                         # Bounded compact originalhost evidence; no per-quote
                         # Cloud event flood and no new service/Task.
-                        if len(json.dumps(sweep,allow_nan=False).encode())>1_000_000:
-                            raise ValueError("position evidence exceeds bounded report capacity")
-                        _replace_json(state / "v3-paper-position-protection.json", sweep)
+                        position_report_ok = _publish_optional_position_report(state, sweep, _replace_json)
+                        intake_ok = intake_ok and position_report_ok
                     # ACK AFTER protective decisions: a POST outage cannot
                     # erase a durable close or make the next cycle close twice.
                     # All existing authority and relay guards remain mandatory.
@@ -2812,6 +2860,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     prepared = None
                     if not intake_ok:
                         cycle_status = ("POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD" if not protection_ok
+                                        else "POSITION_REPORT_UNAVAILABLE_INTAKE_HELD" if not position_report_ok
                                         else "POSITION_INTAKE_HELD_BUDGET_STRATEGY_OR_ACK")
                         scanner_ready = False
                     elif not scanner_ready:
@@ -2862,10 +2911,11 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                                 # Immediately protect the new fill (and recheck existing
                                 # positions) before optional followup or another intake.
                                 sweep = run_phase("FOLLOWUP_6H24H72H", position_sweep=True)
-                                if len(json.dumps(sweep,allow_nan=False).encode())>1_000_000:
-                                    raise ValueError("position evidence exceeds bounded report capacity")
-                                _replace_json(state / "v3-paper-position-protection.json", sweep)
+                                position_report_ok = _publish_optional_position_report(state, sweep, _replace_json)
                                 protection_ok = sweep.get("position_checks_complete") is True
+                                if not position_report_ok:
+                                    scanner_ready = False
+                                    cycle_status = "POSITION_REPORT_UNAVAILABLE_INTAKE_HELD"
                                 if not protection_ok:
                                     scanner_ready = False
                                     cycle_status = "NEW_FILL_PROTECTION_INCOMPLETE"
@@ -2899,6 +2949,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     if prepared is not None or pending:
                         run_phase("CLOUD_RECEIPT_ACK")
                     _check_runtime_deadline(deadline)
+                    if not position_report_ok:
+                        scanner_ready = False
+                        if protection_ok:
+                            cycle_status = "POSITION_REPORT_UNAVAILABLE_INTAKE_HELD"
                     publish("DEGRADED_FOLLOWUP_SOURCE" if cycle_status == "FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE" else
                             "HEALTHY" if scanner_ready else "DEGRADED_SCANNER_INPUT", cycle_status)
                     # Only a successfully completed, freshly authorized cycle
@@ -3003,11 +3057,19 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             "function": re.sub(r"[^A-Za-z0-9_]", "_", code.co_name)[:100],
                             "line": tb.tb_lineno}
                 tb = tb.tb_next
+            # Keep the existing detailed authority diagnostics. For other
+            # terminal phases retain a bounded typed original even when the
+            # exception has no .detail (do not expose secrets in exception text).
+            terminal_detail = (exc.detail if (type(exc) is _OriginalhostReadbackHold
+                                              or isinstance(exc, CloudReleaseGuardError))
+                               else _terminal_writer_failure_detail(
+                                   exc, current_phase, site, failure_class))
             publish("HOLD", "HOLD_" + current_phase + "_" + failure_class, site,
-                    exc.detail if (type(exc) is _OriginalhostReadbackHold
-                                   or isinstance(exc, CloudReleaseGuardError)) else None)
+                    terminal_detail)
             if type(exc) is _OriginalhostReadbackHold:
                 persist_readback_failure(exc)
+            else:
+                persist_readback_failure(exc, terminal_detail=terminal_detail)
             raise
 
 def main() -> int:

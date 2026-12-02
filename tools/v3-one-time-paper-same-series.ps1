@@ -1972,6 +1972,119 @@ function Receive-V3RoutineIndependentOriginalReview($Result,[string]$Id,[int]$Wa
  }while($clock.Elapsed.TotalSeconds -lt $Wait)
  return $false
 }
+# General failed-predecessor ORIGINAL observation only, independent of failure
+# taxonomy. Never admits a recovery plan, bypasses a gate or restarts a task.
+function Assert-V3RoutineFailedObservationIdentity($Hb,$Transition,$Plan,[datetimeoffset]$LastRun,[datetimeoffset]$Now) {
+ if([string]$Hb.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
+    [string]$Hb.series_id -cne [string]$Transition.series_id -or
+    [string]$Hb.release_repo_sha -cne [string]$Transition.previous.repo_sha -or
+    [string]$Hb.runtime_bundle_sha256 -cne [string]$Transition.previous.bundle_sha256 -or
+    [string]$Hb.strategy_sha256 -cne [string]$Transition.previous.strategy_sha256 -or
+    [string]$Hb.runtime_approval_sha256 -cne [string]$Plan.previous_runtime_approval_sha256 -or
+    [string]$Hb.runtime_scope -cne 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -or
+    $null -ne $Hb.expires_at_utc -or
+    $Hb.paper_only -isnot [bool] -or -not $Hb.paper_only -or
+    $Hb.orders -isnot [bool] -or $Hb.orders -or
+    $Hb.real_money_actions -isnot [bool] -or $Hb.real_money_actions -or
+    ($Hb.pid -isnot [int] -and $Hb.pid -isnot [long]) -or $Hb.pid -le 0){
+  throw 'V3_ROUTINE_FAILED_ORIGINAL_HEARTBEAT_IDENTITY_HOLD'
+ }
+ $at=Convert-V3SameSeriesFailureUtc $Hb.checked_at_utc
+ if($at -lt $LastRun -or $at -gt $Now){throw 'V3_ROUTINE_FAILED_ORIGINAL_HEARTBEAT_CHRONOLOGY_HOLD'}
+ return $at
+}
+function Write-V3RoutineOriginalObservationBytes([string]$Path,[byte[]]$Raw) {
+ if(Test-Path -LiteralPath $Path){
+  if((Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes $Path 65536)) -cne (Get-V3ReleaseSha256 $Raw)){
+   throw 'V3_ROUTINE_FAILED_ORIGINAL_EVIDENCE_DRIFT_HOLD'
+  }
+ }else{Write-V3RoutineNewBytes $Path $Raw}
+}
+function Get-V3RoutineFailedPredecessorObservation($Original,$Plan,$Transition,[string]$Root,[string]$Commit) {
+ # Original auth and exact previous plan/spec/packet are already verified by
+ # Get-V3RoutineOriginalPredecessor. Still require the real absent native owner.
+ $writer=Assert-V3SameSeriesHost $Original.context $Plan -AlreadyFailed
+ $info=Get-ScheduledTaskInfo -TaskPath '\' -TaskName $writer.TaskName -ErrorAction Stop
+ if($writer.State -cne 'Ready' -or $writer.Settings.Enabled -ne $true -or
+    [long]$info.LastTaskResult -eq 0 -or @(Get-V3SameSeriesWriterProcesses).Count){
+  throw 'V3_ROUTINE_FAILED_ORIGINAL_NOT_ABSENT_HOLD'
+ }
+ $lastRun=([datetimeoffset]$info.LastRunTime).ToUniversalTime()
+ $now=[datetimeoffset]::UtcNow
+ $hbRaw=Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json'
+ $hb=Read-V3ReleaseJson -ObjectScopedKeys $hbRaw
+ $at=Assert-V3RoutineFailedObservationIdentity $hb $Transition $Plan $lastRun $now
+ $hbPin=Get-V3ReleaseSha256 $hbRaw
+ $errorPath='C:\Users\ADMIN\Trading\State\v3-paper-originalhost-readback-error.json'
+ $errRaw=$null;$errorPin=$null;$errorStatus='NO_ERROR_RECORD_PRESENT';$correlated=$false
+ if(Test-Path -LiteralPath $errorPath -PathType Leaf){
+  $errRaw=Read-V3ReleaseLocalBytes $errorPath
+  $err=Read-V3ReleaseJson -ObjectScopedKeys $errRaw
+  $errorPin=Get-V3ReleaseSha256 $errRaw
+  $errorStatus='ORIGINAL_ERROR_NOT_CURRENTLY_CORRELATED'
+  if([string]$err.kind -ceq 'V3_ORIGINALHOST_LOCAL_ERROR_V2' -and
+     [string]$err.series_id -ceq [string]$Hb.series_id -and
+     [string]$err.runtime_bundle_sha256 -ceq [string]$Hb.runtime_bundle_sha256 -and
+     [string]$err.runtime_approval_sha256 -ceq [string]$Hb.runtime_approval_sha256 -and
+     [int]$err.pid -eq [int]$Hb.pid){
+   $errorAt=Convert-V3SameSeriesFailureUtc $err.checked_at_utc
+   if($errorAt -ge $lastRun -and $errorAt -ge $at -and $errorAt -le $now -and ($errorAt-$at).TotalSeconds -le 5){
+    $correlated=$true;$errorStatus='CURRENT_ORIGINAL_IDENTITY_AND_CHRONOLOGY'
+    $pinField=$err.PSObject.Properties['terminal_heartbeat_sha256']
+    if($null -ne $pinField){
+     if([string]$pinField.Value -cne $hbPin){throw 'V3_ROUTINE_FAILED_ORIGINAL_TERMINAL_HEARTBEAT_PIN_HOLD'}
+     $errorStatus='CURRENT_ORIGINAL_EXACT_HEARTBEAT_BOUND'
+    }
+   }
+  }
+ }
+ # Reconfirm absence and original bytes after capture. Do not equate historical
+ # HOLD evidence with current healthy operation or infer a missing error record.
+ $null=Assert-V3SameSeriesHost $Original.context $Plan -AlreadyFailed
+ $again=Get-ScheduledTaskInfo -TaskPath '\' -TaskName $writer.TaskName -ErrorAction Stop
+ if([long]$again.LastTaskResult -ne [long]$info.LastTaskResult -or
+    ([datetimeoffset]$again.LastRunTime).ToUniversalTime() -ne $lastRun -or
+    (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')) -cne $hbPin -or
+    ($null -ne $errRaw -and (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $errorPath)) -cne $errorPin)){
+  throw 'V3_ROUTINE_FAILED_ORIGINAL_OBSERVATION_DRIFT_HOLD'
+ }
+ $directory=Join-Path (Split-Path $Root -Parent) ('V3R7-NACHWEISE-'+$Commit.Substring(0,12))
+ [void](New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop)
+ $hbPath=Join-Path $directory ('failed-predecessor-heartbeat-'+$hbPin+'.json')
+ Write-V3RoutineOriginalObservationBytes $hbPath $hbRaw
+ $errPath=$null
+ if($null -ne $errRaw){
+  $errPath=Join-Path $directory ('failed-predecessor-error-'+$errorPin+'.json')
+  Write-V3RoutineOriginalObservationBytes $errPath $errRaw
+ }
+ $observation=[ordered]@{
+  kind='V3_ROUTINE_FAILED_PREDECESSOR_ORIGINAL_OBSERVATION_V1'
+  status='FAILED_PREDECESSOR_ORIGINALS_READY_NOT_AUTHORIZED'
+  proposed_release_commit=$Commit;series_id=[string]$Transition.series_id
+  previous=$Transition.previous;previous_release_packet_sha256=[string]$Transition.previous_release_packet_sha256
+  previous_plan_sha256=[string]$Plan.previous_plan_sha256
+  previous_runtime_spec_sha256=[string]$Plan.previous_runtime_spec_sha256
+  previous_runtime_approval_sha256=[string]$Plan.previous_runtime_approval_sha256
+  previous_admission_sha256=[string]$Plan.previous_admission_sha256
+  previous_fence_sha256=[string]$Plan.previous_fence_sha256
+  previous_writer_action_sha256=[string]$Plan.previous_writer_action_sha256
+  task_state='Ready';task_enabled=$true;native_writer_absent=$true
+  last_task_result=[long]$info.LastTaskResult;last_run_utc=$lastRun.ToString('o')
+  last_heartbeat_status=[string]$hb.status;heartbeat_at_utc=$at.ToString('o')
+  heartbeat_sha256=$hbPin;heartbeat_path=$hbPath
+  error_sha256=$errorPin;error_path=$errPath;error_correlation_status=$errorStatus
+  current_error_correlated=$correlated;observed_at_utc=$now.ToString('o')
+  independent_review_required=$true;recovery_authorized=$false;production_mutated=$false;real_money_actions=$false
+ }
+ $raw=ConvertTo-V3RoutineBytes $observation
+ $pin=Get-V3ReleaseSha256 $raw
+ $path=Join-Path $directory ('failed-predecessor-observation-'+$pin+'.json')
+ Write-V3RoutineOriginalObservationBytes $path $raw
+ return [pscustomobject]@{kind=$observation.kind;status=$observation.status;observation_path=$path;observation_sha256=$pin;
+  previous_runtime=$Transition.previous;error_correlation_status=$errorStatus;independent_review_required=$true;
+  recovery_authorized=$false;production_mutated=$false;real_money_actions=$false}
+}
+
 function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit,[string]$Id='', [int]$Wait=1800) {
  Assert-V3PaperOriginalHost 'PaperSameSeriesRebind' $Root $Commit
  # Preparation now uses the same native XML/fence guards as the actual
@@ -1982,10 +2095,10 @@ function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit,[s
  $native=@(Get-Module v3-one-time-originalhost-release)
  if($native.Count -ne 1 -or [string]$native[0].Path -cne $modulePath){throw 'V3_ROUTINE_PREPARATION_NATIVE_MODULE_IDENTITY_HOLD'}
  $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
- if($task.State -cne 'Running' -or @($task.Actions).Count -ne 1){throw 'V3_ROUTINE_PREPARATION_RUNNING_PREDECESSOR_REQUIRED'}
+ if($task.State -cnotin @('Running','Ready') -or @($task.Actions).Count -ne 1){throw 'V3_ROUTINE_PREPARATION_SUPPORTED_PREDECESSOR_REQUIRED'}
  $oldRoot=[string]$task.Actions[0].WorkingDirectory
  if($oldRoot -cnotmatch '^C:\\Users\\ADMIN\\Trading\\Staging\\V3Paper-INACTIVE-[a-f0-9]{12}$'){throw 'V3_ROUTINE_PREPARATION_PRIOR_STAGE_HOLD'}
- $inputs=Get-V3PaperRoutineTaskInputs $task $oldRoot 'Running'
+ $inputs=Get-V3PaperRoutineTaskInputs $task $oldRoot ([string]$task.State)
  $specRaw=Read-V3SameSeriesTradingBytes $inputs['runtime-spec']
  $spec=Read-V3ReleaseJson -ObjectScopedKeys $specRaw
  $oldRaw=Read-V3SameSeriesTradingBytes $spec.paper_plan
@@ -2010,6 +2123,9 @@ function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit,[s
   previous_writer_action_sha256=(Get-V3PaperTaskActionSha256 $task.Actions[0])}
  $p=[pscustomobject]$plan
  $original=Get-V3RoutineOriginalPredecessor $p $transition $oldRoot
+ if($task.State -ceq 'Ready'){
+  return Get-V3RoutineFailedPredecessorObservation $original $p $transition $Root $Commit
+ }
  $cloud=$null
  if($Id){$cloud=Get-V3RoutinePretransitionCloudReader $original $oldRaw $specRaw $approval $transition $Commit $Id $Wait}
  # Actual current native read-only observation, not a physical STOP/restore
