@@ -1999,6 +1999,42 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         # Also prove preservation of terminal evidence in the selected stage test.
         self.exercise_loop([self.failure(), "late"])
         self.assert_degraded_heartbeat_level_contract()
+        self.assert_combined_temporary_readback_recovery()
+
+    def assert_combined_temporary_readback_recovery(self):
+        def http(status=503, remaining=None, retry_after=None):
+            exc = launcher._OriginalhostReadbackHold("POWERSHELL_UNCLASSIFIED_ERROR", returncode=1)
+            exc.native_diagnostics = launcher._originalhost_native_diagnostics(
+                "V3_OWNER_HTTP_FAILURE_V1 " + json.dumps(dict(
+                    status=status, remaining=remaining, reset_epoch=None,
+                    retry_after_sec=retry_after, web_status="ProtocolError")))
+            return exc
+
+        cim = self.failure()
+        cim.native_diagnostics = launcher._originalhost_native_diagnostics(
+            "V3_NATIVE_GUARD_FAILURE_V1 " + json.dumps(dict(
+                failed_checks=["PARENT_PROCESS", "SYSTEM_TOKEN"],
+                read_failure="CIM_TIMEOUT", inventory_status="COMPLETE")))
+        for second in (http(), cim, launcher._OriginalhostReadbackHold("POWERSHELL_TIMEOUT")):
+            with self.subTest(second=second.detail):
+                trace, statuses, calls, elapsed = self.exercise_loop(
+                    [self.failure(), second, "ok", "ok"], expect_effect=True)
+                self.assertEqual([x[0] for x in calls], [False, True, True, True])
+                self.assertTrue(0 < calls[2][1] < calls[1][1] <= 180)
+                self.assertLess(elapsed, 180)
+                self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
+        for second in (http(401), http(403, remaining=1),
+                       http(429, retry_after=180),
+                       self.failure(checks=["AFTERCARE_READY", "TASK_ACTION_PIN"])):
+            with self.subTest(rejected=second.detail):
+                trace, statuses, calls, elapsed = self.exercise_loop([self.failure(), second])
+                self.assertFalse(any(row[0] == "phase_effect" for row in trace))
+                self.assertEqual(statuses[-1][0], "HOLD")
+                self.assertEqual(len(calls), 2)
+        mixed = http()
+        mixed.native_diagnostics.update(cim.native_diagnostics)
+        self.assertIsNone(launcher._combined_aftercare_read_retry_at(
+            mixed, datetime(2026, 12, 2, tzinfo=timezone.utc), 1))
 
     def assert_degraded_heartbeat_level_contract(self):
         # Exercise the actual nested heartbeat publisher without invoking any
