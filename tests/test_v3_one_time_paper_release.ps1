@@ -1221,6 +1221,7 @@ try{
    $coordinator=@{received=@();published=@()}
    function Receive-V3RoutinePhase($C,$Row){$C.received+= [string]$Row.mode}
    function Publish-V3RoutineOriginalReceipt($C,[string]$Mode,$Result){$C.published+= $Mode}
+   function Publish-V3RoutineOperationObservation($C,$Result,$Timings){Need ($Timings.Count -eq 4) 'ROUTINE_PHASE_TIMING_COUNT';return [pscustomobject]@{paper_operational_claimed=$false}}
    $fixture.calls=@()
    $null=Invoke-V3PaperSignedPhaseChain $p $commit $root 'fixture' ('c'*64) $null '' 1 -Coordinator $coordinator
    Need (($coordinator.received -join '|') -ceq ($modes -join '|') -and
