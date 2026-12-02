@@ -112,9 +112,13 @@ def quote_tape(directory, series_id, *, native_capture=False):
 
 def archived_quote_tape(archive, series_id):
     with zipfile.ZipFile(archive) as original:
-        members = [m for m in original.infolist() if m.filename.startswith("quotes/")]
-        if len(members) > 7200 or any(m.file_size > 4096 for m in members):
-            raise ValueError("Archived quote capacity exceeded")
+        members = [m for m in original.infolist() if m.filename.replace(chr(92),"/").startswith("quotes/")]
+        manifest = json.loads(original.read("manifest.json"))
+        if (len(members) > 7200 or len({m.filename for m in members}) != len(members)
+                or len(members) != manifest.get("quote_count", 0)
+                or any(m.file_size > 4096 or
+                       re.fullmatch(r"quotes/[a-f0-9]{64}\.quote",m.filename) is None for m in members)):
+            raise ValueError("Archived quote inventory or capacity invalid")
         return _quote_records(((Path(m.filename).stem,original.read(m)) for m in members),series_id)
 
 
@@ -143,6 +147,8 @@ def augment(old, source, out):
             if name not in names:
                 additions.append((name,raw))
         quotes = [name for name in names if name.startswith("quotes/")]
+        if len(quotes) > 7200:
+            raise ValueError("Existing quote archive capacity exceeded")
         for path in sorted(source.glob("*.quote")):
             name = "quotes/"+path.name
             if name in names:
