@@ -823,6 +823,65 @@ def _research_capture(*, inv, series_id, capture_dir, capture, clock_now, budget
             "coverage_complete_not_proven": True}
 
 
+def quote_capture_observer(capture_dir):
+    """Write bounded immutable quote evidence alongside existing native captures."""
+    remaining = None
+
+    def record(row):
+        nonlocal remaining
+        if remaining is None:
+            remaining = 7200
+            for _ in capture_dir.glob("*.quote"):
+                remaining -= 1
+                if remaining <= 0:
+                    break
+        if remaining <= 0:
+            raise OSError("Paper quote observation capacity exhausted")
+        raw = (json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+        target = capture_dir / (hashlib.sha256(raw).hexdigest() + ".quote")
+        try:
+            with target.open("xb") as handle:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            remaining -= 1
+        except FileExistsError:
+            if _regular(target, 4096) != raw:
+                raise ValueError("Immutable quote digest collision")
+
+    return record
+
+
+def _observe_closed_positions(*, inv, series_id, capture_dir, ticker, authorize_candidate,
+                              clock_now, max_quote_age_seconds, observer, monotonic, deadline):
+    """Observe one closed Paper candidate per sweep within the research budget."""
+    now = clock(clock_now())
+    due = []
+    for cid in inv["closed"]:
+        rows = inv["by"][cid]
+        fill = _one(rows, "PAPER_FILL")
+        terminal = _one(rows, "PAPER_EXIT")
+        if not (clock(terminal["known_at_utc"]) < now <= clock(fill["known_at_utc"]) + timedelta(hours=72)):
+            continue
+        due.append((cid, fill))
+    if not due or monotonic() >= deadline:
+        return
+    due.sort()
+    # Rotate through candidates without maintaining a second state store.
+    cid, fill = due[int(now.timestamp() // 60) % len(due)]
+    source = candidate_capture(capture_dir, series_id, cid, fill["pair"], fill["event_time_utc"])
+    if authorize_candidate(source).get("can_tick") is not True or monotonic() >= deadline:
+        return
+    started = clock_now()
+    raw = ticker(source["altname"])
+    finished = clock_now()
+    quote = _quote(raw, started, finished, fill["pair"], max_quote_age_seconds)
+    observer({"kind": "R7_ACCEPTED_SWEEP_QUOTE_V1", "series_id": series_id,
+              "candidate_id": cid, "pair": fill["pair"], "at_utc": finished,
+              "observed_at_utc": quote["observed_at"].isoformat(),
+              "bid": quote["bid"], "ask": quote["ask"]})
+
+
 def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_file: Path,
                        clock_now: Callable, ticker: Callable, capture: Callable,
                        authorize_candidate: Callable, _capability=None,
@@ -830,7 +889,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                        stage2_policies: dict | None = None, partial_policies: dict | None = None,
                        initial_budget_eur=None, exit_policies: dict | None = None, execution_contract: dict | None = None,
                        require_shared_paper_budget: bool=False, shared_budget_projection: dict | None=None, monotonic=time.monotonic,
-                       quote_observer: Callable | None = None) -> dict:
+                       quote_observer: Callable | None = None, observe_after_exit: bool = False) -> dict:
     """One call from the existing authenticated/locked FOLLOWUP wrapper.
 
     All positions are attempted before any research capture. No model or Cloud
@@ -1039,6 +1098,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
         0 <= (moment - clock(r["last_valid_quote_at_utc"])).total_seconds() <= max_quote_age_seconds
         for r in results if r["remaining_qty"] > 0)
     research = {"status": "SKIPPED_PROTECTION_PRIORITY", "coverage_complete_not_proven": True}
+    research_deadline = monotonic() + capture_budget_seconds if observe_after_exit else None
     if complete and capture_budget_seconds > 0:
         try:
             research = _research_capture(inv=after, series_id=series_id, capture_dir=capture_dir, capture=capture,
@@ -1073,6 +1133,14 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             except Exception:
                 # The optional observer must never overturn the completed protection sweep.
                 observation_failures += 1
+    if complete and quote_observer is not None and observe_after_exit and capture_budget_seconds > 0:
+        try:
+            _observe_closed_positions(inv=after, series_id=series_id, capture_dir=capture_dir,
+                                      ticker=ticker, authorize_candidate=authorize_candidate,
+                                      clock_now=clock_now, max_quote_age_seconds=max_quote_age_seconds,
+                                      observer=quote_observer, monotonic=monotonic, deadline=research_deadline)
+        except Exception:
+            observation_failures += 1
     return {"kind": "V3_NATIVE_POSITION_PROTECTION_CANDIDATE_V1", "series_id": series_id,
             "checked_at_utc": final.isoformat(), "positions": results,
             "position_checks_complete": complete, "strategy_checks_complete": strategy_complete,

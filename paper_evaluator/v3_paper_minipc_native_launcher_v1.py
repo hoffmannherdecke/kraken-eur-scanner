@@ -388,7 +388,8 @@ def dispatch_one_owned_paper_phase(*, phase: str,
         max_scanner_candidates: int | None = None,
         position_sweep: bool = False,
         position_execution_contract: dict | None = None,
-        require_shared_paper_budget: bool = False) -> dict[str, Any]:
+        require_shared_paper_budget: bool = False,
+        observe_position_quotes: bool = False) -> dict[str, Any]:
     """Dispatch exactly ONE phase to its existing locked release-bound worker.
 
     The caller must independently verify actual Windows Task/PID ownership,
@@ -476,6 +477,8 @@ def dispatch_one_owned_paper_phase(*, phase: str,
         if source_fetch is not None: params["fetch"] = source_fetch
         if source_ticker is not None: params["ticker"] = source_ticker
         if position_sweep: params["position_sweep"] = True
+        if observe_position_quotes and position_sweep:
+            params["observe_position_quotes"] = True
         if require_shared_paper_budget: params["require_shared_paper_budget"] = True
         if position_execution_contract is not None:
             if not position_sweep:
@@ -2652,7 +2655,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             release_root=Path(spec["release_root"]), release_packet=packet,
             original_cloud_relay_token=token, candidate=candidate,
             preflight=preflight, **{**params, "phase": phase,
-                **({"position_sweep": True} if position_sweep else {})})
+                **({"position_sweep": True, "observe_position_quotes": unbounded} if position_sweep else {})})
 
     # The fixed State lock excludes a second Task process for its whole
     # lifetime. Each phase additionally keeps its original journal lock and

@@ -87,9 +87,9 @@ def observe_sweep(native, observation_dir, **kwargs):
     return sweep
 
 
-def quote_tape(directory, series_id):
+def quote_tape(directory, series_id, *, native_capture=False):
     grouped = defaultdict(dict)
-    for path in sorted(directory.glob("*.json")):
+    for path in sorted(directory.glob("*.quote") if native_capture else directory.glob("*.json")):
         raw = path.read_bytes()
         if path.stem != hashlib.sha256(raw).hexdigest():
             raise ValueError("Observation hash mismatch")
