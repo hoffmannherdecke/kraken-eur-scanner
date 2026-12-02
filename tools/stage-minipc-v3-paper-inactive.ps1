@@ -3,7 +3,9 @@ param(
   [Parameter(Mandatory=$true)][string]$ExpectedSourceSha,
   [string]$TradingRoot=(Join-Path $env:USERPROFILE 'Trading'),
   [switch]$Stage,
-  [string]$Confirm=''
+  [string]$Confirm='',
+  [switch]$CanonicalGitBytes,
+  [string]$RoutineSeriesId=''
 )
 # Original Issue #99: ONE-SHOT, source-only, INACTIVE V3 Paper release stage.
 # Default is READ-ONLY. This is not a launcher, updater, task installer, Cloud
@@ -30,6 +32,9 @@ function Fingerprint([string]$FilePath) {
 }
 
 Need ($ExpectedSourceSha -cmatch '^[0-9a-f]{40}$') 'exact reviewed source SHA required'
+Need (-not $CanonicalGitBytes -or $Stage) 'canonical bytes require explicit source-only staging'
+Need (-not $RoutineSeriesId -or ($Stage -and $CanonicalGitBytes -and
+      $RoutineSeriesId -cmatch '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$')) 'exact routine series and canonical stage required'
 Need (Test-Path -LiteralPath $SourceRoot -PathType Container) 'independent source checkout missing'
 Need (Test-Path -LiteralPath $TradingRoot -PathType Container) 'Trading root missing'
 $source=[IO.Path]::GetFullPath((Resolve-Path -LiteralPath $SourceRoot).ProviderPath)
@@ -203,10 +208,119 @@ foreach($item in $manifest){
   Copy-Item -LiteralPath $origin -Destination $destination -ErrorAction Stop
   Need ((Fingerprint $destination) -ceq [string]$item.sha256) 'staged source checksum mismatch'
 }
+if($CanonicalGitBytes){
+ # Canonical tracked Git blobs, not checkout-dependent Windows line endings.
+ # Only the already selected files in the newly created inactive stage.
+ $code=@'
+import hashlib, json, os, re, subprocess, sys
+from pathlib import Path
+src, target, commit = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+paths = sys.argv[4:]
+def need(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+need(re.fullmatch(r'[0-9a-f]{40}', commit) is not None, 'commit')
+need(20 <= len(paths) <= 350 and len(set(paths)) == len(paths), 'inventory')
+need(all(re.fullmatch(r'[A-Za-z0-9_./-]+', p) and not p.startswith('/') and
+         '..' not in p.split('/') and '//' not in p for p in paths), 'paths')
+def git(*args):
+    return subprocess.check_output(['git', '-C', str(src), *args], timeout=120)
+need(git('rev-parse', 'HEAD').decode().strip() == commit, 'source HEAD')
+tree = {}
+for item in git('ls-tree', '-r', '-z', commit, '--', *paths).split(b'\0'):
+    if not item:
+        continue
+    meta, name = item.split(b'\t', 1)
+    mode, kind, pin = meta.decode('ascii').split()
+    rel = name.decode('ascii')
+    need(mode in ('100644', '100755') and kind == 'blob' and
+         re.fullmatch(r'[0-9a-f]{40}', pin) and rel not in tree, 'regular tracked blob required')
+    tree[rel] = pin
+need(set(tree) == set(paths), 'exact blob inventory')
+proc = subprocess.Popen(['git', '-C', str(src), 'cat-file', '--batch'],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+rows = []
+try:
+    for rel in paths:
+        pin = tree[rel]
+        proc.stdin.write((pin+'\n').encode('ascii'))
+        proc.stdin.flush()
+        hdr = proc.stdout.readline(256).decode('ascii').split()
+        need(len(hdr) == 3 and hdr[:2] == [pin, 'blob'], 'blob header')
+        length = int(hdr[2])
+        need(0 < length <= 524288, 'bounded blob')
+        raw = proc.stdout.read(length)
+        need(len(raw) == length and proc.stdout.read(1) == b'\n', 'blob size')
+        need(hashlib.sha1(('blob %d' % length).encode()+b'\0'+raw).hexdigest() == pin, 'git blob digest')
+        out = target / rel
+        need(not any(p.is_symlink() or getattr(p, 'is_junction', lambda: False)()
+                     for p in (out, *out.parents)) and out.is_file(), 'unsafe stage path')
+        if out.read_bytes() != raw:
+            temp = out.with_name(out.name + '.canonical.tmp')
+            with temp.open('xb') as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp, out)
+        rows.append({'relative_path':rel,'sha256':hashlib.sha256(raw).hexdigest()})
+    proc.stdin.close()
+    need(proc.wait(timeout=30) == 0, 'git batch read')
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+print(json.dumps(rows, separators=(',', ':')))
+'@
+ $wire=@($code | & ([string]$python.Source) -I -B - $source $target $ExpectedSourceSha @selected)
+ Need ($LASTEXITCODE -eq 0 -and $wire.Count -eq 1) 'canonical tracked blob staging failed'
+ $canonical=@(($wire[0] | ConvertFrom-Json))
+ Need ($canonical.Count -eq $selected.Count) 'canonical stage inventory incomplete'
+ $report.source_manifest=$canonical
+ foreach($row in $canonical){
+  Need ((Fingerprint (Join-Path $target $row.relative_path)) -ceq [string]$row.sha256) 'canonical staged bytes differ'
+ }
+ $stagedClosure=@(& ([string]$python.Source) -B (Join-Path $target 'tools/v3_experimental_paper_technical_gate.py') --source-closure-readonly --source-root $target)
+ Need ($LASTEXITCODE -eq 0 -and $stagedClosure) 'canonical source closure failed'
+ $c=($stagedClosure -join [Environment]::NewLine)|ConvertFrom-Json
+ Need ($c.static_local_import_closure_complete -eq $true -and $c.paper_release_authorized -eq $false -and
+       [string]$c.candidate_transitive_source_sha256 -cmatch '^[a-f0-9]{64}$' -and
+       [int]$c.candidate_transitive_file_count -eq $closureFiles.Count) 'canonical closure incomplete'
+ $pins=@{};foreach($row in $canonical){$pins[[string]$row.relative_path]=[string]$row.sha256}
+ $actualClosure=@(foreach($row in $c.candidate_transitive_files){
+  Need ($pins.ContainsKey([string]$row[0]) -and $pins[[string]$row[0]] -ceq [string]$row[1]) 'canonical closure byte drift'
+  [string]$row[0]
+ })
+ Need ((@($actualClosure|Sort-Object)-join '|') -ceq (@($closureFiles|Sort-Object)-join '|')) 'canonical dependency set drift'
+ $report.static_transitive_closure_sha256=[string]$c.candidate_transitive_source_sha256
+}
 $report.status='STAGED_INACTIVE_CODE_ONLY_NOT_INSTALLED'
 [IO.File]::WriteAllText(
   (Join-Path $target 'v3-paper-inactive-source-manifest.json'),
   (($report | ConvertTo-Json -Depth 7)+[Environment]::NewLine),
   [Text.UTF8Encoding]::new($false)
 )
-$report | ConvertTo-Json -Depth 7
+if($RoutineSeriesId){
+ $native=Join-Path $trading 'Runtime\kraken-eur-scanner-venv\Scripts\python.exe'
+ Need ((Fingerprint $native) -ceq '72b29481593c5da37c99248c82777fbfb56217ea7809b771bc760d0a9ecb179b') 'original runtime interpreter identity'
+ $clock=[Diagnostics.Stopwatch]::StartNew()
+ $identity=@(& $native -I -B (Join-Path $target 'paper_evaluator/v3_paper_minipc_native_launcher_v1.py') --runtime-identity-readonly --expected-source-sha $ExpectedSourceSha --proposed-v3-series $RoutineSeriesId)
+ Need ($LASTEXITCODE -eq 0 -and $identity.Count -eq 1) 'native readonly identity failed'
+ $id=$identity[0]|ConvertFrom-Json
+ $pin=Fingerprint (Join-Path $target 'v3-paper-inactive-source-manifest.json')
+ Need ($id.repo_sha -ceq $ExpectedSourceSha -and $id.successor_series_id -ceq $RoutineSeriesId -and
+       $id.code_identity.source_manifest_sha256 -ceq $pin -and
+       $id.paper_release_authorized -eq $false -and $id.cloud_cas_performed -eq $false) 'readonly runtime identity mismatch'
+ $evidence=Join-Path $stageParent ('V3R7-NACHWEISE-'+$ExpectedSourceSha.Substring(0,12))
+ if(-not (Test-Path -LiteralPath $evidence)){[void](New-Item -ItemType Directory -Path $evidence -ErrorAction Stop)}
+ $item=Get-Item -LiteralPath $evidence -Force -ErrorAction Stop
+ Need ($item.PSIsContainer -and -not [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'unsafe evidence root'
+ $identityFile=Join-Path $evidence 'runtime-identity.json'
+ $identityBytes=[Text.UTF8Encoding]::new($false,$true).GetBytes([string]$identity[0])
+ $stream=[IO.File]::Open($identityFile,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+ try{$stream.Write($identityBytes,0,$identityBytes.Length);$stream.Flush($true)}finally{$stream.Dispose()}
+ $report['runtime_identity_path']=$identityFile
+ $report['manifest_sha256']=$pin
+ $report['runtime_identity']=$id
+ $report['identity_measurement_seconds']=[math]::Round($clock.Elapsed.TotalSeconds,1)
+}
+$report | ConvertTo-Json -Depth 30

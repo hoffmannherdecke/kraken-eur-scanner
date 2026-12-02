@@ -2,7 +2,7 @@
 # Default is local inventory only. No implicit installation, STOP, CAS or Paper.
 [CmdletBinding()]
 param(
- [ValidateSet('Inventory','PaperInventory','InstallCloud','InstallExpiredStage4Abort','ReadbackCloud','OriginalhostAbortRestore','OriginalhostReconcile','Stage4Epoch','PaperOpenEpoch','PaperSealEpoch','GateAAbort','GateAReadback','PaperPrepare','PaperStop','PaperCas','InstallPaperCas','PaperActivate','PaperRollback','PaperPostStopFenceArchive','PaperPostArchiveRestore','PaperHostReadback','PaperRuntimeBootstrap','PaperResume','PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperSameSeriesRestore','PaperSameSeriesChain','PaperRoutineRestart','PaperSignPositionParameters','PaperStagePositionParameters','PaperRoutineUpdate','PaperRoutineUpdateNotebook')][string]$Mode='Inventory',
+ [ValidateSet('Inventory','PaperInventory','InstallCloud','InstallExpiredStage4Abort','ReadbackCloud','OriginalhostAbortRestore','OriginalhostReconcile','Stage4Epoch','PaperOpenEpoch','PaperSealEpoch','GateAAbort','GateAReadback','PaperPrepare','PaperStop','PaperCas','InstallPaperCas','PaperActivate','PaperRollback','PaperPostStopFenceArchive','PaperPostArchiveRestore','PaperHostReadback','PaperRuntimeBootstrap','PaperResume','PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperSameSeriesRestore','PaperSameSeriesChain','PaperRoutineRestart','PaperSignPositionParameters','PaperStagePositionParameters','PaperRoutineUpdate','PaperRoutineUpdateNotebook','PaperRoutinePrepare')][string]$Mode='Inventory',
  [string]$PackageRoot=(Split-Path $PSScriptRoot -Parent),
  [string]$ApprovalJson='', [string]$ApprovalCms='', [string]$ExpectedReleaseCommit='',
  [string]$AuthorityAdmissionJson='', [string]$ExpectedAuthorityAdmissionSha256='',
@@ -23,7 +23,7 @@ param(
  [ValidateRange(1,3600)][int]$ChainWaitSeconds=1800,
  [string]$ParameterUpdateJson='', [string]$ParameterPayloadJson='', [string]$ParameterOutputJson='',
  [string]$RoutineReleaseId='', [string]$ExpectedPrecommitPlanSha256='',
- [string]$RoutineSignerAdmissionUrl=''
+ [string]$RoutineSignerAdmissionUrl='', [switch]$RoutineNotebookStageFromHandoff
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -209,7 +209,7 @@ function Invoke-V3PaperSignedPhaseChain {
   PaperSameSeriesRebind='V3_SAME_SERIES_CAS_RETURNED_INDEPENDENT_READER_REQUIRED';
   PaperSameSeriesPrepareStart='V3_SAME_SERIES_DISABLED_START_PREPARED_V1';
   PaperActivate='V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1'}
- $completed=@()
+ $completed=@();$timings=@()
  foreach($row in $rows){
   $phase=[string]$row.mode
   $phaseClock=[Diagnostics.Stopwatch]::StartNew()
@@ -274,6 +274,7 @@ function Invoke-V3PaperSignedPhaseChain {
    if($phase -ceq 'PaperSameSeriesRebind' -and $result.retry_authorized -ne $false){throw 'V3_CHAIN_REBIND_RESULT_HOLD'}
    if($null -ne $Coordinator){Publish-V3RoutineOriginalReceipt $Coordinator $phase $result}
    $completed+= $phase
+   $timings+= [pscustomobject]@{phase=$phase;native_seconds=[math]::Round($nativeClock.Elapsed.TotalSeconds,1);total_seconds=[math]::Round($phaseClock.Elapsed.TotalSeconds,1)}
    Write-Host ('V3_CHAIN_RETURNED '+$phase+' / native '+[math]::Round($nativeClock.Elapsed.TotalSeconds,1)+' s / phase total '+[math]::Round($phaseClock.Elapsed.TotalSeconds,1)+' s')
   }catch{
    # A dispatched operation may already have effects. Do not retry,
@@ -281,9 +282,11 @@ function Invoke-V3PaperSignedPhaseChain {
    throw ('V3_CHAIN_HOLD_NO_RETRY '+$phase+': '+$_.Exception.Message)
   }finally{foreach($lease in $leases){$lease.Dispose()}}
  }
+ $operation=$null
+ if($null -ne $Coordinator){$operation=Publish-V3RoutineOperationObservation $Coordinator $result $timings}
  return [pscustomobject]@{kind='V3_PAPER_SIGNED_PHASE_CHAIN_RETURNED_V1';release_id=$Plan.release_id;
   release_commit=$Commit;series_id=$Plan.series_id;completed_phases=$completed;
-  native_start_readback=$result;retry_authorized=$false;paper_operational_claimed=$false}
+  native_start_readback=$result;phase_timings=$timings;operation_observation=$operation;retry_authorized=$false;paper_operational_claimed=$false}
 }
 
 # Routine re-start of a previously healthy or exactly protected-deferred,
@@ -574,35 +577,84 @@ if($Mode -ceq 'PaperRoutineRestart'){
  return
 }
 
-if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook')){
- if($RoutineReleaseId -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$' -or
-    $ExpectedPrecommitPlanSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook','PaperRoutinePrepare')){
+ if($ExpectedReleaseCommit -cnotmatch '^[a-f0-9]{40}$' -or
+    ($RoutineReleaseId -and $RoutineReleaseId -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$') -or
+    ($ExpectedPrecommitPlanSha256 -and $ExpectedPrecommitPlanSha256 -cnotmatch '^[a-f0-9]{64}$') -or
     ($ExpectedAuthorityAdmissionSha256 -and $ExpectedAuthorityAdmissionSha256 -cnotmatch '^[a-f0-9]{64}$') -or
-    $ExpectedReleaseCommit -cnotmatch '^[a-f0-9]{40}$' -or
     $ApprovalJson -or $ApprovalCms -or $RuntimeSpecJson -or $HostReceiptJson -or $HostReceiptCms -or
     $ChainPlanJson -or $ExpectedChainPlanSha256 -or $ReplaceExistingCas -or $RequireFreshAftercare){
   throw 'V3_ROUTINE_EXACT_RELEASE_INPUTS_REQUIRED'
- }
- if($Mode -ceq 'PaperRoutineUpdate'){
-  if(-not $PaperPlanJson -or $null -eq $PostgresPassword -or
-     ([bool]$AuthorityAdmissionJson -ne [bool]$ExpectedAuthorityAdmissionSha256) -or
-     ($AuthorityAdmissionJson -and $RoutineSignerAdmissionUrl)){throw 'V3_ROUTINE_ORIGINAL_HOST_INPUTS_REQUIRED'}
-  $role='MiniPC'
- }else{
-  if($PaperPlanJson -or $AuthorityAdmissionJson -or $PostgresPassword -or $RoutineSignerAdmissionUrl){throw 'V3_ROUTINE_NOTEBOOK_INPUT_SCOPE_HOLD'}
-  $role='Notebook'
  }
  if([IO.Path]::GetFullPath($PSScriptRoot) -cne (Join-Path ([IO.Path]::GetFullPath($PackageRoot)) 'tools')){
   throw 'V3_ROUTINE_OPERATOR_PACKAGE_HOLD'
  }
  . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
  . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
+ if($Mode -ceq 'PaperRoutinePrepare'){
+  if($RoutineReleaseId -or $ExpectedPrecommitPlanSha256 -or $ExpectedAuthorityAdmissionSha256 -or
+     $PaperPlanJson -or $AuthorityAdmissionJson -or $PostgresPassword -or $RoutineSignerAdmissionUrl -or
+     $RoutineNotebookStageFromHandoff){throw 'V3_ROUTINE_PREPARATION_SOURCE_ONLY_INPUT_HOLD'}
+  Initialize-V3RoutineReleasePreparation $PackageRoot $ExpectedReleaseCommit | ConvertTo-Json -Depth 30 -Compress
+  return
+ }
+ if($Mode -ceq 'PaperRoutineUpdate'){
+  if($null -eq $PostgresPassword -or $RoutineNotebookStageFromHandoff -or
+     ([bool]$PaperPlanJson -ne [bool]$ExpectedPrecommitPlanSha256) -or
+     ([bool]$AuthorityAdmissionJson -ne [bool]$ExpectedAuthorityAdmissionSha256) -or
+     ($AuthorityAdmissionJson -and $RoutineSignerAdmissionUrl) -or
+     ($AuthorityAdmissionJson -and -not $PaperPlanJson)){throw 'V3_ROUTINE_ORIGINAL_HOST_INPUTS_REQUIRED'}
+  if(-not $RoutineReleaseId){$RoutineReleaseId='V3-ONETIME-'+[guid]::NewGuid().ToString('N')}
+  Write-Host ('Gemeinsamer Release: '+$RoutineReleaseId+' / '+$ExpectedReleaseCommit)
+  if(-not $PaperPlanJson){
+   $prep=(Get-V3RoutineHandoffDirectory 'MiniPC' $RoutineReleaseId)+'-READONLY-PREPARATION'
+   if(Test-Path -LiteralPath $prep){throw 'V3_ROUTINE_PREPARATION_HANDOFF_REPLAY_HOLD'}
+   Write-Host 'NOTEBOOK jetzt einmalig mit demselben Release starten; die vorbereitende Cloud-Lesung erfolgt automatisch.'
+   try{
+    $prepared=Initialize-V3RoutineReleasePreparation $PackageRoot $ExpectedReleaseCommit $RoutineReleaseId $ChainWaitSeconds
+    Write-V3RoutineNewBytes (Join-Path $prep 'preparation.completed.json') (ConvertTo-V3RoutineBytes @{
+     release_id=$RoutineReleaseId;release_commit=$ExpectedReleaseCommit;status=[string]$prepared.status})
+    if([string]$prepared.status -cne 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY'){
+     $prepared | ConvertTo-Json -Depth 30 -Compress
+     return
+    }
+    $PaperPlanJson=[string]$prepared.precommit_plan_path
+    $ExpectedPrecommitPlanSha256=[string]$prepared.precommit_plan_sha256
+   }catch{
+    if(Test-Path -LiteralPath $prep -PathType Container){
+     try{Write-V3RoutineNewBytes (Join-Path $prep 'preparation.completed.json') (ConvertTo-V3RoutineBytes @{
+      release_id=$RoutineReleaseId;release_commit=$ExpectedReleaseCommit;status='PREPARATION_READONLY_FAILED'})}catch{}
+    }
+    throw
+   }
+  }
+  $role='MiniPC'
+ }else{
+  if(-not $RoutineReleaseId -or $PaperPlanJson -or $AuthorityAdmissionJson -or $PostgresPassword -or $RoutineSignerAdmissionUrl){throw 'V3_ROUTINE_NOTEBOOK_INPUT_SCOPE_HOLD'}
+  if($RoutineNotebookStageFromHandoff){
+   if($env:COMPUTERNAME -ieq 'MINI-PC'){throw 'V3_ROUTINE_INDEPENDENT_NOTEBOOK_REQUIRED'}
+   $head=@(& git -C $PackageRoot rev-parse HEAD)
+   if($LASTEXITCODE -ne 0 -or $head.Count -ne 1 -or ([string]$head[0]).Trim() -cne $ExpectedReleaseCommit){throw 'V3_ROUTINE_NOTEBOOK_BOOTSTRAP_SOURCE_HOLD'}
+   $dirty=@(& git -C $PackageRoot status --porcelain --untracked-files=normal)
+   if($LASTEXITCODE -ne 0 -or $dirty.Count){throw 'V3_ROUTINE_NOTEBOOK_BOOTSTRAP_DIRTY_HOLD'}
+   if(-not (Read-V3RoutinePreparationOnNotebook $PackageRoot $ExpectedReleaseCommit $RoutineReleaseId $CaFile $ChainWaitSeconds)){return}
+   $local=Import-V3RoutineNotebookPackage $ExpectedReleaseCommit $RoutineReleaseId $ExpectedPrecommitPlanSha256 $ExpectedAuthorityAdmissionSha256 $ChainWaitSeconds
+   $exe=Join-Path $PSHOME 'powershell.exe'
+   if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){$exe=Join-Path $PSHOME 'pwsh.exe'}
+   if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){throw 'V3_ROUTINE_NOTEBOOK_LOCAL_SHELL_HOLD'}
+   & $exe -NoProfile -ExecutionPolicy RemoteSigned -File (Join-Path $local.root 'tools/v3-one-time-release.ps1') -Mode PaperRoutineUpdateNotebook -PackageRoot $local.root -ExpectedReleaseCommit $ExpectedReleaseCommit -RoutineReleaseId $RoutineReleaseId -ExpectedPrecommitPlanSha256 $local.prepin -ExpectedAuthorityAdmissionSha256 $local.admissionpin -CaFile $CaFile -ChainWaitSeconds $ChainWaitSeconds
+   if($LASTEXITCODE -ne 0){throw 'V3_ROUTINE_NOTEBOOK_NATIVE_OPERATOR_HOLD'}
+   return
+  }
+  if(-not $ExpectedPrecommitPlanSha256){throw 'V3_ROUTINE_NOTEBOOK_EXACT_PRECOMMIT_PIN_REQUIRED'}
+  $role='Notebook'
+ }
  Invoke-V3RoutineCoordinatedRelease $role $PackageRoot $ExpectedReleaseCommit $RoutineReleaseId $ExpectedPrecommitPlanSha256 `
   $ExpectedAuthorityAdmissionSha256 $PaperPlanJson $AuthorityAdmissionJson $PostgresPassword $CaFile $ChainWaitSeconds $RoutineSignerAdmissionUrl |
   ConvertTo-Json -Depth 24 -Compress
  return
 }
-if($RoutineReleaseId -or $ExpectedPrecommitPlanSha256 -or $RoutineSignerAdmissionUrl){throw 'V3_ROUTINE_INPUTS_OUTSIDE_MODE'}
+if($RoutineReleaseId -or $ExpectedPrecommitPlanSha256 -or $RoutineSignerAdmissionUrl -or $RoutineNotebookStageFromHandoff){throw 'V3_ROUTINE_INPUTS_OUTSIDE_MODE'}
 if($Mode -eq 'PaperSameSeriesChain'){
  if($ExpectedChainPlanSha256 -cnotmatch '^[a-f0-9]{64}$' -or -not $ChainPlanJson -or
     $ReplaceExistingCas -or $RequireFreshAftercare -or $ApprovalJson -or $ApprovalCms -or

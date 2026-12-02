@@ -1924,5 +1924,127 @@ class SameSeriesRuntimeTransitionTests(unittest.TestCase):
         self.assertTrue(self.validate(self.series))
 
 
+class R7RoutinePreparationTests(unittest.TestCase):
+    """Synthetic file fixtures only; not original-host release evidence."""
+
+    @staticmethod
+    def raw(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+    def pin(self, value):
+        return hashlib.sha256(self.raw(value)).hexdigest()
+
+    def test_canonical_stage_uses_git_blob_not_windows_checkout_bytes(self):
+        text = (ROOT / "tools/stage-minipc-v3-paper-inactive.ps1").read_text(encoding="utf-8")
+        start = text.index("# Canonical tracked Git blobs")
+        program = text[start:].split("$code=@'\n", 1)[1].split("\n'@", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            src=Path(tmp)/"source"; target=Path(tmp)/"stage"; src.mkdir();target.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git","-C",str(src),*args],stderr=subprocess.DEVNULL).decode().strip()
+            git("init")
+            git("config","core.autocrlf","false")
+            git("config","user.email","fixture@example.invalid")
+            git("config","user.name","Offline fixture")
+            paths=["file%d.txt"%i for i in range(20)]
+            for rel in paths:
+                (src/rel).write_bytes(b"canonical\n")
+                (target/rel).write_bytes(b"canonical\r\n")
+            git("add",*paths);git("commit","-m","fixture")
+            commit=git("rev-parse","HEAD")
+            result=subprocess.run([sys.executable,"-I","-B","-",str(src),str(target),commit,*paths],
+                                  input=program.encode(),capture_output=True,timeout=60,check=True)
+            rows=json.loads(result.stdout)
+            self.assertEqual(len(rows),20)
+            for row in rows:
+                self.assertEqual((target/row["relative_path"]).read_bytes(),b"canonical\n")
+                self.assertEqual(row["sha256"],hashlib.sha256(b"canonical\n").hexdigest())
+            self.assertEqual(git("status","--porcelain"),"")
+
+    def test_exact_prior_scope_and_no_generic_recovery(self):
+        g = technical_gate
+        series = "PAPER-V3-20261124T140152Z"
+        rows = [dict(id=k, sha256=v) for k,v in g._R7_ROUTINE_ORIGINALS.items()]
+        rows.append(dict(id="V3_SINGLE_WRITER_FENCE_CLOUD_CAS_DRYRUN", sha256="1"*64))
+        previous = dict(same_series_runtime_transition=dict(kind="V3_SAME_SERIES_RUNTIME_TRANSITION_V1",
+                        series_id=series,next=g._R7_ROUTINE_FIRST_PARENT), experimental_paper_technical_proofs=rows)
+        t = dict(kind="V3_SAME_SERIES_RUNTIME_TRANSITION_V1", series_id=series,
+                 previous=g._R7_ROUTINE_FIRST_PARENT, previous_release_packet_sha256=self.pin(previous))
+        with patch.object(g,"_R7_ROUTINE_FIRST_PARENT_PACKET",self.pin(previous)):
+            self.assertEqual(g._r7_routine_anchor(previous,t,series),g._R7_FAILED_ACTIVATION_ANCHOR)
+        self.assertIsNone(g._r7_routine_anchor(previous,t,series))
+        previous["routine_original_scope_reuse"]=g._R7_ROUTINE_REUSE_KIND
+        t["previous_release_packet_sha256"]=self.pin(previous)
+        self.assertIsNotNone(g._r7_routine_anchor(previous,t,series))
+        packet=dict(routine_original_scope_reuse=g._R7_ROUTINE_REUSE_KIND,
+                    same_series_runtime_transition=t)
+        self.assertTrue(g._r7_routine_scope_requested(packet,series))
+        self.assertFalse(g._r7_routine_scope_requested(packet,"PAPER-V3-20261202T000000Z"))
+        previous["experimental_paper_technical_proofs"][0]["sha256"]="0"*64
+        t["previous_release_packet_sha256"]=self.pin(previous)
+        self.assertIsNone(g._r7_routine_anchor(previous,t,series))
+
+    def test_preparation_preserves_originals_and_holds_without_current_witness(self):
+        g=technical_gate
+        series="PAPER-V3-20261124T140152Z"
+        with tempfile.TemporaryDirectory() as tmp:
+            staging=Path(tmp)/"Staging"; staging.mkdir()
+            old_commit="a"*40; new_commit="b"*40
+            old=staging/("V3Paper-INACTIVE-"+old_commit[:12])
+            stage=staging/("V3Paper-INACTIVE-"+new_commit[:12])
+            operator="tools/v3-one-time-release.ps1"
+            paths=[operator]+["tools/fixture%d.py"%n for n in range(19)]
+            def make_stage(root,commit,change):
+                rows=[]
+                for rel in paths:
+                    raw=(b"changed" if change and rel==operator else b"retained")
+                    f=root/rel;f.parent.mkdir(parents=True,exist_ok=True);f.write_bytes(raw)
+                    rows.append(dict(relative_path=rel,sha256=hashlib.sha256(raw).hexdigest()))
+                manifest=dict(source_git_sha=commit,source_manifest=rows)
+                (root/"v3-paper-inactive-source-manifest.json").write_bytes(self.raw(manifest))
+                return self.pin(manifest)
+            old_pin=make_stage(old,old_commit,False)
+            new_pin=make_stage(stage,new_commit,True)
+            prev=dict(repo_sha=old_commit,bundle_sha256="c"*64,strategy_sha256="d"*64,manifest_sha256=old_pin)
+            code=dict(source_manifest_sha256=new_pin)
+            strategy=dict(policy_utf8_sha256="e"*64)
+            identity=dict(repo_sha=new_commit,successor_series_id=series,code_identity=code,strategy_identity=strategy,
+                          code_fingerprint_sha256=self.pin(code),strategy_fingerprint_sha256=self.pin(strategy),
+                          paper_release_authorized=False,cloud_cas_performed=False)
+            prior_root=staging/"old-evidence";(prior_root/"research").mkdir(parents=True)
+            rows=[];pins={}
+            cas="V3_SINGLE_WRITER_FENCE_CLOUD_CAS_DRYRUN"
+            for name in sorted(PROOFS):
+                raw=("original "+name).encode()
+                rel="research/"+name+".json"
+                (prior_root/rel).write_bytes(raw)
+                pin=hashlib.sha256(raw).hexdigest()
+                rows.append(dict(id=name,sha256=pin,evidence_path=rel,status="VERIFIED_PHYSICAL_OR_CLOUD_E2E"))
+                if name!=cas:pins[name]=pin
+            prior=dict(same_series_runtime_transition=dict(kind="V3_SAME_SERIES_RUNTIME_TRANSITION_V1",series_id=series,next=prev),
+                       routine_original_scope_reuse=g._R7_ROUTINE_REUSE_KIND,
+                       experimental_paper_technical_proofs=rows,strategy_revision="V3-fixture")
+            prior_file=prior_root/"release-packet.VALIDATED-NOT-SIGNED.json"
+            prior_file.write_bytes(self.raw(prior))
+            with patch.object(g,"_R7_ROUTINE_ORIGINALS",pins):
+                result=g.prepare_r7_routine_release_evidence(stage,prior_file,self.pin(prior),identity)
+                self.assertEqual(result["status"],"HOLD_CURRENT_TRANSITION_WITNESS_REQUIRED")
+                self.assertEqual(result["retained_original_proofs"],5)
+                self.assertFalse(result["start_authorized"])
+                self.assertEqual(set(result["source_delta"]),{operator})
+                self.assertEqual(g.prepare_r7_routine_release_evidence(stage,prior_file,self.pin(prior),identity),result)
+                root=Path(result["evidence_directory"])
+                for row in rows:
+                    if row["id"]!=cas:
+                        self.assertEqual((root/row["evidence_path"]).read_bytes(),(prior_root/row["evidence_path"]).read_bytes())
+                self.assertFalse((root/"release-packet.VALIDATED-NOT-SIGNED.json").exists())
+                (root/"research/routine-current-transition.json").write_text("{}",encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    g.prepare_r7_routine_release_evidence(stage,prior_file,self.pin(prior),identity)
+                self.assertFalse((root/"release-packet.VALIDATED-NOT-SIGNED.json").exists())
+                with self.assertRaisesRegex(ValueError,"evidence digest"):
+                    g.prepare_r7_routine_release_evidence(stage,prior_file,"0"*64,identity)
+
+
 if __name__=="__main__":
     unittest.main()

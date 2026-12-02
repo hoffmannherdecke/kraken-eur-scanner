@@ -393,6 +393,53 @@ function Assert-V3SameSeriesFailedActivation($Context,$Plan,$Transition,$Reader,
  }finally{foreach($stream in $leases){$stream.Dispose()}}
 }
 
+# Routine retention authenticates the actual prior signed runtime, not a
+# copied proof packet merely labelled "previous". The existing current
+# physical/Cloud/review witness and all native effect gates remain mandatory.
+function Get-V3RoutineOriginalPredecessor($Plan,$Transition,[string]$OldRoot) {
+ $oldRaw=Read-V3SameSeriesTradingBytes $Plan.previous_plan_path
+ if((Get-V3ReleaseSha256 $oldRaw) -cne [string]$Plan.previous_plan_sha256){throw 'V3_ROUTINE_PRIOR_PLAN_PIN_HOLD'}
+ $old=Read-V3ReleaseJson -ObjectScopedKeys $oldRaw
+ $boot=$old.runtime_bootstrap
+ $inv=Get-V3PaperReleaseInventory $OldRoot
+ $files=Read-V3SameSeriesStage $OldRoot $Transition.previous
+ foreach($rel in $inv.Keys){
+  if(-not $files.ContainsKey($rel) -or $files[$rel] -cne $inv[$rel]){throw 'V3_ROUTINE_PRIOR_ARTIFACT_HOLD'}
+ }
+ $leases=Open-V3ReleasePackageReadLease $OldRoot $inv
+ try{
+  $admission=Read-V3SameSeriesTradingBytes $boot.admission_json
+  $pin=Assert-V3ReleaseAuthorityAdmission $admission $Plan.previous_admission_sha256 $old.repo_sha -AllowPaperRoutineAdmission
+  $raw=Read-V3SameSeriesTradingBytes $boot.approval_json
+  if((Get-V3ReleaseSha256 $raw) -cne [string]$Plan.previous_runtime_approval_sha256){throw 'V3_ROUTINE_PRIOR_CMS_PAYLOAD_HOLD'}
+  $auth=Assert-V3OneTimeReleaseAuthorization -Payload $raw -Cms (Read-V3SameSeriesTradingBytes $boot.approval_cms 32768) -ReviewedAuthorityCertificateSha256 $pin -Scope 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -ExpectedReleaseCommit $old.repo_sha -ExpectedArtifacts $inv
+  Assert-V3PaperRoutineAdmissionCmsBinding (Read-V3ReleaseJson $admission) $auth
+  $b=$auth.claims.bindings
+  if([string]$b.plan_sha256 -cne [string]$Plan.previous_plan_sha256 -or
+     [string]$b.runtime_spec_sha256 -cne [string]$Plan.previous_runtime_spec_sha256){throw 'V3_ROUTINE_PRIOR_SIGNED_PLAN_HOLD'}
+  $spec=Read-V3PaperPinnedJson $Plan.previous_runtime_spec_path $Plan.previous_runtime_spec_sha256
+  Assert-V3PaperRuntimeSpec $spec $old
+  if([string]$spec.kind -cne 'V3_NATIVE_UNBOUNDED_PAPER_RUNTIME_SPEC_V1' -or
+     [string]$spec.paper_plan -cne [string]$Plan.previous_plan_path -or
+     [string]$old.repo_sha -cne [string]$Transition.previous.repo_sha -or
+     [string]$old.bundle_sha256 -cne [string]$Transition.previous.bundle_sha256 -or
+     [string]$old.strategy_sha256 -cne [string]$Transition.previous.strategy_sha256 -or
+     [string]$old.series_id -cne [string]$Transition.series_id){throw 'V3_ROUTINE_PRIOR_RUNTIME_HOLD'}
+  $ctx=[pscustomobject]@{authorization=$auth;commit=$old.repo_sha;plan=$old;fence=(Get-V3PaperFencePath)}
+  $receipt=Read-V3PaperIndependentReceipt $ctx $boot.host_receipt $boot.host_cms $b.host_receipt_sha256
+  $null=Get-V3PaperRepeatedStart $ctx $spec $receipt
+  $activation=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ((Get-V3PaperStateBase $auth.claims.release_id)+'.activate.attempted.json'))
+  if([string]$activation.runtime_approval_sha256 -cne $auth.approval_sha256 -or
+     [string]$activation.post_cas_receipt_sha256 -cne [string]$b.host_receipt_sha256){throw 'V3_ROUTINE_PRIOR_ACTIVATION_HOLD'}
+  $packet=Read-V3SameSeriesTradingBytes $spec.release_packet
+  $sha=Get-V3ReleaseSha256 $packet
+  if($sha -cne [string]$Transition.previous_release_packet_sha256 -or
+     $sha -cne [string]$b.start_authority.runtime_release_packet_file_sha256 -or
+     $sha -cne [string]$b.start_authority.approved_six_proof_release_packet_sha256){throw 'V3_ROUTINE_PRIOR_SIGNED_PACKET_HOLD'}
+  return [pscustomobject]@{plan=$old;spec=$spec;auth=$auth;context=$ctx;packet=$packet;pin=$pin;admission=$admission}
+ }finally{foreach($lease in $leases){$lease.Dispose()}}
+}
+
 function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transition,[hashtable]$Inventory) {
  $gate='tools/v3_experimental_paper_technical_gate.py'
  $newFiles=Read-V3SameSeriesStage $PackageRoot $Transition.next
@@ -415,6 +462,15 @@ function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transiti
  if((Get-V3ReleaseSha256 $packet) -cne [string]$Plan.release_packet_file_sha256 -or
     (Get-V3ReleaseSha256 $transitionBytes) -cne [string]$Plan.transition_sha256){
   throw 'V3_REBIND_PROOF_FILE_BINDING_HOLD'
+ }
+ $packetObject=Read-V3ReleaseJson -ObjectScopedKeys $packet
+ if($null -ne $packetObject.PSObject.Properties['routine_original_scope_reuse']){
+  if([string]$packetObject.routine_original_scope_reuse -cne 'V3_R7_ROUTINE_ORIGINAL_SCOPE_REUSE_V1' -or
+     $null -ne $Plan.PSObject.Properties['previous_failed_writer'] -or
+     $null -ne $Plan.PSObject.Properties['previous_failed_activation']){throw 'V3_ROUTINE_NORMAL_TRANSITION_REQUIRED'}
+  $original=Get-V3RoutineOriginalPredecessor $Plan $Transition $oldRoot
+  $retained=Read-V3SameSeriesTradingBytes (Join-Path (Split-Path $Plan.release_packet_path -Parent) 'research\same-series-previous-release-packet.json')
+  if((Get-V3ReleaseSha256 $retained) -cne (Get-V3ReleaseSha256 $original.packet)){throw 'V3_ROUTINE_PRIOR_ORIGINAL_PACKET_COPY_HOLD'}
  }
  # Same existing six-proof validator; no synthetic PASS and no runtime dispatch.
  $code="import sys,json,hashlib; from pathlib import Path; r=Path(sys.argv[1]); sys.path.insert(0,str(r)); from tools import v3_experimental_paper_technical_gate as g; p=Path(sys.argv[2]); t=Path(sys.argv[3]); pb=p.read_bytes(); tb=t.read_bytes(); o=json.loads(pb); v=json.loads(tb); c=lambda x:json.dumps(x,sort_keys=True,separators=(',',':'),allow_nan=False).encode('utf-8'); assert sys.flags.optimize==0 and Path(g.__file__).resolve()==(r/'tools/v3_experimental_paper_technical_gate.py').resolve() and hashlib.sha256(pb).hexdigest()==sys.argv[4] and hashlib.sha256(tb).hexdigest()==sys.argv[5] and tb==c(v) and hashlib.sha256(c(o)).hexdigest()==sys.argv[6] and o['same_series_runtime_transition']==v and 'historical_proof_reuse' not in o; e=g.validate_experimental_paper_packet(p.parent,'V3-EXPERIMENTAL-PAPER-20261011-ALL-LESSONS-001',o,postcas_runtime_series=v['series_id']); print(json.dumps({'errors':e})); sys.exit(2 if e else 0)"
@@ -1482,6 +1538,12 @@ function Receive-V3RoutinePhase($C,$Row) {
   Write-V3RoutineNewBytes (Join-Path $C.local 'maintenance-r7-existing-ack.json') $ack
   Write-V3RoutineNewBytes (Join-Path $C.share 'maintenance-r7-existing-ack.json') $ack
   $data|Add-Member NoteProperty startauthority (Get-V3RoutineStartAuthority $C $data.prepared $ref (Get-V3ReleaseSha256 $ack))
+  # The predecessor is stopped and successor still disabled; this is the
+  # last possible preactivation ACK baseline. Its absence is reporting-only.
+  try{
+   $ackSpec=Read-V3ReleaseJson -ObjectScopedKeys $data.post.specbytes
+   Set-V3RoutineField $C 'operation_ack_baseline' (Get-V3RoutineAckSnapshot $ackSpec $C.series)
+  }catch{Set-V3RoutineField $C 'operation_ack_baseline' $null}
  }
  $request=[ordered]@{release_id=$C.id;release_commit=$C.commit;mode=$mode;plan_sha256=$data.bindings.plan_sha256;
   action_sha256=$null;maintenance_sha256=$null}
@@ -1500,6 +1562,53 @@ function Receive-V3RoutinePhase($C,$Row) {
  # The original native dispatcher rechecks all CMS, freshness, original
  # latches, plan and scope. No copied receipt can substitute for it.
  Write-V3RoutineNewBytes $Row.ready_json (ConvertTo-V3RoutineBytes @{release_id=$C.id})
+}
+# Observation-only signed reader; distinct from any phase authorization.
+# Never sign arbitrary host JSON as an independent Cloud readback.
+function Get-V3RoutineCurrentCloudObservation($C,[string]$ReaderPath,[string]$PlanPath,[byte[]]$PlanBytes,[string]$Ca,$Identity) {
+ if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $PlanPath)) -cne (Get-V3ReleaseSha256 $PlanBytes)){throw 'V3_ROUTINE_OBSERVATION_READER_PLAN_HOLD'}
+ $wire=@(& $ReaderPath -PaperReleaseSignedCurrent -ReviewedNotebookCertificateSha256 $C.readerpin -PaperPlanJson $PlanPath -PaperReleaseId $C.id -CaFile $Ca)
+ $rows=@(foreach($line in $wire){try{$obj=([string]$line|ConvertFrom-Json -ErrorAction Stop);if($obj.kind -ceq 'V3_NOTEBOOK_SIGNED_PRECOMMIT_READER_TRANSFER_V1'){$obj}}catch{}})
+ if($rows.Count -ne 1 -or [string]$rows[0].certificate_sha256 -cne $C.readerpin -or
+    [string]::IsNullOrWhiteSpace([string]$rows[0].local_directory)){throw 'V3_ROUTINE_OBSERVATION_READER_OUTPUT_HOLD'}
+ $rr=Read-V3ReleaseLocalBytes (Join-Path $rows[0].local_directory 'reader.json') 4096
+ $rc=Read-V3ReleaseLocalBytes (Join-Path $rows[0].local_directory 'reader.cms') 32768
+ $receipt=Assert-V3RoutineObservationReader $C $rr $rc $PlanBytes $Identity
+ return [pscustomobject]@{raw=$rr;cms=$rc;receipt=$receipt}
+}
+function Assert-V3RoutineObservationReader($C,[byte[]]$Raw,[byte[]]$Cms,[byte[]]$PlanBytes,$Identity) {
+ Assert-V3ReleaseCms $Raw $Cms $C.readerpin
+ $r=Read-V3ReleaseJson -ObjectScopedKeys $Raw
+ $age=([datetimeoffset]::UtcNow-[datetimeoffset]$r.observed_at_utc).TotalSeconds
+ if([string]$r.kind -cne 'V3_PAPER_RELEASE_EPOCH_READER_V1' -or
+    [string]$r.release_id -cne $C.id -or [string]$r.plan_sha256 -cne (Get-V3ReleaseSha256 $PlanBytes) -or
+    [string]$r.state -cne 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' -or
+    [string]$r.successor_series_id -cne $C.series -or $age -lt 0 -or $age -gt 90){throw 'V3_ROUTINE_OBSERVATION_READER_IDENTITY_HOLD'}
+ foreach($key in @('repo_sha','bundle_sha256','strategy_sha256')){
+  if([string]$r.$key -cne [string]$Identity.$key){throw 'V3_ROUTINE_OBSERVATION_READER_RUNTIME_HOLD'}
+ }
+ return $r
+}
+function Publish-V3RoutinePostActivationReader($C,[string]$ReaderPath,[string]$Dir,[string]$Ca) {
+ # Activation already returned. Reporting errors are not start failures.
+ try{
+  $data=Get-V3RoutinePhaseData $C 'PaperActivate'
+  $path=Join-Path $Dir 'operation.reader-plan.json'
+  Write-V3RoutineNewBytes $path $data.readbytes
+  Write-Host 'NOTEBOOK: unabhaengiger Cloud-Readback nach Aktivierung'
+  $proof=Get-V3RoutineCurrentCloudObservation $C $ReaderPath $path $data.readbytes $Ca $C.transition.next
+  Write-V3RoutineNewBytes (Join-Path $C.share 'operation.reader.json') $proof.raw
+  Write-V3RoutineNewBytes (Join-Path $C.share 'operation.reader.cms') $proof.cms
+  Write-V3RoutineNewBytes (Join-Path $C.share 'operation.reader.ready.json') (ConvertTo-V3RoutineBytes @{
+   release_id=$C.id;status='CURRENT_SIGNED_CLOUD_IDENTITY';reader_sha256=(Get-V3ReleaseSha256 $proof.raw);
+   cms_sha256=(Get-V3ReleaseSha256 $proof.cms)})
+  return 'CURRENT_SIGNED_CLOUD_IDENTITY'
+ }catch{
+  try{Write-V3RoutineNewBytes (Join-Path $C.share 'operation.reader.ready.json') (ConvertTo-V3RoutineBytes @{
+   release_id=$C.id;status='CURRENT_CLOUD_READBACK_PENDING';retry_authorized=$false})}catch{}
+  Write-Warning 'V3_ROUTINE_POSTACTIVATION_READER_PENDING_NO_REPLAY'
+  return 'CURRENT_CLOUD_READBACK_PENDING'
+ }
 }
 function Invoke-V3RoutineNotebook($C,[string]$Root,[string]$Ca) {
  Add-Type -AssemblyName System.Security -ErrorAction Stop
@@ -1590,7 +1699,408 @@ function Invoke-V3RoutineNotebook($C,[string]$Root,[string]$Ca) {
  $done=Wait-V3RoutineMarker $C.share 'activation.completed.json' $C.wait
  if([string]$done.kind -cne 'V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1' -or [string]$done.release_commit -cne $C.commit -or
     [string]$done.series_id -cne $C.series -or [int]$done.writer_pid -le 0){throw 'V3_ROUTINE_FINAL_READBACK_HOLD'}
- return @{kind='V3_PAPER_ROUTINE_NOTEBOOK_HANDOFF_RETURNED_V1';release_id=$C.id;native_start_readback=$done;paper_operational_claimed=$false}
+ $cloudObservation=Publish-V3RoutinePostActivationReader $C $readerPath $dir $Ca
+ return @{kind='V3_PAPER_ROUTINE_NOTEBOOK_HANDOFF_RETURNED_V1';release_id=$C.id;native_start_readback=$done;cloud_observation_status=$cloudObservation;paper_operational_claimed=$false}
+}
+# Automatic unsigned preparation from the actual running scheduled task.
+# Never infer the prior authority from the latest GitHub commit or old report.
+# The read-only preparation exchange precedes the effectful release handoff.
+# It authenticates the already signed predecessor, not the new package. The
+# Notebook performs only its existing independent read and can then remain
+# in the same invocation for the later exact personal package authorization.
+function Read-V3RoutinePreparationOnNotebook([string]$Root,[string]$Commit,[string]$Id,[string]$Ca,[int]$Wait) {
+ $share=Get-V3RoutineHandoffDirectory 'Notebook' $Id
+ $prep=$share+'-READONLY-PREPARATION'
+ $clock=[Diagnostics.Stopwatch]::StartNew()
+ $read=$false
+ do{
+  if(Test-Path -LiteralPath (Join-Path $share 'handoff.ready.json') -PathType Leaf){return $true}
+  if(Test-Path -LiteralPath (Join-Path $prep 'preparation.completed.json') -PathType Leaf){
+   $completed=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $prep 'preparation.completed.json' 16384)
+   if([string]$completed.release_id -cne $Id -or [string]$completed.release_commit -cne $Commit){throw 'V3_ROUTINE_PREPARATION_COMPLETION_IDENTITY_HOLD'}
+   if([string]$completed.status -cne 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY'){
+    Write-Host ('NOTEBOOK: Vorbereitung '+[string]$completed.status+'; keine Aktivierung.')
+    return $false
+   }
+  }
+  if(-not $read -and (Test-Path -LiteralPath (Join-Path $prep 'preparation.request.json') -PathType Leaf)){
+   try{
+    $q=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $prep 'preparation.request.json' 16384)
+    if([string]$q.release_id -cne $Id -or [string]$q.release_commit -cne $Commit -or
+       [string]$q.series_id -cnotmatch '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$' -or
+       [string]$q.previous.repo_sha -cnotmatch '^[a-f0-9]{40}$'){throw 'V3_ROUTINE_PREPARATION_READER_REQUEST_HOLD'}
+    $raw=@{}
+    foreach($name in @('plan','spec','approval','cms','admission')){
+     $pin=[string]$q.files.$name
+     if($pin -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_ROUTINE_PREPARATION_READER_PIN_HOLD'}
+     $raw[$name]=Read-V3RoutineSharedBytes $prep ($name+'.bin') 65536 $pin
+    }
+    $old=Read-V3ReleaseJson -ObjectScopedKeys $raw.plan
+    $spec=Read-V3ReleaseJson -ObjectScopedKeys $raw.spec
+    $pin=Assert-V3ReleaseAuthorityAdmission $raw.admission ([string]$q.files.admission) ([string]$q.previous.repo_sha) -AllowPaperRoutineAdmission
+    $header=Read-V3ReleaseJson $raw.approval
+    $inventory=@{}
+    foreach($field in $header.artifacts.PSObject.Properties){$inventory[$field.Name]=[string]$field.Value}
+    $auth=Assert-V3OneTimeReleaseAuthorization -Payload $raw.approval -Cms $raw.cms -ReviewedAuthorityCertificateSha256 $pin -Scope 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -ExpectedReleaseCommit ([string]$q.previous.repo_sha) -ExpectedArtifacts $inventory
+    Assert-V3PaperRoutineAdmissionCmsBinding (Read-V3ReleaseJson $raw.admission) $auth
+    if([string]$auth.claims.bindings.plan_sha256 -cne [string]$q.files.plan -or
+       [string]$auth.claims.bindings.runtime_spec_sha256 -cne [string]$q.files.spec -or
+       [string]$auth.claims.bindings.reader_certificate_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+       [string]$old.series_id -cne [string]$q.series_id){throw 'V3_ROUTINE_PREPARATION_READER_PRIOR_CMS_HOLD'}
+    foreach($key in @('repo_sha','bundle_sha256','strategy_sha256')){
+     if([string]$old.$key -cne [string]$q.previous.$key){throw 'V3_ROUTINE_PREPARATION_READER_PRIOR_IDENTITY_HOLD'}
+    }
+    Assert-V3PaperRuntimeSpec $spec $old
+    $actor=Join-Path $env:LOCALAPPDATA 'V3CasAuditActors'
+    $dir=Join-Path $actor ('RoutinePreparation-'+$Id)
+    if(-not (Test-Path -LiteralPath $actor -PathType Container) -or (Test-Path -LiteralPath $dir)){throw 'V3_ROUTINE_PREPARATION_READER_CUSTODY_HOLD'}
+    [void](New-Item -ItemType Directory -Path $dir -ErrorAction Stop)
+    $planPath=Join-Path $dir 'previous-plan.json'
+    Write-V3RoutineNewBytes $planPath $raw.plan
+    $ctx=[pscustomobject]@{id=$Id;series=[string]$q.series_id;readerpin=[string]$auth.claims.bindings.reader_certificate_sha256}
+    Write-Host 'NOTEBOOK: automatische unabhaengige Cloud-Lesung des signierten Vorgaengers'
+    $proof=Get-V3RoutineCurrentCloudObservation $ctx (Join-Path $Root 'tools/v3-notebook-cas-audit-original-readonly-witness-INACTIVE.ps1') $planPath $raw.plan $Ca $q.previous
+    Write-V3RoutineNewBytes (Join-Path $prep 'reader.json') $proof.raw
+    Write-V3RoutineNewBytes (Join-Path $prep 'reader.cms') $proof.cms
+    Write-V3RoutineNewBytes (Join-Path $prep 'reader.ready.json') (ConvertTo-V3RoutineBytes @{
+     release_id=$Id;status='CURRENT_SIGNED_CLOUD_IDENTITY';reader_sha256=(Get-V3ReleaseSha256 $proof.raw);cms_sha256=(Get-V3ReleaseSha256 $proof.cms)})
+    $read=$true
+   }catch{
+    try{Write-V3RoutineNewBytes (Join-Path $prep 'reader.ready.json') (ConvertTo-V3RoutineBytes @{release_id=$Id;status='CURRENT_CLOUD_READBACK_PENDING'})}catch{}
+    throw
+   }
+  }
+  Start-Sleep -Milliseconds 500
+ }while($clock.Elapsed.TotalSeconds -lt $Wait)
+ throw 'V3_ROUTINE_PREPARATION_HANDOFF_TIMEOUT_NO_REPLAY'
+}
+function Get-V3RoutinePretransitionCloudReader($Original,[byte[]]$OldPlan,[byte[]]$OldSpec,[byte[]]$OldApproval,$Transition,[string]$Commit,[string]$Id,[int]$Wait) {
+ $prep=(Get-V3RoutineHandoffDirectory 'MiniPC' $Id)+'-READONLY-PREPARATION'
+ if(Test-Path -LiteralPath $prep){throw 'V3_ROUTINE_PREPARATION_HANDOFF_REPLAY_HOLD'}
+ [void](New-Item -ItemType Directory -Path $prep -ErrorAction Stop)
+ $raw=[ordered]@{plan=$OldPlan;spec=$OldSpec;approval=$OldApproval;
+  cms=(Read-V3SameSeriesTradingBytes $Original.plan.runtime_bootstrap.approval_cms 32768);admission=$Original.admission}
+ $pins=[ordered]@{}
+ foreach($key in $raw.Keys){
+  Write-V3RoutineNewBytes (Join-Path $prep ($key+'.bin')) $raw[$key]
+  $pins[$key]=Get-V3ReleaseSha256 $raw[$key]
+ }
+ Write-V3RoutineNewBytes (Join-Path $prep 'preparation.request.json') (ConvertTo-V3RoutineBytes @{
+  release_id=$Id;release_commit=$Commit;series_id=[string]$Transition.series_id;previous=$Transition.previous;files=$pins})
+ Write-Host 'MINIPC: unabhaengige aktuelle Vorgaenger-Cloud-Lesung angefordert'
+ $marker=Wait-V3RoutineMarker $prep 'reader.ready.json' $Wait
+ if([string]$marker.release_id -cne $Id -or [string]$marker.status -cne 'CURRENT_SIGNED_CLOUD_IDENTITY'){throw 'V3_ROUTINE_PREPARATION_CURRENT_READER_PENDING'}
+ $rr=Read-V3RoutineSharedBytes $prep 'reader.json' 4096 ([string]$marker.reader_sha256)
+ $rc=Read-V3RoutineSharedBytes $prep 'reader.cms' 32768 ([string]$marker.cms_sha256)
+ $ctx=[pscustomobject]@{id=$Id;series=[string]$Transition.series_id;readerpin=[string]$Original.auth.claims.bindings.reader_certificate_sha256}
+ $receipt=Assert-V3RoutineObservationReader $ctx $rr $rc $OldPlan $Transition.previous
+ return [pscustomobject]@{raw=$rr;cms=$rc;receipt=$receipt}
+}
+function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit,[string]$Id='', [int]$Wait=1800) {
+ Assert-V3PaperOriginalHost 'PaperSameSeriesRebind' $Root $Commit
+ # Preparation now uses the same native XML/fence guards as the actual
+ # operator; load the exact module once in this function's scope.
+ $modulePath=Join-Path $Root 'tools/v3-one-time-originalhost-release.psm1'
+ Import-Module $modulePath -Scope Local -ErrorAction Stop
+ Import-Module (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Scope Local -ErrorAction Stop
+ $native=@(Get-Module v3-one-time-originalhost-release)
+ if($native.Count -ne 1 -or [string]$native[0].Path -cne $modulePath){throw 'V3_ROUTINE_PREPARATION_NATIVE_MODULE_IDENTITY_HOLD'}
+ $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
+ if($task.State -cne 'Running' -or @($task.Actions).Count -ne 1){throw 'V3_ROUTINE_PREPARATION_RUNNING_PREDECESSOR_REQUIRED'}
+ $oldRoot=[string]$task.Actions[0].WorkingDirectory
+ if($oldRoot -cnotmatch '^C:\\Users\\ADMIN\\Trading\\Staging\\V3Paper-INACTIVE-[a-f0-9]{12}$'){throw 'V3_ROUTINE_PREPARATION_PRIOR_STAGE_HOLD'}
+ $inputs=Get-V3PaperRoutineTaskInputs $task $oldRoot 'Running'
+ $specRaw=Read-V3SameSeriesTradingBytes $inputs['runtime-spec']
+ $spec=Read-V3ReleaseJson -ObjectScopedKeys $specRaw
+ $oldRaw=Read-V3SameSeriesTradingBytes $spec.paper_plan
+ $old=Read-V3ReleaseJson -ObjectScopedKeys $oldRaw
+ $approval=Read-V3SameSeriesTradingBytes $inputs['approval-json']
+ $prior=Read-V3SameSeriesTradingBytes $spec.release_packet
+ $packet=Read-V3ReleaseJson -ObjectScopedKeys $prior
+ $previous=$packet.same_series_runtime_transition.next
+ if([string]$old.repo_sha -cne $inputs['expected-source-sha'] -or
+    [string]$old.repo_sha -cne [string]$previous.repo_sha -or
+    $oldRoot -cne ('C:\Users\ADMIN\Trading\Staging\V3Paper-INACTIVE-'+([string]$old.repo_sha).Substring(0,12)) -or
+    [string]$old.runtime_bootstrap.approval_json -cne $inputs['approval-json'] -or
+    [string]$old.runtime_bootstrap.approval_cms -cne $inputs['approval-cms'] -or
+    [string]$old.runtime_bootstrap.admission_json -cne $inputs['admission-json']){throw 'V3_ROUTINE_PREPARATION_PRIOR_TASK_BINDING_HOLD'}
+ $transition=[pscustomobject]@{series_id=[string]$old.series_id;previous=$previous;previous_release_packet_sha256=(Get-V3ReleaseSha256 $prior)}
+ $plan=[ordered]@{kind='V3_PAPER_SAME_SERIES_TRANSITION_PLAN_V1';repo_sha=$Commit;series_id=[string]$old.series_id;cloud_install_required=$false;
+  historical_cas_commit=[string]$old.same_series_runtime_transition_binding.historical_cas_commit;
+  previous_plan_path=[string]$spec.paper_plan;previous_plan_sha256=(Get-V3ReleaseSha256 $oldRaw);
+  previous_runtime_spec_path=$inputs['runtime-spec'];previous_runtime_spec_sha256=(Get-V3ReleaseSha256 $specRaw);
+  previous_runtime_approval_sha256=(Get-V3ReleaseSha256 $approval);previous_admission_sha256=$inputs['admission-sha256'];
+  previous_fence_sha256=(Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Get-V3PaperFencePath)));
+  previous_writer_action_sha256=(Get-V3PaperTaskActionSha256 $task.Actions[0])}
+ $p=[pscustomobject]$plan
+ $original=Get-V3RoutineOriginalPredecessor $p $transition $oldRoot
+ $cloud=$null
+ if($Id){$cloud=Get-V3RoutinePretransitionCloudReader $original $oldRaw $specRaw $approval $transition $Commit $Id $Wait}
+ # Actual current native read-only observation, not a physical STOP/restore
+ # test or the independent WORK review needed by the six-proof validator.
+ $writer=Assert-V3SameSeriesHost $original.context $p
+ $heartbeatBytes=Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json'
+ $heartbeat=Read-V3ReleaseJson -ObjectScopedKeys $heartbeatBytes
+ $now=[datetimeoffset]::UtcNow
+ $age=($now-[datetimeoffset]$heartbeat.checked_at_utc).TotalSeconds
+ if(-not (Test-V3SameSeriesNormalStopHeartbeat $heartbeat $age) -or
+    [string]$heartbeat.series_id -cne [string]$old.series_id -or
+    [string]$heartbeat.release_repo_sha -cne [string]$previous.repo_sha -or
+    [string]$heartbeat.runtime_bundle_sha256 -cne [string]$previous.bundle_sha256 -or
+    [string]$heartbeat.strategy_sha256 -cne [string]$previous.strategy_sha256 -or
+    [string]$heartbeat.runtime_approval_sha256 -cne $original.auth.approval_sha256 -or
+    $heartbeat.paper_only -ne $true -or $heartbeat.orders -ne $false -or $heartbeat.real_money_actions -ne $false -or
+    $null -eq (Get-V3PaperNativeWriterIdentity $writer.Actions[0] ([int]$heartbeat.pid) ([datetimeoffset]$heartbeat.checked_at_utc))){
+  throw 'V3_ROUTINE_PREPARATION_LIVE_PREDECESSOR_HEARTBEAT_HOLD'
+ }
+ $nativeObservation=[ordered]@{kind='V3_ROUTINE_CURRENT_NATIVE_PRETRANSITION_READBACK_V1';computer_name='MINI-PC';
+  proposed_release_commit=$Commit;series_id=[string]$old.series_id;observed_active_runtime=$previous;
+  prior_signed_packet_sha256=$transition.previous_release_packet_sha256;previous_plan_sha256=$plan.previous_plan_sha256;
+  previous_runtime_approval_sha256=$plan.previous_runtime_approval_sha256;previous_fence_sha256=$plan.previous_fence_sha256;
+  previous_writer_action_sha256=$plan.previous_writer_action_sha256;heartbeat_sha256=(Get-V3ReleaseSha256 $heartbeatBytes);
+  writer_pid=[int]$heartbeat.pid;writer_state=[string]$writer.State;heartbeat_at_utc=[string]$heartbeat.checked_at_utc;
+  observed_at_utc=$now.ToString('o');production_mutated=$false;real_money_actions=$false;
+  physical_stop_or_restore_reperformed=$false;independent_transition_witness_completed=$false}
+ $previousId=[string]$original.auth.claims.release_id
+ $priorPrePath=Join-Path ('C:\Users\ADMIN\Trading\Staging\V3Routine-'+$previousId) 'precommit.json'
+ $priorPre=Read-V3PaperPinnedJson $priorPrePath $original.auth.claims.bindings.same_series_precommit_plan_sha256
+ foreach($key in @('reader_definition_sha256','rebind_definition_sha256','python_executable_sha256')){
+  if([string]$priorPre.$key -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_ROUTINE_PREPARATION_PRIOR_DEFINITION_PIN_HOLD'}
+  $plan[$key]=[string]$priorPre.$key
+ }
+ $py='C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe'
+ if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $py 104857600)) -cne $plan.python_executable_sha256){throw 'V3_ROUTINE_PREPARATION_INTERPRETER_HOLD'}
+ $directory=Join-Path (Split-Path $Root -Parent) ('V3R7-NACHWEISE-'+$Commit.Substring(0,12))
+ [void](New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop)
+ $observationBytes=ConvertTo-V3RoutineBytes $nativeObservation
+ $observationPin=Get-V3ReleaseSha256 $observationBytes
+ $observationPath=Join-Path $directory ('native-pretransition-'+$observationPin+'.json')
+ if(-not (Test-Path -LiteralPath $observationPath)){Write-V3RoutineNewBytes $observationPath $observationBytes}
+ if($null -ne $cloud){
+  if([math]::Abs(($now-[datetimeoffset]$cloud.receipt.observed_at_utc).TotalSeconds) -gt 90){throw 'V3_ROUTINE_PREPARATION_HOST_CLOUD_CHRONOLOGY_HOLD'}
+  $readerPin=Get-V3ReleaseSha256 $cloud.raw
+  $cmsPin=Get-V3ReleaseSha256 $cloud.cms
+  Write-V3RoutineNewBytes (Join-Path $directory ('cloud-pretransition-'+$readerPin+'.json')) $cloud.raw
+  Write-V3RoutineNewBytes (Join-Path $directory ('cloud-pretransition-'+$cmsPin+'.cms')) $cloud.cms
+  $combined=ConvertTo-V3RoutineBytes ([ordered]@{kind='V3_ROUTINE_CURRENT_PRETRANSITION_OBSERVATIONS_V1';
+   release_id=$Id;release_commit=$Commit;native_observation_sha256=$observationPin;
+   native_observation_path=$observationPath;independent_cloud_reader_sha256=$readerPin;independent_cloud_cms_sha256=$cmsPin;
+   independent_cloud_reader_verified=$true;host_observed_at_utc=$now.ToString('o');
+   cloud_observed_at_utc=[string]$cloud.receipt.observed_at_utc;current_readonly_identity_verified=$true;
+   independent_transition_witness_completed=$false;production_mutated=$false;real_money_actions=$false})
+  $combinedPin=Get-V3ReleaseSha256 $combined
+  $combinedPath=Join-Path $directory ('current-pretransition-'+$combinedPin+'.json')
+  Write-V3RoutineNewBytes $combinedPath $combined
+ }
+ $identityPath=Join-Path $directory 'runtime-identity.json'
+ if(-not (Test-Path -LiteralPath $identityPath -PathType Leaf)){
+  Write-Host 'MINIPC: native inaktive Runtime-Identitaet'
+  $wire=@(& $py -I -B (Join-Path $Root 'paper_evaluator/v3_paper_minipc_native_launcher_v1.py') --runtime-identity-readonly --expected-source-sha $Commit --proposed-v3-series $old.series_id)
+  if($LASTEXITCODE -ne 0 -or $wire.Count -ne 1){throw 'V3_ROUTINE_PREPARATION_NATIVE_IDENTITY_HOLD'}
+  [void](New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop)
+  Write-V3RoutineNewBytes $identityPath ([Text.UTF8Encoding]::new($false,$true).GetBytes([string]$wire[0]))
+ }
+ $null=Read-V3SameSeriesTradingBytes $identityPath 131072
+ $code=@'
+import sys,json
+from pathlib import Path
+root=Path(sys.argv[1])
+sys.path.insert(0,str(root))
+from tools import v3_experimental_paper_technical_gate as g
+assert Path(g.__file__).resolve()==(root/'tools/v3_experimental_paper_technical_gate.py').resolve()
+identity=json.loads(Path(sys.argv[4]).read_bytes())
+result=g.prepare_r7_routine_release_evidence(root,Path(sys.argv[2]),sys.argv[3],identity)
+print(json.dumps(result,separators=(',',':')))
+'@
+ Write-Host 'MINIPC: Originalnachweise und exakte Releasebindung'
+ $wire=@($code | & $py -I -B - $Root $spec.release_packet $transition.previous_release_packet_sha256 $identityPath)
+ if($LASTEXITCODE -ne 0 -or $wire.Count -ne 1){throw 'V3_ROUTINE_PREPARATION_EVIDENCE_HOLD'}
+ $result=$wire[0]|ConvertFrom-Json -ErrorAction Stop
+ if([string]$result.transition.next.repo_sha -cne $Commit -or
+    [string]$result.transition.previous.repo_sha -cne [string]$old.repo_sha){throw 'V3_ROUTINE_PREPARATION_TRANSITION_HOLD'}
+ Set-V3RoutineField $result 'current_native_observation_path' $observationPath
+ Set-V3RoutineField $result 'current_native_observation_sha256' $observationPin
+ if($null -ne $cloud){
+  Set-V3RoutineField $result 'current_host_cloud_observation_path' $combinedPath
+  Set-V3RoutineField $result 'current_host_cloud_observation_sha256' $combinedPin
+ }
+ if([string]$result.status -cne 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY'){return $result}
+ $plan['transition_path']=[string]$result.transition_path
+ $plan['transition_sha256']=[string]$result.transition_sha256
+ $plan['release_packet_path']=[string]$result.packet_path
+ $plan['release_packet_file_sha256']=[string]$result.packet_sha256
+ $plan['release_packet_sha256']=[string]$result.packet_sha256
+ $path=Join-Path $directory 'same-series-stop-plan.UNSIGNED.json'
+ $raw=ConvertTo-V3RoutineBytes $plan
+ if(Test-Path -LiteralPath $path -PathType Leaf){
+  if((Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes $path)) -cne (Get-V3ReleaseSha256 $raw)){throw 'V3_ROUTINE_PREPARATION_PLAN_IMMUTABLE_HOLD'}
+ }else{Write-V3RoutineNewBytes $path $raw}
+ Set-V3RoutineField $result 'precommit_plan_path' $path
+ Set-V3RoutineField $result 'precommit_plan_sha256' (Get-V3ReleaseSha256 $raw)
+ return $result
+}
+
+# The existing Mistral handoff carries the bounded package as exact bytes.
+# The Notebook independently verifies the actual owner V2 decision before
+# executing any transferred source. No new transport or persistent worker.
+function Get-V3RoutineSafePackageTarget([string]$Root,[string]$Rel) {
+ if($Rel -cnotmatch '^[A-Za-z0-9_./-]+$' -or
+    @($Rel.Split('/')|Where-Object {$_ -cin @('','.','..')}).Count){throw 'V3_ROUTINE_PACKAGE_RELATIVE_PATH_HOLD'}
+ $path=$Root
+ $parts=$Rel.Split('/')
+ for($i=0;$i -lt $parts.Count-1;$i++){
+  $path=Join-Path $path $parts[$i]
+  if(-not (Test-Path -LiteralPath $path)){[void](New-Item -ItemType Directory -Path $path -ErrorAction Stop)}
+  $item=Get-Item -LiteralPath $path -Force -ErrorAction Stop
+  if(-not $item.PSIsContainer -or [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'V3_ROUTINE_PACKAGE_DIRECTORY_HOLD'}
+ }
+ return (Join-Path $path $parts[$parts.Count-1])
+}
+function Publish-V3RoutinePackage($C,[string]$Root) {
+ if([string]$C.admission.kind -cne 'V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2'){return}
+ $manifest=Read-V3ReleaseLocalBytes (Join-Path $Root 'v3-paper-inactive-source-manifest.json') 131072
+ $pin=[string]$C.transition.next.manifest_sha256
+ if((Get-V3ReleaseSha256 $manifest) -cne $pin){throw 'V3_ROUTINE_PACKAGE_TRANSFER_MANIFEST_HOLD'}
+ $files=Read-V3SameSeriesStage $Root $C.transition.next
+ $destination=Join-Path $C.share 'package'
+ [void](New-Item -ItemType Directory -Path $destination -ErrorAction Stop)
+ foreach($rel in @($files.Keys|Sort-Object)){
+  $bytes=Read-V3ReleaseLocalBytes (Join-Path $Root $rel) 1048576
+  if((Get-V3ReleaseSha256 $bytes) -cne $files[$rel]){throw 'V3_ROUTINE_PACKAGE_TRANSFER_BYTES_HOLD'}
+  $target=Get-V3RoutineSafePackageTarget $destination $rel
+  Write-V3RoutineNewBytes $target $bytes
+ }
+ Write-V3RoutineNewBytes (Join-Path $destination 'v3-paper-inactive-source-manifest.json') $manifest
+ Write-Host 'MINIPC: exakt gebundenes Notebook-Paket automatisch bereitgestellt'
+}
+function Import-V3RoutineNotebookPackage([string]$Commit,[string]$Id,[string]$PrePin,[string]$AdmissionPin,[int]$Wait) {
+ $share=Get-V3RoutineHandoffDirectory 'Notebook' $Id
+ $h=Wait-V3RoutineMarker $share 'handoff.ready.json' $Wait
+ if([string]$h.release_id -cne $Id -or [string]$h.release_commit -cne $Commit -or
+    [string]$h.precommit_sha256 -cnotmatch '^[a-f0-9]{64}$' -or [string]$h.admission_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+    ($PrePin -and $PrePin -cne [string]$h.precommit_sha256) -or
+    ($AdmissionPin -and $AdmissionPin -cne [string]$h.admission_sha256)){throw 'V3_ROUTINE_NOTEBOOK_PACKAGE_HANDOFF_HOLD'}
+ $bytes=Read-V3RoutineSharedBytes $share 'admission.bin' 65536 ([string]$h.admission_sha256)
+ $a=Read-V3ReleaseJson $bytes
+ if([string]$a.kind -cne 'V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2' -or
+    [string]$a.release_id -cne $Id -or [string]$a.precommit_plan_sha256 -cne [string]$h.precommit_sha256){throw 'V3_ROUTINE_NOTEBOOK_PACKAGE_APPROVAL_HOLD'}
+ $null=Assert-V3ReleaseAuthorityAdmission $bytes ([string]$h.admission_sha256) $Commit -AllowPaperRoutineAdmission
+ $source=Join-Path $share 'package'
+ $identity=[pscustomobject]@{repo_sha=$Commit;manifest_sha256=[string]$a.manifest_sha256}
+ $files=Read-V3SameSeriesStage $source $identity
+ $root=Join-Path (Join-Path $env:USERPROFILE 'Downloads') ('V3Paper-INACTIVE-'+$Commit.Substring(0,12))
+ [void](New-Item -ItemType Directory -Path $root -Force -ErrorAction Stop)
+ if([bool]((Get-Item -LiteralPath $root -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'V3_ROUTINE_NOTEBOOK_PACKAGE_PATH_HOLD'}
+ foreach($rel in @($files.Keys|Sort-Object)+@('v3-paper-inactive-source-manifest.json')){
+  $pin=if($rel -ceq 'v3-paper-inactive-source-manifest.json'){$identity.manifest_sha256}else{$files[$rel]}
+  $raw=Read-V3ReleaseLocalBytes (Join-Path $source $rel) 1048576
+  if((Get-V3ReleaseSha256 $raw) -cne $pin){throw 'V3_ROUTINE_NOTEBOOK_PACKAGE_BYTES_HOLD'}
+  $target=Get-V3RoutineSafePackageTarget $root $rel
+  if(Test-Path -LiteralPath $target -PathType Leaf){
+   if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $target 1048576)) -cne $pin){throw 'V3_ROUTINE_NOTEBOOK_EXISTING_PACKAGE_DRIFT_HOLD'}
+  }else{Write-V3RoutineNewBytes $target $raw}
+ }
+ $null=Read-V3SameSeriesStage $root $identity
+ return [pscustomobject]@{root=$root;prepin=[string]$h.precommit_sha256;admissionpin=[string]$h.admission_sha256}
+}
+
+# Automatic factual post-activation observation. An authenticated current
+# release reader proves Cloud identity, not completed trading/ACK cycles.
+# Report that boundary explicitly and never stop/replay a successful start
+# because reporting is unavailable.
+# Observe only the actual immutable journal ACK ledger. The existing native
+# writer adds an event_id only after an exact authenticated relay acceptance.
+# No send, synthetic event, replay, database change or broad journal scan.
+function Get-V3RoutineAckSnapshot($Spec,[string]$Series) {
+ $path=[string]$Spec.ack_file
+ if(-not (Test-Path -LiteralPath $path -PathType Leaf)){throw 'V3_ROUTINE_ACK_LEDGER_NOT_PRESENT'}
+ $raw=Read-V3SameSeriesTradingBytes $path 1048576
+ $a=Read-V3ReleaseJson -ObjectScopedKeys $raw
+ if($a.schema -ne 1 -or [string]$a.series_id -cne $Series -or
+    [string]$a.revision -cne 'V3-EXPERIMENTAL-PAPER-20261011-ALL-LESSONS-001' -or
+    $a.acked -isnot [array]){throw 'V3_ROUTINE_ACK_LEDGER_IDENTITY_HOLD'}
+ $set=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+ foreach($id in $a.acked){
+  if($id -isnot [string] -or $id -cnotmatch '^[a-f0-9]{64}$' -or -not $set.Add($id)){throw 'V3_ROUTINE_ACK_LEDGER_EVENT_HOLD'}
+ }
+ return [pscustomobject]@{ids=$set;sha256=(Get-V3ReleaseSha256 $raw);count=$set.Count;observed_at_utc=[datetimeoffset]::UtcNow.ToString('o')}
+}
+function Get-V3RoutineAckDelta($Before,$After,$Spec,[string]$Series) {
+ foreach($id in $Before.ids){if(-not $After.ids.Contains($id)){throw 'V3_ROUTINE_ACK_LEDGER_REGRESSION_HOLD'}}
+ $new=@($After.ids|Where-Object {-not $Before.ids.Contains($_)}|Sort-Object)
+ $examples=@()
+ # One to three exact originals suffice to corroborate real ACK progress.
+ foreach($id in @($new|Select-Object -First 3)){
+  $bytes=Read-V3SameSeriesTradingBytes (Join-Path ([string]$Spec.journal) ($id+'.json')) 16000
+  $event=Read-V3ReleaseJson -ObjectScopedKeys $bytes
+  if([string]$event.kind -cne 'V3_EXPERIMENTAL_PAPER_CANDIDATE_EVENT_V1' -or
+     [string]$event.series_id -cne $Series -or
+     [string]$event.revision -cne 'V3-EXPERIMENTAL-PAPER-20261011-ALL-LESSONS-001' -or
+     $event.orders -isnot [bool] -or $event.orders -or
+     $event.real_money_actions -isnot [bool] -or $event.real_money_actions){throw 'V3_ROUTINE_ACK_ORIGINAL_SCOPE_HOLD'}
+  $key=([string]$event.series_id+'|'+[string]$event.candidate_id+'|'+[string]$event.phase+'|'+[string]$event.event_key)
+  if((Get-V3ReleaseSha256 ([Text.Encoding]::UTF8.GetBytes($key))) -cne $id){throw 'V3_ROUTINE_ACK_ORIGINAL_ID_HOLD'}
+  $examples+= [pscustomobject]@{event_id=$id;canonical_sha256=(Get-V3ReleaseSha256 $bytes)}
+ }
+ return [pscustomobject]@{kind='V3_ROUTINE_NATIVE_CLOUD_ACK_DELTA_V1';series_id=$Series;
+  before_sha256=$Before.sha256;after_sha256=$After.sha256;before_count=$Before.count;after_count=$After.count;
+  before_observed_at_utc=$Before.observed_at_utc;after_observed_at_utc=$After.observed_at_utc;
+  new_ack_count=$new.Count;sample_originals=$examples;relay_acceptance_observed=($examples.Count -gt 0);
+  no_forced_receipts=$true;real_money_actions=$false}
+}
+function Receive-V3RoutinePostActivationReader($C) {
+ $ready=Wait-V3RoutineMarker $C.share 'operation.reader.ready.json' $C.wait
+ if([string]$ready.release_id -cne $C.id -or [string]$ready.status -cne 'CURRENT_SIGNED_CLOUD_IDENTITY'){throw 'V3_ROUTINE_OPERATION_READER_PENDING'}
+ $rr=Read-V3RoutineSharedBytes $C.share 'operation.reader.json' 4096 ([string]$ready.reader_sha256)
+ $rc=Read-V3RoutineSharedBytes $C.share 'operation.reader.cms' 32768 ([string]$ready.cms_sha256)
+ $plan=Read-V3SameSeriesTradingBytes (Join-Path $C.local 'runtime-plan.json')
+ $receipt=Assert-V3RoutineObservationReader $C $rr $rc $plan $C.transition.next
+ Write-V3RoutineNewBytes (Join-Path $C.local 'operation.reader.json') $rr
+ Write-V3RoutineNewBytes (Join-Path $C.local 'operation.reader.cms') $rc
+ return [pscustomobject]@{receipt=$receipt;reader_sha256=(Get-V3ReleaseSha256 $rr);cms_sha256=(Get-V3ReleaseSha256 $rc)}
+}
+function Publish-V3RoutineOperationObservation($C,$Result,$Timings) {
+ $record=[ordered]@{kind='V3_ROUTINE_ORIGINALHOST_OPERATION_OBSERVATION_V1';release_id=$C.id;release_commit=$C.commit;
+  series_id=$C.series;native_start_readback=$Result;phase_timings=$Timings;paper_operational_claimed=$false;
+  cloud_operation_proof_pending=$true;observed_at_utc=[datetimeoffset]::UtcNow.ToString('o')}
+ try{
+  $cloud=Receive-V3RoutinePostActivationReader $C
+  $record['independent_postactivation_cloud_identity_verified']=$true
+  $record['postactivation_cloud_reader_sha256']=$cloud.reader_sha256
+  $record['postactivation_cloud_reader_cms_sha256']=$cloud.cms_sha256
+  $record['cloud_observed_at_utc']=[string]$cloud.receipt.observed_at_utc
+ }catch{$record['independent_postactivation_cloud_identity_verified']=$false}
+ try{
+  $raw=Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json'
+  $hb=Read-V3ReleaseJson -ObjectScopedKeys $raw
+  $age=([datetimeoffset]::UtcNow-[datetimeoffset]::Parse([string]$hb.checked_at_utc)).TotalSeconds
+  if($hb.kind -ceq 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -and
+     [string]$hb.series_id -ceq $C.series -and [string]$hb.release_repo_sha -ceq $C.commit -and
+     [string]$hb.runtime_bundle_sha256 -ceq [string]$C.transition.next.bundle_sha256 -and
+     [string]$hb.strategy_sha256 -ceq [string]$C.transition.next.strategy_sha256 -and
+     [int]$hb.pid -eq [int]$Result.writer_pid -and [string]$hb.runtime_approval_sha256 -ceq [string]$Result.runtime_approval_sha256 -and $age -ge 0 -and $age -le 90 -and
+     $hb.paper_only -eq $true -and $hb.orders -eq $false -and $hb.real_money_actions -eq $false){
+   $record['heartbeat_sha256']=Get-V3ReleaseSha256 $raw
+   $record['heartbeat']=$hb
+   $record['status']='NATIVE_START_AND_CURRENT_HEARTBEAT_OBSERVED'
+  }else{$record['status']='NATIVE_START_OBSERVED_CURRENT_HEARTBEAT_UNCONFIRMED'}
+ }catch{$record['status']='NATIVE_START_OBSERVED_CURRENT_HEARTBEAT_UNAVAILABLE'}
+ try{
+  if($null -eq $C.PSObject.Properties['operation_ack_baseline'] -or $null -eq $C.operation_ack_baseline){throw 'V3_ROUTINE_ACK_BASELINE_PENDING'}
+  $spec=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3SameSeriesTradingBytes (Join-Path $C.local 'runtime-spec.json'))
+  $delta=Get-V3RoutineAckDelta $C.operation_ack_baseline (Get-V3RoutineAckSnapshot $spec $C.series) $spec $C.series
+  $record['native_cloud_ack_delta']=$delta
+  $record['cloud_ack_cycle_verified']=($delta.relay_acceptance_observed -and
+   $record.independent_postactivation_cloud_identity_verified -and $record.status -ceq 'NATIVE_START_AND_CURRENT_HEARTBEAT_OBSERVED')
+  if($record.cloud_ack_cycle_verified){$record.cloud_operation_proof_pending=$false}
+  $record['cloud_operation_status']=if($record.cloud_ack_cycle_verified){'CURRENT_CLOUD_IDENTITY_AND_NATIVE_RELAY_ACK_OBSERVED'}elseif($delta.new_ack_count -eq 0){'NO_NEW_ACK_OBSERVED_NOT_FORCED'}else{'ACK_PROGRESS_WITHOUT_COMPLETE_CURRENT_CORRELATION'}
+ }catch{$record['cloud_ack_cycle_verified']=$false;$record['cloud_operation_status']='CURRENT_ACK_OBSERVATION_PENDING'}
+ try{
+  Write-V3RoutineNewBytes (Join-Path $C.local 'operation-observation.json') (ConvertTo-V3RoutineBytes $record)
+  Write-V3RoutineNewBytes (Join-Path $C.share 'operation-observation.json') (ConvertTo-V3RoutineBytes $record)
+  Write-Host ('MINIPC: '+$record.status+'; '+$record.cloud_operation_status+'; kein erneuter Start fuer Nachweise')
+ }catch{Write-Warning 'V3_ROUTINE_OPERATION_OBSERVATION_PUBLISH_FAILED_NO_REPLAY'}
+ return [pscustomobject]$record
 }
 function Invoke-V3RoutineCoordinatedRelease([string]$Role,[string]$Root,[string]$Commit,[string]$Id,[string]$PrePin,[string]$AdmissionPin,
  [string]$PrePath,[string]$AdmissionPath,[Security.SecureString]$Password,[string]$Ca,[int]$Wait,[string]$SignerAdmissionUrl='') {
@@ -1650,8 +2160,9 @@ function Invoke-V3RoutineCoordinatedRelease([string]$Role,[string]$Root,[string]
    $leases=Open-V3ReleasePackageReadLease $Root $c.inventory
    Assert-V3PaperRoutineAdmissionCmsBinding (Read-V3ReleaseJson $oldAdmissionBytes) $c.oldauth
    if($oldPin -cne $c.pin -or $Root -cne $c.stage){throw 'V3_ROUTINE_RETAINED_AUTHORITY_OR_STAGE_HOLD'}
-   Import-Module (Join-Path $Root 'tools/v3-one-time-originalhost-release.psm1') -Force
-   Import-Module (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Scope Local
+   Import-Module (Join-Path $Root 'tools/v3-one-time-originalhost-release.psm1') -Scope Local -ErrorAction Stop
+   Import-Module (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Scope Local -ErrorAction Stop
+   if(@(Get-Module v3-one-time-originalhost-release).Count -ne 1){throw 'V3_ROUTINE_NATIVE_MODULE_IDENTITY_HOLD'}
    $oldContext=[pscustomobject]@{plan=$old;commit=$old.repo_sha;fence=(Get-V3PaperFencePath);authorization=$c.oldauth}
    $oldSpec=Read-V3ReleaseJson -ObjectScopedKeys $raw.oldspec
    $oldReceipt=Read-V3PaperIndependentReceipt $oldContext $inputs['host-receipt'] $inputs['host-cms'] $c.oldauth.claims.bindings.host_receipt_sha256
@@ -1673,6 +2184,7 @@ function Invoke-V3RoutineCoordinatedRelease([string]$Role,[string]$Root,[string]
    foreach($key in @('pre','transition','oldplan','oldspec','oldapproval','oldcms','admission')){
     Write-V3RoutineNewBytes (Join-Path $share ($key+'.bin')) $raw[$key]
    }
+   Publish-V3RoutinePackage $c $Root
    Write-V3RoutineNewBytes (Join-Path $share 'handoff.ready.json') (ConvertTo-V3RoutineBytes @{release_id=$Id;release_commit=$Commit;precommit_sha256=$PrePin;admission_sha256=$AdmissionPin})
    Write-Host ('Existing Mistral handoff ready: '+$Id)
    return Invoke-V3PaperSignedPhaseChain $c.chain $Commit $Root (Join-Path $c.local 'authority-admission.json') $AdmissionPin $Password $Ca $Wait -Coordinator $c

@@ -1221,6 +1221,7 @@ try{
    $coordinator=@{received=@();published=@()}
    function Receive-V3RoutinePhase($C,$Row){$C.received+= [string]$Row.mode}
    function Publish-V3RoutineOriginalReceipt($C,[string]$Mode,$Result){$C.published+= $Mode}
+   function Publish-V3RoutineOperationObservation($C,$Result,$Timings){Need ($Timings.Count -eq 4) 'ROUTINE_PHASE_TIMING_COUNT';return [pscustomobject]@{paper_operational_claimed=$false}}
    $fixture.calls=@()
    $null=Invoke-V3PaperSignedPhaseChain $p $commit $root 'fixture' ('c'*64) $null '' 1 -Coordinator $coordinator
    Need (($coordinator.received -join '|') -ceq ($modes -join '|') -and
@@ -1603,4 +1604,104 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
  Need ($src.Contains("Wait-V3RoutineMarker " + '$C.share' + " 'prepared.completed.json'") -and
        -not $src.Contains("Wait-V3RoutineMarker " + '$C.share' + " 'prepare.completed.json'")) 'ROUTINE_PREPARED_MARKER_NAME_DRIFT'
  Write-Output 'V3_ROUTINE_SEPARATE_SIGNER_EXACT_PREAPPROVAL_OFFLINE_PASS'
+}
+
+
+# Bounded offline package transport fixture, no real share or owner request.
+& {
+ Microsoft.PowerShell.Core\Import-Module -Name (Join-Path $root 'tools/v3-one-time-release-authorization.psm1') -Force -Scope Local -ErrorAction Stop
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ $dir=Join-Path ([IO.Path]::GetTempPath()) ('routine-package-'+[guid]::NewGuid().ToString('N'))
+ [void][IO.Directory]::CreateDirectory($dir)
+ $oldProfile=$env:USERPROFILE
+ try{
+  $source=Join-Path $dir 'source';$share=Join-Path $dir 'share'
+  [void][IO.Directory]::CreateDirectory((Join-Path $source 'tools'))
+  [void][IO.Directory]::CreateDirectory($share)
+  [void][IO.Directory]::CreateDirectory((Join-Path $dir 'Downloads'))
+  $env:USERPROFILE=$dir
+  $commit='a'*40;$id='V3-ONETIME-'+('b'*32);$prepin='c'*64
+  $payload=[Text.Encoding]::UTF8.GetBytes('offline fixture')
+  $rel='tools/v3-one-time-release.ps1'
+  [IO.File]::WriteAllBytes((Join-Path $source $rel),$payload)
+  $manifest=ConvertTo-V3RoutineBytes @{source_git_sha=$commit;source_manifest=@(@{relative_path=$rel;sha256=(Get-V3ReleaseSha256 $payload)})}
+  [IO.File]::WriteAllBytes((Join-Path $source 'v3-paper-inactive-source-manifest.json'),$manifest)
+  $manifestPin=Get-V3ReleaseSha256 $manifest
+  $a=[pscustomobject]@{kind='V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2';release_id=$id;precommit_plan_sha256=$prepin;manifest_sha256=$manifestPin}
+  $c=[pscustomobject]@{admission=$a;share=$share;transition=[pscustomobject]@{next=[pscustomobject]@{repo_sha=$commit;manifest_sha256=$manifestPin}}}
+  Publish-V3RoutinePackage $c $source
+  $bytes=ConvertTo-V3RoutineBytes $a;$admissionPin=Get-V3ReleaseSha256 $bytes
+  Write-V3RoutineNewBytes (Join-Path $share 'admission.bin') $bytes
+  Write-V3RoutineNewBytes (Join-Path $share 'handoff.ready.json') (ConvertTo-V3RoutineBytes @{release_id=$id;release_commit=$commit;precommit_sha256=$prepin;admission_sha256=$admissionPin})
+  function Get-V3RoutineHandoffDirectory {return $share}
+  function Assert-V3ReleaseAuthorityAdmission {return 'd'*64}
+  $got=Import-V3RoutineNotebookPackage $commit $id '' '' 1
+  Need ($got.prepin -ceq $prepin -and $got.admissionpin -ceq $admissionPin) 'ROUTINE_NOTEBOOK_AUTOMATIC_PINS_HOLD'
+  Need ((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Join-Path $got.root $rel))) -ceq (Get-V3ReleaseSha256 $payload)) 'ROUTINE_NOTEBOOK_PACKAGE_BYTES_HOLD'
+  $again=Import-V3RoutineNotebookPackage $commit $id $prepin $admissionPin 1
+  Need ($again.root -ceq $got.root) 'ROUTINE_NOTEBOOK_EXACT_EXISTING_PACKAGE_NOT_REUSED'
+  Reject {Get-V3RoutineSafePackageTarget $got.root 'tools/../wrong'} 'V3_ROUTINE_PACKAGE_RELATIVE_PATH_HOLD'
+  Reject {Import-V3RoutineNotebookPackage $commit $id ('0'*64) $admissionPin 1} 'V3_ROUTINE_NOTEBOOK_PACKAGE_HANDOFF_HOLD'
+  [IO.File]::WriteAllBytes((Join-Path $got.root $rel),[byte[]]@(1))
+  Reject {Import-V3RoutineNotebookPackage $commit $id $prepin $admissionPin 1} 'V3_ROUTINE_NOTEBOOK_EXISTING_PACKAGE_DRIFT_HOLD'
+  Write-Output 'V3_ROUTINE_EXACT_PACKAGE_AUTOMATIC_TRANSPORT_OFFLINE_PASS'
+ }finally{
+  $env:USERPROFILE=$oldProfile
+  Remove-Item -LiteralPath $dir -Recurse -Force
+ }
+}
+
+
+# Actual observation logic with bounded disposable local evidence, never a
+# live query or a new journal event. A real release still needs original IO.
+& {
+ Microsoft.PowerShell.Core\Import-Module -Name (Join-Path $root 'tools/v3-one-time-release-authorization.psm1') -Force -Scope Local -ErrorAction Stop
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ $dir=Join-Path ([IO.Path]::GetTempPath()) ('routine-observe-'+[guid]::NewGuid().ToString('N'))
+ [void][IO.Directory]::CreateDirectory($dir)
+ try{
+  $series='PAPER-V3-20261124T140152Z';$revision='V3-EXPERIMENTAL-PAPER-20261011-ALL-LESSONS-001'
+  $event=[ordered]@{kind='V3_EXPERIMENTAL_PAPER_CANDIDATE_EVENT_V1';series_id=$series;revision=$revision;
+   candidate_id='fixture';phase='FOLLOWUP_6H';event_key='CENSORED';orders=$false;real_money_actions=$false}
+  $id=Get-V3ReleaseSha256 ([Text.Encoding]::UTF8.GetBytes($series+'|fixture|FOLLOWUP_6H|CENSORED'))
+  $spec=[pscustomobject]@{ack_file=(Join-Path $dir 'ack.json');journal=$dir}
+  $file=Join-Path $dir ($id+'.json')
+  [IO.File]::WriteAllBytes($file,(ConvertTo-V3RoutineBytes $event))
+  function Read-V3SameSeriesTradingBytes([string]$Path,[int]$Limit=65536){
+   Need ((Split-Path $Path -Parent) -ceq $dir) 'FIXTURE_NO_REAL_HOST_IO'
+   $b=[IO.File]::ReadAllBytes($Path);Need ($b.Length -le $Limit) 'FIXTURE_SIZE_HOLD';return ,$b
+  }
+  function Write-FixtureAck($Ids){
+   [IO.File]::WriteAllBytes($spec.ack_file,(ConvertTo-V3RoutineBytes @{schema=1;series_id=$series;revision=$revision;acked=@($Ids)}))
+  }
+  Write-FixtureAck @()
+  $before=Get-V3RoutineAckSnapshot $spec $series
+  $empty=Get-V3RoutineAckDelta $before $before $spec $series
+  Need ($empty.new_ack_count -eq 0 -and -not $empty.relay_acceptance_observed) 'NO_NEW_RECEIPT_FALSE_CLOUD_PASS'
+  Write-FixtureAck @($id)
+  $after=Get-V3RoutineAckSnapshot $spec $series
+  $delta=Get-V3RoutineAckDelta $before $after $spec $series
+  Need ($delta.new_ack_count -eq 1 -and $delta.relay_acceptance_observed -and $delta.sample_originals[0].event_id -ceq $id) 'EXACT_ACK_DELTA_MISSING'
+  Reject {Get-V3RoutineAckDelta $after $before $spec $series} 'V3_ROUTINE_ACK_LEDGER_REGRESSION_HOLD'
+  $event.orders=$true
+  [IO.File]::WriteAllBytes($file,(ConvertTo-V3RoutineBytes $event))
+  Reject {Get-V3RoutineAckDelta $before $after $spec $series} 'V3_ROUTINE_ACK_ORIGINAL_SCOPE_HOLD'
+  Write-FixtureAck @($id,$id)
+  Reject {Get-V3RoutineAckSnapshot $spec $series} 'V3_ROUTINE_ACK_LEDGER_EVENT_HOLD'
+  $identity=[pscustomobject]@{repo_sha=('a'*40);bundle_sha256=('b'*64);strategy_sha256=('c'*64)}
+  $ctx=[pscustomobject]@{id=('V3-ONETIME-'+('d'*32));series=$series;readerpin=('e'*64)}
+  $plan=[byte[]](123,125);$fakeCms=[byte[]](1)
+  # Mock only the cryptographic primitive here; original CMS negative tests
+  # remain in the existing separate authorization suite.
+  function Assert-V3ReleaseCms([byte[]]$Raw,[byte[]]$Cms,[string]$Pin){Need ($Pin -ceq $ctx.readerpin) 'READER_WRONG_CERT_PIN'}
+  $reader=[ordered]@{kind='V3_PAPER_RELEASE_EPOCH_READER_V1';release_id=$ctx.id;plan_sha256=(Get-V3ReleaseSha256 $plan);
+   state='CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE';successor_series_id=$series;repo_sha=$identity.repo_sha;
+   bundle_sha256=$identity.bundle_sha256;strategy_sha256=$identity.strategy_sha256;observed_at_utc=[datetimeoffset]::UtcNow.AddSeconds(-1).ToString('o')}
+  $null=Assert-V3RoutineObservationReader $ctx (ConvertTo-V3RoutineBytes $reader) $fakeCms $plan $identity
+  $reader.repo_sha='f'*40
+  Reject {Assert-V3RoutineObservationReader $ctx (ConvertTo-V3RoutineBytes $reader) $fakeCms $plan $identity} 'V3_ROUTINE_OBSERVATION_READER_RUNTIME_HOLD'
+  $reader.repo_sha=$identity.repo_sha;$reader.observed_at_utc=[datetimeoffset]::UtcNow.AddMinutes(-3).ToString('o')
+  Reject {Assert-V3RoutineObservationReader $ctx (ConvertTo-V3RoutineBytes $reader) $fakeCms $plan $identity} 'V3_ROUTINE_OBSERVATION_READER_IDENTITY_HOLD'
+  Write-Output 'V3_ROUTINE_OBSERVATION_ACK_AND_READER_OFFLINE_PASS'
+ }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
 }
