@@ -1892,6 +1892,62 @@ function Invoke-V3RoutineNotebook($C,[string]$Root,[string]$Ca) {
 # It authenticates the already signed predecessor, not the new package. The
 # Notebook performs only its existing independent read and can then remain
 # in the same invocation for the later exact personal package authorization.
+# Export exactly the already published independent-review inputs as ONE file.
+# This is a convenience copy, not a review, signature or permission to start.
+function Export-V3RoutineNotebookReviewBundle([string]$Prep,[string]$Commit,[string]$Id,[string]$Downloads) {
+ if($Id -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$' -or $Commit -cnotmatch '^[a-f0-9]{40}$'){
+  throw 'V3_REVIEW_BUNDLE_IDENTITY_HOLD'
+ }
+ $pre=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $Prep 'preparation.request.json' 16384)
+ if([string]$pre.release_id -cne $Id -or [string]$pre.release_commit -cne $Commit){throw 'V3_REVIEW_BUNDLE_PREPARATION_HOLD'}
+ $requestRaw=Read-V3RoutineSharedBytes $Prep 'transition.review.request.json' 65536
+ $pin=Get-V3ReleaseSha256 $requestRaw
+ $request=Read-V3ReleaseJson -ObjectScopedKeys $requestRaw
+ if([string]$request.kind -cne 'V3_ROUTINE_INDEPENDENT_REVIEW_REQUEST_V1' -or
+    [string]$request.transition.next.repo_sha -cne $Commit -or
+    [string]$request.transition.series_id -cne [string]$pre.series_id -or
+    $request.independent_review_present -isnot [bool] -or $request.independent_review_present){
+  throw 'V3_REVIEW_BUNDLE_REQUEST_HOLD'
+ }
+ $templateRaw=Read-V3RoutineSharedBytes $Prep 'transition.review.template.json' 65536
+ $template=Read-V3ReleaseJson -ObjectScopedKeys $templateRaw
+ if([string]$template.kind -cne 'V3_ROUTINE_INDEPENDENT_ORIGINAL_REVIEW_V1' -or
+    [string]$template.review_request_sha256 -cne $pin -or
+    $null -ne $template.independent_original_receipts_verified -or
+    $null -ne $template.same_series_transition_reviewed -or
+    $null -ne $template.retained_scope_reuse_reviewed){
+  throw 'V3_REVIEW_BUNDLE_TEMPLATE_HOLD'
+ }
+ $e=$request.affected_component_evidence
+ if([string]$e.kind -cne 'V3_AFFECTED_COMPONENT_EVIDENCE_V1' -or @($e.proofs.PSObject.Properties).Count -ne 5){
+  throw 'V3_REVIEW_BUNDLE_PROOF_SCOPE_HOLD'
+ }
+ $encoding=[Text.UTF8Encoding]::new($false,$true)
+ $proofPins=@(foreach($p in $e.proofs.PSObject.Properties){
+  if([string]$p.Value.mode -ceq 'CURRENT_ORIGINAL'){[string]$p.Value.sha256}
+ })
+ if([string]$e.transition_scope.mode -ceq 'CURRENT_ORIGINAL'){$proofPins+=@([string]$e.transition_scope.sha256)}
+ $proofs=[ordered]@{}
+ foreach($sha in @($proofPins|Sort-Object -Unique)){
+  if($sha -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_REVIEW_BUNDLE_PROOF_PIN_HOLD'}
+  $raw=Read-V3RoutineSharedBytes $Prep ('proof-'+$sha+'.json') 65536 $sha
+  $proofs[$sha]=$encoding.GetString($raw)
+ }
+ $bundle=[ordered]@{kind='V3_ROUTINE_REVIEW_INPUT_BUNDLE_V1';release_id=$Id;release_commit=$Commit;
+  series_id=[string]$pre.series_id;review_request_sha256=$pin;
+  request_original_utf8=$encoding.GetString($requestRaw);
+  template_sha256=(Get-V3ReleaseSha256 $templateRaw);template_original_utf8=$encoding.GetString($templateRaw);
+  current_proof_originals_utf8=$proofs;independent_review_required=$true;
+  recovery_authorized=$false;production_mutated=$false}
+ $bytes=ConvertTo-V3RoutineBytes $bundle
+ $name='V3-Review-'+$pin+'.json'
+ $path=Join-Path $Downloads $name
+ if(Test-Path -LiteralPath $path){
+  $old=Read-V3RoutineSharedBytes $Downloads $name 1048576
+  if((Get-V3ReleaseSha256 $old) -cne (Get-V3ReleaseSha256 $bytes)){throw 'V3_REVIEW_BUNDLE_EXPORT_DRIFT_HOLD'}
+ }else{Write-V3RoutineNewBytes $path $bytes}
+ return $path
+}
 function Read-V3RoutinePreparationOnNotebook([string]$Root,[string]$Commit,[string]$Id,[string]$Ca,[int]$Wait) {
  $share=Get-V3RoutineHandoffDirectory 'Notebook' $Id
  $prep=$share+'-READONLY-PREPARATION'
@@ -1901,6 +1957,15 @@ function Read-V3RoutinePreparationOnNotebook([string]$Root,[string]$Commit,[stri
  do{
   if(-not $reviewNotice -and (Test-Path -LiteralPath (Join-Path $prep 'transition.review.request.json') -PathType Leaf)){
    Write-Host ('NOTEBOOK: unabhaengiger Originalreview wird im bestehenden Verfahren eingeholt. Datei: '+(Join-Path $prep 'transition.review.request.json'))
+   if(Test-Path -LiteralPath (Join-Path $prep 'transition.review.template.json') -PathType Leaf){
+    try{
+     $bundlePath=Export-V3RoutineNotebookReviewBundle $prep $Commit $Id (Join-Path $env:USERPROFILE 'Downloads')
+     Write-Host ('NOTEBOOK: Nur diese eine Review-Datei an den unabhaengigen Pruefer uebergeben: '+$bundlePath)
+    }catch{
+     # Convenience export failure cannot prevent the existing original review.
+     Write-Warning 'V3_REVIEW_BUNDLE_EXPORT_PENDING_USE_EXISTING_ORIGINAL_FILES'
+    }
+   }
    $reviewNotice=$true
   }
   if(Test-Path -LiteralPath (Join-Path $share 'handoff.ready.json') -PathType Leaf){return $true}
