@@ -1200,7 +1200,9 @@ def _r7_failed_activation_parent(binding, series):
                  or (binding.get("previous") == _R7_FOURTH_FAILED_ACTIVATION_RUNTIME
                      and binding.get("previous_release_packet_sha256") == _R7_FOURTH_FAILED_ACTIVATION_PACKET_SHA256)
                  or (binding.get("previous") == _R7_FIFTH_FAILED_RUNTIME
-                     and binding.get("previous_release_packet_sha256") == _R7_FIFTH_FAILED_RUNTIME_PACKET_SHA256)))
+                     and binding.get("previous_release_packet_sha256") == _R7_FIFTH_FAILED_RUNTIME_PACKET_SHA256)
+                 or (binding.get("previous") == _R7_ROUTINE_FIRST_PARENT
+                     and binding.get("previous_release_packet_sha256") == _R7_ROUTINE_FIRST_PARENT_PACKET)))
 
 
 def _retained_same_series_anchor(previous_packet, transition, series):
@@ -1222,7 +1224,12 @@ def _retained_same_series_anchor(previous_packet, transition, series):
             or prior_transition.get("series_id") != series
             or prior_transition.get("next") != transition["previous"]):
         return None
-    if actual == _R7_FIFTH_FAILED_RUNTIME_PACKET_SHA256:
+    if actual == _R7_ROUTINE_FIRST_PARENT_PACKET:
+        if (prior_transition.get("previous") != _R7_FIFTH_FAILED_RUNTIME
+                or prior_transition.get("previous_release_packet_sha256")
+                != _R7_FIFTH_FAILED_RUNTIME_PACKET_SHA256):
+            return None
+    elif actual == _R7_FIFTH_FAILED_RUNTIME_PACKET_SHA256:
         if (prior_transition.get("previous") != _R7_FOURTH_FAILED_ACTIVATION_RUNTIME
                 or prior_transition.get("previous_release_packet_sha256")
                 != _R7_FOURTH_FAILED_ACTIVATION_PACKET_SHA256):
@@ -1425,6 +1432,26 @@ _R7_ROUTINE_RELAY_DIAGNOSTIC = {
     "previous_sha256": "a42de984087eb3f8393b4af6ca0a133f738afc5b050156adf60f95d8f7e00087",
     "next_sha256": "216c514a1466aa29b929bbd873c1f05b24699683ba7428e0d1ad19f90b105f9f",
 }
+# PR820 failed at the exact original scanner expiry fixed by PR827.
+# Carry the existing PR821-825 operators in the same successor. No strategy
+# or unrelated Cloud changes may use this retained-proof recovery.
+_R7_SCANNER_RECOVERY_REQUIRED_DELTA = _R7_RECOVERY_REQUIRED_DELTA
+_R7_SCANNER_RECOVERY_ALLOWED_DELTA = (
+    _R7_RECOVERY_ALLOWED_DELTA | _R7_ROUTINE_ALLOWED_DELTA | {
+        "tools/stage-minipc-v3-paper-inactive.ps1",
+        "tests/test_v3_owner_read_resilience_v1.py",
+        "supabase/functions/v3-paper-evidence-relay/index.ts",
+    }
+)
+
+def _r7_scanner_recovery_delta_allowed(delta):
+    relay = "supabase/functions/v3-paper-evidence-relay/index.ts"
+    return (_R7_SCANNER_RECOVERY_REQUIRED_DELTA.issubset(delta)
+            and set(delta).issubset(_R7_SCANNER_RECOVERY_ALLOWED_DELTA)
+            and all(isinstance(v, dict) and v.get("previous_sha256") and v.get("next_sha256")
+                    for v in delta.values())
+            and (relay not in delta or delta[relay] == _R7_ROUTINE_RELAY_DIAGNOSTIC))
+
 def _r7_routine_delta_allowed(delta):
     relay = "supabase/functions/v3-paper-evidence-relay/index.ts"
     return (bool(delta)
@@ -1502,7 +1529,8 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
         recovery = _r7_failed_activation_parent(packet.get("same_series_runtime_transition"), series)
         routine = _r7_routine_scope_requested(packet, series)
         original_sha = hashlib.sha256(data).hexdigest()
-        if routine and _R7_ROUTINE_ORIGINALS.get(name) != original_sha:
+        scanner_recovery = recovery and packet["same_series_runtime_transition"]["previous"] == _R7_ROUTINE_FIRST_PARENT
+        if (routine or scanner_recovery) and _R7_ROUTINE_ORIGINALS.get(name) != original_sha:
             return prefix + "exact routine original envelope required"
         if ((name not in _SAME_SERIES_RETAINED_ORIGINALS
                 and (not (recovery or routine) or name not in PROOFS or name == "V3_SINGLE_WRITER_FENCE_CLOUD_CAS_DRYRUN"))
@@ -1607,7 +1635,7 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
             # The prior packet hash, original proof row and actual current delta
             # remain mandatory; no source or proof byte is rewritten.
             original_runtime = (_R7_FAILED_ACTIVATION_RUNTIME
-                                if routine or previous in (_R7_SECOND_FAILED_ACTIVATION_RUNTIME,
+                                if routine or scanner_recovery or previous in (_R7_SECOND_FAILED_ACTIVATION_RUNTIME,
                                                 _R7_THIRD_FAILED_ACTIVATION_RUNTIME,
                                                 _R7_FOURTH_FAILED_ACTIVATION_RUNTIME,
                                                 _R7_FIFTH_FAILED_RUNTIME) else previous)
@@ -1637,6 +1665,11 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
         if previous == _R7_FIFTH_FAILED_RUNTIME:
             required_delta = _R7_FIFTH_RECOVERY_REQUIRED_DELTA
             allowed_delta = _R7_FIFTH_RECOVERY_ALLOWED_DELTA
+        if scanner_recovery:
+            required_delta = _R7_SCANNER_RECOVERY_REQUIRED_DELTA
+            allowed_delta = _R7_SCANNER_RECOVERY_ALLOWED_DELTA
+            if not _r7_scanner_recovery_delta_allowed(delta):
+                return prefix + "PR820 scanner recovery source scope mismatch"
         if recovery and (not required_delta.issubset(delta)
                 or not set(delta).issubset(allowed_delta)
                 or any(not delta[p]["previous_sha256"] or not delta[p]["next_sha256"]

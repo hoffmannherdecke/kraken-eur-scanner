@@ -53,6 +53,53 @@ class R7FailedActivationLineageTests(unittest.TestCase):
         self.assertIn("paper_evaluator/v3_paper_minipc_selective_tick_v1.py",
                       g._R7_FIFTH_RECOVERY_REQUIRED_DELTA)
 
+    def test_exact_pr820_scanner_recovery_lineage_and_delta(self):
+        g = technical_gate
+        series = "PAPER-V3-20261124T140152Z"
+        binding = {"kind": "V3_SAME_SERIES_RUNTIME_TRANSITION_V1",
+                   "series_id": series,
+                   "previous": copy.deepcopy(g._R7_ROUTINE_FIRST_PARENT),
+                   "previous_release_packet_sha256": g._R7_ROUTINE_FIRST_PARENT_PACKET}
+        self.assertTrue(g._r7_failed_activation_parent(binding, series))
+        for key in ("repo_sha", "bundle_sha256", "strategy_sha256", "manifest_sha256"):
+            foreign = copy.deepcopy(binding)
+            foreign["previous"][key] = "0" * len(foreign["previous"][key])
+            self.assertFalse(g._r7_failed_activation_parent(foreign, series))
+        foreign = dict(binding, previous_release_packet_sha256="0" * 64)
+        self.assertFalse(g._r7_failed_activation_parent(foreign, series))
+        self.assertFalse(g._r7_failed_activation_parent(binding, "PAPER-V3-20261125T140152Z"))
+        prior = {"same_series_runtime_transition": {
+            "kind": binding["kind"], "series_id": series,
+            "previous": g._R7_FIFTH_FAILED_RUNTIME,
+            "next": g._R7_ROUTINE_FIRST_PARENT,
+            "previous_release_packet_sha256": g._R7_FIFTH_FAILED_RUNTIME_PACKET_SHA256}}
+        digest = self.digest(prior)
+        binding["previous_release_packet_sha256"] = digest
+        with patch.object(g, "_R7_ROUTINE_FIRST_PARENT_PACKET", digest):
+            self.assertEqual(g._retained_same_series_anchor(prior, binding, series),
+                             g._R7_FAILED_ACTIVATION_ANCHOR)
+        wrong_prior = copy.deepcopy(prior)
+        wrong_prior["same_series_runtime_transition"]["previous_release_packet_sha256"] = "0" * 64
+        wrong_digest = self.digest(wrong_prior)
+        with patch.object(g, "_R7_ROUTINE_FIRST_PARENT_PACKET", wrong_digest):
+            self.assertIsNone(g._retained_same_series_anchor(
+                wrong_prior, dict(binding, previous_release_packet_sha256=wrong_digest), series))
+        delta = {p: {"previous_sha256": "a" * 64, "next_sha256": "b" * 64}
+                 for p in g._R7_SCANNER_RECOVERY_REQUIRED_DELTA | g._R7_ROUTINE_ALLOWED_DELTA}
+        self.assertTrue(g._r7_scanner_recovery_delta_allowed(delta))
+        relay = "supabase/functions/v3-paper-evidence-relay/index.ts"
+        delta[relay] = copy.deepcopy(g._R7_ROUTINE_RELAY_DIAGNOSTIC)
+        self.assertTrue(g._r7_scanner_recovery_delta_allowed(delta))
+        delta[relay]["next_sha256"] = "0" * 64
+        self.assertFalse(g._r7_scanner_recovery_delta_allowed(delta))
+        del delta[relay]
+        delta["paper_evaluator/v3_paper_position_protection_v1.py"] = {
+            "previous_sha256": "a" * 64, "next_sha256": "b" * 64}
+        self.assertFalse(g._r7_scanner_recovery_delta_allowed(delta))
+        del delta["paper_evaluator/v3_paper_position_protection_v1.py"]
+        del delta["paper_evaluator/v3_paper_minipc_native_launcher_v1.py"]
+        self.assertFalse(g._r7_scanner_recovery_delta_allowed(delta))
+
     def setUp(self):
         self.series = "PAPER-V3-20261124T140152Z"
         self.prior = {
