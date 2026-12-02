@@ -2436,6 +2436,59 @@ def _runtime_position_parameter_selection(channel, *, spec, params, packet, appr
         return hold()
 
 
+def _scanner_expiry_is_durable(scan, candidate, series_id, journal):
+    """Only the witnessed age-expiry branch is a normal candidate outcome.
+
+    The locked free-rule worker already checked the staged lineage before
+    storing its immutable SOURCE_INPUT. Verify that exact receipt, not a
+    generic UNKNOWN or the similarly named future-clock failure.
+    """
+    try:
+        if (scan.get("status") != "FIRST_SCANNER_RULE_OR_SOURCE_INCOMPLETE_HOLD"
+                or scan.get("series_id") != series_id
+                or scan.get("candidate_id") != candidate["candidate_id"]
+                or scan.get("paper_entry_receipt_verified_local") is not False
+                or scan.get("paper_entry_receipt_sha256") is not None
+                or scan.get("independent_cloud_paper_fill_ack") is not False
+                or scan.get("model_http_calls") != 0
+                or scan.get("model_http_attempts_reserved") != 0
+                or scan.get("orders") is not False
+                or scan.get("real_money_actions") is not False):
+            return False
+        if scan.get("rule_result") != {
+                "status": "STAGED_ORIGINAL_EXPIRED_JOURNALED_NO_KRAKEN_NO_MODEL",
+                "paper_only": True, "model_called": False, "orders": False}:
+            return False
+        cid = candidate["candidate_id"]
+        key = "|".join((series_id, cid, "SOURCE_INPUT", "FRESHRECHECK"))
+        path = journal / (hashlib.sha256(key.encode("utf-8")).hexdigest() + ".json")
+        if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+            return False
+        row = _bounded_release_json(path)
+        if (row.get("kind") != "V3_EXPERIMENTAL_PAPER_CANDIDATE_EVENT_V1"
+                or row.get("series_id") != series_id
+                or row.get("candidate_id") != cid
+                or row.get("pair") != candidate["pair"]
+                or row.get("event_time_utc") != candidate["event_time_utc"]
+                or row.get("phase") != "SOURCE_INPUT"
+                or row.get("event_key") != "FRESHRECHECK"
+                or row.get("result") != "UNKNOWN"
+                or row.get("orders") is not False
+                or row.get("real_money_actions") is not False
+                or row.get("data") != {
+                    "phase_failure_stage": "STAGED_ORIGINAL_10M_WINDOW_EXPIRED",
+                    "source_status": "ORIGINAL_TOO_OLD_FOR_LIVE_REVIEW"}):
+            return False
+        original = datetime.fromisoformat(row["event_time_utc"].replace("Z", "+00:00"))
+        known = datetime.fromisoformat(row["known_at_utc"].replace("Z", "+00:00"))
+        return (original.utcoffset() == timedelta(0)
+                and known.utcoffset() == timedelta(0)
+                and (known - original).total_seconds() > 600
+                and known <= _originalhost_wall_clock_utc())
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return False
+
+
 def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     """One existing Windows Task process, repeatedly using its locked phases."""
     if packet.get("primary_decision_route") != FREE_RULE_ROUTE:
@@ -2713,6 +2766,11 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         if scan.get("status") == "FIRST_SCANNER_POSITION_BUDGET_HOLD":
                             cycle_status = "POSITION_BUDGET_HOLD"
                             scanner_ready = False
+                        elif _scanner_expiry_is_durable(scan, candidate, series_id, params["journal"]):
+                            # The original is durably seen and expired: never
+                            # replay it, never invent a P4 decision or trade.
+                            # The existing ACK/followup path and next sweep remain active.
+                            cycle_status = "SCANNER_ORIGINAL_EXPIRED_NO_REPLAY"
                         else:
                             if scan.get("status") != "FIRST_SCANNER_FREE_RULE_P4_DURABLE_WAIT_FOR_FOLLOWUP":
                                 raise ValueError("V3 Paper Scanner phase requires reconciliation")
