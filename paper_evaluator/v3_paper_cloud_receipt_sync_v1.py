@@ -62,7 +62,7 @@ class TransientCloudReceiptAckUnavailable(ValueError):
 
 def _transient_transport_error(exc: OSError) -> bool:
     if isinstance(exc, urllib.error.HTTPError):
-        return exc.code in (408, 502, 503, 504)
+        return exc.code in (408, 500, 502, 503, 504)
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     if isinstance(reason, ssl.SSLError):
         return False

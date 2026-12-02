@@ -1996,6 +1996,177 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         malformed = launcher._originalhost_native_diagnostics(
             'V3_NATIVE_AFTERCARE_DIAGNOSTIC_V1 {"lifecycle":"RESTART_WAIT","cloudsync":"READY","extra":true}')
         self.assertNotIn("aftercare_diagnostic", malformed)
+        # Also prove preservation of terminal evidence in the selected stage test.
+        self.exercise_loop([self.failure(), "late"])
+        self.assert_degraded_heartbeat_level_contract()
+        self.assert_combined_temporary_readback_recovery()
+        self.assert_kraken_public_budget_deferral()
+        self.assert_cloud_500_read_and_ack_recovery()
+        self.assert_work_progress_and_freshness()
+
+    def assert_cloud_500_read_and_ack_recovery(self):
+        from paper_evaluator import v3_paper_cloud_receipt_sync_v1 as relay
+        from urllib.error import HTTPError
+        sid = "PAPER-V3-20261124T140152Z"
+        def http_error(code):
+            return HTTPError("https://example.invalid", code, "fixture", {}, None)
+        good = dict(ok=True, kind="V3_PAPER_ACTIVE_SERIES_READONLY_V1", series_id=sid,
+                    status="active", strategy_revision=relay.REVISION, read_only=True,
+                    orders=False, real_money_actions=False, cloud_cas_performed=False,
+                    physical_release_proofs_credited=0, observed_at_utc="2026-12-02T18:00:00Z", config={})
+        with patch.object(relay.time, "sleep"):
+            with patch.object(relay, "_post_to_existing_relay", side_effect=[http_error(500), good]) as post:
+                self.assertEqual(relay.read_active_paper_series(series_id=sid, token="x"*24)["series_id"], sid)
+                self.assertEqual(post.call_count, 2)
+            with patch.object(relay, "_post_to_existing_relay", side_effect=http_error(500)) as post:
+                with self.assertRaises(relay.TransientCloudReadUnavailable):
+                    relay.read_active_paper_series(series_id=sid, token="x"*24)
+                self.assertEqual(post.call_count, 2)
+            for code in (401, 403, 409):
+                with patch.object(relay, "_post_to_existing_relay", side_effect=http_error(code)) as post:
+                    with self.assertRaises(ValueError) as caught:
+                        relay.read_active_paper_series(series_id=sid, token="x"*24)
+                    self.assertIs(type(caught.exception), ValueError)
+                    post.assert_called_once()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); journal = root / "journal"; journal.mkdir()
+            row = dict(series_id=sid, revision=relay.REVISION, real_money_actions=False,
+                       candidate_id="fixture", phase="PAPER_EXIT", event_key="TERMINAL")
+            eid = hashlib.sha256("|".join(row[k] for k in ("series_id","candidate_id","phase","event_key")).encode()).hexdigest()
+            (journal / (eid+".json")).write_text(json.dumps(row), encoding="utf-8")
+            ack = root / "ack.json"
+            kwargs = dict(journal=journal, series_id=sid, ack_file=ack, token="x"*24,
+                          _released_cloud_sync_capability=relay._RELEASED_CLOUD_SYNC_NATIVE_OWNER)
+            with patch.object(relay, "_post_to_existing_relay", side_effect=http_error(500)) as post:
+                with self.assertRaises(relay.TransientCloudReceiptAckUnavailable):
+                    relay.sync_once(**kwargs)
+                post.assert_called_once()
+                first = post.call_args.args[2]
+                self.assertFalse(ack.exists())
+            with patch.object(relay, "_post_to_existing_relay", return_value=dict(ok=True, accepted_receipts=1, series_id=sid)) as post:
+                self.assertEqual(relay.sync_once(**kwargs)["status"], "V3_RECEIPTS_CLOUD_ACK_VERIFIED")
+                self.assertEqual(post.call_args.args[2], first)
+                self.assertEqual(json.loads(ack.read_text())["acked"], [eid])
+
+    def assert_work_progress_and_freshness(self):
+        import ast
+        tree = ast.parse(Path(launcher.__file__).read_text(encoding="utf-8"))
+        outer = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_run_repeated_paper")
+        names = {"record_work_progress", "sweep_quotes_fresh"}
+        functions = [n for n in outer.body if isinstance(n, ast.FunctionDef) and n.name in names]
+        self.assertEqual({n.name for n in functions}, names)
+        base = datetime(2026, 12, 2, 18, 0, tzinfo=timezone.utc)
+        clock = [base]; progress = {}
+        env = dict(work_progress=progress, _originalhost_wall_clock_utc=lambda: clock[0], utc=datetime.fromisoformat)
+        exec(compile(ast.Module(body=functions, type_ignores=[]), "<actual-work-progress>", "exec"), env)
+        record = env["record_work_progress"]; fresh = env["sweep_quotes_fresh"]
+        record("FOLLOWUP_6H24H72H", {"position_checks_complete":False}, True)
+        record("CLOUD_RECEIPT_ACK", {"status":"UNKNOWN", "count":1})
+        self.assertEqual(progress, {})
+        record("FOLLOWUP_6H24H72H", {"position_checks_complete":True}, True)
+        record("CLOUD_RECEIPT_ACK", {"status":"NO_UNSYNCED_V3_RECEIPTS", "count":0})
+        self.assertNotIn("ack_batch_verified_at_utc", progress)
+        clock[0] += timedelta(seconds=1)
+        record("CLOUD_RECEIPT_ACK", {"status":"V3_RECEIPTS_CLOUD_ACK_VERIFIED", "count":1})
+        self.assertEqual(progress["position_sweep_completed_at_utc"], base.isoformat())
+        self.assertEqual(progress["ack_batch_verified_at_utc"], clock[0].isoformat())
+        sweep = {"positions":[{"remaining_qty":1,"last_valid_quote_at_utc":base.isoformat()}]}
+        clock[0] = base + timedelta(seconds=60)
+        self.assertTrue(fresh(sweep))
+        clock[0] += timedelta(seconds=1)
+        self.assertFalse(fresh(sweep))
+        sweep["positions"][0]["remaining_qty"] = 0
+        self.assertTrue(fresh(sweep))
+
+    def assert_kraken_public_budget_deferral(self):
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capture
+        from market_data.kraken_public_budget import KrakenPublicBudgetDeferred, KrakenPublicBudgetUnsafe
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            for failure, expected in (
+                (KrakenPublicBudgetDeferred('fixture slot denied'), capture.PublicOHLCDeferred),
+                (KrakenPublicBudgetUnsafe('fixture unsafe state'), KrakenPublicBudgetUnsafe),
+                (RuntimeError('fixture unclassified error'), RuntimeError),
+            ):
+                with self.subTest(failure=type(failure).__name__):
+                    with patch.object(capture, 'reserve_public_request', side_effect=failure) as reserve, \
+                         patch.object(capture.urllib.request, 'urlopen') as request:
+                        with self.assertRaises(expected) as caught:
+                            capture.capture_public_1m(pair='XBT/EUR', altname='XBTEUR', outdir=outdir)
+                        self.assertIs(type(caught.exception), expected)
+                        reserve.assert_called_once()
+                        request.assert_not_called()
+                        self.assertEqual(list(outdir.iterdir()), [])
+
+    def assert_combined_temporary_readback_recovery(self):
+        def http(status=503, remaining=None, retry_after=None):
+            exc = launcher._OriginalhostReadbackHold("POWERSHELL_UNCLASSIFIED_ERROR", returncode=1)
+            exc.native_diagnostics = launcher._originalhost_native_diagnostics(
+                "V3_OWNER_HTTP_FAILURE_V1 " + json.dumps(dict(
+                    status=status, remaining=remaining, reset_epoch=None,
+                    retry_after_sec=retry_after, web_status="ProtocolError")))
+            return exc
+
+        cim = self.failure()
+        cim.native_diagnostics = launcher._originalhost_native_diagnostics(
+            "V3_NATIVE_GUARD_FAILURE_V1 " + json.dumps(dict(
+                failed_checks=["PARENT_PROCESS", "SYSTEM_TOKEN"],
+                read_failure="CIM_TIMEOUT", inventory_status="COMPLETE")))
+        for second in (http(), cim, launcher._OriginalhostReadbackHold("POWERSHELL_TIMEOUT")):
+            with self.subTest(second=second.detail):
+                trace, statuses, calls, elapsed = self.exercise_loop(
+                    [self.failure(), second, "ok", "ok"], expect_effect=True)
+                self.assertEqual([x[0] for x in calls], [False, True, True, True])
+                self.assertTrue(0 < calls[2][1] < calls[1][1] <= 180)
+                self.assertLess(elapsed, 180)
+                self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
+        for second in (http(401), http(403, remaining=1),
+                       http(429, retry_after=180),
+                       self.failure(checks=["AFTERCARE_READY", "TASK_ACTION_PIN"])):
+            with self.subTest(rejected=second.detail):
+                trace, statuses, calls, elapsed = self.exercise_loop([self.failure(), second])
+                self.assertFalse(any(row[0] == "phase_effect" for row in trace))
+                self.assertEqual(statuses[-1][0], "HOLD")
+                self.assertEqual(len(calls), 2)
+        mixed = http()
+        mixed.native_diagnostics.update(cim.native_diagnostics)
+        self.assertIsNone(launcher._combined_aftercare_read_retry_at(
+            mixed, datetime(2026, 12, 2, tzinfo=timezone.utc), 1))
+
+    def assert_degraded_heartbeat_level_contract(self):
+        # Exercise the actual nested heartbeat publisher without invoking any
+        # native runtime, Task, authority provider or filesystem operation.
+        import ast
+        import os
+        tree = ast.parse(Path(launcher.__file__).read_text(encoding="utf-8"))
+        outer = next(n for n in tree.body
+                     if isinstance(n, ast.FunctionDef) and n.name == "_run_repeated_paper")
+        fn = next(n for n in outer.body
+                  if isinstance(n, ast.FunctionDef) and n.name == "publish")
+        rows = []
+        now = datetime(2026, 12, 2, 17, 0, tzinfo=timezone.utc)
+        env = dict(os=os, heartbeat=None, spec=dict(series_id="PAPER-V3-20261124T140152Z",
+                   repo_sha="a"*40, bundle_sha256="b"*64, strategy_sha256="c"*64),
+                   approval_sha="d"*64, deadline=None, unbounded=True,
+                   UNBOUNDED_SCOPE=launcher.UNBOUNDED_SCOPE, parameter_selection=None,
+                   work_progress={}, _originalhost_wall_clock_utc=lambda: now,
+                   _replace_json=lambda path, value: rows.append(value))
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), "<actual-heartbeat>", "exec"), env)
+        for status in ("DEGRADED_SCANNER_INPUT", "DEGRADED_FOLLOWUP_SOURCE",
+                       "DEGRADED_CLOUD_READ", "DEGRADED_CLOUD_ACK",
+                       "DEGRADED_AUTHORITY_READ"):
+            with self.subTest(status=status):
+                env["publish"](status)
+                self.assertEqual(rows[-1]["operating_level"], 3)
+                self.assertEqual(rows[-1]["status"], status)
+                self.assertEqual(rows[-1]["checked_at_utc"], now.isoformat())
+                self.assertTrue(rows[-1]["paper_only"])
+                self.assertFalse(rows[-1]["orders"])
+                self.assertFalse(rows[-1]["real_money_actions"])
+        env["publish"]("HEALTHY", "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL")
+        self.assertEqual(rows[-1]["operating_level"], 2)
+        env["publish"]("HOLD")
+        self.assertEqual(rows[-1]["operating_level"], 4)
 
     def exercise_loop(self, outcomes, expect_effect=False):
         from datetime import timedelta
@@ -2006,6 +2177,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         now = datetime(2026, 12, 1, 7, 45, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             root = Path(tmp)
+            (root / "State").mkdir()
             capture = root / "capture"
             capture.mkdir()
             journal = root / "journal"
@@ -2056,6 +2228,9 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             def publish(path, payload):
                 if payload.get("kind") == "V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1":
                     statuses.append((payload["status"], payload.get("cycle_status")))
+                    path.write_text(json.dumps(payload), encoding="utf-8")
+                elif payload.get("kind") == "V3_ORIGINALHOST_LOCAL_ERROR_V2":
+                    path.write_text(json.dumps(payload), encoding="utf-8")
 
             for name, value in (
                     ("ORIGINALHOST_TRADING_ROOT", str(root)),
@@ -2070,9 +2245,19 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             stack.enter_context(patch.object(launcher.time, "sleep",
                                             lambda seconds: clock.__setitem__(0, clock[0]+seconds)))
             expected = StopAfterProof if expect_effect else launcher._OriginalhostReadbackHold
-            with self.assertRaises(expected):
+            with self.assertRaises(expected) as caught:
                 launcher._run_repeated_paper(args=object(), spec=spec,
                                              params=params, packet=packet, token="fixture")
+            if not expect_effect:
+                hb_raw = (root / "State/v3-paper-single-writer-heartbeat.json").read_bytes()
+                hb = json.loads(hb_raw)
+                error = json.loads((root / "State/v3-paper-originalhost-readback-error.json").read_bytes())
+                self.assertEqual(error["terminal_heartbeat_sha256"], hashlib.sha256(hb_raw).hexdigest())
+                self.assertEqual(error["failure"], hb["failure_detail"])
+                self.assertEqual(error["native"], caught.exception.native_diagnostics)
+                self.assertIsNone(error["retry_at_utc"])
+                if "late" in outcomes:
+                    self.assertEqual(error["native"], outcomes[0].native_diagnostics)
         return trace, statuses, calls, clock[0]
 
     def test_staggered_restarts_require_full_fresh_readback_before_effect(self):

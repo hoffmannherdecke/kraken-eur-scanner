@@ -9,7 +9,9 @@ import hashlib,json,os,urllib.parse,urllib.request
 from datetime import datetime,timezone,timedelta
 from pathlib import Path
 from typing import Any
-from market_data.kraken_public_budget import reserve_public_request, report_public_rate_limit
+from market_data.kraken_public_budget import (
+    reserve_public_request, report_public_rate_limit, KrakenPublicBudgetDeferred,
+)
 import urllib.error,socket
 
 class PublicOHLCDeferred(RuntimeError):
@@ -45,6 +47,10 @@ def capture_public_1m(*,pair:str,altname:str,outdir:Path,
     started=clock()
     try:
         resp=loader(altname)
+    except KrakenPublicBudgetDeferred as exc:
+        # The shared public rate budget denied this request before HTTP.
+        # Defer optional source capture, not the writer; never bypass the budget.
+        raise PublicOHLCDeferred("PUBLIC_OHLC_BUDGET_DEFERRED") from exc
     except urllib.error.HTTPError as exc:
         if exc.code not in (408, 429, 500, 502, 503, 504):
             raise
