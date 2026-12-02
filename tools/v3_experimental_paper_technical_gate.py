@@ -1949,7 +1949,22 @@ def _r7_manual_review_exempt(packet, delta, old_stage, stage):
         return False
     if delta and not _r7_manifest_delta_well_formed(delta):
         return False
+    # These staged analysis entry points run outside the Paper writer. Verify
+    # their absence from both actual native import closures before reuse.
+    analysis_paths = delta.keys() & {
+        "tools/r7_strategy/R7-Originaldaten-Vergleich-v2.py",
+        "tools/r7_strategy/R7-Paper-Wirtschaftsreplay.py",
+        "tools/r7_strategy/R7-Paper-Lernvergleich-v3.py",
+    }
+    if analysis_paths:
+        for root in (old_stage, stage):
+            closure = assess_v3_native_source_import_closure(root)
+            if (closure["static_local_import_closure_complete"] is not True
+                    or any(row[0] in analysis_paths for row in closure["candidate_transitive_files"])):
+                return False
     for path, pair in delta.items():
+        if path in analysis_paths and all(pair.values()):
+            continue
         if (not path.endswith(".py")
                 or path in {"tools/v3_experimental_paper_technical_gate.py", "tools/paper_series_transition_guard.py"}
                 or not all(pair.values())):
