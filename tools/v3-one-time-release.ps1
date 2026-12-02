@@ -693,6 +693,7 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook','PaperRoutineP
   return
  }
  if($Mode -ceq 'PaperRoutineUpdate'){
+  Assert-V3OriginalInteractiveOwner
   if($null -eq $PostgresPassword -or $RoutineNotebookStageFromHandoff -or
      ([bool]$PaperPlanJson -ne [bool]$ExpectedPrecommitPlanSha256) -or
      ([bool]$AuthorityAdmissionJson -ne [bool]$ExpectedAuthorityAdmissionSha256) -or
@@ -724,9 +725,9 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook','PaperRoutineP
   }
   $role='MiniPC'
  }else{
+  if($env:COMPUTERNAME -ieq 'MINI-PC'){throw 'V3_ROUTINE_INDEPENDENT_NOTEBOOK_REQUIRED'}
   if(-not $RoutineReleaseId -or $PaperPlanJson -or $AuthorityAdmissionJson -or $PostgresPassword -or $RoutineSignerAdmissionUrl){throw 'V3_ROUTINE_NOTEBOOK_INPUT_SCOPE_HOLD'}
   if($RoutineNotebookStageFromHandoff){
-   if($env:COMPUTERNAME -ieq 'MINI-PC'){throw 'V3_ROUTINE_INDEPENDENT_NOTEBOOK_REQUIRED'}
    $head=@(& git -C $PackageRoot rev-parse HEAD)
    if($LASTEXITCODE -ne 0 -or $head.Count -ne 1 -or ([string]$head[0]).Trim() -cne $ExpectedReleaseCommit){throw 'V3_ROUTINE_NOTEBOOK_BOOTSTRAP_SOURCE_HOLD'}
    $dirty=@(& git -C $PackageRoot status --porcelain --untracked-files=normal)
