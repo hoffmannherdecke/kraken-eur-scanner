@@ -1,0 +1,27 @@
+# Existing krypto-app-read integration (no new endpoint)
+# Exact v8 source SHA-256: cb3f8f0eaf99adaadf30ce5e4c1571aeadc01ed7075217c87eadfc13211c6fae
+# Keep existing custom bearer-key authorization, GET/OPTIONS guard, CORS,
+# environment configuration, table access and all existing projections unchanged.
+# Deploy the same existing Edge function with the adjacent reader module.
+# Never put the server-side access-code hash or service-role credentials in Pages.
+--- index.ts (existing deployed v8)
++++ index.ts (additive extension)
+@@
++import { appNativePositionAccounting } from './paper-position-accounting-reader.mjs';
+@@
+-    read("paper_series",{select:"series_id,status",status:"eq.active",limit:"3"},true),
++    read("paper_series",{select:"series_id,status,started_at",status:"eq.active",limit:"3"},true),
+@@
+-    read("minipc_status_current",{select:"node_id,observed_at,status,payload->issues,payload->checks->kraken_universe_heartbeat->ok,writer:payload->checks->v3_paper_single_writer,disk:payload->checks->disk_space",order:"observed_at.desc",limit:"10"},true)
++    read("minipc_status_current",{select:"node_id,observed_at,status,payload->issues,payload->checks->kraken_universe_heartbeat->ok,writer:payload->checks->v3_paper_single_writer,disk:payload->checks->disk_space,position_accounting:payload->paper_position_accounting",order:"observed_at.desc",limit:"10"},true)
+@@ existing return object, immediately after paper_financials
++paper_position_accounting:s.total===1&&series.length===1?appNativePositionAccounting(h.rows,series,at):null,
+
+# Required actual original-host transport (not synthesized by the App):
+# Existing MINI-PC status publisher supplies payload.paper_position_accounting
+# with verified=true, source=LOCAL_ORIGINAL_JOURNAL, series_id, observed_at,
+# accounting=the actual V3_PAPER_POSITION_ACCOUNTING_V1 financial_snapshot.
+# execution_costs is optional and may only contain verified current Paper fee
+# and slippage rates; history only complete verified timestamped equity points.
+# Without that original projection the reader returns null. No fabricated zero
+# inventory, no guessed fee rates, no reconstructed historical asset curve.
