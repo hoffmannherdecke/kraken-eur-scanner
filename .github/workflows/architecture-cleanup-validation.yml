@@ -59,35 +59,10 @@ jobs:
           fi
       - name: Scanner GitHub run/step divergence and existing Slack recovery (offline)
         run: |
-          # Preserve the identical offline tests and exit status; make a
-          # bounded failure diagnostic available without fetching full logs.
-          run_with_bounded_failure() {
-            local log status
-            log="$(mktemp)"
-            if "$@" >"$log" 2>&1; then
-              cat "$log"
-              rm -f "$log"
-              return 0
-            else
-              status=$?
-              cat "$log"
-              python - "$log" "$status" <<'PY'
-          import sys
-          from pathlib import Path
-          lines = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines()
-          relevant = [x for x in lines if x.startswith(("FAIL: ", "ERROR: ", "AssertionError:", "TypeError:", "ValueError:", "RuntimeError:", "ImportError:", "ModuleNotFoundError:", "SyntaxError:"))]
-          selected = (relevant[-6:] if relevant else [x for x in lines if x.strip()][-3:])
-          message = ("exit " + sys.argv[2] + " | " + " | ".join(x[:240] for x in selected))[:1500]
-          print("::error title=Bounded offline CI failure::" + message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
-          PY
-              rm -f "$log"
-              return "$status"
-            fi
-          }
-          run_with_bounded_failure python -m py_compile process_audit.py tools/workflow_run_health.py tools/process-health-alert-router.py
-          run_with_bounded_failure python tools/workflow_run_health.py
-          run_with_bounded_failure python tools/process-health-alert-router.py --self-test
-          run_with_bounded_failure python -m unittest tests.test_process_health_event_trigger_contract tests.test_v3_owner_read_resilience_v1 -v
+          python -m py_compile process_audit.py tools/workflow_run_health.py tools/process-health-alert-router.py
+          python tools/workflow_run_health.py
+          python tools/process-health-alert-router.py --self-test
+          python -m unittest tests.test_process_health_event_trigger_contract tests.test_v3_owner_read_resilience_v1 -v
       - name: V3 manual TPM identity enrolment never changes runtime (source only)
         run: python -m unittest tests.test_v3_paper_originalhost_manual_tpm_key_contract -v
       - name: Parse V3 manual TPM enrolment source without executing
