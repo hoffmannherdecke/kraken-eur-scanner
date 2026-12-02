@@ -627,14 +627,19 @@ function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transiti
   $requestRaw=Read-V3SameSeriesTradingBytes (Join-Path $research $requestName) 65536
   $requestPin=Get-V3ReleaseSha256 $requestRaw
   if($componentScoped -and $requestPin -cne $rp){throw 'V3_COMPONENT_SCOPE_REVIEW_REQUEST_DRIFT_HOLD'}
-  $source=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3SameSeriesTradingBytes (Join-Path $research $sourceName) 4096)
-  if([string]$source.kind -cne 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1' -or
-     [string]$source.review_request_sha256 -cne $requestPin -or [string]$source.comment_id -cnotmatch '^[1-9][0-9]{0,18}$'){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_PIN_HOLD'}
-  $originalReview=Read-V3RoutineOwnerComment ('https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+[string]$source.comment_id)
-  $reviewRaw=Assert-V3RoutineIndependentReviewComment $originalReview $requestPin
-  if((Get-V3ReleaseSha256 $reviewRaw) -cne [string]$source.review_sha256 -or
-     (Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes (Join-Path $research $reviewName) 65536)) -cne [string]$source.review_sha256){
-   throw 'V3_ROUTINE_INDEPENDENT_REVIEW_CHANGED_HOLD'
+  # The hash-bound packet is fully validated below before any native effect.
+  # The Python gate rederives exemption eligibility from both staged inventories.
+  $exemption=$packetObject.PSObject.Properties['routine_manual_review_exempt']
+  if(-not $componentScoped -or $null -eq $exemption -or $exemption.Value -isnot [bool] -or -not $exemption.Value){
+   $source=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3SameSeriesTradingBytes (Join-Path $research $sourceName) 4096)
+   if([string]$source.kind -cne 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1' -or
+      [string]$source.review_request_sha256 -cne $requestPin -or [string]$source.comment_id -cnotmatch '^[1-9][0-9]{0,18}$'){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_PIN_HOLD'}
+   $originalReview=Read-V3RoutineOwnerComment ('https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+[string]$source.comment_id)
+   $reviewRaw=Assert-V3RoutineIndependentReviewComment $originalReview $requestPin
+   if((Get-V3ReleaseSha256 $reviewRaw) -cne [string]$source.review_sha256 -or
+      (Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes (Join-Path $research $reviewName) 65536)) -cne [string]$source.review_sha256){
+    throw 'V3_ROUTINE_INDEPENDENT_REVIEW_CHANGED_HOLD'
+   }
   }
   $request=Read-V3ReleaseJson -ObjectScopedKeys $requestRaw
   $readerBytes=[Convert]::FromBase64String([string]$request.current_reader_original_b64)
