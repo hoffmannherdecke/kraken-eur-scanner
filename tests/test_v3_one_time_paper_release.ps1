@@ -106,7 +106,7 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
   series_id=$transition.series_id;release_repo_sha=$identity.repo_sha;runtime_bundle_sha256=$identity.bundle_sha256;
   strategy_sha256=$identity.strategy_sha256;runtime_approval_sha256=$approval;runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';
   expires_at_utc=$null;paper_only=$true;orders=$false;real_money_actions=$false;checked_at_utc='2026-12-02T09:19:57.573858Z';
-  failure_site=[pscustomobject]@{file='v3_paper_minipc_native_launcher_v1.py';function='_run_repeated_paper';line=2718};failure_detail=$null}
+  failure_site=[pscustomobject]@{file='v3_paper_minipc_native_launcher_v1.py';function='_run_repeated_paper';line=2718}}
  $err=[pscustomobject]@{kind='V3_ORIGINALHOST_LOCAL_ERROR_V2';series_id=$transition.series_id;pid=19524;
   runtime_bundle_sha256='62521078472b32c7eb1c78b7d0b01fdbdff93fcdae209e8bc8efbaf0c3c61071';
   runtime_approval_sha256='7cb94ebf9ae2ba555b522352a5436631914f9ecc1be554aa1cf7bcc58c91e20d';
@@ -148,7 +148,12 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
  $hb.failure_site.line=2719
  $hbRaw=[Text.Encoding]::UTF8.GetBytes(($hb|ConvertTo-Json -Compress -Depth 4))
  Reject {Assert-V3SameSeriesFailedPredecessor $plan $transition $writer $hbRaw} 'V3_REBIND_SCANNER_FAILED_PREDECESSOR_IDENTITY_HOLD'
- $hb.failure_site.line=2718;$hb.orders=$true
+ $hb.failure_site.line=2718
+ $hb | Add-Member -NotePropertyName failure_detail -NotePropertyValue $null
+ $hbRaw=[Text.Encoding]::UTF8.GetBytes(($hb|ConvertTo-Json -Compress -Depth 4))
+ Reject {Assert-V3SameSeriesFailedPredecessor $plan $transition $writer $hbRaw} 'V3_REBIND_SCANNER_FAILED_PREDECESSOR_IDENTITY_HOLD'
+ $hb.PSObject.Properties.Remove('failure_detail')
+ $hb.orders=$true
  $hbRaw=[Text.Encoding]::UTF8.GetBytes(($hb|ConvertTo-Json -Compress -Depth 4))
  Reject {Assert-V3SameSeriesFailedPredecessor $plan $transition $writer $hbRaw} 'V3_REBIND_SCANNER_FAILED_PREDECESSOR_IDENTITY_HOLD'
  Write-Output 'V3_R7_SCANNER_FAILED_PREDECESSOR_FORWARD_ONLY_PASS'

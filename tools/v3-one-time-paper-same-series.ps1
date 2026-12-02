@@ -190,7 +190,7 @@ function Assert-V3SameSeriesFailedPredecessor($Plan,$Transition,$Writer,[byte[]]
      [string]$hb.failure_site.file -cne 'v3_paper_minipc_native_launcher_v1.py' -or
      [string]$hb.failure_site.function -cne '_run_repeated_paper' -or
      [int]$hb.failure_site.line -ne 2718 -or
-     $null -eq $hb.PSObject.Properties['failure_detail'] -or $null -ne $hb.failure_detail -or
+     $null -ne $hb.PSObject.Properties['failure_detail'] -or
      [string]$err.kind -cne 'V3_ORIGINALHOST_LOCAL_ERROR_V2' -or
      [string]$err.series_id -cne [string]$hb.series_id -or
      [int]$err.pid -ne 19524 -or
