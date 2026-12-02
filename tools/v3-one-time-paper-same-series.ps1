@@ -613,15 +613,27 @@ function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transiti
   # Direct native invocation must not bypass the separately published WORK
   # review. The current effectful phase still has its own fresh signed reader.
   $research=Join-Path (Split-Path $Plan.release_packet_path -Parent) 'research'
-  $requestRaw=Read-V3SameSeriesTradingBytes (Join-Path $research 'routine-current-transition-originals.json') 65536
+  $requestName='routine-current-transition-originals.json'
+  $reviewName='routine-current-review.json'
+  $sourceName='routine-current-review.source.json'
+  $componentScoped=$null -ne $packetObject.PSObject.Properties['affected_component_evidence']
+  if($componentScoped){
+   $rp=[string]$packetObject.routine_review_request_sha256
+   if($rp -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_COMPONENT_SCOPE_REVIEW_REQUEST_PIN_HOLD'}
+   $requestName='routine-current-transition-originals-'+$rp+'.json'
+   $reviewName='routine-current-review-'+$rp+'.json'
+   $sourceName='routine-current-review-'+$rp+'.source.json'
+  }
+  $requestRaw=Read-V3SameSeriesTradingBytes (Join-Path $research $requestName) 65536
   $requestPin=Get-V3ReleaseSha256 $requestRaw
-  $source=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3SameSeriesTradingBytes (Join-Path $research 'routine-current-review.source.json') 4096)
+  if($componentScoped -and $requestPin -cne $rp){throw 'V3_COMPONENT_SCOPE_REVIEW_REQUEST_DRIFT_HOLD'}
+  $source=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3SameSeriesTradingBytes (Join-Path $research $sourceName) 4096)
   if([string]$source.kind -cne 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1' -or
      [string]$source.review_request_sha256 -cne $requestPin -or [string]$source.comment_id -cnotmatch '^[1-9][0-9]{0,18}$'){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_PIN_HOLD'}
   $originalReview=Read-V3RoutineOwnerComment ('https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+[string]$source.comment_id)
   $reviewRaw=Assert-V3RoutineIndependentReviewComment $originalReview $requestPin
   if((Get-V3ReleaseSha256 $reviewRaw) -cne [string]$source.review_sha256 -or
-     (Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes (Join-Path $research 'routine-current-review.json') 65536)) -cne [string]$source.review_sha256){
+     (Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes (Join-Path $research $reviewName) 65536)) -cne [string]$source.review_sha256){
    throw 'V3_ROUTINE_INDEPENDENT_REVIEW_CHANGED_HOLD'
   }
   $request=Read-V3ReleaseJson -ObjectScopedKeys $requestRaw
@@ -1995,6 +2007,38 @@ function Assert-V3RoutineIndependentReviewComment($Comment,[string]$RequestPin) 
  }
  return ,$bytes
 }
+# Transfer only current proof inputs and a NON-authoritative review template
+# through the existing read-only Mistral handoff. Prior originals retain pins.
+function Publish-V3RoutineComponentReviewInput([string]$Target,[byte[]]$Raw,[string]$Pin) {
+ if((Get-V3ReleaseSha256 $Raw) -cne $Pin){throw 'V3_COMPONENT_REVIEW_INPUT_PIN_HOLD'}
+ if(Test-Path -LiteralPath $Target){
+  if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $Target 65536)) -cne $Pin){throw 'V3_COMPONENT_REVIEW_INPUT_DRIFT_HOLD'}
+ }else{Write-V3RoutineNewBytes $Target $Raw}
+}
+function Publish-V3RoutineComponentReviewInputs($Request,[string]$Research,[string]$Prep,[string]$Pin) {
+ $e=$Request.affected_component_evidence
+ if([string]$e.kind -cne 'V3_AFFECTED_COMPONENT_EVIDENCE_V1'){throw 'V3_COMPONENT_REVIEW_INPUT_KIND_HOLD'}
+ foreach($p in $e.proofs.PSObject.Properties){
+  if([string]$p.Value.mode -cne 'CURRENT_ORIGINAL'){continue}
+  $id=[string]$p.Name;$sha=[string]$p.Value.sha256
+  if($id -cnotmatch '^[A-Z0-9_]{1,100}$' -or $sha -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_COMPONENT_REVIEW_INPUT_NAME_HOLD'}
+  $raw=Read-V3SameSeriesTradingBytes (Join-Path $Research ('routine-proof-'+$id+'-'+$sha+'.json')) 65536
+  Publish-V3RoutineComponentReviewInput (Join-Path $Prep ('proof-'+$sha+'.json')) $raw $sha
+ }
+ if([string]$e.transition_scope.mode -ceq 'CURRENT_ORIGINAL'){
+  $sha=[string]$e.transition_scope.sha256
+  if($sha -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_COMPONENT_REVIEW_INPUT_NAME_HOLD'}
+  $raw=Read-V3SameSeriesTradingBytes (Join-Path $Research ('routine-transition-original-'+$sha+'.json')) 65536
+  Publish-V3RoutineComponentReviewInput (Join-Path $Prep ('proof-'+$sha+'.json')) $raw $sha
+ }
+ $template=Read-V3SameSeriesTradingBytes (Join-Path $Research ('routine-current-review-template-'+$Pin+'.json')) 65536
+ $t=Read-V3ReleaseJson -ObjectScopedKeys $template
+ if([string]$t.review_request_sha256 -cne $Pin -or $null -ne $t.independent_original_receipts_verified -or
+    $null -ne $t.same_series_transition_reviewed -or $null -ne $t.retained_scope_reuse_reviewed){
+  throw 'V3_COMPONENT_REVIEW_TEMPLATE_AUTHORITY_HOLD'
+ }
+ Publish-V3RoutineComponentReviewInput (Join-Path $Prep 'transition.review.template.json') $template (Get-V3ReleaseSha256 $template)
+}
 function Receive-V3RoutineIndependentOriginalReview($Result,[string]$Id,[int]$Wait) {
  $path=[string]$Result.independent_review_request_path
  $pin=[string]$Result.independent_review_request_sha256
@@ -2004,7 +2048,16 @@ function Receive-V3RoutineIndependentOriginalReview($Result,[string]$Id,[int]$Wa
  $research=Split-Path $path -Parent
  $reviewPath=Join-Path $research 'routine-current-review.json'
  $sourcePath=Join-Path $research 'routine-current-review.source.json'
+ $componentScoped=$null -ne $request.PSObject.Properties['affected_component_evidence']
+ if($componentScoped){
+  if($pin -cnotmatch '^[a-f0-9]{64}$' -or (Split-Path $path -Leaf) -cne ('routine-current-transition-originals-'+$pin+'.json')){
+   throw 'V3_COMPONENT_SCOPE_REVIEW_REQUEST_NAME_HOLD'
+  }
+  $reviewPath=Join-Path $research ('routine-current-review-'+$pin+'.json')
+  $sourcePath=Join-Path $research ('routine-current-review-'+$pin+'.source.json')
+ }
  $prep=(Get-V3RoutineHandoffDirectory 'MiniPC' $Id)+'-READONLY-PREPARATION'
+ if($componentScoped){Publish-V3RoutineComponentReviewInputs $request $research $prep $pin}
  $shared=Join-Path $prep 'transition.review.request.json'
  if(Test-Path -LiteralPath $shared){
   if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $shared 65536)) -cne $pin){throw 'V3_ROUTINE_INDEPENDENT_REQUEST_TRANSFER_HOLD'}
@@ -2335,28 +2388,19 @@ print(json.dumps(result,separators=(',',':')))
  Write-Host 'MINIPC: Originalnachweise und exakte Releasebindung'
  $argv=@($Root,$spec.release_packet,$transition.previous_release_packet_sha256,$identityPath)
  if($null -ne $cloud){$argv+=@($combinedPath,$combinedPin)}
- $reviewPath=Join-Path $directory 'research\routine-current-review.json'
- $requestPath=Join-Path $directory 'research\routine-current-transition-originals.json'
- # When resuming an existing reviewed request, verify the original comment
- # again before the pure assembler can consume the locally cached bytes.
- if($Id -and (Test-Path -LiteralPath $reviewPath -PathType Leaf)){
-  if(-not (Test-Path -LiteralPath $requestPath -PathType Leaf)){throw 'V3_ROUTINE_INDEPENDENT_REQUEST_MISSING_HOLD'}
-  $reqpin=Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes $requestPath 65536)
-  $cached=[pscustomobject]@{independent_review_request_path=$requestPath;independent_review_request_sha256=$reqpin}
-  if(-not (Receive-V3RoutineIndependentOriginalReview $cached $Id $Wait)){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_PENDING'}
- }
  $wire=@($code | & $py -I -B - @argv)
  if($LASTEXITCODE -ne 0 -or $wire.Count -ne 1){throw 'V3_ROUTINE_PREPARATION_EVIDENCE_HOLD'}
  $result=$wire[0]|ConvertFrom-Json -ErrorAction Stop
- if($Id -and [string]$result.status -ceq 'HOLD_INDEPENDENT_ORIGINAL_REVIEW_REQUIRED'){
+ if($Id -and $null -ne $result.PSObject.Properties['independent_review_request_path']){
+  $alreadyValidated=[string]$result.status -ceq 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY'
   if(Receive-V3RoutineIndependentOriginalReview $result $Id $Wait){
-   $wire=@($code | & $py -I -B - @argv)
-   if($LASTEXITCODE -ne 0 -or $wire.Count -ne 1){throw 'V3_ROUTINE_PREPARATION_REVIEWED_EVIDENCE_HOLD'}
-   $result=$wire[0]|ConvertFrom-Json -ErrorAction Stop
-  }
+   if(-not $alreadyValidated){
+    $wire=@($code | & $py -I -B - @argv)
+    if($LASTEXITCODE -ne 0 -or $wire.Count -ne 1){throw 'V3_ROUTINE_PREPARATION_REVIEWED_EVIDENCE_HOLD'}
+    $result=$wire[0]|ConvertFrom-Json -ErrorAction Stop
+   }
+  }elseif($alreadyValidated){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_PENDING'}
  }
- if([string]$result.transition.next.repo_sha -cne $Commit -or
-    [string]$result.transition.previous.repo_sha -cne [string]$old.repo_sha){throw 'V3_ROUTINE_PREPARATION_TRANSITION_HOLD'}
  Set-V3RoutineField $result 'current_native_observation_path' $observationPath
  Set-V3RoutineField $result 'current_native_observation_sha256' $observationPin
  if($null -ne $cloud){
@@ -2369,8 +2413,8 @@ print(json.dumps(result,separators=(',',':')))
  $plan['release_packet_path']=[string]$result.packet_path
  $plan['release_packet_file_sha256']=[string]$result.packet_sha256
  $plan['release_packet_sha256']=[string]$result.packet_sha256
- $path=Join-Path $directory 'same-series-stop-plan.UNSIGNED.json'
  $raw=ConvertTo-V3RoutineBytes $plan
+ $path=Join-Path $directory ('same-series-stop-plan.UNSIGNED-'+(Get-V3ReleaseSha256 $raw).Substring(0,24)+'.json')
  if(Test-Path -LiteralPath $path -PathType Leaf){
   if((Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes $path)) -cne (Get-V3ReleaseSha256 $raw)){throw 'V3_ROUTINE_PREPARATION_PLAN_IMMUTABLE_HOLD'}
  }else{Write-V3RoutineNewBytes $path $raw}
