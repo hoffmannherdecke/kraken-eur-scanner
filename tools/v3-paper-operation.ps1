@@ -150,12 +150,30 @@ if($Mode -ceq 'Resume'){
   $terminalBoundary=@('activate.attempted','rollback.attempted','same-series.restore.attempted','same-series.restore.completed') |
    Where-Object {$_ -cin $markers}
   $initialPhase=''
-  if($Phase -cin @('InstallPaperCas','PaperPrepare','PaperStop','PaperSealEpoch','PaperCas','PaperRollback')){
+  $receiptState=''
+  if($Phase -cin @('InstallPaperCas','PaperPrepare','PaperStop','PaperSealEpoch','PaperCas','PaperRollback',
+    'PaperSameSeriesPrepareStart','PaperActivate')){
    Need ($HostReceiptJson -and $HostReceiptCms) 'V3_ENTRY_RESUME_EXISTING_SIGNED_READER_REQUIRED'
    $receiptItem=Get-Item -LiteralPath $HostReceiptJson -Force
    Need (-not $receiptItem.PSIsContainer -and $receiptItem.Length -gt 0 -and $receiptItem.Length -le 65536 -and
     -not [bool]($receiptItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_RESUME_READER_FILE_HOLD'
    $receipt=Get-Content -LiteralPath $HostReceiptJson -Raw | ConvertFrom-Json
+   $receiptState=[string]$receipt.state
+   if($receiptState -ceq 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' -and @($terminalBoundary).Count -eq 0 -and
+      'cas.attempted' -cin $markers){
+    # A missing CAS return is not a new CAS authorization. The native
+    # continuation verifies the signed successor against the attempted latch.
+    if('same-series.stop.completed' -cin $markers){
+     if('same-series.prepare.attempted' -cnotin $markers -and 'same-series.prepare.completed' -cnotin $markers){
+      $nextPhase='PaperSameSeriesPrepareStart'
+     }elseif('same-series.prepare.attempted' -cin $markers -and 'same-series.prepare.completed' -cin $markers){
+      $nextPhase='PaperActivate'
+     }
+    }elseif('stop.completed' -cin $markers -and 'same-series.stop.attempted' -cnotin $markers -and
+      'same-series.prepare.attempted' -cnotin $markers -and 'same-series.prepare.completed' -cnotin $markers){
+     $nextPhase='PaperActivate'
+    }
+   }
    if(@($terminalBoundary).Count -eq 0 -and 'cas.attempted' -cnotin $markers -and 'cas.returned' -cnotin $markers -and
       'same-series.stop.attempted' -cnotin $markers -and 'same-series.prepare.attempted' -cnotin $markers){
     switch -CaseSensitive ([string]$receipt.state){
@@ -248,6 +266,53 @@ if($routes.ContainsKey($Mode)){
  if($AdmissionJson){$params.AuthorityAdmissionJson=$AdmissionJson;$params.ExpectedAuthorityAdmissionSha256=$AdmissionSha256}
  if($ChainPlanSha256){$params.ExpectedChainPlanSha256=$ChainPlanSha256}
  if($nativeMode -ceq 'PaperSameSeriesChain'){$params.ChainWaitSeconds=$WaitSeconds}
+ if($Mode -ceq 'Resume' -and $nativeMode -ceq 'PaperResume'){
+  $wire=@(& $operator @params)
+  Need ($wire.Count -eq 1) 'V3_ENTRY_RESUME_READBACK_OUTPUT_HOLD'
+  $readback=$wire[0] | ConvertFrom-Json
+  Need ([string]$readback.kind -ceq 'V3_PAPER_RESUME_READBACK_V1' -and
+   $readback.automatic_retry -eq $false) 'V3_ENTRY_RESUME_READBACK_OUTPUT_HOLD'
+  $recoveryMode='Resume'
+  $recoveryPhase=''
+  $recoveryAction='OBTAIN_CONSISTENT_SIGNED_ORIGINALHOST_AND_CLOUD_STATE'
+  $boundary=@('rollback.attempted','same-series.restore.attempted','same-series.restore.completed') |
+   Where-Object {$_ -cin $markers}
+  if(@($boundary).Count -eq 0){
+   switch -CaseSensitive ([string]$readback.independent_state){
+    'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' {
+     if($readback.cas_attempted -eq $true -and 'cas.attempted' -cin $markers){
+      if('activate.attempted' -cin $markers){
+       $recoveryAction='VERIFY_EXISTING_WRITER; USE_RESTART_ONLY_IF_NATIVE_CHECKS_PERMIT'
+       $recoveryMode='Restart'
+      }elseif('same-series.stop.completed' -cin $markers){
+       if('same-series.prepare.attempted' -cnotin $markers -and 'same-series.prepare.completed' -cnotin $markers){
+        $recoveryPhase='PaperSameSeriesPrepareStart'
+       }elseif('same-series.prepare.attempted' -cin $markers -and 'same-series.prepare.completed' -cin $markers){
+        $recoveryPhase='PaperActivate'
+       }
+      }elseif('stop.completed' -cin $markers -and 'same-series.stop.attempted' -cnotin $markers -and
+        'same-series.prepare.attempted' -cnotin $markers -and 'same-series.prepare.completed' -cnotin $markers){
+       $recoveryPhase='PaperActivate'
+      }
+     }
+    }
+    'PRECAS_ABORT_SEALED_OLD_ONLY_ZERO_ATTEMPTS' {
+     if($readback.cas_attempted -eq $false -and 'cas.attempted' -cnotin $markers -and
+        'cas.returned' -cnotin $markers -and 'activate.attempted' -cnotin $markers -and
+        'prepare.attempted' -cin $markers -and 'same-series.stop.attempted' -cnotin $markers -and
+        ('stop.attempted' -cnotin $markers -or 'stop.completed' -cin $markers) -and
+        -not (Test-Path -LiteralPath $rollbackArchive)){
+      $recoveryPhase='PaperRollback'
+     }
+    }
+   }
+  }
+  if($recoveryPhase){$recoveryAction='USE_EXISTING_SIGNED_PHASE_INPUTS'}
+  [ordered]@{kind=$readback.kind;independent_state=$readback.independent_state;cas_attempted=$readback.cas_attempted;
+   next_action=$recoveryAction;next_mode=$recoveryMode;next_phase=$recoveryPhase;automatic_retry=$false;
+   paper_operational_claimed=$false} | ConvertTo-Json -Compress
+  return
+ }
  if($nativeMode -in @('PaperRoutineRestart','PaperRoutineStop','PaperStagePositionParameters','PaperResume')){
   & $operator @params
   return
