@@ -62,45 +62,76 @@ if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-Stri
   if($caught -cne $case.error){throw ('V3_ENTRY_WRONG_DISPATCH '+$case.error+' got '+$caught)}
  }
 }
-# Native process argument transport, including values containing whitespace.
-# The fixture is a temporary, inert script; never invoke the real operator.
+# Feed recorded and interrupted transitions through the same continuation
+# selector used by local markers and by the signed Cloud readback.
 & {
- $f=@($entryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'New-V3EntryIsolatedArguments'},$true))
- if($f.Count -ne 1){throw 'V3_ENTRY_ARGUMENT_HELPER_MISSING'}
- . ([scriptblock]::Create($f[0].Extent.Text))
- $temp=Join-Path ([IO.Path]::GetTempPath()) ('V3 arguments '+[guid]::NewGuid().ToString('N'))
- [void](New-Item -ItemType Directory -Path $temp)
+ $resume=@($entryAst.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+  $n.Name -ceq 'Get-V3EntryCommittedResumePhase'},$true))
+ if($resume.Count -ne 1){throw 'V3_ENTRY_RESUME_SELECTOR_MISSING'}
+ . ([scriptblock]::Create($resume[0].Extent.Text))
+ $same=@('same-series.stop.attempted','same-series.stop.completed','cas.attempted')
+ $initial=@('stop.attempted','stop.completed','cas.attempted')
+ foreach($case in @(
+  @{markers=$same;expected='PaperSameSeriesPrepareStart'},
+  @{markers=$same+@('cas.returned','same-series.prepare.attempted','same-series.prepare.completed');expected='PaperActivate'},
+  @{markers=$same+@('same-series.prepare.attempted');expected=''},
+  @{markers=$same+@('activate.attempted');expected=''},
+  @{markers=$initial;expected='PaperActivate'},
+  @{markers=$initial+@('same-series.stop.completed');expected=''},
+  @{markers=$initial+@('rollback.attempted');expected=''},
+  @{markers=@('stop.attempted','stop.completed','cas.returned');expected=''}
+ )){
+  $selected=Get-V3EntryCommittedResumePhase $case.markers
+  if([string]$selected -cne $case.expected){throw ('V3_ENTRY_RESUME_SELECTOR_DRIFT '+($case.markers -join ','))}
+ }
+}
+# Execute the actual direct Notebook dispatch against an inert local operator.
+& {
+ $f=@($entryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and
+   $n.Clauses[0].Item1.Extent.Text -ceq '$Mode -ceq ''Notebook'''},$true))
+ if($f.Count -ne 1){throw 'V3_ENTRY_NOTEBOOK_DISPATCH_MISSING'}
+ $need=@($entryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Need'},$true))
+ if($need.Count -ne 1){throw 'V3_ENTRY_NOTEBOOK_NEED_MISSING'}
+ . ([scriptblock]::Create($need[0].Extent.Text))
+ $source=Join-Path ([IO.Path]::GetTempPath()) ('V3 arguments '+[guid]::NewGuid().ToString('N'))
+ $fixture=Join-Path $source 'tools/v3-one-time-release.ps1'
+ $previousComputer=$env:COMPUTERNAME
+ [void](New-Item -ItemType Directory -Path (Split-Path $fixture -Parent) -Force)
  try{
-  $fixture=Join-Path $temp 'argument fixture.ps1'
   $body=@'
-param([string]$Mode,[string]$ReleaseCommit,[int]$WaitSeconds,[switch]$IsolatedProcess,
-      [string]$ReleaseId,[string]$PrecommitPlan,[string]$PrecommitSha256,
-      [string]$AdmissionJson,[string]$AdmissionSha256,[string]$CaFile)
-[ordered]@{Mode=$Mode;ReleaseCommit=$ReleaseCommit;WaitSeconds=$WaitSeconds;IsolatedProcess=[bool]$IsolatedProcess;
- ReleaseId=$ReleaseId;PrecommitPlan=$PrecommitPlan;PrecommitSha256=$PrecommitSha256;AdmissionJson=$AdmissionJson;
- AdmissionSha256=$AdmissionSha256;CaFile=$CaFile}|ConvertTo-Json -Compress
+param([string]$Mode,[string]$PackageRoot,[string]$ExpectedReleaseCommit,[string]$RoutineReleaseId,
+      [switch]$RoutineNotebookStageFromHandoff,[int]$ChainWaitSeconds,
+      [string]$ExpectedPrecommitPlanSha256,[string]$ExpectedAuthorityAdmissionSha256,[string]$CaFile)
+[ordered]@{Mode=$Mode;PackageRoot=$PackageRoot;ExpectedReleaseCommit=$ExpectedReleaseCommit;
+ RoutineReleaseId=$RoutineReleaseId;RoutineNotebookStageFromHandoff=[bool]$RoutineNotebookStageFromHandoff;
+ ChainWaitSeconds=$ChainWaitSeconds;ExpectedPrecommitPlanSha256=$ExpectedPrecommitPlanSha256;
+ ExpectedAuthorityAdmissionSha256=$ExpectedAuthorityAdmissionSha256;CaFile=$CaFile}|ConvertTo-Json -Compress
 '@
   [IO.File]::WriteAllText($fixture,$body,[Text.UTF8Encoding]::new($false))
-  $exe=Join-Path $PSHOME 'powershell.exe'
-  if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){$exe=Join-Path $PSHOME 'pwsh.exe'}
-  if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){$exe=Join-Path $PSHOME 'pwsh'}
-  $opt=@{ReleaseId=('V3-ONETIME-'+('a'*32));PrecommitPlan=(Join-Path $temp 'plan with space.json');
-   PrecommitSha256=('b'*64);AdmissionJson=(Join-Path $temp 'admission with space.json');
-   AdmissionSha256=('c'*64);CaFile=(Join-Path $temp 'ca with space.crt')}
-  $argsList=@(New-V3EntryIsolatedArguments $fixture 'Update' ('d'*40) 123 $opt)
-  $out=@(& $exe @argsList)
-  if($LASTEXITCODE -ne 0 -or $out.Count -ne 1){throw 'V3_ENTRY_NATIVE_ARGUMENT_TRANSPORT_FAILED'}
-  $got=$out[0]|ConvertFrom-Json
-  if($got.Mode -cne 'Update' -or $got.ReleaseCommit -cne ('d'*40) -or $got.WaitSeconds -ne 123 -or $got.IsolatedProcess -ne $true){throw 'V3_ENTRY_NATIVE_ARGUMENT_REQUIRED_DRIFT'}
-  foreach($key in $opt.Keys){if($got.$key -cne $opt[$key]){throw ('V3_ENTRY_NATIVE_ARGUMENT_DRIFT '+$key)}}
-  # The same entry must also support Prepare without any optional inputs.
-  $plain=@(New-V3EntryIsolatedArguments $fixture 'Prepare' ('d'*40) 123 @{})
-  $out=@(& $exe @plain)
-  if($LASTEXITCODE -ne 0 -or $out.Count -ne 1){throw 'V3_ENTRY_NATIVE_PREPARE_ARGUMENT_TRANSPORT_FAILED'}
-  $got=$out[0]|ConvertFrom-Json
-  if($got.Mode -cne 'Prepare' -or $got.IsolatedProcess -ne $true -or $got.ReleaseId -or $got.CaFile -or $got.PrecommitPlan -or $got.AdmissionJson){throw 'V3_ENTRY_NATIVE_OPTIONAL_ARGUMENT_LEAK'}
-
- }finally{Remove-Item -LiteralPath $temp -Recurse -Force}
+  $env:COMPUTERNAME='V3-INERT-NOTEBOOK-FIXTURE'
+  $Mode='Notebook';$ReleaseCommit='d'*40;$WaitSeconds=123
+  $ReleaseId='V3-ONETIME-'+('a'*32)
+  $PrecommitPlan='';$AdmissionJson=''
+  $dispatch=[scriptblock]::Create($f[0].Extent.Text)
+  foreach($withOptional in @($true,$false)){
+   $PrecommitSha256=if($withOptional){'b'*64}else{''}
+   $AdmissionSha256=if($withOptional){'c'*64}else{''}
+   $CaFile=if($withOptional){Join-Path $source 'ca with space.crt'}else{''}
+   $out=@(& $dispatch)
+   if($out.Count -ne 1){throw 'V3_ENTRY_NOTEBOOK_ARGUMENT_TRANSPORT_FAILED'}
+   $got=$out[0]|ConvertFrom-Json
+   if($got.Mode -cne 'PaperRoutineUpdateNotebook' -or $got.PackageRoot -cne $source -or
+      $got.ExpectedReleaseCommit -cne $ReleaseCommit -or $got.RoutineReleaseId -cne $ReleaseId -or
+      $got.ChainWaitSeconds -ne $WaitSeconds -or $got.RoutineNotebookStageFromHandoff -ne $true -or
+      $got.ExpectedPrecommitPlanSha256 -cne $PrecommitSha256 -or
+      $got.ExpectedAuthorityAdmissionSha256 -cne $AdmissionSha256 -or $got.CaFile -cne $CaFile){
+    throw 'V3_ENTRY_NOTEBOOK_ARGUMENT_BINDING_DRIFT'
+   }
+  }
+ }finally{
+  $env:COMPUTERNAME=$previousComputer
+  Remove-Item -LiteralPath $source -Recurse -Force
+ }
 }
 # Actual native read-only observation identity checks. No host calls.
 $recoveryAst=[System.Management.Automation.Language.Parser]::ParseFile(
@@ -251,7 +282,7 @@ $entrySource=Get-Content -LiteralPath $entryPath -Raw
 foreach($forbidden in @('Start-ScheduledTask','Stop-ScheduledTask','Disable-ScheduledTask','Register-ScheduledTask','Set-ScheduledTask','Invoke-Expression','-ExecutionPolicy Bypass','Remove-Item','Invoke-RestMethod','Invoke-WebRequest')){
  if($entrySource.IndexOf($forbidden,[StringComparison]::OrdinalIgnoreCase) -ge 0){throw ('V3_ENTRY_EFFECT_BYPASS '+$forbidden)}
 }
-foreach($required in @('PaperRoutineUpdate','PaperRoutineUpdateNotebook','PaperRoutinePrepare','-CanonicalGitBytes','-NoProfile','RemoteSigned','V3_ENTRY_EXISTING_STAGE_EVIDENCE_HOLD','V3_ENTRY_NATIVE_HOLD_NO_AUTOMATIC_REPLAY','Read-Host')){
+foreach($required in @('PaperRoutineUpdate','PaperRoutineUpdateNotebook','PaperRoutinePrepare','-CanonicalGitBytes','RoutineNotebookStageFromHandoff','V3_ENTRY_EXISTING_STAGE_EVIDENCE_HOLD','V3_ENTRY_RESUME_PHASE_UNCONFIRMED_NO_REPLAY','Read-Host')){
  if(-not $entrySource.Contains($required)){throw ('V3_ENTRY_REQUIRED_BOUNDARY_MISSING '+$required)}
 }
 

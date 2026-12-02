@@ -193,6 +193,7 @@ function Get-V3OneTimeReleaseArtifactInventory([string]$PackageRoot) {
 }
 
 function Read-V3ExistingCadenceOwnerComment([string]$CommentId) {
+ if($env:GITHUB_ACTIONS -eq 'true' -or $env:V3_GITHUB_OFFLINE -eq '1'){throw 'V3_RELEASE_GITHUB_OFFLINE_TRANSPORT_HOLD'}
  if($env:COMPUTERNAME -ine 'MINI-PC' -or
     [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne 'S-1-5-18' -or
     $CommentId -cnotmatch '^[1-9][0-9]{0,18}$'){throw 'V3_RELEASE_CADENCE_OWNER_SCOPE_HOLD'}
@@ -321,16 +322,69 @@ function Wait-V3RoutineOwnerQuota([datetimeoffset]$Until,[Diagnostics.Stopwatch]
   if($running){$ReviewClock.Start()}
  }
 }
-function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostics.Stopwatch]$ReviewClock,[switch]$RetryTransient,[scriptblock]$QuotaWait,[ValidateRange(1,3600)][int]$ReadBudgetSeconds=300) {
- if($Url -cnotmatch '^https://api\.github\.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/(comments/[1-9][0-9]{0,18}|(99|353)/comments\?per_page=3&page=1&since=[A-Za-z0-9%:+-]+)$'){throw 'V3_RELEASE_GITHUB_READ_URL_HOLD'}
+function Invoke-V3InteractiveAuthenticatedGitHubGet([string]$Url,[int]$TimeoutSec) {
+ $gh=Get-Command gh.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+ $endpoint=$Url.Substring('https://api.github.com/'.Length)
+ $psi=[Diagnostics.ProcessStartInfo]::new()
+ $psi.FileName=$gh.Source
+ $psi.Arguments='api --hostname github.com --method GET --include -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "'+$endpoint+'"'
+ $psi.UseShellExecute=$false
+ $psi.CreateNoWindow=$true
+ $psi.RedirectStandardOutput=$true
+ $psi.RedirectStandardError=$true
+ $psi.StandardOutputEncoding=[Text.UTF8Encoding]::new($false,$true)
+ foreach($name in @('GH_TOKEN','GITHUB_TOKEN','GH_ENTERPRISE_TOKEN','GITHUB_ENTERPRISE_TOKEN','GH_DEBUG','GH_FORCE_TTY','CLICOLOR_FORCE','GH_CONFIG_DIR')){
+  $psi.EnvironmentVariables.Remove($name)
+ }
+ $psi.EnvironmentVariables['GH_PROMPT_DISABLED']='1'
+ $psi.EnvironmentVariables['NO_COLOR']='1'
+ $p=[Diagnostics.Process]::new()
+ $p.StartInfo=$psi
+ try{
+  if(-not $p.Start()){throw 'V3_RELEASE_GITHUB_CLI_START_HOLD'}
+  $output=$p.StandardOutput.ReadToEndAsync()
+  $errors=$p.StandardError.ReadToEndAsync()
+  if(-not $p.WaitForExit($TimeoutSec*1000)){
+   try{$p.Kill()}catch [InvalidOperationException]{}
+   throw [Net.WebException]::new('V3_RELEASE_GITHUB_CLI_TIMEOUT_HOLD',[Net.WebExceptionStatus]::Timeout)
+  }
+  $wire=$output.GetAwaiter().GetResult()
+  $null=$errors.GetAwaiter().GetResult()
+  $exitCode=$p.ExitCode
+ }finally{$p.Dispose()}
+ $parts=$wire -split '\r?\n\r?\n',2
+ if($wire.Length -gt 262144 -or $parts.Count -ne 2){throw 'V3_RELEASE_GITHUB_CLI_RESPONSE_HOLD'}
+ $head=$parts[0] -split '\r?\n'
+ if($head[0] -cnotmatch '^HTTP/[0-9.]+ ([1-5][0-9]{2})(?:\s|$)'){throw 'V3_RELEASE_GITHUB_CLI_STATUS_HOLD'}
+ $status=[int]$Matches[1]
+ $headers=@{}
+ foreach($line in $head | Select-Object -Skip 1){
+  if($line -match '^(X-RateLimit-Remaining|X-RateLimit-Reset|Retry-After):\s*(.+)$'){
+   if($headers.ContainsKey($Matches[1])){throw 'V3_RELEASE_GITHUB_CLI_HEADER_HOLD'}
+   $headers[$Matches[1]]=$Matches[2]
+  }
+ }
+ if($status -ne 200 -or $exitCode -ne 0){
+  $failure=[InvalidOperationException]::new('V3_RELEASE_GITHUB_CLI_HTTP_HOLD')
+  $failure.Data['V3GitHubStatus']=$status
+  $failure.Data['V3GitHubHeaders']=$headers
+  $failure.Data['V3GitHubRateLimited']=$parts[1] -match '(?i)secondary rate limit|API rate limit exceeded'
+  throw $failure
+ }
+ return [pscustomobject]@{Headers=$headers;Body=$parts[1]}
+}
+function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostics.Stopwatch]$ReviewClock,[switch]$RetryTransient,[scriptblock]$QuotaWait,[ValidateRange(1,3600)][int]$ReadBudgetSeconds=300,[scriptblock]$OfflineTransport) {
+ $offline=$env:GITHUB_ACTIONS -eq 'true' -or $env:V3_GITHUB_OFFLINE -eq '1'
+ if($offline -and $null -eq $OfflineTransport){throw 'V3_RELEASE_GITHUB_OFFLINE_TRANSPORT_HOLD'}
+ if(-not $offline -and $null -ne $OfflineTransport){throw 'V3_RELEASE_GITHUB_TEST_TRANSPORT_OUTSIDE_OFFLINE_HOLD'}
+ if($Url -cnotmatch '^https://api\.github\.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/[1-9][0-9]{0,18}$'){throw 'V3_RELEASE_GITHUB_READ_URL_HOLD'}
  $budgetClock=[Diagnostics.Stopwatch]::StartNew()
- $isDiscovery=$Url -cmatch '/issues/(99|353)/comments\?'
  for($attempt=0;$attempt -lt 4;$attempt++){
   $quotaVar=Get-Variable -Name V3RoutineOwnerReadQuota -Scope Global -ErrorAction SilentlyContinue
   if($null -ne $quotaVar -and $null -ne $quotaVar.Value){
    $quota=$quotaVar.Value;$now=[datetimeoffset]::UtcNow
    if($null -ne $quota.reset -and $quota.reset -gt $now -and
-      ($quota.remaining -eq 0 -or ($isDiscovery -and $null -ne $quota.remaining -and $quota.remaining -le 5))){
+      $quota.remaining -eq 0){
     Wait-V3RoutineOwnerQuota ($quota.reset.AddSeconds(2)) $ReviewClock $QuotaWait $budgetClock $ReadBudgetSeconds
    }
    if($null -ne $quota.retry -and $quota.retry -gt [datetimeoffset]::UtcNow){
@@ -340,13 +394,23 @@ function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostic
   $remaining=[int][Math]::Floor($ReadBudgetSeconds-$budgetClock.Elapsed.TotalSeconds)
   if($remaining -lt 1){throw 'V3_ROUTINE_OWNER_READ_BUDGET_HOLD'}
   try{
-   $response=Invoke-WebRequest -UseBasicParsing -Uri $Url -Method Get -TimeoutSec ([Math]::Min($TimeoutSec,$remaining)) -MaximumRedirection 0 -Headers @{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'} -ErrorAction Stop
+   $request=@{UseBasicParsing=$true;Uri=$Url;Method='Get';TimeoutSec=[Math]::Min($TimeoutSec,$remaining);
+    MaximumRedirection=0;Headers=@{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'};ErrorAction='Stop'}
+   if(-not $offline){
+    if($env:OS -cne 'Windows_NT' -or -not [Environment]::UserInteractive){throw 'V3_RELEASE_GITHUB_INTERACTIVE_WINDOWS_REQUIRED'}
+    $response=Invoke-V3InteractiveAuthenticatedGitHubGet $Url $request.TimeoutSec
+    $wire=$response.Body
+   }else{
+    $response=& $OfflineTransport $request
+    $wire=[Text.UTF8Encoding]::new($false,$true).GetString($response.RawContentStream.ToArray())
+   }
    $global:V3RoutineOwnerReadQuota=Get-V3RoutineOwnerQuota $response.Headers ([datetimeoffset]::UtcNow)
-   $wire=[Text.UTF8Encoding]::new($false,$true).GetString($response.RawContentStream.ToArray())
    return ($wire|ConvertFrom-Json -ErrorAction Stop)
   }catch{
    $e=$_.Exception;$status=0;$headers=$null;$webStatus='OTHER'
-   if($e -is [Net.WebException]){
+   if($e.Data.Contains('V3GitHubStatus')){
+    $status=[int]$e.Data['V3GitHubStatus'];$headers=$e.Data['V3GitHubHeaders'];$webStatus='ProtocolError'
+   }elseif($e -is [Net.WebException]){
     $webStatus=[string]$e.Status
     if($null -ne $e.Response){$status=[int]$e.Response.StatusCode;$headers=$e.Response.Headers}
    }elseif($e.GetType().FullName -ceq 'Microsoft.PowerShell.Commands.HttpResponseException' -and $null -ne $e.Response){
@@ -355,7 +419,7 @@ function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostic
    $now=[datetimeoffset]::UtcNow;$quota=Get-V3RoutineOwnerQuota $headers $now
    $details=if($null -ne $_.ErrorDetails){[string]$_.ErrorDetails.Message}else{''}
    $rateLimited=$status -eq 429 -or ($status -eq 403 -and
-     ($quota.remaining -eq 0 -or $details -match '(?i)secondary rate limit|API rate limit exceeded'))
+     ($quota.remaining -eq 0 -or $details -match '(?i)secondary rate limit|API rate limit exceeded' -or $e.Data['V3GitHubRateLimited'] -eq $true))
    if($rateLimited){
     # PR839's stricter finite budget remains mandatory outside unsigned preparation.
     if($null -eq $QuotaWait){
@@ -393,7 +457,7 @@ function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostic
 Export-ModuleMember -Function Invoke-V3ReleaseGitHubRead
 
 # Same fixed owner/issue lookup and existing diagnostic transport for both formats.
-function Read-V3ReleaseOriginalOwnerDecision([string]$OriginalUrl,[switch]$UseExistingCadenceRead,[scriptblock]$QuotaWait) {
+function Read-V3ReleaseOriginalOwnerDecision([string]$OriginalUrl,[switch]$UseExistingCadenceRead,[scriptblock]$QuotaWait,[scriptblock]$OfflineTransport) {
  if($OriginalUrl -cnotmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-[1-9][0-9]{0,18}$'){throw 'V3_RELEASE_ORIGINAL_OWNER_URL_HOLD'}
  # A file digest and a local accepted=true flag are NOT original authority.
  # Re-read the existing #99 decision itself from GitHub over authenticated
@@ -406,7 +470,7 @@ function Read-V3ReleaseOriginalOwnerDecision([string]$OriginalUrl,[switch]$UseEx
   $original=Read-V3ExistingCadenceOwnerComment $id
  }else{
  try{
- $original=Invoke-V3ReleaseGitHubRead -Url $url -TimeoutSec 10 -QuotaWait $QuotaWait
+ $original=Invoke-V3ReleaseGitHubRead -Url $url -TimeoutSec 10 -QuotaWait $QuotaWait -OfflineTransport $OfflineTransport
  }catch{
   $ownerError=$_
   try{
@@ -482,8 +546,8 @@ function Get-V3PaperRoutineSignerDecision([string]$Certificate) {
   scope='V3_PAPER_SAME_SERIES_SIGNING_ONLY';authorized=$true;expires_at_utc=$null;
   paper_only=$true;real_money_actions=$false}
 }
-function Assert-V3PaperRoutineSignerAdmission([string]$Url,[string]$Certificate,[scriptblock]$QuotaWait) {
- $decision=Read-V3ReleaseOriginalOwnerDecision $Url -QuotaWait $QuotaWait
+function Assert-V3PaperRoutineSignerAdmission([string]$Url,[string]$Certificate,[scriptblock]$QuotaWait,[scriptblock]$OfflineTransport) {
+ $decision=Read-V3ReleaseOriginalOwnerDecision $Url -QuotaWait $QuotaWait -OfflineTransport $OfflineTransport
  Assert-V3ReleaseExactAdmissionFields $decision (Get-V3PaperRoutineSignerDecision $Certificate)
 }
 # Flat package-specific owner decision. The independent durable signer
@@ -554,7 +618,7 @@ function Assert-V3PaperRoutineAdmissionCmsBinding($Admission,$Auth) {
   }
  }
 }
-function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha256,[string]$ReleaseCommit,[switch]$UseExistingCadenceRead,[switch]$AllowPaperRoutineAdmission,[scriptblock]$QuotaWait) {
+function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha256,[string]$ReleaseCommit,[switch]$UseExistingCadenceRead,[switch]$AllowPaperRoutineAdmission,[scriptblock]$QuotaWait,[scriptblock]$OfflineTransport) {
  if($ExpectedSha256 -cnotmatch '^[a-f0-9]{64}$' -or
     (Get-V3ReleaseSha256 $Bytes) -cne $ExpectedSha256){throw 'V3_RELEASE_INDEPENDENT_ADMISSION_HASH_HOLD'}
  $a=Read-V3ReleaseJson $Bytes
@@ -565,9 +629,9 @@ function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha2
   # decision via the existing cadence, not a second GET on every worker cycle.
   # Fresh signing/installation checks the currently authorized signer as well.
   if(-not $UseExistingCadenceRead){
-   Assert-V3PaperRoutineSignerAdmission $a.signer_admission_url $a.certificate_sha256 -QuotaWait $QuotaWait
+   Assert-V3PaperRoutineSignerAdmission $a.signer_admission_url $a.certificate_sha256 -QuotaWait $QuotaWait -OfflineTransport $OfflineTransport
   }
-  $decision=Read-V3ReleaseOriginalOwnerDecision $a.original_approval_url -UseExistingCadenceRead:$UseExistingCadenceRead -QuotaWait $QuotaWait
+  $decision=Read-V3ReleaseOriginalOwnerDecision $a.original_approval_url -UseExistingCadenceRead:$UseExistingCadenceRead -QuotaWait $QuotaWait -OfflineTransport $OfflineTransport
   Assert-V3ReleaseExactAdmissionFields $decision $expected
   return [string]$a.certificate_sha256
  }
@@ -581,7 +645,7 @@ function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha2
     [string]$a.original_approval_url -cnotmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-[0-9]+$'){
   throw 'V3_RELEASE_INDEPENDENT_AUTHORITY_NOT_ADMITTED'
  }
- $decision=Read-V3ReleaseOriginalOwnerDecision ([string]$a.original_approval_url) -UseExistingCadenceRead:$UseExistingCadenceRead -QuotaWait $QuotaWait
+ $decision=Read-V3ReleaseOriginalOwnerDecision ([string]$a.original_approval_url) -UseExistingCadenceRead:$UseExistingCadenceRead -QuotaWait $QuotaWait -OfflineTransport $OfflineTransport
  $decisionFields=@('kind','release_commit','certificate_sha256','independent_key_custody_accepted')
  if(@($decision.PSObject.Properties).Count -ne $decisionFields.Count -or
     @($decision.PSObject.Properties.Name|Where-Object {$_ -cnotin $decisionFields}).Count -or

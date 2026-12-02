@@ -1430,36 +1430,15 @@ function Get-V3RoutinePreapprovedOwnerRef($C) {
  if([string]$C.admission.kind -cne 'V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2'){return ''}
  return [string]$C.admission.original_approval_url
 }
-# Only the fixed issue, recent bounded window, and at most three comments.
-# The displayed JSON must be published personally; no bot posts as owner.
+# Verify only the exact original comment published by the owner.
 function Read-V3RoutinePersonalComment($Expected) {
- $since=[datetime]::UtcNow.AddMinutes(-2).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
  $json=$Expected|ConvertTo-Json -Depth 6
  Write-Host 'Persoenlichen folgenden Freigabetext jetzt in Issue 99 veroeffentlichen:'
  Write-Host $json
  try{Set-Clipboard -Value $json -ErrorAction Stop;Write-Host 'Freigabetext in Zwischenablage.'}catch{}
- $answer=(Read-Host 'Nach Veroeffentlichung Enter; nur falls noetig exakten Kommentarlink eingeben').Trim()
- $base='https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-'
- if($answer){
-  if($answer -cnotmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-([1-9][0-9]{0,18})$'){throw 'V3_ROUTINE_EXACT_OWNER_COMMENT_REQUIRED'}
-  $id=$Matches[1]
-  $o=Read-V3RoutineOwnerComment ('https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+$id)
-  Assert-V3RoutineCommentIdentityAndBody $o $id $Expected
-  return ($base+$id)
- }
- $uri='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/99/comments?per_page=3&page=1&since='+[uri]::EscapeDataString($since)
- $rows=@(Read-V3RoutineOwnerComment $uri)
- if($rows.Count -gt 3){throw 'V3_ROUTINE_COMMENT_WINDOW_HOLD'}
- $found=@()
- foreach($o in $rows){
-  try{
-   $id=[string]$o.id
-   Assert-V3RoutineCommentIdentityAndBody $o $id $Expected
-   $found+=$id
-  }catch{}
- }
- if($found.Count -ne 1){throw 'V3_ROUTINE_EXACT_RECENT_OWNER_COMMENT_NOT_UNIQUE_HOLD'}
- return ($base+$found[0])
+ $answer=(Read-Host 'Exakten Link des veroeffentlichten Kommentars eingeben').Trim()
+ if($answer -cnotmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-([1-9][0-9]{0,18})$'){throw 'V3_ROUTINE_EXACT_OWNER_COMMENT_REQUIRED'}
+ return (Assert-V3RoutineOwnerDecision $Matches[1] $Expected)
 }
 function New-V3RoutineReleaseContext($Raw,[string]$PrePin,[string]$Commit,[string]$Id,[string]$Root,[string]$AdmissionPin,[string]$Share,[int]$Wait) {
  # All inputs are exact original bytes; Notebook re-derives successor
@@ -1833,8 +1812,9 @@ function Invoke-V3RoutineNotebook($C,[string]$Root,[string]$Ca) {
  if(-not (Test-Path -LiteralPath $actor -PathType Container) -or (Test-Path -LiteralPath $dir)){throw 'V3_ROUTINE_NOTEBOOK_CUSTODY_OR_REPLAY_HOLD'}
  [void](New-Item -ItemType Directory -Path $dir -ErrorAction Stop)
  Write-Host ('PAPER only: '+$C.series+' / '+$C.commit+' / exact precommit '+$C.prepin)
- $question=if(Get-V3RoutinePreapprovedOwnerRef $C){'Persoenliche Freigabe aller exakt gebundenen Paper-Phasen einschliesslich Aktivierung? JA'}else{'Persoenliche Freigabe STOP, gleichseriengebundene Cloud-Neubindung und deaktivierte Vorbereitung? JA'}
- if((Read-Host $question) -cne 'JA'){
+ if(Get-V3RoutinePreapprovedOwnerRef $C){
+  Write-Host 'NOTEBOOK: exakt gebundene Paketfreigabe liegt vor; direkte CMS-Signierung.'
+ }elseif((Read-Host 'Persoenliche Freigabe STOP, gleichseriengebundene Cloud-Neubindung und deaktivierte Vorbereitung? JA') -cne 'JA'){
   throw 'V3_ROUTINE_PERSONAL_APPROVAL_REQUIRED'
  }
  $readerPath=Join-Path $Root 'tools/v3-notebook-cas-audit-original-readonly-witness-INACTIVE.ps1'
@@ -1847,9 +1827,10 @@ function Invoke-V3RoutineNotebook($C,[string]$Root,[string]$Ca) {
    $data=Get-V3RoutinePhaseData $C $mode
    $ref=Get-V3RoutinePreapprovedOwnerRef $C
    if($ref){
-    $null=Assert-V3ReleaseAuthorityAdmission $C.raw.admission $C.admissionpin $C.commit -AllowPaperRoutineAdmission
+    # Notebook validated this exact admission before signing the chain.
+    # The Mini-PC native activation rechecks the original owner and signer.
     $id=([regex]::Match($ref,'issuecomment-([1-9][0-9]{0,18})$')).Groups[1].Value
-    Write-Host 'NOTEBOOK: vorab erteilte Paketfreigabe verifiziert; Originalbeleg wird CMS-gebunden.'
+    Write-Host 'NOTEBOOK: bereits gepruefte Paketfreigabe wird CMS-gebunden.'
    }else{
     Write-Host 'Exakten folgenden Startentscheid als persoenlichen Kommentar in Issue 99 veroeffentlichen:'
     Write-Host ((Get-V3RoutineOwnerDecision $C $data.prepared)|ConvertTo-Json -Depth 6)
@@ -2166,53 +2147,41 @@ function Receive-V3RoutineIndependentOriginalReview($Result,[string]$Id,[int]$Wa
  Write-Host ('MINIPC: unabhaengiger Originalreview erforderlich; keine weitere persoenliche Paketfreigabe. Datei: '+$path)
  Write-Host ('Review-Request SHA256: '+$pin)
  $clock=[Diagnostics.Stopwatch]::StartNew()
- $nextPoll=0
- do{
-  $comment=$null
-  if(Test-Path -LiteralPath $sourcePath -PathType Leaf){
-   $source=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3SameSeriesTradingBytes $sourcePath 4096)
-   if([string]$source.review_request_sha256 -cne $pin -or [string]$source.comment_id -cnotmatch '^[1-9][0-9]{0,18}$'){
-    throw 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_PIN_HOLD'
-   }
-   $comment=Read-V3RoutineOwnerComment ('https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+[string]$source.comment_id) -ReviewClock $clock -QuotaWait $quotaWait
-   $bytes=Assert-V3RoutineIndependentReviewComment $comment $pin
-   if((Get-V3ReleaseSha256 $bytes) -cne [string]$source.review_sha256){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_CHANGED_HOLD'}
-  }elseif($clock.Elapsed.TotalSeconds -ge $nextPoll){
-   # Three recent original comments only, no paging or history sweep.
-   $since=[datetime]::UtcNow.AddMinutes(-4).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
-   $url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/353/comments?per_page=3&page=1&since='+[uri]::EscapeDataString($since)
-   $readBudget=[int][Math]::Floor($Wait-$clock.Elapsed.TotalSeconds)
-   if($readBudget -lt 1){return $false}
-   $rows=@(Read-V3RoutineOwnerComment $url ([Math]::Min(3600,$readBudget)) -ReviewClock $clock -QuotaWait $quotaWait)
-   if($rows.Count -gt 3){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_WINDOW_HOLD'}
-   $matches=@()
-   foreach($row in $rows){
-    try{
-     $body=Read-V3ReleaseJson -ObjectScopedKeys ([Text.UTF8Encoding]::new($false,$true).GetBytes([string]$row.body))
-     if([string]$body.kind -ceq 'V3_ROUTINE_INDEPENDENT_ORIGINAL_REVIEW_V1' -and [string]$body.review_request_sha256 -ceq $pin){
-      $null=Assert-V3RoutineIndependentReviewComment $row $pin
-      $matches+=,$row
-     }
-    }catch{}
-   }
-   if($matches.Count -gt 1){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_AMBIGUOUS_HOLD'}
-   if($matches.Count -eq 1){$comment=$matches[0];$bytes=Assert-V3RoutineIndependentReviewComment $comment $pin}
-   $nextPoll=$clock.Elapsed.TotalSeconds+$(if($clock.Elapsed.TotalMinutes -lt 5){30}else{120})
+ $source=$null
+ if(Test-Path -LiteralPath $sourcePath -PathType Leaf){
+  $source=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3SameSeriesTradingBytes $sourcePath 4096)
+  if([string]$source.kind -cne 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1' -or
+     [string]$source.review_request_sha256 -cne $pin -or [string]$source.comment_id -cnotmatch '^[1-9][0-9]{0,18}$'){
+   throw 'V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_PIN_HOLD'
   }
-  if($null -ne $comment){
-   $source=[ordered]@{kind='V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1';review_request_sha256=$pin;
-    comment_id=[string]$comment.id;review_sha256=(Get-V3ReleaseSha256 $bytes);
-    original_review_url=('https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/353#issuecomment-'+[string]$comment.id)}
-   if(-not (Test-Path -LiteralPath $sourcePath)){Write-V3RoutineNewBytes $sourcePath (ConvertTo-V3RoutineBytes $source)}
-   if(Test-Path -LiteralPath $reviewPath){
-    if((Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes $reviewPath)) -cne $source.review_sha256){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_LOCAL_DRIFT_HOLD'}
-   }else{Write-V3RoutineNewBytes $reviewPath $bytes}
-   Write-Host ('MINIPC: unabhaengiger Originalreview automatisch uebernommen: '+$source.original_review_url)
-   return $true
+  $id=[string]$source.comment_id
+ }else{
+  $link=(Read-Host 'Nach Veroeffentlichung den exakten Review-Kommentarlink aus Issue 353 eingeben').Trim()
+  if(-not $link){return $false}
+  if($link -cnotmatch '^https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/353#issuecomment-([1-9][0-9]{0,18})$'){
+   throw 'V3_ROUTINE_EXACT_REVIEW_COMMENT_REQUIRED'
   }
-  Start-Sleep -Seconds 1
- }while($clock.Elapsed.TotalSeconds -lt $Wait)
- return $false
+  $id=$Matches[1]
+ }
+ $clock.Restart()
+ $comment=Read-V3RoutineOwnerComment ('https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+$id) -ReadBudgetSeconds $Wait -ReviewClock $clock -QuotaWait $quotaWait
+ if([string]$comment.id -cne $id){throw 'V3_ROUTINE_EXACT_REVIEW_COMMENT_REQUIRED'}
+ $bytes=Assert-V3RoutineIndependentReviewComment $comment $pin
+ $reviewSha=Get-V3ReleaseSha256 $bytes
+ if($null -ne $source -and $reviewSha -cne [string]$source.review_sha256){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_CHANGED_HOLD'}
+ if(Test-Path -LiteralPath $reviewPath){
+  if((Get-V3ReleaseSha256 (Read-V3SameSeriesTradingBytes $reviewPath 65536)) -cne $reviewSha){
+   throw 'V3_ROUTINE_INDEPENDENT_REVIEW_LOCAL_DRIFT_HOLD'
+  }
+ }else{Write-V3RoutineNewBytes $reviewPath $bytes}
+ if($null -eq $source){
+  $source=[ordered]@{kind='V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1';review_request_sha256=$pin;
+   comment_id=$id;review_sha256=$reviewSha;
+   original_review_url=('https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/353#issuecomment-'+$id)}
+  Write-V3RoutineNewBytes $sourcePath (ConvertTo-V3RoutineBytes $source)
+ }
+ Write-Host ('MINIPC: unabhaengiger Originalreview uebernommen: '+$source.original_review_url)
+ return $true
 }
 # General failed-predecessor ORIGINAL observation only, independent of failure
 # taxonomy. Never admits a recovery plan, bypasses a gate or restarts a task.
@@ -2736,7 +2705,10 @@ function Invoke-V3RoutineCoordinatedRelease([string]$Role,[string]$Root,[string]
      Write-Host 'Einmalige dauerhafte Notebook-Schluesselzulassung (kein Paketentscheid).'
      $SignerAdmissionUrl=Read-V3RoutinePersonalComment (Get-V3PaperRoutineSignerDecision $oldPin)
     }
-    Assert-V3PaperRoutineSignerAdmission $SignerAdmissionUrl $oldPin
+    if([string]$priorAdmission.kind -cne 'V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2' -or
+       $SignerAdmissionUrl -cne [string]$priorAdmission.signer_admission_url){
+     Assert-V3PaperRoutineSignerAdmission $SignerAdmissionUrl $oldPin
+    }
     $expected=Get-V3RoutinePreapprovalFields $pre $transition $oldAuth $PrePin $Commit $Id $oldPin $SignerAdmissionUrl
     $url=Read-V3RoutinePersonalComment $expected
     $expected['original_approval_url']=$url

@@ -2723,6 +2723,18 @@ def _terminal_writer_failure_detail(exc, phase, site, failure_class):
     }
 
 
+def _routine_stop_request_matches(request, *, pid, series_id, commit, approval_sha, started, now):
+    if (request.get("kind") != "V3_PAPER_ROUTINE_STOP_REQUEST_V1"
+            or type(request.get("pid")) is not int or request["pid"] != pid
+            or request.get("series_id") != series_id or request.get("release_commit") != commit
+            or request.get("runtime_approval_sha256") != approval_sha):
+        return False
+    try:
+        return started <= utc(request["requested_at_utc"]) <= now
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     """One existing Windows Task process, repeatedly using its locked phases."""
     if packet.get("primary_decision_route") != FREE_RULE_ROUTE:
@@ -2852,6 +2864,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     def publish(status, cycle_status=None, failure_site=None, failure_detail=None):
         operating_level = {
             "HEALTHY": 1,
+            "STOPPED_BY_OPERATOR": 0,
             "DEGRADED_SCANNER_INPUT": 3,
             "DEGRADED_FOLLOWUP_SOURCE": 3,
             "DEGRADED_CLOUD_READ": 3,
@@ -2946,6 +2959,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     # lifetime. Each phase additionally keeps its original journal lock and
     # re-reads the exact active Cloud successor inside that lock.
     with _one_canary_owner(state):
+        writer_started_at = _originalhost_wall_clock_utc()
         # Authentication precedes a status write. A previous process cannot
         # keep publishing once this process holds the same lifetime lock.
         authorize(bootstrap=True)
@@ -3137,6 +3151,26 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         if protection_ok:
                             cycle_status = "POSITION_REPORT_UNAVAILABLE_INTAKE_HELD"
                     work_progress["authorized_cycle_completed_at_utc"] = _originalhost_wall_clock_utc().isoformat()
+                    if unbounded:
+                        stop_path = state / f"v3-paper-routine-stop-{os.getpid()}.json"
+                        try:
+                            stop = _bounded_release_json(stop_path)
+                            now = _originalhost_wall_clock_utc()
+                            matching = _routine_stop_request_matches(
+                                stop, pid=os.getpid(), series_id=series_id, commit=spec["repo_sha"],
+                                approval_sha=approval_sha, started=writer_started_at, now=now)
+                        except (OSError, ValueError, TypeError, KeyError):
+                            matching = False
+                        if matching:
+                            if (now - utc(stop["requested_at_utc"])).total_seconds() > 120:
+                                stop_path.unlink()
+                            else:
+                                position_state = position_inventory(params["journal"], series_id, params["ack_file"])
+                                if not any(position_state[key] for key in
+                                           ("conflicts", "pending_trade_event_ids", "acked_without_local")):
+                                    stop_path.unlink()
+                                    publish("STOPPED_BY_OPERATOR", "ROUTINE_STOP_JOURNAL_ACK_DRAINED")
+                                    return
                     publish("DEGRADED_FOLLOWUP_SOURCE" if cycle_status == "FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE" else
                             "HEALTHY" if scanner_ready else "DEGRADED_SCANNER_INPUT", cycle_status)
                     # Only a successfully completed, freshly authorized cycle

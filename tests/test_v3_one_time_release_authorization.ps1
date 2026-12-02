@@ -160,41 +160,47 @@ try {
  }
  # A local file/hash/accepted flag cannot confer authority without the
  # original #99 decision. Mock HTTPS only in this disposable unit test.
- $authModule=Get-Module 'v3-one-time-release-authorization'
  $admission=[ordered]@{kind='V3_INDEPENDENT_RELEASE_AUTHORITY_ADMISSION_V1';certificate_sha256=$pin;
   release_commit=('1'*40);independent_key_custody_accepted=$true;
   original_approval_url='https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-1000000000'}
  $admissionBytes=[Text.Encoding]::UTF8.GetBytes(($admission|ConvertTo-Json -Compress))
  $admissionHash=Get-V3ReleaseSha256 $admissionBytes
  $decision=@{kind=$admission.kind;certificate_sha256=$pin;release_commit=('1'*40);independent_key_custody_accepted=$true}|ConvertTo-Json -Compress
- & $authModule {
-  param($Body)
-  $script:TestOriginalDecision=[pscustomobject]@{id='1000000000';user=[pscustomobject]@{login='hoffmannherdecke';id='331995561'};
-   issue_url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/99';body=$Body}
-  $script:TestOriginalReadCount=0
-  function script:Invoke-RestMethod {throw 'TEST_LEGACY_TRANSPORT_MUST_NOT_CONTACT_NETWORK'}
-  function script:Invoke-WebRequest {
-   param([switch]$UseBasicParsing,$Uri,$Method,$TimeoutSec,$MaximumRedirection,$Headers,$ErrorAction)
-   if(-not $UseBasicParsing -or $Uri -cne 'https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/1000000000' -or
-      $Method -cne 'Get' -or $MaximumRedirection -ne 0 -or $TimeoutSec -lt 1 -or $TimeoutSec -gt 10 -or
-      $Headers.Accept -cne 'application/vnd.github+json' -or $ErrorAction -cne 'Stop'){throw 'TEST_UNBOUNDED_ADMISSION_REQUEST'}
-   $script:TestOriginalReadCount++
-   $bytes=[Text.UTF8Encoding]::new($false,$true).GetBytes(($script:TestOriginalDecision|ConvertTo-Json -Depth 10 -Compress))
-   return [pscustomobject]@{Headers=@{'X-RateLimit-Remaining'='50'};RawContentStream=[IO.MemoryStream]::new($bytes)}
+ $fixture=[pscustomobject]@{count=0;comment=[pscustomobject]@{
+  id='1000000000';user=[pscustomobject]@{login='hoffmannherdecke';id='331995561'};
+  issue_url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/99';body=$decision}}
+ $offlineTransport={
+  param($Request)
+  if(-not $Request.UseBasicParsing -or $Request.Uri -cne 'https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/1000000000' -or
+     $Request.Method -cne 'Get' -or $Request.MaximumRedirection -ne 0 -or $Request.TimeoutSec -lt 1 -or $Request.TimeoutSec -gt 10 -or
+     $Request.Headers.Accept -cne 'application/vnd.github+json' -or $Request.ErrorAction -cne 'Stop'){throw 'TEST_UNBOUNDED_ADMISSION_REQUEST'}
+  $fixture.count++
+  $bytes=[Text.UTF8Encoding]::new($false,$true).GetBytes(($fixture.comment|ConvertTo-Json -Depth 10 -Compress))
+  return [pscustomobject]@{Headers=@{'X-RateLimit-Remaining'='50'};RawContentStream=[IO.MemoryStream]::new($bytes)}
+ }.GetNewClosure()
+ $previousOffline=$env:V3_GITHUB_OFFLINE
+ try{
+  $env:V3_GITHUB_OFFLINE='1'
+  $denied=$false
+  try{$null=Assert-V3ReleaseAuthorityAdmission $admissionBytes $admissionHash ('1'*40)}catch{
+   if($_.Exception.Message -cne 'V3_RELEASE_GITHUB_OFFLINE_TRANSPORT_HOLD'){throw}
+   $denied=$true
   }
- } $decision
- $accepted=Assert-V3ReleaseAuthorityAdmission $admissionBytes $admissionHash ('1'*40)
- if($accepted -cne $pin){throw 'RELEASE_ORIGINAL_ADMISSION_REJECTED'};$checks++
- & $authModule {$script:TestOriginalDecision.user.login='wrong-author'}
- $denied=$false;try{$null=Assert-V3ReleaseAuthorityAdmission $admissionBytes $admissionHash ('1'*40)}catch{$denied=$true}
- if(-not $denied){throw 'RELEASE_LOCAL_ADMISSION_ACCEPTED_WITH_WRONG_ORIGIN'};$checks++
- & $authModule {$script:TestOriginalDecision.user.login='hoffmannherdecke';$script:TestOriginalDecision.issue_url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/353'}
- $denied=$false;try{$null=Assert-V3ReleaseAuthorityAdmission $admissionBytes $admissionHash ('1'*40)}catch{$denied=$true}
- if(-not $denied){throw 'RELEASE_ADMISSION_WRONG_OWNER_ACCEPTED'};$checks++
- & $authModule {
-  if($script:TestOriginalReadCount -ne 3){throw 'RELEASE_ORIGINAL_ADMISSION_READ_COUNT_HOLD'}
-  Remove-Item Function:Invoke-WebRequest
-  Remove-Item Function:Invoke-RestMethod
+  if(-not $denied){throw 'RELEASE_OFFLINE_TRANSPORT_GUARD_MISSING'};$checks++
+  $accepted=Assert-V3ReleaseAuthorityAdmission $admissionBytes $admissionHash ('1'*40) -OfflineTransport $offlineTransport
+  if($accepted -cne $pin){throw 'RELEASE_ORIGINAL_ADMISSION_REJECTED'};$checks++
+  $fixture.comment.user.login='wrong-author'
+  $denied=$false
+  try{$null=Assert-V3ReleaseAuthorityAdmission $admissionBytes $admissionHash ('1'*40) -OfflineTransport $offlineTransport}catch{$denied=$true}
+  if(-not $denied){throw 'RELEASE_LOCAL_ADMISSION_ACCEPTED_WITH_WRONG_ORIGIN'};$checks++
+  $fixture.comment.user.login='hoffmannherdecke'
+  $fixture.comment.issue_url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/353'
+  $denied=$false
+  try{$null=Assert-V3ReleaseAuthorityAdmission $admissionBytes $admissionHash ('1'*40) -OfflineTransport $offlineTransport}catch{$denied=$true}
+  if(-not $denied){throw 'RELEASE_ADMISSION_WRONG_OWNER_ACCEPTED'};$checks++
+  if($fixture.count -ne 3){throw 'RELEASE_ORIGINAL_ADMISSION_READ_COUNT_HOLD'}
+ }finally{
+  $env:V3_GITHUB_OFFLINE=$previousOffline
   Remove-Variable -Name V3RoutineOwnerReadQuota -Scope Global -ErrorAction SilentlyContinue
  }
  # Unsigned/default execution is inventory only on every platform.
