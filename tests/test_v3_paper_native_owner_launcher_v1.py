@@ -2339,3 +2339,31 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 launcher.authenticated_originalhost_release_provider(
                     args=args, repeated=True, bootstrap=True, require_fresh_aftercare=True)
             self.assertEqual(run.call_count, 1)
+
+
+class PaperRoutineStopRequestTests(unittest.TestCase):
+    def setUp(self):
+        started = datetime(2026, 12, 2, 20, 0, tzinfo=timezone.utc)
+        now = started + timedelta(seconds=30)
+        self.runtime = dict(pid=42, series_id="PAPER-V3-20261124T140152Z",
+                            commit="a" * 40, approval_sha="b" * 64, started=started, now=now)
+        self.request = dict(kind="V3_PAPER_ROUTINE_STOP_REQUEST_V1", pid=42,
+                            series_id=self.runtime["series_id"], release_commit=self.runtime["commit"],
+                            runtime_approval_sha256=self.runtime["approval_sha"],
+                            requested_at_utc=now.isoformat())
+
+    def test_exact_current_writer(self):
+        self.assertTrue(launcher._routine_stop_request_matches(self.request, **self.runtime))
+
+    def test_pid_reuse_does_not_carry_stop_across_start(self):
+        restarted = dict(self.runtime, started=self.runtime["now"] + timedelta(seconds=1),
+                         now=self.runtime["now"] + timedelta(seconds=2))
+        self.assertFalse(launcher._routine_stop_request_matches(self.request, **restarted))
+
+    def test_wrong_runtime_or_malformed_request_is_ignored(self):
+        for changed in ({"pid": True}, {"release_commit": "c" * 40},
+                        {"runtime_approval_sha256": "c" * 64},
+                        {"requested_at_utc": "invalid"}):
+            with self.subTest(changed=changed):
+                self.assertFalse(launcher._routine_stop_request_matches(
+                    dict(self.request, **changed), **self.runtime))
