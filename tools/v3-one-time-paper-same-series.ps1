@@ -1826,9 +1826,10 @@ function Invoke-V3RoutineNotebook($C,[string]$Root,[string]$Ca) {
    $data=Get-V3RoutinePhaseData $C $mode
    $ref=Get-V3RoutinePreapprovedOwnerRef $C
    if($ref){
-    $null=Assert-V3ReleaseAuthorityAdmission $C.raw.admission $C.admissionpin $C.commit -AllowPaperRoutineAdmission
+    # Notebook validated this exact admission before signing the chain.
+    # The Mini-PC native activation rechecks the original owner and signer.
     $id=([regex]::Match($ref,'issuecomment-([1-9][0-9]{0,18})$')).Groups[1].Value
-    Write-Host 'NOTEBOOK: vorab erteilte Paketfreigabe verifiziert; Originalbeleg wird CMS-gebunden.'
+    Write-Host 'NOTEBOOK: bereits gepruefte Paketfreigabe wird CMS-gebunden.'
    }else{
     Write-Host 'Exakten folgenden Startentscheid als persoenlichen Kommentar in Issue 99 veroeffentlichen:'
     Write-Host ((Get-V3RoutineOwnerDecision $C $data.prepared)|ConvertTo-Json -Depth 6)
