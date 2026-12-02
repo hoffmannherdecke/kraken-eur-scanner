@@ -22,9 +22,11 @@ function Assert-V3EntryTaskMode([string]$Operation,[string]$State,[bool]$HasPlan
  }
  if($Operation -ceq 'Update'){
   Need ($State -cin @('Running','Ready')) 'V3_ENTRY_NATIVE_PREDECESSOR_STATE_HOLD'
-  if($State -ceq 'Ready'){
-   Need ($HasPlan -and $HasId) 'V3_ENTRY_FAILED_PREDECESSOR_REQUIRES_VALIDATED_RECOVERY_PLAN_AND_RELEASE_ID'
+  if($State -ceq 'Ready' -and $HasPlan){
+   Need $HasId 'V3_ENTRY_FAILED_PREDECESSOR_REQUIRES_VALIDATED_RECOVERY_PLAN_AND_RELEASE_ID'
   }
+  # Without a supplied plan the native coordinator prepares exact originals,
+  # waits for independent repair review and obtains personal package authority.
   if($HasAdmission){Need $HasPlan 'V3_ENTRY_ADMISSION_REQUIRES_PRECOMMIT_PLAN'}
  }
 }
