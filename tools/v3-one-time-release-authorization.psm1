@@ -257,13 +257,29 @@ function Test-V3RoutineOwnerReadTransient([string]$WebStatus,[int]$HttpStatus) {
  if($HttpStatus -ne 0){return ($HttpStatus -in @(408,500,502,503,504))}
  return ($WebStatus -cin @('NameResolutionFailure','ConnectFailure','ReceiveFailure','SendFailure','ConnectionClosed','KeepAliveFailure','Timeout','ProxyNameResolutionFailure'))
 }
+function Get-V3RoutineOwnerRateLimitDelay([int]$Status,[string]$Remaining,[string]$Reset,[string]$RetryAfter,[long]$NowEpoch,[int]$Budget) {
+ if($Status -notin @(403,429) -or $Budget -lt 1){return -1}
+ $delay=[long]0
+ if($Remaining -ceq '0'){
+  $epoch=[long]0
+  if($Reset -cnotmatch '^[0-9]{1,12}$' -or -not [long]::TryParse($Reset,[ref]$epoch) -or $epoch -lt $NowEpoch){return -1}
+  $delay=$epoch-$NowEpoch+2
+ }elseif($Status -eq 403){return -1}
+ if($RetryAfter){
+  $retry=[long]0
+  if($RetryAfter -cnotmatch '^[0-9]{1,5}$' -or -not [long]::TryParse($RetryAfter,[ref]$retry) -or $retry -lt 1){return -1}
+  $delay=[Math]::Max($delay,$retry)
+ }
+ if($delay -lt 1 -or $delay -gt $Budget){return -1}
+ return [int]$delay
+}
 # Quota state is transport metadata only, never cached owner/review authority.
 function Get-V3RoutineOwnerHeader($Headers,[string]$Name) {
  if($null -eq $Headers){return ''}
  if($Headers -is [Net.WebHeaderCollection]){return [string]$Headers[$Name]}
  if($Headers -is [Collections.IDictionary]){
-  if(-not $Headers.Contains($Name)){return ''}
-  return [string](@($Headers[$Name]) -join ',')
+  foreach($key in $Headers.Keys){if([string]$key -ieq $Name){return [string](@($Headers[$key]) -join ',')}}
+  return ''
  }
  $values=$null
  if($Headers.PSObject.Methods['TryGetValues'] -and $Headers.TryGetValues($Name,[ref]$values)){
@@ -341,6 +357,20 @@ function Invoke-V3ReleaseGitHubRead([string]$Url,[int]$TimeoutSec=30,[Diagnostic
    $rateLimited=$status -eq 429 -or ($status -eq 403 -and
      ($quota.remaining -eq 0 -or $details -match '(?i)secondary rate limit|API rate limit exceeded'))
    if($rateLimited){
+    # PR839's stricter finite budget remains mandatory outside unsigned preparation.
+    if($null -eq $QuotaWait){
+     $remaining=[int][Math]::Floor($ReadBudgetSeconds-$budgetClock.Elapsed.TotalSeconds)
+     $rawRetry=Get-V3RoutineOwnerHeader $headers 'Retry-After'
+     if($null -ne $quota.retry -and $rawRetry -notmatch '^\d+$'){
+      $rawRetry=[string][long][Math]::Ceiling(($quota.retry-$now).TotalSeconds)
+     }
+     $bounded=Get-V3RoutineOwnerRateLimitDelay $status (Get-V3RoutineOwnerHeader $headers 'X-RateLimit-Remaining') (Get-V3RoutineOwnerHeader $headers 'X-RateLimit-Reset') $rawRetry ($now.ToUnixTimeSeconds()) ($remaining-1)
+     if($bounded -lt 1 -or $attempt -ge 3){throw}
+     $until=$now.AddSeconds([Math]::Max($bounded,@(5,15,30)[$attempt]))
+     $quota.retry=$until;$global:V3RoutineOwnerReadQuota=$quota
+     Wait-V3RoutineOwnerQuota $until $ReviewClock $QuotaWait $budgetClock $ReadBudgetSeconds
+     continue
+    }
     $until=$now;$hint=$false
     if($null -ne $quota.retry -and $quota.retry -gt $now){$until=$quota.retry;$hint=$true}
     if(($quota.remaining -eq 0 -or ($status -eq 429 -and $null -eq $quota.remaining)) -and $null -ne $quota.reset -and $quota.reset -gt $now){

@@ -1616,8 +1616,8 @@ function Get-V3RoutineOwnerDecision($C,$Prepared) {
 # The owner comment read is side-effect-free. Retry only proven temporary
 # transport/server failures; credentials, TLS, redirects and identity failures
 # remain fail closed. No retry of any signature or native phase dispatch.
-function Read-V3RoutineOwnerComment([string]$Url,[Diagnostics.Stopwatch]$ReviewClock,[scriptblock]$QuotaWait) {
- Invoke-V3ReleaseGitHubRead -Url $Url -TimeoutSec 30 -ReviewClock $ReviewClock -RetryTransient -QuotaWait $QuotaWait
+function Read-V3RoutineOwnerComment([string]$Url,[ValidateRange(1,3600)][int]$ReadBudgetSeconds=300,[Diagnostics.Stopwatch]$ReviewClock,[scriptblock]$QuotaWait) {
+ Invoke-V3ReleaseGitHubRead -Url $Url -TimeoutSec 30 -ReviewClock $ReviewClock -RetryTransient -QuotaWait $QuotaWait -ReadBudgetSeconds $ReadBudgetSeconds
 }
 function Assert-V3RoutineOwnerDecision([string]$Id,$Expected) {
  if($Id -cnotmatch '^[1-9][0-9]{0,18}$'){throw 'V3_ROUTINE_EXACT_OWNER_COMMENT_REQUIRED'}
@@ -2181,7 +2181,9 @@ function Receive-V3RoutineIndependentOriginalReview($Result,[string]$Id,[int]$Wa
    # Three recent original comments only, no paging or history sweep.
    $since=[datetime]::UtcNow.AddMinutes(-4).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
    $url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/353/comments?per_page=3&page=1&since='+[uri]::EscapeDataString($since)
-   $rows=@(Read-V3RoutineOwnerComment $url -ReviewClock $clock -QuotaWait $quotaWait)
+   $readBudget=[int][Math]::Floor($Wait-$clock.Elapsed.TotalSeconds)
+   if($readBudget -lt 1){return $false}
+   $rows=@(Read-V3RoutineOwnerComment $url ([Math]::Min(3600,$readBudget)) -ReviewClock $clock -QuotaWait $quotaWait)
    if($rows.Count -gt 3){throw 'V3_ROUTINE_INDEPENDENT_REVIEW_WINDOW_HOLD'}
    $matches=@()
    foreach($row in $rows){

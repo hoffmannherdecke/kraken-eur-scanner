@@ -6,6 +6,23 @@ $script=Join-Path $repo 'tools/stage-minipc-v3-paper-inactive.ps1'
 $tokens=$null;$errors=$null
 [void][System.Management.Automation.Language.Parser]::ParseFile($script,[ref]$tokens,[ref]$errors)
 if(@($errors).Count -gt 0){throw ('V3_STAGE_PARSE_FAILED '+($errors|Out-String))}
+# Exercise the exact staged regression program against the checked-out source,
+# not a second hand-written list or a real device. It uses only offline fixtures.
+$stageAst=[System.Management.Automation.Language.Parser]::ParseFile($script,[ref]$tokens,[ref]$errors)
+$programs=@($stageAst.FindAll({param($n)
+ $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+ $n.Value.StartsWith('import sys,types,unittest,io,json,os,subprocess')
+},$true))
+if($programs.Count -ne 1){throw 'V3_ROUTINE_REGRESSION_PROGRAM_MISSING'}
+$regPython=Get-Command -Name python -CommandType Application -ErrorAction Stop | Select-Object -First 1
+$regOut=@($programs[0].Value | & ([string]$regPython.Source) -I -B - $repo)
+if($LASTEXITCODE -ne 0 -or $regOut.Count -ne 1){throw ('V3_ROUTINE_REGRESSION_PROGRAM_FAILED '+($regOut -join [Environment]::NewLine))}
+$regResult=$regOut[0]|ConvertFrom-Json
+if($regResult.tests_run -le 3 -or $regResult.tests_run -ne $regResult.expected -or
+   $regResult.errors -ne 0 -or $regResult.failures -ne 0 -or $regResult.skipped -ne 0 -or
+   $regResult.log -notmatch 'R7ScannerNoEntryContinuity' -or
+   $regResult.log -notmatch 'R7EconomicEvidenceTests'){throw 'V3_ROUTINE_REGRESSION_COVERAGE_HOLD'}
+Write-Host ('V3_ROUTINE_BOUND_REGRESSION_PASS TESTS='+$regResult.tests_run)
 # The only added support-runner task is a bounded, credential-stripped,
 # offline unittest at the protected-main SHA. Never execute it in CI.
 $taskSource=Join-Path $repo 'tools/minipc_runner_tasks/v3_paper_offline_probe.ps1'
@@ -44,10 +61,99 @@ if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-Stri
   if($caught -cne $case.error){throw ('V3_ENTRY_WRONG_DISPATCH '+$case.error+' got '+$caught)}
  }
 }
+# Native process argument transport, including values containing whitespace.
+# The fixture is a temporary, inert script; never invoke the real operator.
+& {
+ $f=@($entryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'New-V3EntryIsolatedArguments'},$true))
+ if($f.Count -ne 1){throw 'V3_ENTRY_ARGUMENT_HELPER_MISSING'}
+ . ([scriptblock]::Create($f[0].Extent.Text))
+ $temp=Join-Path ([IO.Path]::GetTempPath()) ('V3 arguments '+[guid]::NewGuid().ToString('N'))
+ [void](New-Item -ItemType Directory -Path $temp)
+ try{
+  $fixture=Join-Path $temp 'argument fixture.ps1'
+  $body=@'
+param([string]$Mode,[string]$ReleaseCommit,[int]$WaitSeconds,[switch]$IsolatedProcess,
+      [string]$ReleaseId,[string]$PrecommitPlan,[string]$PrecommitSha256,
+      [string]$AdmissionJson,[string]$AdmissionSha256,[string]$CaFile)
+[ordered]@{Mode=$Mode;ReleaseCommit=$ReleaseCommit;WaitSeconds=$WaitSeconds;IsolatedProcess=[bool]$IsolatedProcess;
+ ReleaseId=$ReleaseId;PrecommitPlan=$PrecommitPlan;PrecommitSha256=$PrecommitSha256;AdmissionJson=$AdmissionJson;
+ AdmissionSha256=$AdmissionSha256;CaFile=$CaFile}|ConvertTo-Json -Compress
+'@
+  [IO.File]::WriteAllText($fixture,$body,[Text.UTF8Encoding]::new($false))
+  $exe=Join-Path $PSHOME 'powershell.exe'
+  if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){$exe=Join-Path $PSHOME 'pwsh.exe'}
+  if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){$exe=Join-Path $PSHOME 'pwsh'}
+  $opt=@{ReleaseId=('V3-ONETIME-'+('a'*32));PrecommitPlan=(Join-Path $temp 'plan with space.json');
+   PrecommitSha256=('b'*64);AdmissionJson=(Join-Path $temp 'admission with space.json');
+   AdmissionSha256=('c'*64);CaFile=(Join-Path $temp 'ca with space.crt')}
+  $argsList=@(New-V3EntryIsolatedArguments $fixture 'Update' ('d'*40) 123 $opt)
+  $out=@(& $exe @argsList)
+  if($LASTEXITCODE -ne 0 -or $out.Count -ne 1){throw 'V3_ENTRY_NATIVE_ARGUMENT_TRANSPORT_FAILED'}
+  $got=$out[0]|ConvertFrom-Json
+  if($got.Mode -cne 'Update' -or $got.ReleaseCommit -cne ('d'*40) -or $got.WaitSeconds -ne 123 -or $got.IsolatedProcess -ne $true){throw 'V3_ENTRY_NATIVE_ARGUMENT_REQUIRED_DRIFT'}
+  foreach($key in $opt.Keys){if($got.$key -cne $opt[$key]){throw ('V3_ENTRY_NATIVE_ARGUMENT_DRIFT '+$key)}}
+  # The same entry must also support Prepare without any optional inputs.
+  $plain=@(New-V3EntryIsolatedArguments $fixture 'Prepare' ('d'*40) 123 @{})
+  $out=@(& $exe @plain)
+  if($LASTEXITCODE -ne 0 -or $out.Count -ne 1){throw 'V3_ENTRY_NATIVE_PREPARE_ARGUMENT_TRANSPORT_FAILED'}
+  $got=$out[0]|ConvertFrom-Json
+  if($got.Mode -cne 'Prepare' -or $got.IsolatedProcess -ne $true -or $got.ReleaseId -or $got.CaFile -or $got.PrecommitPlan -or $got.AdmissionJson){throw 'V3_ENTRY_NATIVE_OPTIONAL_ARGUMENT_LEAK'}
+
+ }finally{Remove-Item -LiteralPath $temp -Recurse -Force}
+}
 # Actual native read-only observation identity checks. No host calls.
 $recoveryAst=[System.Management.Automation.Language.Parser]::ParseFile(
  (Join-Path $repo 'tools/v3-one-time-paper-same-series.ps1'),[ref]$entryTokens,[ref]$entryErrors)
 if(@($entryErrors).Count){throw ('V3_RECOVERY_OBSERVATION_PARSE_FAILED '+($entryErrors|Out-String))}
+
+& {
+ $authTokens=$null;$authErrors=$null
+ $authAst=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $repo 'tools/v3-one-time-release-authorization.psm1'),[ref]$authTokens,[ref]$authErrors)
+ if(@($authErrors).Count){throw ('V3_ROUTINE_AUTHORIZATION_PARSE_FAILED '+($authErrors|Out-String))}
+ $f=@($authAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-V3RoutineOwnerRateLimitDelay'},$true))
+ if($f.Count -ne 1){throw 'V3_ROUTINE_QUOTA_HELPER_MISSING'}
+ . ([scriptblock]::Create($f[0].Extent.Text))
+ foreach($case in @(
+  @{status=403;remaining='0';reset='1060';retry='';budget=300;expected=62},
+  @{status=403;remaining='0';reset='1060';retry='90';budget=300;expected=90},
+  @{status=403;remaining='1';reset='1060';retry='90';budget=300;expected=-1},
+  @{status=403;remaining='';reset='';retry='';budget=300;expected=-1},
+  @{status=403;remaining='0';reset='999';retry='';budget=300;expected=-1},
+  @{status=403;remaining='0';reset='4000';retry='';budget=300;expected=-1},
+  @{status=403;remaining='0';reset='1060';retry='bad';budget=300;expected=-1},
+  @{status=429;remaining='';reset='';retry='90';budget=300;expected=90},
+  @{status=429;remaining='';reset='';retry='';budget=300;expected=-1},
+  @{status=401;remaining='0';reset='1060';retry='90';budget=300;expected=-1}
+ )){
+  $got=Get-V3RoutineOwnerRateLimitDelay $case.status $case.remaining $case.reset $case.retry 1000 $case.budget
+  if($got -ne $case.expected){throw ('V3_ROUTINE_QUOTA_CLASSIFICATION_FAILED '+($case|ConvertTo-Json -Compress))}
+ }
+ # Exercise actual header parser with Windows PowerShell and pwsh response shapes.
+ foreach($name in @('Get-V3RoutineOwnerHeader','Get-V3RoutineOwnerQuota')){
+  $f=@($authAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true))
+  if($f.Count -ne 1){throw ('V3_ROUTINE_HEADER_HELPER_MISSING '+$name)}
+  . ([scriptblock]::Create($f[0].Extent.Text))
+ }
+ $now=[datetimeoffset]::FromUnixTimeSeconds(1000)
+ $legacy=[Net.WebHeaderCollection]::new()
+ $legacy['X-RateLimit-Remaining']='0';$legacy['X-RateLimit-Reset']='1060';$legacy['Retry-After']='90'
+ $q=Get-V3RoutineOwnerQuota $legacy $now
+ if($q.remaining -ne 0 -or $q.reset.ToUnixTimeSeconds() -ne 1060 -or $q.retry.ToUnixTimeSeconds() -ne 1090){throw 'V3_ROUTINE_WEB_HEADER_QUOTA_FAILED'}
+ $dict=[Collections.Generic.Dictionary[string,string[]]]::new()
+ $dict.Add('x-ratelimit-remaining',@('5'));$dict.Add('x-ratelimit-reset',@('1060'));$dict.Add('retry-after',@('90'))
+ $q=Get-V3RoutineOwnerQuota $dict $now
+ if($q.remaining -ne 5 -or $q.reset.ToUnixTimeSeconds() -ne 1060 -or $q.retry.ToUnixTimeSeconds() -ne 1090){throw 'V3_ROUTINE_PWSH_HEADER_QUOTA_FAILED'}
+ Add-Type -AssemblyName System.Net.Http
+ $response=[Net.Http.HttpResponseMessage]::new([Net.HttpStatusCode]::TooManyRequests)
+ try{
+  [void]$response.Headers.TryAddWithoutValidation('X-RateLimit-Remaining','0')
+  [void]$response.Headers.TryAddWithoutValidation('X-RateLimit-Reset','1060')
+  [void]$response.Headers.TryAddWithoutValidation('Retry-After',([datetimeoffset]::FromUnixTimeSeconds(1090).UtcDateTime.ToString('r')))
+  $q=Get-V3RoutineOwnerQuota $response.Headers $now
+  if($q.remaining -ne 0 -or $q.reset.ToUnixTimeSeconds() -ne 1060 -or $q.retry.ToUnixTimeSeconds() -ne 1090){throw 'V3_ROUTINE_HTTP_RESPONSE_HEADER_QUOTA_FAILED'}
+ }finally{$response.Dispose()}
+}
+
 & {
  foreach($name in @('Convert-V3SameSeriesFailureUtc','Assert-V3RoutineFailedObservationIdentity','Assert-V3OriginalBoundFailurePlan','Assert-V3OriginalBoundFailurePacket','Get-V3RoutinePredecessorTaskState')){
   $functions=@($recoveryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true))
