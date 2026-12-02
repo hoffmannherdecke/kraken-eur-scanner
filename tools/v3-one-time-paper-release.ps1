@@ -1408,7 +1408,15 @@ function Invoke-V3OneTimePaperRelease {
  try{
   $admissionBytes=Read-V3ReleaseLocalBytes $AuthorityAdmissionJson
   $admission=Read-V3ReleaseJson $admissionBytes
-  $routineMode=$Mode -cin @('PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperActivate',
+  $approvalBytes=Read-V3ReleaseLocalBytes $ApprovalJson
+  $resumePackage=$Mode -ceq 'PaperResume' -and [string]$admission.kind -ceq 'V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2'
+  if($resumePackage){
+   $scope=[string](Read-V3ReleaseJson $approvalBytes).scope
+   if($scope -cnotin @('V3_PAPER_SAME_SERIES_PREPARE_START','V3_PAPER_ACTIVATE')){
+    throw 'V3_PAPER_RESUME_EXISTING_POSTCAS_PHASE_AUTHORITY_REQUIRED'
+   }
+  }
+  $routineMode=$resumePackage -or $Mode -cin @('PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperActivate',
    'PaperHostReadback','PaperRuntimeBootstrap','PaperStagePositionParameters')
   $pin=Assert-V3ReleaseAuthorityAdmission $admissionBytes $ExpectedAuthorityAdmissionSha256 $ExpectedReleaseCommit -UseExistingCadenceRead:($Mode -in @('PaperHostReadback','PaperRuntimeBootstrap')) -AllowPaperRoutineAdmission:$routineMode
   $repeated=$false
@@ -1422,7 +1430,7 @@ function Invoke-V3OneTimePaperRelease {
    elseif($Mode -eq 'PaperRuntimeBootstrap'){throw 'V3_PAPER_RUNTIME_SCOPE_DRIFT'}
   }
   if($RequireFreshAftercare -and -not $repeated){throw 'V3_PAPER_AFTERCARE_RECHECK_SCOPE_HOLD'}
-  $auth=Assert-V3OneTimeReleaseAuthorization -Payload (Read-V3ReleaseLocalBytes $ApprovalJson) -Cms (Read-V3ReleaseLocalBytes $ApprovalCms 32768) `
+  $auth=Assert-V3OneTimeReleaseAuthorization -Payload $approvalBytes -Cms (Read-V3ReleaseLocalBytes $ApprovalCms 32768) `
    -ReviewedAuthorityCertificateSha256 $pin -Scope $scope -ExpectedReleaseCommit $ExpectedReleaseCommit -ExpectedArtifacts $inventory
   Assert-V3PaperRoutineAdmissionCmsBinding $admission $auth
   if($Mode -cin @('PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesRestore')){
@@ -1621,6 +1629,10 @@ function Invoke-V3OneTimePaperRelease {
   $allowEnabledWriter=$Mode -in @('PaperResume','PaperRollback') -and [IO.File]::Exists($casLatch)
   Assert-V3PaperTaskPins $plan -AllowDisabledIntake -AllowRunningWriter:$allowEnabledWriter
   if($Mode -eq 'PaperResume'){
+   if($resumePackage -and (-not [IO.File]::Exists($casLatch) -or
+      [string]$receipt.state -cne 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE')){
+    throw 'V3_PAPER_RESUME_POSTCAS_OUTCOME_UNCONFIRMED'
+   }
    # Read-only recovery never redispatches STOP/CAS/activation. A fresh signed
    # independent result permits the next separately authorized phase only.
    return [pscustomobject]@{kind='V3_PAPER_RESUME_READBACK_V1';cas_attempted=[IO.File]::Exists($casLatch);
