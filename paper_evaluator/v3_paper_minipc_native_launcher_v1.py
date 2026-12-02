@@ -2785,6 +2785,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         approval_sha = lease["approval_sha256"]
         if aftercare_recheck_pending:
             if time.monotonic() >= aftercare_retry_deadline:
+                if aftercare_retry_error is not None:
+                    raise aftercare_retry_error
                 raise _OriginalhostReadbackHold("AFTERCARE_RECOVERY_WINDOW_EXHAUSTED")
             aftercare_recheck_pending = False
         return report
