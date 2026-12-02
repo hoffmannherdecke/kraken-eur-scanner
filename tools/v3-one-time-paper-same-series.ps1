@@ -1557,6 +1557,53 @@ function Receive-V3RoutinePhase($C,$Row) {
  # latches, plan and scope. No copied receipt can substitute for it.
  Write-V3RoutineNewBytes $Row.ready_json (ConvertTo-V3RoutineBytes @{release_id=$C.id})
 }
+# Observation-only signed reader; distinct from any phase authorization.
+# Never sign arbitrary host JSON as an independent Cloud readback.
+function Get-V3RoutineCurrentCloudObservation($C,[string]$ReaderPath,[string]$PlanPath,[byte[]]$PlanBytes,[string]$Ca,$Identity) {
+ if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $PlanPath)) -cne (Get-V3ReleaseSha256 $PlanBytes)){throw 'V3_ROUTINE_OBSERVATION_READER_PLAN_HOLD'}
+ $wire=@(& $ReaderPath -PaperReleaseSignedCurrent -ReviewedNotebookCertificateSha256 $C.readerpin -PaperPlanJson $PlanPath -PaperReleaseId $C.id -CaFile $Ca)
+ $rows=@(foreach($line in $wire){try{$obj=([string]$line|ConvertFrom-Json -ErrorAction Stop);if($obj.kind -ceq 'V3_NOTEBOOK_SIGNED_PRECOMMIT_READER_TRANSFER_V1'){$obj}}catch{}})
+ if($rows.Count -ne 1 -or [string]$rows[0].certificate_sha256 -cne $C.readerpin -or
+    [string]::IsNullOrWhiteSpace([string]$rows[0].local_directory)){throw 'V3_ROUTINE_OBSERVATION_READER_OUTPUT_HOLD'}
+ $rr=Read-V3ReleaseLocalBytes (Join-Path $rows[0].local_directory 'reader.json') 4096
+ $rc=Read-V3ReleaseLocalBytes (Join-Path $rows[0].local_directory 'reader.cms') 32768
+ $receipt=Assert-V3RoutineObservationReader $C $rr $rc $PlanBytes $Identity
+ return [pscustomobject]@{raw=$rr;cms=$rc;receipt=$receipt}
+}
+function Assert-V3RoutineObservationReader($C,[byte[]]$Raw,[byte[]]$Cms,[byte[]]$PlanBytes,$Identity) {
+ Assert-V3ReleaseCms $Raw $Cms $C.readerpin
+ $r=Read-V3ReleaseJson -ObjectScopedKeys $Raw
+ $age=([datetimeoffset]::UtcNow-[datetimeoffset]$r.observed_at_utc).TotalSeconds
+ if([string]$r.kind -cne 'V3_PAPER_RELEASE_EPOCH_READER_V1' -or
+    [string]$r.release_id -cne $C.id -or [string]$r.plan_sha256 -cne (Get-V3ReleaseSha256 $PlanBytes) -or
+    [string]$r.state -cne 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' -or
+    [string]$r.successor_series_id -cne $C.series -or $age -lt 0 -or $age -gt 90){throw 'V3_ROUTINE_OBSERVATION_READER_IDENTITY_HOLD'}
+ foreach($key in @('repo_sha','bundle_sha256','strategy_sha256')){
+  if([string]$r.$key -cne [string]$Identity.$key){throw 'V3_ROUTINE_OBSERVATION_READER_RUNTIME_HOLD'}
+ }
+ return $r
+}
+function Publish-V3RoutinePostActivationReader($C,[string]$ReaderPath,[string]$Dir,[string]$Ca) {
+ # Activation already returned. Reporting errors are not start failures.
+ try{
+  $data=Get-V3RoutinePhaseData $C 'PaperActivate'
+  $path=Join-Path $Dir 'operation.reader-plan.json'
+  Write-V3RoutineNewBytes $path $data.readbytes
+  Write-Host 'NOTEBOOK: unabhaengiger Cloud-Readback nach Aktivierung'
+  $proof=Get-V3RoutineCurrentCloudObservation $C $ReaderPath $path $data.readbytes $Ca $C.transition.next
+  Write-V3RoutineNewBytes (Join-Path $C.share 'operation.reader.json') $proof.raw
+  Write-V3RoutineNewBytes (Join-Path $C.share 'operation.reader.cms') $proof.cms
+  Write-V3RoutineNewBytes (Join-Path $C.share 'operation.reader.ready.json') (ConvertTo-V3RoutineBytes @{
+   release_id=$C.id;status='CURRENT_SIGNED_CLOUD_IDENTITY';reader_sha256=(Get-V3ReleaseSha256 $proof.raw);
+   cms_sha256=(Get-V3ReleaseSha256 $proof.cms)})
+  return 'CURRENT_SIGNED_CLOUD_IDENTITY'
+ }catch{
+  try{Write-V3RoutineNewBytes (Join-Path $C.share 'operation.reader.ready.json') (ConvertTo-V3RoutineBytes @{
+   release_id=$C.id;status='CURRENT_CLOUD_READBACK_PENDING';retry_authorized=$false})}catch{}
+  Write-Warning 'V3_ROUTINE_POSTACTIVATION_READER_PENDING_NO_REPLAY'
+  return 'CURRENT_CLOUD_READBACK_PENDING'
+ }
+}
 function Invoke-V3RoutineNotebook($C,[string]$Root,[string]$Ca) {
  Add-Type -AssemblyName System.Security -ErrorAction Stop
  $certs=@(Get-ChildItem Cert:\CurrentUser\My -ErrorAction Stop|Where-Object {$_.HasPrivateKey -and (Get-V3ReleaseSha256 $_.RawData) -ceq $C.pin})
@@ -1646,7 +1693,8 @@ function Invoke-V3RoutineNotebook($C,[string]$Root,[string]$Ca) {
  $done=Wait-V3RoutineMarker $C.share 'activation.completed.json' $C.wait
  if([string]$done.kind -cne 'V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1' -or [string]$done.release_commit -cne $C.commit -or
     [string]$done.series_id -cne $C.series -or [int]$done.writer_pid -le 0){throw 'V3_ROUTINE_FINAL_READBACK_HOLD'}
- return @{kind='V3_PAPER_ROUTINE_NOTEBOOK_HANDOFF_RETURNED_V1';release_id=$C.id;native_start_readback=$done;paper_operational_claimed=$false}
+ $cloudObservation=Publish-V3RoutinePostActivationReader $C $readerPath $dir $Ca
+ return @{kind='V3_PAPER_ROUTINE_NOTEBOOK_HANDOFF_RETURNED_V1';release_id=$C.id;native_start_readback=$done;cloud_observation_status=$cloudObservation;paper_operational_claimed=$false}
 }
 # Automatic unsigned preparation from the actual running scheduled task.
 # Never infer the prior authority from the latest GitHub commit or old report.
@@ -1681,6 +1729,31 @@ function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit) {
   previous_writer_action_sha256=(Get-V3PaperTaskActionSha256 $task.Actions[0])}
  $p=[pscustomobject]$plan
  $original=Get-V3RoutineOriginalPredecessor $p $transition $oldRoot
+ # Actual current native read-only observation, not a physical STOP/restore
+ # test or the independent WORK review needed by the six-proof validator.
+ $writer=Assert-V3SameSeriesHost $original.context $p
+ $heartbeatBytes=Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json'
+ $heartbeat=Read-V3ReleaseJson -ObjectScopedKeys $heartbeatBytes
+ $now=[datetimeoffset]::UtcNow
+ $age=($now-[datetimeoffset]$heartbeat.checked_at_utc).TotalSeconds
+ if(-not (Test-V3SameSeriesNormalStopHeartbeat $heartbeat $age) -or
+    [string]$heartbeat.series_id -cne [string]$old.series_id -or
+    [string]$heartbeat.release_repo_sha -cne [string]$previous.repo_sha -or
+    [string]$heartbeat.runtime_bundle_sha256 -cne [string]$previous.bundle_sha256 -or
+    [string]$heartbeat.strategy_sha256 -cne [string]$previous.strategy_sha256 -or
+    [string]$heartbeat.runtime_approval_sha256 -cne $original.auth.approval_sha256 -or
+    $heartbeat.paper_only -ne $true -or $heartbeat.orders -ne $false -or $heartbeat.real_money_actions -ne $false -or
+    $null -eq (Get-V3PaperNativeWriterIdentity $writer.Actions[0] ([int]$heartbeat.pid) ([datetimeoffset]$heartbeat.checked_at_utc))){
+  throw 'V3_ROUTINE_PREPARATION_LIVE_PREDECESSOR_HEARTBEAT_HOLD'
+ }
+ $nativeObservation=[ordered]@{kind='V3_ROUTINE_CURRENT_NATIVE_PRETRANSITION_READBACK_V1';computer_name='MINI-PC';
+  proposed_release_commit=$Commit;series_id=[string]$old.series_id;observed_active_runtime=$previous;
+  prior_signed_packet_sha256=$transition.previous_release_packet_sha256;previous_plan_sha256=$plan.previous_plan_sha256;
+  previous_runtime_approval_sha256=$plan.previous_runtime_approval_sha256;previous_fence_sha256=$plan.previous_fence_sha256;
+  previous_writer_action_sha256=$plan.previous_writer_action_sha256;heartbeat_sha256=(Get-V3ReleaseSha256 $heartbeatBytes);
+  writer_pid=[int]$heartbeat.pid;writer_state=[string]$writer.State;heartbeat_at_utc=[string]$heartbeat.checked_at_utc;
+  observed_at_utc=$now.ToString('o');production_mutated=$false;real_money_actions=$false;
+  physical_stop_or_restore_reperformed=$false;independent_transition_witness_completed=$false}
  $previousId=[string]$original.auth.claims.release_id
  $priorPrePath=Join-Path ('C:\Users\ADMIN\Trading\Staging\V3Routine-'+$previousId) 'precommit.json'
  $priorPre=Read-V3PaperPinnedJson $priorPrePath $original.auth.claims.bindings.same_series_precommit_plan_sha256
@@ -1691,6 +1764,11 @@ function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit) {
  $py='C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe'
  if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $py 104857600)) -cne $plan.python_executable_sha256){throw 'V3_ROUTINE_PREPARATION_INTERPRETER_HOLD'}
  $directory=Join-Path (Split-Path $Root -Parent) ('V3R7-NACHWEISE-'+$Commit.Substring(0,12))
+ [void](New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop)
+ $observationBytes=ConvertTo-V3RoutineBytes $nativeObservation
+ $observationPin=Get-V3ReleaseSha256 $observationBytes
+ $observationPath=Join-Path $directory ('native-pretransition-'+$observationPin+'.json')
+ if(-not (Test-Path -LiteralPath $observationPath)){Write-V3RoutineNewBytes $observationPath $observationBytes}
  $identityPath=Join-Path $directory 'runtime-identity.json'
  if(-not (Test-Path -LiteralPath $identityPath -PathType Leaf)){
   Write-Host 'MINIPC: native inaktive Runtime-Identitaet'
@@ -1717,6 +1795,8 @@ print(json.dumps(result,separators=(',',':')))
  $result=$wire[0]|ConvertFrom-Json -ErrorAction Stop
  if([string]$result.transition.next.repo_sha -cne $Commit -or
     [string]$result.transition.previous.repo_sha -cne [string]$old.repo_sha){throw 'V3_ROUTINE_PREPARATION_TRANSITION_HOLD'}
+ Set-V3RoutineField $result 'current_native_observation_path' $observationPath
+ Set-V3RoutineField $result 'current_native_observation_sha256' $observationPin
  if([string]$result.status -cne 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY'){return $result}
  $plan['transition_path']=[string]$result.transition_path
  $plan['transition_sha256']=[string]$result.transition_sha256
@@ -1801,10 +1881,28 @@ function Import-V3RoutineNotebookPackage([string]$Commit,[string]$Id,[string]$Pr
 # release reader proves Cloud identity, not completed trading/ACK cycles.
 # Report that boundary explicitly and never stop/replay a successful start
 # because reporting is unavailable.
+function Receive-V3RoutinePostActivationReader($C) {
+ $ready=Wait-V3RoutineMarker $C.share 'operation.reader.ready.json' $C.wait
+ if([string]$ready.release_id -cne $C.id -or [string]$ready.status -cne 'CURRENT_SIGNED_CLOUD_IDENTITY'){throw 'V3_ROUTINE_OPERATION_READER_PENDING'}
+ $rr=Read-V3RoutineSharedBytes $C.share 'operation.reader.json' 4096 ([string]$ready.reader_sha256)
+ $rc=Read-V3RoutineSharedBytes $C.share 'operation.reader.cms' 32768 ([string]$ready.cms_sha256)
+ $plan=Read-V3SameSeriesTradingBytes (Join-Path $C.local 'runtime-plan.json')
+ $receipt=Assert-V3RoutineObservationReader $C $rr $rc $plan $C.transition.next
+ Write-V3RoutineNewBytes (Join-Path $C.local 'operation.reader.json') $rr
+ Write-V3RoutineNewBytes (Join-Path $C.local 'operation.reader.cms') $rc
+ return [pscustomobject]@{receipt=$receipt;reader_sha256=(Get-V3ReleaseSha256 $rr);cms_sha256=(Get-V3ReleaseSha256 $rc)}
+}
 function Publish-V3RoutineOperationObservation($C,$Result,$Timings) {
  $record=[ordered]@{kind='V3_ROUTINE_ORIGINALHOST_OPERATION_OBSERVATION_V1';release_id=$C.id;release_commit=$C.commit;
   series_id=$C.series;native_start_readback=$Result;phase_timings=$Timings;paper_operational_claimed=$false;
   cloud_operation_proof_pending=$true;observed_at_utc=[datetimeoffset]::UtcNow.ToString('o')}
+ try{
+  $cloud=Receive-V3RoutinePostActivationReader $C
+  $record['independent_postactivation_cloud_identity_verified']=$true
+  $record['postactivation_cloud_reader_sha256']=$cloud.reader_sha256
+  $record['postactivation_cloud_reader_cms_sha256']=$cloud.cms_sha256
+  $record['cloud_observed_at_utc']=[string]$cloud.receipt.observed_at_utc
+ }catch{$record['independent_postactivation_cloud_identity_verified']=$false}
  try{
   $raw=Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json'
   $hb=Read-V3ReleaseJson -ObjectScopedKeys $raw
@@ -1813,7 +1911,7 @@ function Publish-V3RoutineOperationObservation($C,$Result,$Timings) {
      [string]$hb.series_id -ceq $C.series -and [string]$hb.release_repo_sha -ceq $C.commit -and
      [string]$hb.runtime_bundle_sha256 -ceq [string]$C.transition.next.bundle_sha256 -and
      [string]$hb.strategy_sha256 -ceq [string]$C.transition.next.strategy_sha256 -and
-     [int]$hb.pid -eq [int]$Result.writer_pid -and $age -ge 0 -and $age -le 90 -and
+     [int]$hb.pid -eq [int]$Result.writer_pid -and [string]$hb.runtime_approval_sha256 -ceq [string]$Result.runtime_approval_sha256 -and $age -ge 0 -and $age -le 90 -and
      $hb.paper_only -eq $true -and $hb.orders -eq $false -and $hb.real_money_actions -eq $false){
    $record['heartbeat_sha256']=Get-V3ReleaseSha256 $raw
    $record['heartbeat']=$hb
@@ -1823,7 +1921,7 @@ function Publish-V3RoutineOperationObservation($C,$Result,$Timings) {
  try{
   Write-V3RoutineNewBytes (Join-Path $C.local 'operation-observation.json') (ConvertTo-V3RoutineBytes $record)
   Write-V3RoutineNewBytes (Join-Path $C.share 'operation-observation.json') (ConvertTo-V3RoutineBytes $record)
-  Write-Host ('MINIPC: '+$record.status+'; unabhaengiger Cloud-Betriebsnachweis noch separat erforderlich')
+  Write-Host ('MINIPC: '+$record.status+'; aktuelle unabhaengige Cloud-Identitaet='+$record.independent_postactivation_cloud_identity_verified+'; tatsaechlicher Cloud-ACK-Betriebsnachweis separat erforderlich')
  }catch{Write-Warning 'V3_ROUTINE_OPERATION_OBSERVATION_PUBLISH_FAILED_NO_REPLAY'}
  return [pscustomobject]$record
 }
