@@ -591,3 +591,242 @@ Start-Sleep -Seconds 120
  if([IO.Directory]::Exists($temp)){[IO.Directory]::Delete($temp,$true)}
  if($operatorRoot -and [IO.Directory]::Exists($operatorRoot)){[IO.Directory]::Delete($operatorRoot,$true)}
 }
+
+# R7 same-series: execute the exact original precommit restore attempt and
+# start/readback body on this existing disposable hosted Windows runner.
+# A real non-trading CI worker emits a nonce/PID-bound test ACK. The original
+# Paper health reader consumes it. All external authority/host inputs below
+# are explicitly test-only adapters; no release authority or live E2E is claimed.
+if($ReleaseVariant){
+ & {
+  $ErrorActionPreference='Stop'
+  if($env:OS -cne 'Windows_NT' -or $env:GITHUB_ACTIONS -cne 'true' -or
+     $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:COMPUTERNAME -ieq 'MINI-PC'){
+   throw 'R7_RESTORE_HOSTED_WINDOWS_ONLY'
+  }
+  $repo=Split-Path $PSScriptRoot -Parent
+  $releaseFile=Join-Path $repo 'tools/v3-one-time-paper-release.ps1'
+  $sameFile=Join-Path $repo 'tools/v3-one-time-paper-same-series.ps1'
+  function R7Need($condition,[string]$message){if(-not $condition){throw $message}}
+  function Read-R7Ast([string]$path){
+   $tok=$null;$err=$null
+   $tree=[Management.Automation.Language.Parser]::ParseFile($path,[ref]$tok,[ref]$err)
+   R7Need (@($err).Count -eq 0) 'R7_RESTORE_OPERATOR_PARSE_HOLD'
+   return $tree
+  }
+  function Get-R7OriginalFunction($tree,[string]$name){
+   $found=@($tree.FindAll({param($n)
+    $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name
+   },$true))
+   R7Need ($found.Count -eq 1) ('R7_ORIGINAL_FUNCTION_HOLD_'+$name)
+   return $found[0]
+  }
+  $releaseAst=Read-R7Ast $releaseFile
+  $sameAst=Read-R7Ast $sameFile
+  foreach($name in @('Get-V3PaperRepeatedHealth','Get-V3PaperTaskActionSha256',
+    'Write-V3PaperReceipt','Assert-V3PaperDeadline')){
+   . ([scriptblock]::Create((Get-R7OriginalFunction $releaseAst $name).Extent.Text))
+  }
+  foreach($name in @('Stop-V3SameSeriesFailedStart','Assert-V3SameSeriesWriterDisabled')){
+   . ([scriptblock]::Create((Get-R7OriginalFunction $sameAst $name).Extent.Text))
+  }
+  $restore=Get-R7OriginalFunction $sameAst 'Invoke-V3SameSeriesPrecommitRestore'
+  $body=@($restore.Body.FindAll({param($n)
+   $n -is [Management.Automation.Language.TryStatementAst] -and
+   $n.Body.Extent.Text.Contains('Enable-ScheduledTask') -and
+   $n.Body.Extent.Text.Contains('Get-V3PaperRepeatedHealth') -and
+   @($n.CatchClauses|Where-Object {$_.Extent.Text.Contains('Stop-V3SameSeriesFailedStart')}).Count -eq 1
+  },$true))
+  $attempt=@($restore.Body.FindAll({param($n)
+   $n -is [Management.Automation.Language.PipelineAst] -and
+   $n.Extent.Text.StartsWith('Write-V3PaperReceipt ($Base+''.same-series.restore.attempted.json'')',[StringComparison]::Ordinal)
+  },$true))
+  R7Need ($body.Count -eq 1 -and $attempt.Count -eq 1) 'R7_EXACT_RESTORE_BODY_BINDING_HOLD'
+  $runRestore=[scriptblock]::Create($body[0].Extent.Text)
+  $runAttempt=[scriptblock]::Create($attempt[0].Extent.Text)
+
+  Import-Module ScheduledTasks -ErrorAction Stop
+  R7Need (@(ScheduledTasks\Get-ScheduledTask -ErrorAction Stop | Where-Object {
+   $_.TaskName -like 'CryptoMiniPC-*'
+  }).Count -eq 0) 'R7_PRODUCTION_TASK_PRESENT_ON_CI'
+  $exe=(Get-Command powershell.exe -ErrorAction Stop).Source
+  $exePin=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+
+  function Invoke-R7HostedRestoreCase([bool]$emitAck){
+   $nonce=[guid]::NewGuid().ToString('N')
+   $testName='R7-CI-Restore-'+$nonce
+   $dir=Join-Path $env:RUNNER_TEMP $testName
+   $null=New-Item -ItemType Directory -Path $dir
+   $workerPath=Join-Path $dir 'nontrading-ci-worker.ps1'
+   $fixturePath=Join-Path $dir 'fixture.json'
+   $heartbeatPath=Join-Path $dir 'v3-paper-single-writer-heartbeat.json'
+   $supervisorPath=Join-Path $dir 'minipc-runtime-supervisor.json'
+   $fence=Join-Path $dir 'fixture-fence.json'
+   $Base=Join-Path $dir 'restore'
+   $trace=@{missing_ack_polls=0;ack_pid=0;task_started=$false}
+   $old=@{series_id='PAPER-V3-20990101T000000Z';repo_sha=('a'*40);
+    bundle_sha256=('b'*64);strategy_sha256=('c'*64)}
+   $runtime=@{approval_sha256=('d'*64);expires_at=$null}
+   $Context=@{authorization=@{approval_sha256=('e'*64);expires_at=[datetimeoffset]::UtcNow.AddMinutes(2)}}
+   $oldCtx=@{authorization=@{expires_at=$null};plan=$old;commit=$old.repo_sha;fence=$fence}
+   $Plan=@{transition_sha256=('f'*64)}
+   $StopSha='1'*64
+   $fixture=@{fixture_only=$true;nonce=$nonce;kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1';
+    status='HEALTHY';series_id=$old.series_id;release_repo_sha=$old.repo_sha;
+    runtime_bundle_sha256=$old.bundle_sha256;strategy_sha256=$old.strategy_sha256;
+    runtime_approval_sha256=$runtime.approval_sha256;expires_at_utc=$null;
+    paper_only=$true;orders=$false;real_money_actions=$false;emit_ack=$emitAck}
+   $utf8=[Text.UTF8Encoding]::new($false)
+   [IO.File]::WriteAllText($fixturePath,($fixture|ConvertTo-Json -Compress),$utf8)
+   [IO.File]::WriteAllText($fence,'{"fixture_only":true,"phase":"CLOUD_COMMITTED"}',$utf8)
+   $fencePin=(Get-FileHash -LiteralPath $fence -Algorithm SHA256).Hash
+   $worker=@'
+param([string]$Fixture,[string]$Heartbeat)
+$ErrorActionPreference='Stop'
+$f=Get-Content -LiteralPath $Fixture -Raw|ConvertFrom-Json
+if($f.fixture_only -ne $true -or $f.paper_only -ne $true -or
+   $f.orders -ne $false -or $f.real_money_actions -ne $false){throw 'R7_CI_WORKER_FIXTURE_REQUIRED'}
+Start-Sleep -Seconds 4
+if($f.emit_ack){
+ $f|Add-Member -NotePropertyName pid -NotePropertyValue $PID
+ $f|Add-Member -NotePropertyName checked_at_utc -NotePropertyValue ([datetimeoffset]::UtcNow.ToString('o'))
+ $tmp=$Heartbeat+'.tmp'
+ [IO.File]::WriteAllText($tmp,($f|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))
+ [IO.File]::Move($tmp,$Heartbeat)
+}
+Start-Sleep -Seconds 100
+'@
+   [IO.File]::WriteAllText($workerPath,$worker,$utf8)
+   $argsText='-NoLogo -NoProfile -NonInteractive -File "'+$workerPath+'" -Fixture "'+$fixturePath+'" -Heartbeat "'+$heartbeatPath+'"'
+   $nativeAction=New-ScheduledTaskAction -Execute $exe -Argument $argsText -WorkingDirectory $dir
+   function Read-V3ReleaseLocalBytes([string]$Path,[int]$Limit=65536){
+    $full=[IO.Path]::GetFullPath($Path)
+    R7Need ($full.StartsWith($dir+'\',[StringComparison]::OrdinalIgnoreCase)) 'R7_FIXTURE_PATH_ESCAPE'
+    $bytes=[IO.File]::ReadAllBytes($full)
+    R7Need ($bytes.Length -gt 0 -and $bytes.Length -le $Limit) 'R7_FIXTURE_SIZE_HOLD'
+    return ,$bytes
+   }
+   function Get-V3PaperFencePath {return $fence}
+   function Get-ScheduledTask {
+    param($TaskName,$TaskPath,$ErrorAction)
+    R7Need ($TaskName -ceq 'CryptoMiniPC-V3PaperSingleWriter' -and $TaskPath -ceq '\') 'R7_UNEXPECTED_TASK_READ'
+    ScheduledTasks\Get-ScheduledTask -TaskName $testName -TaskPath '\' -ErrorAction Stop
+   }
+   function Enable-ScheduledTask {
+    param($TaskName,$TaskPath,$ErrorAction)
+    R7Need ($TaskName -ceq 'CryptoMiniPC-V3PaperSingleWriter' -and $TaskPath -ceq '\') 'R7_UNEXPECTED_TASK_ENABLE'
+    ScheduledTasks\Enable-ScheduledTask -TaskName $testName -TaskPath '\' -ErrorAction Stop
+   }
+   function Start-ScheduledTask {
+    param($TaskName,$TaskPath,$ErrorAction)
+    R7Need ($TaskName -ceq 'CryptoMiniPC-V3PaperSingleWriter' -and $TaskPath -ceq '\') 'R7_UNEXPECTED_TASK_START'
+    R7Need ((Test-Path -LiteralPath ($Base+'.same-series.restore.attempted.json')) -and
+     -not (Test-Path -LiteralPath ($Base+'.cas.attempted.json'))) 'R7_RESTORE_ATTEMPT_OR_CAS_LATCH_HOLD'
+    ScheduledTasks\Start-ScheduledTask -TaskName $testName -TaskPath '\' -ErrorAction Stop
+    $trace.task_started=$true
+   }
+   function Disable-ScheduledTask {
+    param($TaskName,$TaskPath,$ErrorAction)
+    R7Need ($TaskName -ceq 'CryptoMiniPC-V3PaperSingleWriter' -and $TaskPath -ceq '\') 'R7_UNEXPECTED_TASK_DISABLE'
+    ScheduledTasks\Disable-ScheduledTask -TaskName $testName -TaskPath '\' -ErrorAction Stop
+   }
+   function Stop-ScheduledTask {
+    param($TaskName,$TaskPath,$ErrorAction)
+    R7Need ($TaskName -ceq 'CryptoMiniPC-V3PaperSingleWriter' -and $TaskPath -ceq '\') 'R7_UNEXPECTED_TASK_STOP'
+    ScheduledTasks\Stop-ScheduledTask -TaskName $testName -TaskPath '\' -ErrorAction Stop
+   }
+   function Get-V3SameSeriesWriterProcesses {
+    @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction Stop |
+      Where-Object {$_.CommandLine -and $_.CommandLine.Contains($workerPath)})
+   }
+   function Assert-V3PaperNoCompetingTasks {
+    R7Need (@(ScheduledTasks\Get-ScheduledTask -TaskName $testName -TaskPath '\' -ErrorAction Stop).Count -eq 1) 'R7_TEST_TASK_CARDINALITY'
+   }
+   function Assert-V3PaperProcesses {param($IgnoredPlan,[switch]$Absent)
+    R7Need (@(Get-V3SameSeriesWriterProcesses).Count -le 1) 'R7_COMPETING_TEST_WORKER'
+   }
+   # Runner executable/path differs from the originalhost pinned Python
+   # pair. Verify a real CI process against its own immutable action instead;
+   # the originalhost identity and its hash checks are NOT changed.
+   function Get-V3PaperNativeWriterIdentity($Action,[int]$HeartbeatPid,[datetimeoffset]$HeartbeatAt,[datetimeoffset]$StartedAt){
+    $rows=@(Get-CimInstance Win32_Process -Filter "ProcessId=$HeartbeatPid" -ErrorAction Stop)
+    if($rows.Count -ne 1 -or $rows[0].ExecutablePath -ine $exe -or
+       -not $rows[0].CommandLine.Contains($workerPath) -or
+       -not $rows[0].CommandLine.Contains($nonce) -or
+       [datetimeoffset]$rows[0].CreationDate -lt $StartedAt -or
+       [datetimeoffset]$rows[0].CreationDate -gt $HeartbeatAt -or
+       (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -cne $exePin -or
+       (Get-V3PaperTaskActionSha256 $Action) -cne (Get-V3PaperTaskActionSha256 $nativeAction)){
+     return
+    }
+    $trace.ack_pid=$HeartbeatPid
+    return @{worker_pid=$HeartbeatPid}
+   }
+   function Assert-V3PaperFence {
+    param($IgnoredContext,$Phases)
+    R7Need ((Get-FileHash -LiteralPath $fence -Algorithm SHA256).Hash -ceq $fencePin) 'R7_FIXTURE_FENCE_DRIFT'
+    R7Need (-not (Test-Path -LiteralPath ($Base+'.same-series.restore.completed.json'))) 'R7_COMPLETION_BEFORE_ACK'
+    if(-not (Test-Path -LiteralPath $heartbeatPath)){
+     $trace.missing_ack_polls++
+     # Exercise the original failed-start cleanup on a test-only ACK
+     # deadline, without spending the live operator's 150-second timeout.
+     if(-not $emitAck -and ([datetimeoffset]::UtcNow-$startedAt).TotalSeconds -ge 8){
+      throw 'R7_CI_TEST_ACK_DEADLINE'
+     }
+    }else{
+     $hb=Get-Content -LiteralPath $heartbeatPath -Raw|ConvertFrom-Json
+     R7Need ($hb.fixture_only -eq $true -and $hb.nonce -ceq $nonce) 'R7_FOREIGN_ACK'
+     $p=Get-V3PaperNativeWriterIdentity $nativeAction $hb.pid ([datetimeoffset]$hb.checked_at_utc) $startedAt
+     if($null -ne $p -and [string](Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\').State -ceq 'Running'){
+      $s=@{fixture_only=$true;nonce=$nonce;checked_at_utc=[datetimeoffset]::UtcNow.ToString('o');
+       v3_paper_old_intake_fence=@{mode='CLOUD_COMMITTED'};
+       v3_paper_successor_readonly=@{status='LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'}}
+      [IO.File]::WriteAllText($supervisorPath,($s|ConvertTo-Json -Depth 5 -Compress),$utf8)
+     }
+    }
+    return @{phase='CLOUD_COMMITTED';fixture_only=$true}
+   }
+   try{
+    $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([timespan]::Zero)
+    $null=ScheduledTasks\Register-ScheduledTask -TaskName $testName -TaskPath '\' -Action $nativeAction -Settings $settings -User 'SYSTEM' -RunLevel Highest -ErrorAction Stop
+    $null=ScheduledTasks\Disable-ScheduledTask -TaskName $testName -TaskPath '\' -ErrorAction Stop
+    $task=Assert-V3SameSeriesWriterDisabled
+    $null=& $runAttempt
+    $result=$null;$failure=$null
+    try{$result=& $runRestore}catch{$failure=$_.Exception.Message}
+    R7Need ($trace.task_started -and $trace.missing_ack_polls -gt 0) 'R7_ACTUAL_TEST_START_OR_PREACK_READBACK_MISSING'
+    R7Need ((Get-FileHash -LiteralPath $fence -Algorithm SHA256).Hash -ceq $fencePin) 'R7_RESTORE_LOST_FENCE'
+    if($emitAck){
+     R7Need ($null -eq $failure -and $result.kind -ceq 'V3_SAME_SERIES_PRECOMMIT_ORIGINAL_RUNTIME_RESTORED_V1' -and
+      $result.original_runtime_readback.writer_pid -eq $trace.ack_pid -and $trace.ack_pid -gt 0 -and
+      $result.original_runtime_readback.paper_operational_claimed -eq $false -and
+      $result.cloud_cas_performed -eq $false -and $result.new_writer_started -eq $false -and
+      (Test-Path -LiteralPath ($Base+'.same-series.restore.completed.json'))) ('R7_ORIGINAL_RESTORE_ACK_HOLD_'+$failure)
+     R7Need (@(Get-CimInstance Win32_Process -Filter "ProcessId=$($trace.ack_pid)").Count -eq 1) 'R7_ACK_PROCESS_NOT_LIVE'
+    }else{
+     R7Need ($failure -ceq 'R7_CI_TEST_ACK_DEADLINE' -and
+      -not (Test-Path -LiteralPath ($Base+'.same-series.restore.completed.json'))) ('R7_FALSE_OR_MISSING_FAILED_START_HOLD_'+$failure)
+     $null=Assert-V3SameSeriesWriterDisabled
+    }
+    return @{fixture_only=$true;native_task_started=$trace.task_started;
+     real_test_worker_ack=$emitAck;test_worker_pid=$trace.ack_pid;missing_ack_polls=$trace.missing_ack_polls;
+     fence_preserved=$true;original_restore_attempt_and_start_body_executed=$true;
+     failed_start_cleanup_tested=(-not $emitAck)}
+   }finally{
+    if(ScheduledTasks\Get-ScheduledTask -TaskName $testName -TaskPath '\' -ErrorAction SilentlyContinue){
+     ScheduledTasks\Stop-ScheduledTask -TaskName $testName -TaskPath '\' -ErrorAction SilentlyContinue
+     ScheduledTasks\Unregister-ScheduledTask -TaskName $testName -TaskPath '\' -Confirm:$false -ErrorAction Stop
+    }
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop
+   }
+  }
+  $positive=Invoke-R7HostedRestoreCase $true
+  $negative=Invoke-R7HostedRestoreCase $false
+  [ordered]@{kind='V3_R7_HOSTED_NATIVE_RESTORE_ACK_COMPONENT_V1';
+   fixture_only=$true;originalhost_mutated=$false;production_mutated=$false;
+   cloud_changed=$false;real_money_actions=$false;production_release_authorized=$false;
+   same_series_operator_sha256=(Get-FileHash -LiteralPath $sameFile -Algorithm SHA256).Hash.ToLowerInvariant();
+   paper_operator_sha256=(Get-FileHash -LiteralPath $releaseFile -Algorithm SHA256).Hash.ToLowerInvariant();
+   positive=$positive;negative=$negative}|ConvertTo-Json -Depth 8 -Compress
+ }
+}
