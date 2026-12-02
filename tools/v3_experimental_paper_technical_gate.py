@@ -1312,10 +1312,7 @@ def _same_series_runtime_transition_error(
                 or proof.get("real_e2e_fixture_only") is not False):
             return prefix + "distinct real same-series evidence required"
         sources = proof["source_originals"]
-        exempt = packet.get("routine_manual_review_exempt") is True
-        if exempt and "affected_component_evidence" not in packet:
-            return prefix + "manual-review exemption outside routine scope"
-        if not isinstance(sources, list) or len(sources) != (2 if exempt else 3):
+        if not isinstance(sources, list) or len(sources) != 3:
             return prefix + "physical, Cloud and independent review originals required"
         records, digests, times = {}, {}, {}
         for item in sources:
@@ -1339,10 +1336,9 @@ def _same_series_runtime_transition_error(
             if stamp.utcoffset() is None:
                 return prefix + "original observation timezone missing"
             records[origin], digests[origin], times[origin] = record, digest, stamp
-        host, cloud = (records[k] for k in ("MINIPC_PHYSICAL", "SUPABASE_CLOUD"))
-        review = None if exempt else records["WORK"]
+        host, cloud, review = (records[k] for k in ("MINIPC_PHYSICAL", "SUPABASE_CLOUD", "WORK"))
         if (abs((times["MINIPC_PHYSICAL"] - times["SUPABASE_CLOUD"]).total_seconds()) > 90
-                or (not exempt and times["WORK"] < max(times["MINIPC_PHYSICAL"], times["SUPABASE_CLOUD"]))):
+                or times["WORK"] < max(times["MINIPC_PHYSICAL"], times["SUPABASE_CLOUD"])):
             return prefix + "independent observation chronology mismatch"
         host_checks = (
             "original_task_identity_and_source_pins_verified",
@@ -1389,16 +1385,13 @@ def _same_series_runtime_transition_error(
         if "failed_predecessor_recovery" in packet:
             if not _r7_routine_scope_requested(packet, postcas_runtime_series):
                 return prefix + "original-bound recovery requires routine independent evidence"
-            if exempt and not _r7_review_exempt_readback_failure(
-                    host.get("current_native_observation"), packet["failed_predecessor_recovery"], binding):
-                return prefix + "failed predecessor requires a verified read-only timeout"
             error = _r7_original_bound_failure_error(
                 host.get("current_native_observation"), packet["failed_predecessor_recovery"], binding, review)
             if error:
                 return prefix + error
         elif host.get("current_native_observation", {}).get("writer_state") == "Ready":
             return prefix + "failed predecessor cannot use normal transition evidence"
-        if not exempt and (review.get("independent_original_receipts_verified") is not True
+        if (review.get("independent_original_receipts_verified") is not True
                 or review.get("verified_receipt_sha256") != {
                     k: digests[k] for k in ("MINIPC_PHYSICAL", "SUPABASE_CLOUD")}
                 or review.get("same_series_transition_reviewed") is not True):
@@ -1941,79 +1934,6 @@ def _r7_component_transition_originals(stage, root, transition, scope):
     return originals, normal_packet_pin, hashlib.sha256(proof_raw).hexdigest()
 
 
-def _r7_review_exempt_readback_failure(native, failure, transition):
-    """Recognize the existing read-only timeout recovery from exact originals."""
-    import base64
-
-    if _r7_original_bound_failure_error(native, failure, transition) is not None:
-        return False
-    try:
-        observation = json.loads(base64.b64decode(native["failed_observation_original_b64"], validate=True))
-        heartbeat = json.loads(base64.b64decode(native["failed_heartbeat_original_b64"], validate=True))
-        error = json.loads(base64.b64decode(native["failed_error_original_b64"], validate=True))
-        details = heartbeat["failure_detail"]
-        site = heartbeat["failure_site"]
-        return (observation["current_error_correlated"] is True
-                and error["terminal_heartbeat_sha256"] == failure["heartbeat_sha256"]
-                and error["retry_at_utc"] is None
-                and error["paper_only"] is True and error["orders"] is False
-                and error["real_money_actions"] is False
-                and all(error[key] == heartbeat[key] for key in ("release_repo_sha", "strategy_sha256"))
-                and site["file"] == "v3_paper_minipc_native_launcher_v1.py"
-                and site["function"] == "authenticated_originalhost_release_provider"
-                and re.fullmatch(r"[A-Z0-9_]{1,80}", error["phase"]) is not None
-                and heartbeat["cycle_status"] == "HOLD_" + error["phase"] + "_VALUEERROR"
-                and details == error["failure"] == {
-                    "kind": "ORIGINALHOST_READBACK_FAILURE_V1", "category": "POWERSHELL_TIMEOUT"}
-                and error["native"] == {})
-    except (AttributeError, KeyError, TypeError, ValueError):
-        return False
-
-
-def _r7_manual_review_exempt(packet, delta, old_stage, stage, native=None):
-    """Compare exact staged Python syntax and source positions before reusing scope."""
-    transition = packet["same_series_runtime_transition"]
-    evidence = packet["affected_component_evidence"]
-    if ("failed_predecessor_recovery" in packet
-            and not _r7_review_exempt_readback_failure(native, packet["failed_predecessor_recovery"], transition)):
-        return False
-    if (any(row["mode"] != "RETAINED" for row in evidence["proofs"].values())
-            or evidence["transition_scope"]["mode"] not in ("RETAINED_NORMAL_SCOPE", "RETAINED_PRIOR_SCOPE")):
-        return False
-    if delta and not _r7_manifest_delta_well_formed(delta):
-        return False
-    # These staged analysis entry points run outside the Paper writer. Verify
-    # their absence from both actual native import closures before reuse.
-    analysis_paths = delta.keys() & {
-        "tools/r7_strategy/R7-Originaldaten-Vergleich-v2.py",
-        "tools/r7_strategy/R7-Paper-Wirtschaftsreplay.py",
-        "tools/r7_strategy/R7-Paper-Lernvergleich-v3.py",
-    }
-    if analysis_paths:
-        for root in (old_stage, stage):
-            closure = assess_v3_native_source_import_closure(root)
-            if (closure["static_local_import_closure_complete"] is not True
-                    or any(row[0] in analysis_paths for row in closure["candidate_transitive_files"])):
-                return False
-    for path, pair in delta.items():
-        if path in analysis_paths and all(pair.values()):
-            continue
-        if (not path.endswith(".py")
-                or path in {"tools/v3_experimental_paper_technical_gate.py", "tools/paper_series_transition_guard.py"}
-                or not all(pair.values())):
-            return False
-        try:
-            before = _r7_component_read(old_stage / path, old_stage, 1048576, pair["previous_sha256"])
-            after = _r7_component_read(stage / path, stage, 1048576, pair["next_sha256"])
-            left = ast.parse(before, filename=path, type_comments=True)
-            right = ast.parse(after, filename=path, type_comments=True)
-            if ast.dump(left, include_attributes=True) != ast.dump(right, include_attributes=True):
-                return False
-        except (OSError, SyntaxError, ValueError):
-            return False
-    return True
-
-
 def _r7_component_scope_error(root, packet, series, by_id):
     """Validate the entire new evidence-scoped route, including the CAS proof.
 
@@ -2047,8 +1967,7 @@ def _r7_component_scope_error(root, packet, series, by_id):
         a, b = _r7_component_inventory(old_stage, previous), _r7_component_inventory(stage, successor)
         delta = {p: {"previous_sha256": a.get(p), "next_sha256": b.get(p)}
                  for p in sorted(set(a) | set(b)) if a.get(p) != b.get(p)}
-        exempt = packet.get("routine_manual_review_exempt") is True
-        if (not exempt and not _r7_manifest_delta_well_formed(delta)) or _routine_digest(delta) != evidence["source_delta_sha256"]:
+        if not _r7_manifest_delta_well_formed(delta) or _routine_digest(delta) != evidence["source_delta_sha256"]:
             return "actual complete source delta mismatch"
         for name, choice in evidence["proofs"].items():
             if by_id[name]["status"] != "VERIFIED_PHYSICAL_OR_CLOUD_E2E" or by_id[name]["sha256"] != choice["sha256"]:
@@ -2075,24 +1994,20 @@ def _r7_component_scope_error(root, packet, series, by_id):
             return "exact component review request pin missing"
         request_raw = _r7_component_read(research / ("routine-current-transition-originals-" + rp + ".json"), research, 65536, rp)
         request = json.loads(request_raw)
+        review_raw = _r7_component_read(research / ("routine-current-review-" + rp + ".json"), research, 65536)
+        review = json.loads(review_raw)
+        source = json.loads(_r7_component_read(research / ("routine-current-review-" + rp + ".source.json"), research, 4096))
+        cid = str(source.get("comment_id", ""))
         if (request_raw != _routine_canonical(request) or request.get("transition") != transition
-                or request.get("source_delta") != delta or request.get("affected_component_evidence") != evidence):
-            return "exact transition request binding required"
-        if exempt and _routine_canonical(_routine_original_envelope(request, None)) != cas_raw:
-            return "exact native and Cloud envelope required"
-        if not exempt:
-            review_raw = _r7_component_read(research / ("routine-current-review-" + rp + ".json"), research, 65536)
-            review = json.loads(review_raw)
-            source = json.loads(_r7_component_read(research / ("routine-current-review-" + rp + ".source.json"), research, 4096))
-            cid = str(source.get("comment_id", ""))
-            if (source.get("kind") != "V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1"
-                    or source.get("review_request_sha256") != rp
-                    or source.get("review_sha256") != hashlib.sha256(review_raw).hexdigest()
-                    or not re.fullmatch(r"[1-9][0-9]{0,18}", cid)
-                    or source.get("original_review_url") !=
-                        "https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/353#issuecomment-" + cid
-                    or _routine_canonical(_routine_original_envelope(request, review)) != cas_raw):
-                return "exact external independent component review source incomplete"
+                or request.get("source_delta") != delta or request.get("affected_component_evidence") != evidence
+                or source.get("kind") != "V3_ROUTINE_INDEPENDENT_REVIEW_SOURCE_V1"
+                or source.get("review_request_sha256") != rp
+                or source.get("review_sha256") != hashlib.sha256(review_raw).hexdigest()
+                or not re.fullmatch(r"[1-9][0-9]{0,18}", cid)
+                or source.get("original_review_url") !=
+                    "https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/353#issuecomment-" + cid
+                or _routine_canonical(_routine_original_envelope(request, review)) != cas_raw):
+            return "exact external independent component review source incomplete"
         host, cloud = request["host"], request["cloud"]
         observation_pin = request["current_observation_sha256"]
         if not isinstance(observation_pin, str) or not SHA.fullmatch(observation_pin):
@@ -2111,10 +2026,6 @@ def _r7_component_scope_error(root, packet, series, by_id):
                 return "current original bytes differ"
         native = json.loads(base64.b64decode(request["current_native_original_b64"], validate=True))
         reader = json.loads(base64.b64decode(request["current_reader_original_b64"], validate=True))
-        # A valid independent review remains usable when the same scope
-        # could also qualify without one.
-        if exempt and not _r7_manual_review_exempt(packet, delta, old_stage, stage, native):
-            return "manual-review exemption does not match actual staged scope"
         failed = "failed_predecessor_recovery" in packet
         if (combined.get("kind") != "V3_ROUTINE_CURRENT_PRETRANSITION_OBSERVATIONS_V1"
                 or combined.get("release_commit") != successor["repo_sha"]
@@ -2187,7 +2098,7 @@ def _r7_component_scope_error(root, packet, series, by_id):
                 or any(not any(re.search(r"\(" + re.escape(m) + r"\.[^)]+\)$", line)
                                for line in results) for m in modules)):
             return "current actual regression output incomplete"
-        return None if exempt else _r7_component_review_error(evidence, delta, review, set(results), log_sha)
+        return _r7_component_review_error(evidence, delta, review, set(results), log_sha)
     except (AttributeError, KeyError, OSError, StopIteration, TypeError, ValueError, OverflowError):
         return "invalid or incomplete affected-component originals"
 
@@ -2930,18 +2841,6 @@ def _routine_original_envelope(request, review):
     reviewer. It must explicitly acknowledge the exact request and retained
     scope. No local generation of a WORK success record is permitted.
     """
-    if review is None:
-        if (request.get("kind") != "V3_ROUTINE_INDEPENDENT_REVIEW_REQUEST_V1"
-                or request.get("independent_review_present") is not False
-                or not isinstance(request.get("source_delta"), dict)):
-            raise ValueError("V3_ROUTINE_INDEPENDENT_REVIEW_REQUIRED")
-        return dict(kind=PROOF_KIND, proof_id=_R7_CAS_PROOF_ID,
-                    cutover_witness_mode=request["transition"]["kind"], fixture_only=False,
-                    real_e2e_fixture_only=False,
-                    source_originals=[dict(origin=origin, original_id=record["source_id"],
-                                           original_record=record, original_sha256=_routine_digest(record))
-                                      for origin, record in (("MINIPC_PHYSICAL", request["host"]),
-                                                             ("SUPABASE_CLOUD", request["cloud"]))])
     if (request.get("kind") != "V3_ROUTINE_INDEPENDENT_REVIEW_REQUEST_V1"
             or request.get("independent_review_present") is not False
             or review.get("kind") != "V3_ROUTINE_INDEPENDENT_ORIGINAL_REVIEW_V1"
@@ -3069,7 +2968,7 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
             need(error is None, error or "failed original")
         else:
             need(failure is None, "running predecessor cannot use failed originals")
-    need(delta == {} or _r7_manifest_delta_well_formed(delta), "actual manifest source delta")
+    need(_r7_manifest_delta_well_formed(delta), "actual manifest source delta")
     prior_root = safe(Path(prior_packet_path).absolute().parent)
     need(prior_root.parent == stage.parent, "original evidence root")
     root = safe(stage.parent / ("V3R7-NACHWEISE-" + commit[:12]))
@@ -3127,7 +3026,6 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
     packet.pop("historical_proof_reuse", None)
     packet.pop("failed_predecessor_recovery", None)
     packet.pop("routine_review_request_sha256", None)
-    packet.pop("routine_manual_review_exempt", None)
     packet["affected_component_evidence"] = evidence
     # Carry the selected exact original paths and pins into the final packet.
     # Only the transition row is replaced by the independent current witness.
@@ -3281,26 +3179,20 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
         request_path = safe(root / ("research/routine-current-transition-originals-" + request_pin + ".json"))
         review_path = safe(root / ("research/routine-current-review-" + request_pin + ".json"))
         once(request_path, request_raw)
-        exempt = _r7_manual_review_exempt(packet, delta, old_stage, stage, native)
-        if not exempt:
-            template_path = root / ("research/routine-current-review-template-" + request_pin + ".json")
-            once(template_path, canonical(_r7_component_review_template(request, request_pin, digest(lograw))))
-            result["independent_review_template_path"] = str(template_path)
+        template_path = root / ("research/routine-current-review-template-" + request_pin + ".json")
+        once(template_path, canonical(_r7_component_review_template(request, request_pin, digest(lograw))))
+        result["independent_review_template_path"] = str(template_path)
         packet["routine_review_request_sha256"] = request_pin
         request = json.loads(read(request_path, 65536))
         need(request["transition"] == transition and request["source_delta"] == delta
              and request.get("affected_component_evidence") == evidence,
              "existing independent review request identity")
-        if exempt:
-            packet["routine_manual_review_exempt"] = True
-            review = None
-        else:
-            result["independent_review_request_path"] = str(request_path)
-            result["independent_review_request_sha256"] = _routine_digest(request)
-            if not review_path.exists():
-                result["status"] = "HOLD_INDEPENDENT_ORIGINAL_REVIEW_REQUIRED"
-                return result
-            review = json.loads(read(review_path, 65536))
+        result["independent_review_request_path"] = str(request_path)
+        result["independent_review_request_sha256"] = _routine_digest(request)
+        if not review_path.exists():
+            result["status"] = "HOLD_INDEPENDENT_ORIGINAL_REVIEW_REQUIRED"
+            return result
+        review = json.loads(read(review_path, 65536))
         assembled = canonical(_routine_original_envelope(request, review))
         witness_rel = "research/routine-current-transition-" + digest(assembled)[:24] + ".json"
         witness = safe(root / witness_rel)
