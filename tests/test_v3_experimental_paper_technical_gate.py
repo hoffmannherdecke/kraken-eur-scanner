@@ -2072,6 +2072,184 @@ class R7OriginalBoundRecoveryTests(unittest.TestCase):
         self.assertFalse(g._r7_original_bound_recovery_delta_allowed({path: dict(previous_sha256="a"*64, next_sha256="a"*64)}))
 
 
+class R7AffectedComponentScopeTests(unittest.TestCase):
+    """Synthetic policy fixtures. No physical or signed operating evidence."""
+
+    def fixture(self):
+        g = technical_gate
+        delta = {
+            "paper_evaluator/future_strategy_component.py": dict(previous_sha256="a"*64, next_sha256="b"*64),
+            "tools/removed_component.py": dict(previous_sha256="c"*64, next_sha256=None),
+            "tools/new_component.py": dict(previous_sha256=None, next_sha256="d"*64),
+        }
+        choices = {name: dict(mode="RETAINED", sha256="e"*64,
+                              code_sha256="f"*64, strategy_sha256="1"*64)
+                   for name in PROOFS - {g._R7_CAS_PROOF_ID}}
+        evidence = dict(kind=g._R7_COMPONENT_EVIDENCE_KIND, source_delta_sha256=g._routine_digest(delta),
+                        proofs=choices, transition_scope=dict(mode="RETAINED_NORMAL_SCOPE", sha256="2"*64))
+        req = dict(affected_component_evidence=evidence, source_delta=delta,
+                   transition=dict(next=dict(repo_sha="3"*40)),
+                   retained_normal_scope_packet_sha256="2"*64, retained_normal_scope_proof_sha256="4"*64,
+                   host=dict(current_native_observation={}), cloud={})
+        template = g._r7_component_review_template(req, "5"*64, "6"*64)
+        self.assertIsNone(template["independent_original_receipts_verified"])
+        review = copy.deepcopy(template)
+        scope = review["affected_component_scope_review"]
+        for key in ("no_unresolved_security_or_integrity_violation",
+                    "original_positions_journal_ack_continuity_verified",
+                    "single_writer_safety_verified", "paper_only_safeguards_verified",
+                    "strategy_semantics_unchanged_or_existing_authority_verified"):
+            scope[key] = True
+        scope["strategy_scope_reason"] = "Synthetic independent scope decision only."
+        for item in scope["proof_reviews"].values():
+            item["physical_cloud_contract_unchanged"] = True
+            for entry in item["changed_components"].values():
+                entry.update(disposition="UNAFFECTED_CONTRACT", reason="Synthetic unchanged contract.", test_ids=[])
+        return delta, evidence, review, template
+
+    def test_no_filename_allowlist_or_mandatory_launcher(self):
+        g = technical_gate
+        d, e, r, pending = self.fixture()
+        self.assertTrue(g._r7_manifest_delta_well_formed(d))
+        self.assertIsNone(g._r7_component_review_error(e, d, r, set(), "6"*64))
+        self.assertIsNotNone(g._r7_component_review_error(e, d, pending, set(), "6"*64))
+        for bad in (
+            {"../outside.py": dict(previous_sha256=None, next_sha256="a"*64)},
+            {"/absolute.py": dict(previous_sha256=None, next_sha256="a"*64)},
+            {"tools/../other.py": dict(previous_sha256=None, next_sha256="a"*64)},
+            {"a.py": dict(previous_sha256=None, next_sha256=None)},
+            {"a.py": dict(previous_sha256="a"*64, next_sha256="a"*64)},
+            {"a.py": dict(previous_sha256=None, next_sha256="invalid")},
+            {"a.py": dict(previous_sha256=None, next_sha256="a"*64),
+             "A.py": dict(previous_sha256=None, next_sha256="b"*64)},
+        ):
+            self.assertFalse(g._r7_manifest_delta_well_formed(bad), bad)
+
+    def test_all_six_proofs_and_every_delta_need_independent_disposition(self):
+        g = technical_gate
+        d, e, r, _ = self.fixture()
+        scope = r["affected_component_scope_review"]
+        proof = g._R7_CAS_PROOF_ID
+        path = next(iter(d))
+        self.assertIsNone(g._r7_component_review_error(e, d, r, set(), "6"*64))
+        for key in ("single_writer_safety_verified", "paper_only_safeguards_verified",
+                    "original_positions_journal_ack_continuity_verified",
+                    "no_unresolved_security_or_integrity_violation",
+                    "strategy_semantics_unchanged_or_existing_authority_verified"):
+            bad = copy.deepcopy(r)
+            bad["affected_component_scope_review"][key] = False
+            self.assertIsNotNone(g._r7_component_review_error(e, d, bad, set(), "6"*64), key)
+        bad = copy.deepcopy(r)
+        del bad["affected_component_scope_review"]["proof_reviews"][proof]
+        self.assertIsNotNone(g._r7_component_review_error(e, d, bad, set(), "6"*64))
+        bad = copy.deepcopy(r)
+        del bad["affected_component_scope_review"]["proof_reviews"][proof]["changed_components"][path]
+        self.assertIsNotNone(g._r7_component_review_error(e, d, bad, set(), "6"*64))
+        entry = scope["proof_reviews"][proof]["changed_components"][path]
+        entry.update(disposition="TARGETED_REGRESSION_PASS", test_ids=["actual_test (tests.actual.TestCase)"])
+        self.assertIsNotNone(g._r7_component_review_error(e, d, r, set(), "6"*64))
+        self.assertIsNone(g._r7_component_review_error(e, d, r, set(entry["test_ids"]), "6"*64))
+        self.assertIsNotNone(g._r7_component_review_error(e, d, r, set(entry["test_ids"]), "7"*64))
+
+    def test_changed_physical_contract_requires_actual_current_original(self):
+        g = technical_gate
+        d, e, r, _ = self.fixture()
+        proof = g._R7_CAS_PROOF_ID
+        path = next(iter(d))
+        scope = r["affected_component_scope_review"]
+        item = scope["proof_reviews"][proof]
+        item["physical_cloud_contract_unchanged"] = False
+        self.assertIsNotNone(g._r7_component_review_error(e, d, r, set(), "6"*64))
+        item["changed_components"][path].update(disposition="CURRENT_ORIGINAL_PROOF")
+        self.assertIsNotNone(g._r7_component_review_error(e, d, r, set(), "6"*64))
+        e["transition_scope"] = dict(mode="CURRENT_ORIGINAL", sha256="9"*64)
+        scope["evidence_sha256"] = g._routine_digest(e)
+        item.update(mode="CURRENT_ORIGINAL", verified_evidence_sha256="9"*64)
+        self.assertIsNone(g._r7_component_review_error(e, d, r, set(), "6"*64))
+        item["verified_evidence_sha256"] = "0"*64
+        self.assertIsNotNone(g._r7_component_review_error(e, d, r, set(), "6"*64))
+
+    def test_prior_signed_packet_carries_exact_original_pins(self):
+        g = technical_gate
+        _, e, _, _ = self.fixture()
+        series = "PAPER-V3-20261124T140152Z"
+        identity = dict(repo_sha="a"*40, bundle_sha256="b"*64,
+                        strategy_sha256="c"*64, manifest_sha256="d"*64)
+        name = next(iter(e["proofs"]))
+        e["proofs"][name]["mode"] = "CURRENT_ORIGINAL"
+        rows = [dict(id=k, sha256=v["sha256"], status="VERIFIED_PHYSICAL_OR_CLOUD_E2E")
+                for k, v in e["proofs"].items()]
+        rows.append(dict(id=g._R7_CAS_PROOF_ID, sha256="2"*64, status="VERIFIED_PHYSICAL_OR_CLOUD_E2E"))
+        prior = dict(same_series_runtime_transition=dict(kind="V3_SAME_SERIES_RUNTIME_TRANSITION_V1",
+                        series_id=series, next=identity),
+                     routine_original_scope_reuse=g._R7_ROUTINE_REUSE_KIND,
+                     affected_component_evidence=e, experimental_paper_technical_proofs=rows)
+        t = dict(kind="V3_SAME_SERIES_RUNTIME_TRANSITION_V1", series_id=series, previous=identity,
+                 previous_release_packet_sha256=g._routine_digest(prior))
+        self.assertIsNotNone(g._r7_routine_anchor(prior, t, series))
+        choice = g._r7_component_prior_proof(prior, name, Path("stage"))
+        self.assertEqual(choice, dict(e["proofs"][name], mode="RETAINED"))
+        row = next(r for r in rows if r["id"] == name)
+        row["sha256"] = "0"*64
+        t["previous_release_packet_sha256"] = g._routine_digest(prior)
+        self.assertIsNone(g._r7_routine_anchor(prior, t, series))
+        with self.assertRaises(ValueError):
+            g._r7_component_prior_proof(prior, name, Path("stage"))
+
+    def test_retained_new_transition_original_must_match_prior_packet_pin(self):
+        g = technical_gate
+        _, evidence, _, _ = self.fixture()
+        series = "PAPER-V3-20261124T140152Z"
+        identity = dict(repo_sha="a"*40, bundle_sha256="b"*64,
+                        strategy_sha256="c"*64, manifest_sha256="d"*64)
+        old_transition = dict(kind="V3_SAME_SERIES_RUNTIME_TRANSITION_V1", series_id=series,
+                              next=identity)
+        host = dict(transition=old_transition)
+        cloud = dict(transition=old_transition)
+        work = dict(transition=old_transition, independent_original_receipts_verified=True,
+                    same_series_transition_reviewed=True,
+                    verified_receipt_sha256={"MINIPC_PHYSICAL":g._routine_digest(host),
+                                            "SUPABASE_CLOUD":g._routine_digest(cloud)})
+        original = dict(kind=g.PROOF_KIND, proof_id=g._R7_CAS_PROOF_ID,
+                        fixture_only=False, real_e2e_fixture_only=False,
+                        source_originals=[dict(origin=k, original_record=v, original_sha256=g._routine_digest(v))
+                                          for k,v in (("MINIPC_PHYSICAL",host),("SUPABASE_CLOUD",cloud),("WORK",work))])
+        raw = g._routine_canonical(original)
+        pin = hashlib.sha256(raw).hexdigest()
+        evidence["transition_scope"] = dict(mode="CURRENT_ORIGINAL", sha256=pin)
+        prior = dict(affected_component_evidence=evidence, same_series_runtime_transition=old_transition)
+        transition = dict(series_id=series, previous=identity,
+                          previous_release_packet_sha256=g._routine_digest(prior))
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); research=root/"research"; research.mkdir()
+            (research/("routine-transition-original-"+pin+".json")).write_bytes(raw)
+            (research/"same-series-previous-release-packet.json").write_bytes(g._routine_canonical(prior))
+            scope=dict(mode="RETAINED_PRIOR_SCOPE",sha256=pin)
+            originals, packet_pin, proof_pin=g._r7_component_transition_originals(root,root,transition,scope)
+            self.assertEqual(originals["MINIPC_PHYSICAL"]["original_record"],host)
+            self.assertEqual(packet_pin,transition["previous_release_packet_sha256"])
+            self.assertEqual(proof_pin,pin)
+            evidence["transition_scope"]["sha256"]="0"*64
+            transition["previous_release_packet_sha256"]=g._routine_digest(prior)
+            (research/"same-series-previous-release-packet.json").write_bytes(g._routine_canonical(prior))
+            with self.assertRaises(ValueError):
+                g._r7_component_transition_originals(root,root,transition,scope)
+
+    def test_fresh_proof_cannot_relabel_prior_or_foreign_original(self):
+        g = technical_gate
+        name = next(n for n in PROOFS if n != g._R7_CAS_PROOF_ID)
+        nxt = dict(repo_sha="a"*40, bundle_sha256="b"*64, strategy_sha256="c"*64, manifest_sha256="d"*64)
+        origins = sorted(g.PROOF_ORIGINS[name] - {"WORK"})
+        self.assertTrue(origins)
+        proof = dict(source_originals=[dict(origin=k, original_record=dict(current_runtime_binding=nxt)) for k in origins])
+        raw = g._routine_canonical(proof)
+        with patch.object(g, "_evidence_content_error", return_value=None):
+            self.assertIsNone(g._r7_current_component_proof_error(name, raw, nxt, "0"*64))
+            self.assertIsNotNone(g._r7_current_component_proof_error(name, raw, nxt, hashlib.sha256(raw).hexdigest()))
+            proof["source_originals"][0]["original_record"]["current_runtime_binding"] = dict(nxt, repo_sha="e"*40)
+            self.assertIsNotNone(g._r7_current_component_proof_error(name, g._routine_canonical(proof), nxt, "0"*64))
+
+
 class R7RoutinePreparationTests(unittest.TestCase):
     """Synthetic file fixtures only; not original-host release evidence."""
 
@@ -2172,7 +2350,7 @@ class R7RoutinePreparationTests(unittest.TestCase):
             old_commit="a"*40; new_commit="b"*40
             old=staging/("V3Paper-INACTIVE-"+old_commit[:12])
             stage=staging/("V3Paper-INACTIVE-"+new_commit[:12])
-            operator="tools/v3-one-time-release.ps1"
+            operator="paper_evaluator/future_operational_or_strategy_component.py"
             paths=[operator]+["tools/fixture%d.py"%n for n in range(19)]
             def make_stage(root,commit,change):
                 rows=[]
@@ -2206,7 +2384,12 @@ class R7RoutinePreparationTests(unittest.TestCase):
                        experimental_paper_technical_proofs=rows,strategy_revision="V3-fixture")
             prior_file=prior_root/"release-packet.VALIDATED-NOT-SIGNED.json"
             prior_file.write_bytes(self.raw(prior))
-            with patch.object(g,"_R7_ROUTINE_ORIGINALS",pins):
+            # The previous fixture uses synthetic opaque strings, not real
+            # six-proof originals. Mock only provenance/content validation.
+            with (patch.object(g,"_R7_ROUTINE_ORIGINALS",pins),
+                  patch.object(g,"_r7_component_inventory",return_value={}),
+                  patch.object(g,"_pr692_original_proof_pins",return_value=("c"*64,"d"*64)),
+                  patch.object(g,"_evidence_content_error",return_value=None)):
                 result=g.prepare_r7_routine_release_evidence(stage,prior_file,self.pin(prior),identity)
                 self.assertEqual(result["status"],"HOLD_CURRENT_TRANSITION_WITNESS_REQUIRED")
                 self.assertEqual(result["retained_original_proofs"],5)
@@ -2216,12 +2399,14 @@ class R7RoutinePreparationTests(unittest.TestCase):
                 root=Path(result["evidence_directory"])
                 for row in rows:
                     if row["id"]!=cas:
-                        self.assertEqual((root/row["evidence_path"]).read_bytes(),(prior_root/row["evidence_path"]).read_bytes())
-                self.assertFalse((root/"release-packet.VALIDATED-NOT-SIGNED.json").exists())
+                        target=root/("research/routine-proof-"+row["id"]+"-"+row["sha256"]+".json")
+                        self.assertEqual(target.read_bytes(),(prior_root/row["evidence_path"]).read_bytes())
+                self.assertFalse(list(root.glob("release-packet.VALIDATED-NOT-SIGNED*.json")))
                 (root/"research/routine-current-transition.json").write_text("{}",encoding="utf-8")
-                with self.assertRaises(ValueError):
-                    g.prepare_r7_routine_release_evidence(stage,prior_file,self.pin(prior),identity)
-                self.assertFalse((root/"release-packet.VALIDATED-NOT-SIGNED.json").exists())
+                # A stale legacy witness can never be used without the new
+                # exact observation + independent component review request.
+                self.assertEqual(g.prepare_r7_routine_release_evidence(stage,prior_file,self.pin(prior),identity),result)
+                self.assertFalse(list(root.glob("release-packet.VALIDATED-NOT-SIGNED*.json")))
                 with self.assertRaisesRegex(ValueError,"evidence digest"):
                     g.prepare_r7_routine_release_evidence(stage,prior_file,"0"*64,identity)
 
