@@ -2705,7 +2705,10 @@ function Invoke-V3RoutineCoordinatedRelease([string]$Role,[string]$Root,[string]
      Write-Host 'Einmalige dauerhafte Notebook-Schluesselzulassung (kein Paketentscheid).'
      $SignerAdmissionUrl=Read-V3RoutinePersonalComment (Get-V3PaperRoutineSignerDecision $oldPin)
     }
-    Assert-V3PaperRoutineSignerAdmission $SignerAdmissionUrl $oldPin
+    if([string]$priorAdmission.kind -cne 'V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2' -or
+       $SignerAdmissionUrl -cne [string]$priorAdmission.signer_admission_url){
+     Assert-V3PaperRoutineSignerAdmission $SignerAdmissionUrl $oldPin
+    }
     $expected=Get-V3RoutinePreapprovalFields $pre $transition $oldAuth $PrePin $Commit $Id $oldPin $SignerAdmissionUrl
     $url=Read-V3RoutinePersonalComment $expected
     $expected['original_approval_url']=$url
