@@ -1,0 +1,440 @@
+diff --git a/tools/minipc-watchdog.ps1 b/tools/minipc-watchdog.ps1
+--- a/tools/minipc-watchdog.ps1
++++ b/tools/minipc-watchdog.ps1
+@@ -9,4 +9,36 @@
+ $repo = Join-Path $TradingRoot "Repos\kraken-eur-scanner"
+ $venvPython = Join-Path $TradingRoot "Runtime\kraken-eur-scanner-venv\Scripts\python.exe"
+ 
++# Read the existing immutable-as-observed protection report once at the
++# watchdog's original cutoff, not later with an invented health timestamp.
++# The later original task/fence/heartbeat check must still admit its projection.
++# Keep all input bytes private to this process; never create a second journal.
++$paperPositionReportCapture=$null
++try {
++  $source=Join-Path $stateDir "v3-paper-position-protection.json"
++  $before=Get-Item -LiteralPath $source -ErrorAction Stop
++  $limit=2000000
++  if($before.PSIsContainer -or $before.Length -le 0 -or $before.Length -gt $limit){throw "Accounting read bound"}
++  for($item=$before; $null -ne $item; $item=$(if($item -is [IO.FileInfo]){$item.Directory}else{$item.Parent})){
++    if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw "Accounting path bound"}
++  }
++  $size=$before.Length
++  $ticks=$before.LastWriteTimeUtc.Ticks
++  $stream=[IO.File]::Open($source,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
++  try {
++    if($stream.Length -ne $size){throw "Accounting changed"}
++    $raw=New-Object byte[] ([int]$size)
++    $offset=0
++    while($offset -lt $raw.Length){
++      $n=$stream.Read($raw,$offset,$raw.Length-$offset)
++      if($n -le 0){throw "Accounting changed"}
++      $offset+=$n
++    }
++    if($stream.ReadByte() -ne -1){throw "Accounting changed"}
++  } finally {$stream.Dispose()}
++  $after=Get-Item -LiteralPath $source -ErrorAction Stop
++  if($after.Length -ne $size -or $after.LastWriteTimeUtc.Ticks -ne $ticks){throw "Accounting changed"}
++  $paperPositionReportCapture=[Convert]::ToBase64String($raw)
++} catch {$paperPositionReportCapture=$null}
++
+ New-Item -ItemType Directory -Force -Path $stateDir,$logDir | Out-Null
+@@ -321,5 +353,6 @@
+ # Read-only successor diagnostics. A committed local fence retires old
+ # intake, not historical aftercare. Never start or change a task here.
+ $paperSuccessorObservation=$null
++$paperPositionAccounting=$null
+ $v3CommittedFence=$false
+ $localV3WriterFault=$null
+@@ -384,4 +417,51 @@
+       }
+       if($unbounded){$paperSuccessorObservation.runtime_scope="V3_PAPER_RUNTIME_UNTIL_REVOKED"}
++      # Accounting only: reuse the already verified active writer binding.
++      # An absent/old/unreconciled report does not affect health or trade state.
++      if($writerBound -and $unbounded -and $null -ne $paperPositionReportCapture){
++        $readerProcess=$null
++        try {
++          $readerPath=Join-Path $PSScriptRoot "minipc_native_accounting_status.py"
++          if(-not (Test-Path -LiteralPath $readerPath -PathType Leaf)){throw "Accounting reader absent"}
++          $writer=Get-Process -Id ([int]$h.pid) -ErrorAction Stop
++          $argsForReader=@('-I','-B',$readerPath,'--trading-root',$TradingRoot,'--series',[string]$h.series_id,
++            '--repo-sha',[string]$h.release_repo_sha,'--bundle-sha',[string]$h.runtime_bundle_sha256,
++            '--strategy-sha',[string]$h.strategy_sha256,'--pid',[string]$h.pid,
++            '--writer-started',$writer.StartTime.ToUniversalTime().ToString('o'),
++            '--watchdog-heartbeat',$stamp.ToString('o'),'--cutoff',$now.ToUniversalTime().ToString('o'),'--captured-report-stdin')
++          if(@($argsForReader | Where-Object { [string]$_ -match '["\r\n]' }).Count -ne 0){throw "Accounting argument bound"}
++          $psi=New-Object System.Diagnostics.ProcessStartInfo
++          $psi.FileName=$venvPython
++          $psi.Arguments=($argsForReader | ForEach-Object {'"'+([string]$_ -replace '(\\+)$','$1$1')+'"'}) -join ' '
++          $psi.UseShellExecute=$false
++          $psi.CreateNoWindow=$true
++          $psi.RedirectStandardInput=$true
++          $psi.RedirectStandardOutput=$true
++          $psi.RedirectStandardError=$true
++          $readerProcess=New-Object System.Diagnostics.Process
++          $readerProcess.StartInfo=$psi
++          if(-not $readerProcess.Start()){throw "Accounting reader start failed"}
++          $stdout=$readerProcess.StandardOutput.ReadToEndAsync()
++          $stderr=$readerProcess.StandardError.ReadToEndAsync()
++          # Async bounded transport: the only child is the read-only reader.
++          $send=$readerProcess.StandardInput.WriteLineAsync($paperPositionReportCapture)
++          if(-not $send.Wait(3000)){throw "Accounting reader input timeout"}
++          $readerProcess.StandardInput.Close()
++          if(-not $readerProcess.WaitForExit(5000)){throw "Accounting reader timeout"}
++          $rawProjection=$stdout.GetAwaiter().GetResult()
++          if($readerProcess.ExitCode -eq 0 -and $rawProjection.Length -le 2000000){
++            $candidateProjection=$rawProjection | ConvertFrom-Json -ErrorAction Stop
++            if($candidateProjection.verified -eq $true -and $candidateProjection.series_id -ceq [string]$h.series_id){
++              $paperPositionAccounting=$candidateProjection
++            }
++          }
++        } catch {$paperPositionAccounting=$null}
++        finally {
++          if($null -ne $readerProcess){
++            try {if(-not $readerProcess.HasExited){$readerProcess.Kill()}} catch {}
++            $readerProcess.Dispose()
++          }
++        }
++      }
+       $writerDetail="local task/process/heartbeat match="+$ok+" age_sec="+[math]::Round($age,1)
+       if($null -ne $level){$writerDetail+=" operating_level="+$level}
+@@ -1233,5 +1313,6 @@
+   state_reason_codes = @($stateReasonCodes)
+   checks = $checks
+   paper_successor_observation = $paperSuccessorObservation
++  paper_position_accounting = $paperPositionAccounting
+   native_task_readback = [ordered]@{
+     kind = "MINIPC_NATIVE_TASK_READBACK_V1"
+diff --git a/tools/minipc_native_accounting_status.py b/tools/minipc_native_accounting_status.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..deb2502c765b8cfaf4eac3280133c2e5e3cb3749
+--- /dev/null
++++ b/tools/minipc_native_accounting_status.py
+@@ -0,0 +1,203 @@
++#!/usr/bin/env python3
++"""Read-only projection of the native R7 report into the existing watchdog.
++
++No native module execution, journal fold, network, tasks, strategy or release
++mutation. The existing watchdog's task/process/fence binding is a prerequisite,
++not an independent release authorization. No stale timestamp is refreshed.
++"""
++from __future__ import annotations
++
++import argparse
++import ast
++import base64
++import binascii
++import hashlib
++import json
++import math
++import re
++import sys
++from datetime import datetime, timezone
++from pathlib import Path
++
++SERIES = re.compile(r"PAPER-V3-\d{8}T\d{6}Z")
++SHA40 = re.compile(r"[0-9a-f]{40}")
++SHA64 = re.compile(r"[0-9a-f]{64}")
++PAIR = re.compile(r"[A-Z0-9]{1,20}/EUR")
++REPORT_LIMIT = 2_000_000
++MAX_AGE = 150
++REL = "paper_evaluator/v3_paper_position_protection_v1.py"
++
++
++def require(ok):
++    if not ok:
++        raise ValueError("unverified original accounting")
++
++
++def clock(value):
++    require(isinstance(value, str))
++    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
++    require(dt.tzinfo is not None)
++    return dt.astimezone(timezone.utc)
++
++
++def number(v):
++    return type(v) in (int, float) and math.isfinite(v)
++
++
++def nonnegative(v):
++    return number(v) and v >= 0
++
++
++def same(x, y):
++    return number(x) and number(y) and math.isclose(x, y, rel_tol=1e-8, abs_tol=1e-9)
++
++
++def safe_bytes(path, limit):
++    require(path.is_file() and all(not p.is_symlink() and not getattr(p, "is_junction", lambda: False)() for p in (path, *path.parents)))
++    before = path.stat()
++    require(0 < before.st_size <= limit)
++    with path.open("rb") as f:
++        raw = f.read(limit + 1)
++    after = path.stat()
++    require(len(raw) == before.st_size and (before.st_size, before.st_mtime_ns, before.st_ino) == (after.st_size, after.st_mtime_ns, after.st_ino))
++    return raw
++
++
++def unique(pairs):
++    result = {}
++    for key, value in pairs:
++        require(key not in result)
++        result[key] = value
++    return result
++
++
++def reject_constant(value):
++    raise ValueError("nonfinite JSON")
++
++
++def parse_json(raw):
++    v = json.loads(raw, object_pairs_hook=unique, parse_constant=reject_constant)
++    require(isinstance(v, dict))
++    return v
++
++
++def read_json(path, limit):
++    return parse_json(safe_bytes(path, limit))
++
++
++def captured_report(stream):
++    limit = ((REPORT_LIMIT + 2) // 3) * 4 + 2
++    encoded = stream.read(limit + 1)
++    require(0 < len(encoded) <= limit)
++    raw = base64.b64decode(encoded.rstrip(b"\r\n"), validate=True)
++    require(0 < len(raw) <= REPORT_LIMIT)
++    return parse_json(raw)
++
++
++def verified_costs(root, repo_sha):
++    """Read literals from the bound immutable native module; never import it."""
++    try:
++        stage = root / "Staging" / ("V3Paper-INACTIVE-" + repo_sha[:12])
++        manifest = read_json(stage / "v3-paper-inactive-source-manifest.json", 131072)
++        require(manifest.get("source_git_sha") == repo_sha)
++        rows = manifest.get("source_manifest")
++        require(isinstance(rows, list) and 20 <= len(rows) <= 350)
++        pins = [r for r in rows if isinstance(r, dict) and r.get("relative_path") == REL]
++        raw = safe_bytes(stage / REL, 524288)
++        require(len(pins) == 1 and pins[0].get("sha256") == hashlib.sha256(raw).hexdigest())
++        tree = ast.parse(raw)
++        formula = ast.dump(ast.parse('p["qty"]*q["bid"]*(1-SLIPPAGE)*(1-FEE)', mode="eval").body, include_attributes=False)
++        require(any(ast.dump(n, include_attributes=False) == formula for n in ast.walk(tree) if isinstance(n, ast.BinOp)))
++        rates = {}
++        for name in ("FEE", "SLIPPAGE"):
++            assignments = [n for n in tree.body if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and n.targets[0].id == name]
++            stores = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id == name]
++            require(len(assignments) == len(stores) == 1 and isinstance(assignments[0].value, ast.Constant))
++            value = assignments[0].value.value
++            require(nonnegative(value) and value < 1)
++            rates[name] = value
++        return {"verified": True, "fee_rate": rates["FEE"], "slippage_rate": rates["SLIPPAGE"]}
++    except (OSError, ValueError, TypeError, KeyError, SyntaxError, OverflowError, RecursionError):
++        return None
++
++
++def project(report, heartbeat, *, series, repo_sha, bundle_sha, strategy_sha, pid, writer_started, watchdog_heartbeat, cutoff, now):
++    require(SERIES.fullmatch(series) and SHA40.fullmatch(repo_sha) and SHA64.fullmatch(bundle_sha) and SHA64.fullmatch(strategy_sha))
++    require(type(pid) is int and pid > 0)
++    started, bound_stamp, host_cutoff = map(clock, (writer_started, watchdog_heartbeat, cutoff))
++    require(started <= bound_stamp <= now and started <= host_cutoff <= now and (now-host_cutoff).total_seconds() <= MAX_AGE)
++    require(heartbeat.get("kind") == "V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1" and heartbeat.get("pid") == pid and heartbeat.get("series_id") == series)
++    for k, expected in (("release_repo_sha", repo_sha), ("runtime_bundle_sha256", bundle_sha), ("strategy_sha256", strategy_sha)):
++        require(heartbeat.get(k) == expected)
++    require(SHA64.fullmatch(str(heartbeat.get("runtime_approval_sha256", ""))))
++    require(heartbeat.get("paper_only") is True and heartbeat.get("orders") is False and heartbeat.get("real_money_actions") is False)
++    require(heartbeat.get("runtime_scope") == "V3_PAPER_RUNTIME_UNTIL_REVOKED" and "expires_at_utc" in heartbeat and heartbeat["expires_at_utc"] is None)
++    hb = clock(heartbeat.get("checked_at_utc"))
++    require(bound_stamp <= hb <= now and (now-hb).total_seconds() <= 180)
++    require(report.get("kind") == "V3_NATIVE_POSITION_PROTECTION_CANDIDATE_V1" and report.get("series_id") == series)
++    require(report.get("paper_only") is True and report.get("orders") is False and report.get("real_money_actions") is False)
++    observed = clock(report.get("checked_at_utc"))
++    require(started <= observed <= min(host_cutoff, hb) and (now-observed).total_seconds() <= MAX_AGE)
++    require(report.get("conflicts") == {} and type(report.get("pending_trade_acks")) is int and report["pending_trade_acks"] == 0)
++    a = report.get("accounting")
++    require(isinstance(a, dict) and a.get("kind") == "V3_PAPER_POSITION_ACCOUNTING_V1" and a.get("complete") is True and a.get("paper_only") is True and a.get("real_money_actions") is False)
++    require(a.get("ledger_scope") == "LOCAL_ORIGINAL_JOURNAL" and a.get("cloud_inventory_verified") is False and a.get("cloud_trade_ack_complete") is True)
++    fields = ("total_buy_cost_eur", "open_cost_eur", "cash_released_eur", "realized_net_pnl_eur")
++    require(all(nonnegative(a.get(k)) for k in fields[:3]) and number(a.get(fields[3])))
++    items = a.get("positions")
++    require(isinstance(items, dict) and len(items) <= 5000)
++    positions = {}
++    open_count = 0
++    for cid, p in items.items():
++        require(isinstance(cid, str) and 0 < len(cid) <= 160 and cid not in ("__proto__", "constructor", "prototype") and isinstance(p, dict))
++        require(isinstance(p.get("pair"), str) and PAIR.fullmatch(p["pair"]) and p.get("trade_cloud_acked") is True)
++        require(number(p.get("buy_cost_eur")) and p["buy_cost_eur"] > 0 and all(nonnegative(p.get(k)) for k in ("remaining_cost_eur", "remaining_qty", "cash_released_eur")) and number(p.get("realized_net_pnl_eur")))
++        require(p["remaining_cost_eur"] <= p["buy_cost_eur"] and same(p["buy_cost_eur"], p["remaining_cost_eur"] + p["cash_released_eur"] - p["realized_net_pnl_eur"]))
++        if p.get("position_status") == "OPEN":
++            require(p["remaining_qty"] > 0 and p["remaining_cost_eur"] > 0)
++            open_count += 1
++        else:
++            require(p.get("position_status") == "CLOSED" and p["remaining_qty"] == p["remaining_cost_eur"] == 0)
++        row = {k:p[k] for k in ("pair", "buy_cost_eur", "remaining_cost_eur", "remaining_qty", "realized_net_pnl_eur", "cash_released_eur", "trade_cloud_acked", "position_status")}
++        row.update({k:p[k] for k in ("partial_filled", "stage2_filled") if type(p.get(k)) is bool})
++        positions[cid] = row
++    require(type(report.get("open_positions_after")) is int and report["open_positions_after"] == open_count)
++    for total, field in zip(fields, ("buy_cost_eur", "remaining_cost_eur", "cash_released_eur", "realized_net_pnl_eur")):
++        require(same(a[total], math.fsum(p[field] for p in positions.values())))
++    require(same(a[fields[0]], a[fields[1]] + a[fields[2]] - a[fields[3]]))
++    require(all(k in a for k in ("initial_budget_eur", "available_cash_eur", "spendable_cash_eur")))
++    if a["initial_budget_eur"] is None:
++        require(a["available_cash_eur"] is None and a["spendable_cash_eur"] is None)
++    else:
++        require(nonnegative(a["initial_budget_eur"]) and same(a["available_cash_eur"], a["initial_budget_eur"] - a[fields[0]] + a[fields[2]]) and nonnegative(a["spendable_cash_eur"]) and same(a["spendable_cash_eur"], max(0, a["available_cash_eur"])))
++    projected = {k:a[k] for k in ("kind", "complete", "paper_only", "real_money_actions", "ledger_scope", "cloud_inventory_verified", "cloud_trade_ack_complete", "initial_budget_eur", "available_cash_eur", "spendable_cash_eur", *fields)}
++    projected["positions"] = positions
++    return {"verified":True, "source":"LOCAL_ORIGINAL_JOURNAL", "series_id":series, "observed_at":report["checked_at_utc"], "accounting":projected, "execution_costs":None, "history":None}
++
++
++def main():
++    p = argparse.ArgumentParser(description=__doc__)
++    for name in ("trading-root", "series", "repo-sha", "bundle-sha", "strategy-sha", "writer-started", "watchdog-heartbeat", "cutoff"):
++        p.add_argument("--"+name, required=True)
++    p.add_argument("--pid", required=True, type=int)
++    p.add_argument("--captured-report-stdin", action="store_true")
++    args = vars(p.parse_args())
++    root = Path(args.pop("trading_root"))
++    use_capture = args.pop("captured_report_stdin")
++    state = root / "State"
++    try:
++        require(root.is_absolute())
++        report = captured_report(sys.stdin.buffer) if use_capture else read_json(state / "v3-paper-position-protection.json", REPORT_LIMIT)
++        heartbeat = read_json(state / "v3-paper-single-writer-heartbeat.json", 65536)
++        result = project(report, heartbeat, **args, now=datetime.now(timezone.utc))
++        result["execution_costs"] = verified_costs(root, args["repo_sha"])
++        print(json.dumps(result, ensure_ascii=True, separators=(",", ":"), allow_nan=False))
++    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, binascii.Error):
++        # Never log or expose paths, raw state, credentials or partial inventory.
++        print("null")
++        return 2
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/test_minipc_native_accounting_status.py b/tools/test_minipc_native_accounting_status.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f925337f91d6b1cecc3ec5f4d3c22d92aff85c2
+--- /dev/null
++++ b/tools/test_minipc_native_accounting_status.py
+@@ -0,0 +1,119 @@
++"""Synthetic read-only status projection tests; never production inputs."""
++import base64
++import io
++import hashlib
++import json
++import tempfile
++import unittest
++from datetime import datetime, timezone
++from pathlib import Path
++
++from minipc_native_accounting_status import project, verified_costs, read_json, captured_report
++
++SID = "PAPER-V3-20000101T000000Z"
++REPO, BUNDLE, STRATEGY = "a"*40, "b"*64, "c"*64
++OBS = "2000-01-01T00:01:00Z"
++NOW = datetime(2000,1,1,0,1,30,tzinfo=timezone.utc)
++
++
++def fixture():
++    p = dict(pair="TEST/EUR", buy_cost_eur=100.6, remaining_cost_eur=50.3,
++             remaining_qty=25, realized_net_pnl_eur=-.6, cash_released_eur=49.7,
++             trade_cloud_acked=True, position_status="OPEN", partial_filled=True,
++             private_unneeded="do not export")
++    a = dict(kind="V3_PAPER_POSITION_ACCOUNTING_V1", complete=True, paper_only=True,
++             real_money_actions=False, ledger_scope="LOCAL_ORIGINAL_JOURNAL",
++             cloud_inventory_verified=False, cloud_trade_ack_complete=True,
++             initial_budget_eur=800, available_cash_eur=749.1, spendable_cash_eur=749.1,
++             open_cost_eur=50.3, realized_net_pnl_eur=-.6, cash_released_eur=49.7,
++             total_buy_cost_eur=100.6, positions={"p":p})
++    report = dict(kind="V3_NATIVE_POSITION_PROTECTION_CANDIDATE_V1", series_id=SID,
++                  checked_at_utc=OBS, paper_only=True, orders=False, real_money_actions=False,
++                  conflicts={}, pending_trade_acks=0, open_positions_after=1, accounting=a)
++    heartbeat = dict(kind="V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1", series_id=SID,
++                     release_repo_sha=REPO, runtime_bundle_sha256=BUNDLE, strategy_sha256=STRATEGY,
++                     runtime_approval_sha256="d"*64, pid=123, paper_only=True, orders=False,
++                     real_money_actions=False, runtime_scope="V3_PAPER_RUNTIME_UNTIL_REVOKED",
++                     expires_at_utc=None, checked_at_utc="2000-01-01T00:01:20Z")
++    kwargs = dict(series=SID, repo_sha=REPO, bundle_sha=BUNDLE, strategy_sha=STRATEGY, pid=123,
++                  writer_started="2000-01-01T00:00:00Z", watchdog_heartbeat=heartbeat["checked_at_utc"],
++                  cutoff="2000-01-01T00:01:25Z", now=NOW)
++    return report, heartbeat, kwargs
++
++
++class ProjectionTests(unittest.TestCase):
++    def test_exact_native_values_and_whitelist(self):
++        r,h,k=fixture();v=project(r,h,**k)
++        self.assertEqual(v["observed_at"],OBS)
++        self.assertEqual(v["accounting"]["positions"]["p"]["remaining_qty"],25)
++        self.assertNotIn("private_unneeded",v["accounting"]["positions"]["p"])
++        self.assertEqual(v["accounting"]["realized_net_pnl_eur"],-.6)
++        self.assertIsNone(v["history"])
++
++    def test_report_and_heartbeat_identity_mismatch(self):
++        for field,value in [("pid",124),("series_id","OTHER"),("release_repo_sha","e"*40),("runtime_bundle_sha256","e"*64),("strategy_sha256","e"*64),("expires_at_utc",OBS),("orders",True),("real_money_actions",True)]:
++            with self.subTest(field=field):
++                r,h,k=fixture();h[field]=value
++                with self.assertRaises(ValueError):project(r,h,**k)
++        r,h,k=fixture();r["series_id"]="OTHER"
++        with self.assertRaises(ValueError):project(r,h,**k)
++
++    def test_report_is_not_retimed_or_taken_before_current_process(self):
++        for value in ["1999-12-31T23:59:00Z","2000-01-01T00:01:26Z","2000-01-01T00:01:21Z"]:
++            r,h,k=fixture();r["checked_at_utc"]=value
++            with self.assertRaises(ValueError):project(r,h,**k)
++        r,h,k=fixture();k["writer_started"]="2000-01-01T00:01:10Z"
++        with self.assertRaises(ValueError):project(r,h,**k)
++
++    def test_conflicts_pending_ack_and_wrong_count_fail_closed(self):
++        for field,value in [("pending_trade_acks",1),("pending_trade_acks",False),("conflicts",{"x":"ValueError"}),("open_positions_after",0)]:
++            r,h,k=fixture();r[field]=value
++            with self.assertRaises(ValueError):project(r,h,**k)
++
++    def test_accounting_completeness_and_conservation(self):
++        for field,value in [("complete",False),("cloud_trade_ack_complete",False),("cloud_inventory_verified",True),("open_cost_eur",50),("available_cash_eur",800),("positions",{})]:
++            r,h,k=fixture();r["accounting"][field]=value
++            with self.assertRaises(ValueError):project(r,h,**k)
++        r,h,k=fixture();r["accounting"]["positions"]["p"]["trade_cloud_acked"]=False
++        with self.assertRaises(ValueError):project(r,h,**k)
++
++    def test_missing_budget_stays_missing(self):
++        r,h,k=fixture();r["accounting"].update(initial_budget_eur=None,available_cash_eur=None,spendable_cash_eur=None)
++        self.assertIsNone(project(r,h,**k)["accounting"]["initial_budget_eur"])
++
++    def test_native_empty_positions_only_when_original_totals_reconcile(self):
++        r,h,k=fixture();r["open_positions_after"]=0;r["accounting"].update(positions={},total_buy_cost_eur=0,open_cost_eur=0,cash_released_eur=0,realized_net_pnl_eur=0,available_cash_eur=800,spendable_cash_eur=800)
++        self.assertEqual(project(r,h,**k)["accounting"]["positions"],{})
++
++    def test_bounded_file_parser_rejects_duplicate_and_nonfinite(self):
++        with tempfile.TemporaryDirectory() as d:
++            p=Path(d)/"a.json"
++            for raw in ['{"x":1,"x":2}','{"x":NaN}']:
++                p.write_text(raw,encoding="utf-8")
++                with self.assertRaises(ValueError):read_json(p,1000)
++            p.write_text('{"x":1}',encoding="utf-8")
++            with self.assertRaises(ValueError):read_json(p,2)
++
++    def test_capture_is_exact_original_json_not_a_new_timestamp(self):
++        r,h,k=fixture()
++        raw=base64.b64encode(json.dumps(r).encode())+b"\n"
++        self.assertEqual(project(captured_report(io.BytesIO(raw)),h,**k)["observed_at"],OBS)
++        for bad in (b"not base64",base64.b64encode(b'{"x":1,"x":2}'),base64.b64encode(b"null")):
++            with self.assertRaises(ValueError):captured_report(io.BytesIO(bad))
++
++    def test_rates_from_pinned_source_only_and_no_module_execution(self):
++        with tempfile.TemporaryDirectory() as d:
++            root=Path(d);stage=root/"Staging"/("V3Paper-INACTIVE-"+REPO[:12]);src=stage/"paper_evaluator/v3_paper_position_protection_v1.py";src.parent.mkdir(parents=True)
++            original=b'FEE = 0.012\nSLIPPAGE = 0.003\nraise RuntimeError("never execute")\ndef f(p,q): return p["qty"]*q["bid"]*(1-SLIPPAGE)*(1-FEE)\n'
++            manifest=stage/"v3-paper-inactive-source-manifest.json"
++            def write(raw,sha=REPO):
++                src.write_bytes(raw);manifest.write_text(json.dumps({"source_git_sha":sha,"source_manifest":[{"relative_path":str(src.relative_to(stage)).replace("\\","/"),"sha256":hashlib.sha256(raw).hexdigest()}]+[{"relative_path":str(i)} for i in range(19)]}),encoding="utf-8")
++            write(original)
++            self.assertEqual(verified_costs(root,REPO),{"verified":True,"fee_rate":.012,"slippage_rate":.003})
++            src.write_bytes(original+b'\n# drift\n');self.assertIsNone(verified_costs(root,REPO))
++            write(original+b'\nFEE = 0.02\n');self.assertIsNone(verified_costs(root,REPO))
++            write(original.replace(b'*(1-SLIPPAGE)',b''));self.assertIsNone(verified_costs(root,REPO))
++            write(original,"e"*40);self.assertIsNone(verified_costs(root,REPO))
++
++
++if __name__ == "__main__":unittest.main()
