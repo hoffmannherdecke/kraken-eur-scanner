@@ -1971,6 +1971,107 @@ class SameSeriesRuntimeTransitionTests(unittest.TestCase):
         self.assertTrue(self.validate(self.series))
 
 
+class R7OriginalBoundRecoveryTests(unittest.TestCase):
+    """Synthetic boundary tests only; never original operating authority."""
+
+    def fixture(self):
+        import base64
+        g = technical_gate
+        def pack(obj):
+            return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        def pin(raw):
+            return hashlib.sha256(raw).hexdigest()
+        def b64(raw):
+            return base64.b64encode(raw).decode("ascii")
+        prev = dict(repo_sha="a"*40, bundle_sha256="b"*64,
+                    strategy_sha256="c"*64, manifest_sha256="d"*64)
+        nxt = dict(repo_sha="e"*40, bundle_sha256="f"*64,
+                   strategy_sha256="1"*64, manifest_sha256="2"*64)
+        series = "PAPER-V3-20261124T140152Z"
+        t = dict(kind="V3_SAME_SERIES_RUNTIME_TRANSITION_V1", series_id=series,
+                 previous=prev, next=nxt, previous_release_packet_sha256="3"*64,
+                 rollback_bundle_sha256=prev["bundle_sha256"])
+        pins = dict(previous_plan_sha256="4"*64, previous_runtime_approval_sha256="5"*64,
+                    previous_fence_sha256="6"*64, previous_writer_action_sha256="7"*64)
+        hb = dict(kind="V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1", status="HOLD", operating_level=4,
+                  cycle_status="HOLD_NEW_UNSEEN_FAILURE", series_id=series, release_repo_sha=prev["repo_sha"],
+                  runtime_bundle_sha256=prev["bundle_sha256"], strategy_sha256=prev["strategy_sha256"],
+                  runtime_approval_sha256=pins["previous_runtime_approval_sha256"],
+                  runtime_scope="V3_PAPER_RUNTIME_UNTIL_REVOKED", expires_at_utc=None,
+                  paper_only=True, orders=False, real_money_actions=False, pid=123,
+                  checked_at_utc="2026-12-01T10:01:00Z")
+        hbraw = pack(hb)
+        obs = dict(kind="V3_ROUTINE_FAILED_PREDECESSOR_ORIGINAL_OBSERVATION_V1",
+                   status="FAILED_PREDECESSOR_ORIGINALS_READY_NOT_AUTHORIZED",
+                   proposed_release_commit=nxt["repo_sha"], series_id=series, previous=prev,
+                   previous_release_packet_sha256=t["previous_release_packet_sha256"],
+                   task_state="Ready", task_enabled=True, native_writer_absent=True,
+                   last_heartbeat_status="HOLD", independent_review_required=True, recovery_authorized=False,
+                   production_mutated=False, real_money_actions=False, last_task_result=1,
+                   last_run_utc="2026-12-01T10:00:00Z", heartbeat_at_utc=hb["checked_at_utc"],
+                   observed_at_utc="2026-12-02T10:00:00Z", heartbeat_sha256=pin(hbraw),
+                   error_sha256=None, current_error_correlated=False, **pins)
+        obsraw = pack(obs)
+        failure = dict(kind=g._R7_ORIGINAL_BOUND_FAILURE_KIND, heartbeat_sha256=pin(hbraw),
+                       readback_error_sha256=None, last_run_utc=obs["last_run_utc"],
+                       last_task_result=1, observation_sha256=pin(obsraw))
+        native = dict(writer_state="Ready", writer_pid=0, failed_predecessor_recovery=failure,
+                      heartbeat_sha256=pin(hbraw), heartbeat_at_utc=hb["checked_at_utc"],
+                      observed_at_utc=obs["observed_at_utc"], failed_observation_original_b64=b64(obsraw),
+                      failed_heartbeat_original_b64=b64(hbraw), failed_error_original_b64=None, **pins)
+        review = dict(failed_predecessor_resolution=dict(
+            observation_sha256=failure["observation_sha256"], heartbeat_sha256=failure["heartbeat_sha256"],
+            readback_error_sha256=None, successor_repo_sha=nxt["repo_sha"],
+            disposition="REPAIRED_FORWARD_ONLY", actual_failure_cause_verified=True,
+            no_unresolved_security_or_integrity_violation=True,
+            original_positions_journal_ack_continuity_verified=True,
+            failed_predecessor_restart_forbidden=True,
+            reason="Synthetic independent repair review for an offline negative/positive test only."))
+        return native, failure, t, review
+
+    def test_new_failure_kind_is_data_not_programmed_incident(self):
+        n, f, t, r = self.fixture()
+        check = technical_gate._r7_original_bound_failure_error
+        self.assertIsNone(check(n, f, t))
+        self.assertIsNone(check(n, f, t, r))
+        self.assertIsNotNone(check(n, f, t, {}))
+        for key in ("actual_failure_cause_verified", "no_unresolved_security_or_integrity_violation",
+                    "original_positions_journal_ack_continuity_verified", "failed_predecessor_restart_forbidden"):
+            bad = copy.deepcopy(r)
+            bad["failed_predecessor_resolution"][key] = False
+            self.assertIsNotNone(check(n, f, t, bad), key)
+        for key in ("observation_sha256", "heartbeat_sha256", "successor_repo_sha"):
+            bad = copy.deepcopy(r)
+            bad["failed_predecessor_resolution"][key] = "0"*64
+            self.assertIsNotNone(check(n, f, t, bad), key)
+
+    def test_original_mismatch_and_fabricated_current_owner_rejected(self):
+        n, f, t, r = self.fixture()
+        check = technical_gate._r7_original_bound_failure_error
+        for key, value in (("writer_state", "Running"), ("writer_pid", 123),
+                           ("failed_heartbeat_original_b64", "e30="),
+                           ("failed_observation_original_b64", "e30="),
+                           ("failed_error_original_b64", "e30=")):
+            bad = copy.deepcopy(n)
+            bad[key] = value
+            self.assertIsNotNone(check(bad, f, t, r), key)
+        for result in (0, -1, True, 4294967296):
+            bad = dict(f, last_task_result=result)
+            self.assertIsNotNone(check(n, bad, t, r))
+
+    def test_only_reviewed_operational_delta_is_reusable(self):
+        g = technical_gate
+        path = "paper_evaluator/v3_paper_minipc_native_launcher_v1.py"
+        delta = {path: dict(previous_sha256="a"*64, next_sha256="b"*64)}
+        self.assertTrue(g._r7_original_bound_recovery_delta_allowed(delta))
+        for forbidden in ("supabase/functions/v3-paper-evidence-relay/index.ts",
+                          "paper_evaluator/v3_paper_position_protection_v1.py", "other.py"):
+            self.assertFalse(g._r7_original_bound_recovery_delta_allowed(
+                {**delta, forbidden: dict(previous_sha256="a"*64, next_sha256="b"*64)}))
+        self.assertFalse(g._r7_original_bound_recovery_delta_allowed({path: dict(previous_sha256=None, next_sha256="b"*64)}))
+        self.assertFalse(g._r7_original_bound_recovery_delta_allowed({path: dict(previous_sha256="a"*64, next_sha256="a"*64)}))
+
+
 class R7RoutinePreparationTests(unittest.TestCase):
     """Synthetic file fixtures only; not original-host release evidence."""
 
