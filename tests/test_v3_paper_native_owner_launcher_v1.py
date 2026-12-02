@@ -2000,6 +2000,27 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         self.exercise_loop([self.failure(), "late"])
         self.assert_degraded_heartbeat_level_contract()
         self.assert_combined_temporary_readback_recovery()
+        self.assert_kraken_public_budget_deferral()
+
+    def assert_kraken_public_budget_deferral(self):
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capture
+        from market_data.kraken_public_budget import KrakenPublicBudgetDeferred, KrakenPublicBudgetUnsafe
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            for failure, expected in (
+                (KrakenPublicBudgetDeferred('fixture slot denied'), capture.PublicOHLCDeferred),
+                (KrakenPublicBudgetUnsafe('fixture unsafe state'), KrakenPublicBudgetUnsafe),
+                (RuntimeError('fixture unclassified error'), RuntimeError),
+            ):
+                with self.subTest(failure=type(failure).__name__):
+                    with patch.object(capture, 'reserve_public_request', side_effect=failure) as reserve, \
+                         patch.object(capture.urllib.request, 'urlopen') as request:
+                        with self.assertRaises(expected) as caught:
+                            capture.capture_public_1m(pair='XBT/EUR', altname='XBTEUR', outdir=outdir)
+                        self.assertIs(type(caught.exception), expected)
+                        reserve.assert_called_once()
+                        request.assert_not_called()
+                        self.assertEqual(list(outdir.iterdir()), [])
 
     def assert_combined_temporary_readback_recovery(self):
         def http(status=503, remaining=None, retry_after=None):
