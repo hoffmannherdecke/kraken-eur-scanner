@@ -1390,6 +1390,70 @@ _SAME_SERIES_RETAINED_ORIGINALS = {
     "V3_REAL_MODEL_COIN_PIT_P4_INPUT_E2E": "537af1118cfa3090c4760ad346e0454e7c4b624f1236857e832cde708c81d990",
     "V3_JOURNAL_REASONS_ERRORS_6H24H_FOLLOWUP_CENSURE": "6759eb883486ba9fa59f27b35d2616409e06812999f91bb9e17358ec81fa4098",
 }
+# Routine operator-only successors may retain the five exact original R7
+# envelopes. This is a technical evidence path, not an operating authority.
+# Native STOP/prepare independently authenticate the predecessor's CMS and
+# exact prior packet before accepting this path. No generic failure recovery.
+_R7_ROUTINE_REUSE_KIND = "V3_R7_ROUTINE_ORIGINAL_SCOPE_REUSE_V1"
+_R7_ROUTINE_FIRST_PARENT_PACKET = "aa51418f4b98773a68abf6273621c1304298569918d814749fbdc03554f7946e"
+_R7_ROUTINE_FIRST_PARENT = {
+    "repo_sha": "0d50d78bf16bf9b0e44bc2b0996b0bef319a0863",
+    "bundle_sha256": "51b868a765ad508e7941f6b88d473027480007ad7e5b7aec57f0148098705d04",
+    "strategy_sha256": "3ec3c2fb25d646129ed04391eabfabb0b16ed6a9282876520565d0a372b92e67",
+    "manifest_sha256": "05cca4b86e50087161784c530b3ac7e65da86aada49946ad214148a5c8cc9295",
+}
+_R7_ROUTINE_ORIGINALS = {
+    **_SAME_SERIES_RETAINED_ORIGINALS,
+    "V3_MINIPC_SUPERVISOR_STOP_START_ROLLBACK":
+        "2057ad108ca7614b5fa16be4e45d1a952795afd2b9bbb179b771aba1d9205b5e",
+    "V3_GITHUB_WORK_ALERT_DYNAMIC_SERIES_ROUTING":
+        "bac7bd3ec6fbbdd834ff05b5e4ac45fdc3290c94ad3b4f133ad0666585418d35",
+    "V3_FAIL_CLOSED_STOP_STAGE2_FEE_WAIT_CONTRACT":
+        "531c0ae7474bcccf2a2ed7811d8a73c7f7e68aec9efa50a1a978a2b7d12f17e4",
+}
+_R7_ROUTINE_ALLOWED_DELTA = frozenset({
+    "tools/v3-one-time-release.ps1",
+    "tools/v3-one-time-release-authorization.psm1",
+    "tools/v3-one-time-paper-release.ps1",
+    "tools/v3-one-time-paper-same-series.ps1",
+    "tools/v3_experimental_paper_technical_gate.py",
+})
+def _r7_routine_scope_requested(packet, series):
+    binding = packet.get("same_series_runtime_transition")
+    return (packet.get("routine_original_scope_reuse") == _R7_ROUTINE_REUSE_KIND
+            and series == "PAPER-V3-20261124T140152Z"
+            and isinstance(binding, dict)
+            and binding.get("kind") == "V3_SAME_SERIES_RUNTIME_TRANSITION_V1"
+            and binding.get("series_id") == series
+            and not _r7_failed_activation_parent(binding, series))
+
+def _r7_routine_anchor(previous_packet, transition, series):
+    # The actual original signed predecessor packet is separately required
+    # by native preflight. This pure validator cannot authenticate a CMS.
+    raw = json.dumps(previous_packet, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    pin = hashlib.sha256(raw).hexdigest()
+    prior = previous_packet.get("same_series_runtime_transition")
+    if (series != "PAPER-V3-20261124T140152Z"
+            or pin != transition.get("previous_release_packet_sha256")
+            or "historical_proof_reuse" in previous_packet
+            or not isinstance(prior, dict)
+            or prior.get("kind") != "V3_SAME_SERIES_RUNTIME_TRANSITION_V1"
+            or prior.get("series_id") != series
+            or prior.get("next") != transition.get("previous")):
+        return None
+    if pin == _R7_ROUTINE_FIRST_PARENT_PACKET:
+        if prior["next"] != _R7_ROUTINE_FIRST_PARENT:
+            return None
+    elif previous_packet.get("routine_original_scope_reuse") != _R7_ROUTINE_REUSE_KIND:
+        return None
+    rows = previous_packet.get("experimental_paper_technical_proofs")
+    if (not isinstance(rows, list) or len(rows) != len(PROOFS)
+            or {r["id"] for r in rows} != PROOFS
+            or any(r.get("sha256") != _R7_ROUTINE_ORIGINALS[r["id"]]
+                   for r in rows if r["id"] in _R7_ROUTINE_ORIGINALS)):
+        return None
+    return _R7_FAILED_ACTIVATION_ANCHOR
+
 _SAME_SERIES_RETAINED_MODULES = {
     "V3_REAL_MODEL_COIN_PIT_P4_INPUT_E2E": (
         "tests.test_v3_paper_minipc_selective_tick_v1",
@@ -1421,9 +1485,12 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
     prefix = name + " retained same-series scope: "
     try:
         recovery = _r7_failed_activation_parent(packet.get("same_series_runtime_transition"), series)
+        routine = _r7_routine_scope_requested(packet, series)
         original_sha = hashlib.sha256(data).hexdigest()
+        if routine and _R7_ROUTINE_ORIGINALS.get(name) != original_sha:
+            return prefix + "exact routine original envelope required"
         if ((name not in _SAME_SERIES_RETAINED_ORIGINALS
-                and (not recovery or name not in PROOFS or name == "V3_SINGLE_WRITER_FENCE_CLOUD_CAS_DRYRUN"))
+                and (not (recovery or routine) or name not in PROOFS or name == "V3_SINGLE_WRITER_FENCE_CLOUD_CAS_DRYRUN"))
                 or packet.get("primary_decision_route") != FREE_RULE_ROUTE
                 or "historical_proof_reuse" in packet
                 or (name in _SAME_SERIES_RETAINED_ORIGINALS
@@ -1465,7 +1532,8 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
         review = originals["WORK"]["original_record"]
         previous_packet = json.loads(bounded(
             research / "same-series-previous-release-packet.json", 65536, research))
-        anchor = _retained_same_series_anchor(previous_packet, transition, series)
+        anchor = (_r7_routine_anchor(previous_packet, transition, series) if routine
+                  else _retained_same_series_anchor(previous_packet, transition, series))
         if (anchor is None
                 or previous_packet.get("primary_decision_route") != FREE_RULE_ROUTE
                 or previous_packet.get("code_fingerprint_sha256") != previous["bundle_sha256"]
@@ -1524,7 +1592,7 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
             # The prior packet hash, original proof row and actual current delta
             # remain mandatory; no source or proof byte is rewritten.
             original_runtime = (_R7_FAILED_ACTIVATION_RUNTIME
-                                if previous in (_R7_SECOND_FAILED_ACTIVATION_RUNTIME,
+                                if routine or previous in (_R7_SECOND_FAILED_ACTIVATION_RUNTIME,
                                                 _R7_THIRD_FAILED_ACTIVATION_RUNTIME,
                                                 _R7_FOURTH_FAILED_ACTIVATION_RUNTIME,
                                                 _R7_FIFTH_FAILED_RUNTIME) else previous)
@@ -1538,6 +1606,9 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
                  if old_inventory.get(p) != new_inventory.get(p)}
         if not delta:
             return prefix + "runtime transition requires actual source delta"
+        if routine and (not set(delta).issubset(_R7_ROUTINE_ALLOWED_DELTA)
+                        or any(not v['previous_sha256'] or not v['next_sha256'] for v in delta.values())):
+            return prefix + "routine proof retention limited to existing operator-only byte changes"
         required_delta = (_R7_SECOND_RECOVERY_REQUIRED_DELTA
                           if previous in (_R7_SECOND_FAILED_ACTIVATION_RUNTIME,
                                           _R7_THIRD_FAILED_ACTIVATION_RUNTIME)
@@ -1559,7 +1630,7 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
             return prefix + "failed activation recovery is limited to the exact affected source scopes"
         delta_sha = digest(delta)
         regression = host["retained_scope_regressions"][name]
-        modules = (_R7_RECOVERY_REGRESSION_MODULES if recovery else _SAME_SERIES_RETAINED_MODULES[name])
+        modules = (_R7_RECOVERY_REGRESSION_MODULES if recovery or routine else _SAME_SERIES_RETAINED_MODULES[name])
         if (regression.get("kind") != "V3_RETAINED_SCOPE_TARGETED_REGRESSION_V1"
                 or regression.get("proof_id") != name
                 or regression.get("original_envelope_sha256") != original_sha
@@ -2120,7 +2191,9 @@ def validate_experimental_paper_packet(root: Path, revision: str,
         elif (content_error and "same_series_runtime_transition" in packet
                 and ((name in _SAME_SERIES_RETAINED_ORIGINALS
                       and digest == _SAME_SERIES_RETAINED_ORIGINALS[name])
-                     or _r7_failed_activation_parent(packet["same_series_runtime_transition"], postcas_runtime_series))):
+                     or _r7_failed_activation_parent(packet["same_series_runtime_transition"], postcas_runtime_series)
+                     or (_r7_routine_scope_requested(packet, postcas_runtime_series)
+                         and name in _R7_ROUTINE_ORIGINALS))):
             content_error = _same_series_retained_scope_error(
                 root, name, data, packet, postcas_runtime_series, by_id)
         elif content_error and retained_pins and retained.get(name) == digest:
