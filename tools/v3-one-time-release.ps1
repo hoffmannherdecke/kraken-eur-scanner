@@ -695,20 +695,42 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook','PaperRoutineP
  if($Mode -ceq 'PaperRoutineUpdate'){
   Assert-V3OriginalInteractiveOwner
   if($null -eq $PostgresPassword -or $RoutineNotebookStageFromHandoff -or
-     ([bool]$PaperPlanJson -ne [bool]$ExpectedPrecommitPlanSha256) -or
+     ($PaperPlanJson -and -not $ExpectedPrecommitPlanSha256) -or
+     ($ExpectedPrecommitPlanSha256 -and -not $PaperPlanJson -and -not $RoutineReleaseId) -or
      ([bool]$AuthorityAdmissionJson -ne [bool]$ExpectedAuthorityAdmissionSha256) -or
      ($AuthorityAdmissionJson -and $RoutineSignerAdmissionUrl) -or
      ($AuthorityAdmissionJson -and -not $PaperPlanJson)){throw 'V3_ROUTINE_ORIGINAL_HOST_INPUTS_REQUIRED'}
   if(-not $RoutineReleaseId){$RoutineReleaseId='V3-ONETIME-'+[guid]::NewGuid().ToString('N')}
   Write-Host ('Gemeinsamer Release: '+$RoutineReleaseId+' / '+$ExpectedReleaseCommit)
   if(-not $PaperPlanJson){
-   $prep=(Get-V3RoutineHandoffDirectory 'MiniPC' $RoutineReleaseId)+'-READONLY-PREPARATION'
+   $handoff=Get-V3RoutineHandoffDirectory 'MiniPC' $RoutineReleaseId
+   if(Test-Path -LiteralPath $handoff){throw 'V3_ROUTINE_ORIGINAL_INPUT_OR_REPLAY_HOLD'}
+   $prep=$handoff+'-READONLY-PREPARATION'
+   if($ExpectedPrecommitPlanSha256){
+    $completed=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $prep 'preparation.completed.json' 16384)
+    if($null -eq $completed.PSObject.Properties['precommit_plan_path'] -or
+       $null -eq $completed.PSObject.Properties['precommit_plan_sha256'] -or
+       [string]$completed.release_id -cne $RoutineReleaseId -or
+       [string]$completed.release_commit -cne $ExpectedReleaseCommit -or
+       [string]$completed.status -cne 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY' -or
+       [string]$completed.precommit_plan_sha256 -cne $ExpectedPrecommitPlanSha256){
+     throw 'V3_ROUTINE_PREPARATION_REUSE_BINDING_HOLD'
+    }
+    $PaperPlanJson=[string]$completed.precommit_plan_path
+    $planBytes=Read-V3SameSeriesTradingBytes $PaperPlanJson
+    if((Get-V3ReleaseSha256 $planBytes) -cne $ExpectedPrecommitPlanSha256){throw 'V3_ROUTINE_PRECOMMIT_PIN_HOLD'}
+    Write-Host ('MINIPC: validierte Vorbereitung uebernommen: '+$ExpectedPrecommitPlanSha256)
+   }
+  }
+  if(-not $PaperPlanJson){
    if(Test-Path -LiteralPath $prep){throw 'V3_ROUTINE_PREPARATION_HANDOFF_REPLAY_HOLD'}
    Write-Host 'NOTEBOOK jetzt einmalig mit demselben Release starten; die vorbereitende Cloud-Lesung erfolgt automatisch.'
    try{
     $prepared=Initialize-V3RoutineReleasePreparation $PackageRoot $ExpectedReleaseCommit $RoutineReleaseId $ChainWaitSeconds
     Write-V3RoutineNewBytes (Join-Path $prep 'preparation.completed.json') (ConvertTo-V3RoutineBytes @{
-     release_id=$RoutineReleaseId;release_commit=$ExpectedReleaseCommit;status=[string]$prepared.status})
+     release_id=$RoutineReleaseId;release_commit=$ExpectedReleaseCommit;status=[string]$prepared.status
+     precommit_plan_path=$(if([string]$prepared.status -ceq 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY'){[string]$prepared.precommit_plan_path})
+     precommit_plan_sha256=$(if([string]$prepared.status -ceq 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY'){[string]$prepared.precommit_plan_sha256})})
     if([string]$prepared.status -cne 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY'){
      $prepared | ConvertTo-Json -Depth 30 -Compress
      return
