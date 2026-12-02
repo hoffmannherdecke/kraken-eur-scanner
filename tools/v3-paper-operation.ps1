@@ -2,7 +2,7 @@
 # No runtime authority, new service, scheduler, retries or alternate release path.
 [CmdletBinding()]
 param(
- [Parameter(Mandatory=$true)][ValidateSet('Stage','Prepare','Update','Notebook')][string]$Mode,
+ [Parameter(Mandatory=$true)][ValidateSet('Start','Stop','Restart','Install','Reinstall','Update','Parameters','Restore','Rollback','Stage','Prepare','Notebook')][string]$Mode,
  [Parameter(Mandatory=$true)][ValidatePattern('^[a-f0-9]{40}$')][string]$ReleaseCommit,
  [ValidatePattern('^V3-ONETIME-[a-f0-9]{32}$')][string]$ReleaseId,
  [string]$PrecommitPlan,
@@ -11,6 +11,16 @@ param(
  [ValidatePattern('^[a-f0-9]{64}$')][string]$AdmissionSha256,
  [string]$CaFile,
  [ValidateRange(1,3600)][int]$WaitSeconds=1800,
+ [string]$Phase,
+ [string]$ApprovalJson,
+ [string]$ApprovalCms,
+ [string]$PaperPlanJson,
+ [string]$RuntimeSpecJson,
+ [string]$HostReceiptJson,
+ [string]$HostReceiptCms,
+ [string]$ChainPlanJson,
+ [string]$ParameterUpdateJson,
+ [ValidatePattern('^[a-f0-9]{64}$')][string]$ChainPlanSha256,
  [switch]$IsolatedProcess
 )
 Set-StrictMode -Version Latest
@@ -31,37 +41,16 @@ function Assert-V3EntryTaskMode([string]$Operation,[string]$State,[bool]$HasPlan
  }
 }
 
-function New-V3EntryIsolatedArguments([string]$ScriptPath,[string]$Operation,[string]$Commit,[int]$Wait,[hashtable]$OptionalValues) {
- $argsList=@('-NoLogo','-NoProfile','-ExecutionPolicy','RemoteSigned','-File',$ScriptPath,
-  '-Mode',$Operation,'-ReleaseCommit',$Commit,'-WaitSeconds',[string]$Wait,'-IsolatedProcess')
- foreach($key in @('ReleaseId','PrecommitPlan','PrecommitSha256','AdmissionJson','AdmissionSha256','CaFile')){
-  $value=$OptionalValues[$key]
-  # Separate append operations: Windows PowerShell must receive two tokens.
-  if($value){$argsList+=('-'+$key);$argsList+=([string]$value)}
- }
- return $argsList
-}
-
 $source=Split-Path $PSScriptRoot -Parent
-$exe=Join-Path $PSHOME 'powershell.exe'
-if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){$exe=Join-Path $PSHOME 'pwsh.exe'}
-Need (Test-Path -LiteralPath $exe -PathType Leaf) 'V3_ENTRY_LOCAL_POWERSHELL_REQUIRED'
-if(-not $IsolatedProcess){
- # Exact arguments only, never a generated command string or a password.
- $optional=@{}
- foreach($key in @('ReleaseId','PrecommitPlan','PrecommitSha256','AdmissionJson','AdmissionSha256','CaFile')){
-  $optional[$key]=Get-Variable -Name $key -ValueOnly
- }
- $argsList=@(New-V3EntryIsolatedArguments $PSCommandPath $Mode $ReleaseCommit $WaitSeconds $optional)
- & $exe @argsList
- if($LASTEXITCODE -ne 0){throw 'V3_ENTRY_NATIVE_HOLD_NO_AUTOMATIC_REPLAY'}
- return
-}
 Need ($env:OS -ceq 'Windows_NT' -and [Environment]::UserInteractive -and $env:GITHUB_ACTIONS -ne 'true') 'V3_ENTRY_INTERACTIVE_WINDOWS_REQUIRED'
 $head=@(& git -C $source rev-parse HEAD)
 Need ($LASTEXITCODE -eq 0 -and $head.Count -eq 1 -and ([string]$head[0]).Trim() -ceq $ReleaseCommit) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
 $dirty=@(& git -C $source status --porcelain --untracked-files=normal)
 Need ($LASTEXITCODE -eq 0 -and $dirty.Count -eq 0) 'V3_ENTRY_CLEAN_CHECKOUT_REQUIRED'
+if($Mode -in @('Notebook','Stage','Prepare','Update')){
+ Need (-not ($Phase -or $ApprovalJson -or $ApprovalCms -or $PaperPlanJson -or $RuntimeSpecJson -or
+  $HostReceiptJson -or $HostReceiptCms -or $ChainPlanJson -or $ChainPlanSha256 -or $ParameterUpdateJson)) 'V3_ENTRY_NATIVE_INPUTS_OUTSIDE_MODE'
+}
 if($Mode -ceq 'Notebook'){
  Need ($env:COMPUTERNAME -ine 'MINI-PC' -and [bool]$ReleaseId -and -not $PrecommitPlan -and -not $AdmissionJson) 'V3_ENTRY_INDEPENDENT_NOTEBOOK_AND_RELEASE_ID_REQUIRED'
  $params=@{Mode='PaperRoutineUpdateNotebook';PackageRoot=$source;ExpectedReleaseCommit=$ReleaseCommit;
@@ -72,11 +61,59 @@ if($Mode -ceq 'Notebook'){
  & (Join-Path $source 'tools/v3-one-time-release.ps1') @params
  return
 }
-Need (([bool]$PrecommitPlan -eq [bool]$PrecommitSha256) -and ([bool]$AdmissionJson -eq [bool]$AdmissionSha256)) 'V3_ENTRY_EXACT_INPUT_PAIR_REQUIRED'
+Need (((-not $PrecommitPlan -or $PrecommitSha256) -and (-not $PrecommitSha256 -or $PrecommitPlan -or ($Mode -ceq 'Update' -and $ReleaseId))) -and ([bool]$AdmissionJson -eq [bool]$AdmissionSha256)) 'V3_ENTRY_EXACT_INPUT_PAIR_REQUIRED'
 Need ($env:COMPUTERNAME -ceq 'MINI-PC') 'V3_ENTRY_ORIGINAL_MINIPC_REQUIRED'
 $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 Need ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'V3_ENTRY_EXISTING_ADMIN_OPERATOR_REQUIRED'
 $trading='C:\Users\ADMIN\Trading'
+$stage=Join-Path $trading ('Staging\V3Paper-INACTIVE-'+$ReleaseCommit.Substring(0,12))
+$routes=@{
+ Start=@('PaperRoutineRestart','PaperActivate','PaperResume')
+ Stop=@('PaperStop','PaperSameSeriesStop')
+ Restart=@('PaperRoutineRestart')
+ Install=@('Stage','PaperPrepare','PaperOpenEpoch','PaperSealEpoch','InstallPaperCas','PaperCas','PaperActivate')
+ Reinstall=@('PaperSameSeriesChain')
+ Parameters=@('PaperStagePositionParameters')
+ Restore=@('PaperSameSeriesRestore','PaperPostArchiveRestore')
+ Rollback=@('PaperRollback')
+}
+if($routes.ContainsKey($Mode)){
+ $allowed=$routes[$Mode]
+ $nativeMode=if($Phase){$Phase}else{$allowed[0]}
+ Need ($nativeMode -cin $allowed) 'V3_ENTRY_PHASE_OUTSIDE_OPERATION'
+ Need (-not $ReleaseId -and -not $PrecommitPlan -and -not $PrecommitSha256) 'V3_ENTRY_UPDATE_INPUTS_OUTSIDE_MODE'
+ if($nativeMode -ceq 'Stage'){
+  Need (-not ($ApprovalJson -or $ApprovalCms -or $PaperPlanJson -or $RuntimeSpecJson -or $HostReceiptJson -or
+   $HostReceiptCms -or $ChainPlanJson -or $ChainPlanSha256 -or $ParameterUpdateJson -or $AdmissionJson -or $CaFile)) 'V3_ENTRY_STAGE_INPUT_SCOPE_HOLD'
+  & (Join-Path $source 'tools/stage-minipc-v3-paper-inactive.ps1') -SourceRoot $source -ExpectedSourceSha $ReleaseCommit -TradingRoot $trading -Stage -CanonicalGitBytes -Confirm 'V3_SOURCE_ONLY_INACTIVE_NO_TASKS'
+  return
+ }
+ $operator=Join-Path $stage 'tools/v3-one-time-release.ps1'
+ Need (Test-Path -LiteralPath $operator -PathType Leaf) 'V3_ENTRY_EXISTING_NATIVE_PACKAGE_REQUIRED'
+ $stageItem=Get-Item -LiteralPath $stage -Force
+ Need ($stageItem.PSIsContainer -and -not [bool]($stageItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_STAGE_PATH_HOLD'
+ $operatorItem=Get-Item -LiteralPath $operator -Force
+ Need (-not [bool]($operatorItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_NATIVE_OPERATOR_PATH_HOLD'
+ $expectedBlob=@(& git -C $source rev-parse ("${ReleaseCommit}:tools/v3-one-time-release.ps1"))
+ Need ($LASTEXITCODE -eq 0 -and $expectedBlob.Count -eq 1) 'V3_ENTRY_NATIVE_SOURCE_PIN_HOLD'
+ $actualBlob=@(& git -C $source hash-object --no-filters -- $operator)
+ Need ($LASTEXITCODE -eq 0 -and $actualBlob.Count -eq 1 -and $actualBlob[0] -ceq $expectedBlob[0]) 'V3_ENTRY_NATIVE_SOURCE_PIN_HOLD'
+ $params=@{Mode=$nativeMode;PackageRoot=$stage;ExpectedReleaseCommit=$ReleaseCommit}
+ foreach($key in @('ApprovalJson','ApprovalCms','PaperPlanJson','RuntimeSpecJson','HostReceiptJson','HostReceiptCms','ChainPlanJson','ParameterUpdateJson','CaFile')){
+  $value=Get-Variable -Name $key -ValueOnly
+  if($value){$params[$key]=$value}
+ }
+ if($AdmissionJson){$params.AuthorityAdmissionJson=$AdmissionJson;$params.ExpectedAuthorityAdmissionSha256=$AdmissionSha256}
+ if($ChainPlanSha256){$params.ExpectedChainPlanSha256=$ChainPlanSha256}
+ if($nativeMode -ceq 'PaperSameSeriesChain'){$params.ChainWaitSeconds=$WaitSeconds}
+ if($nativeMode -in @('PaperRoutineRestart','PaperStagePositionParameters')){
+  & $operator @params
+  return
+ }
+ $params.PostgresPassword=Read-Host 'Bestehendes Postgres-Passwort (wird nicht gespeichert)' -AsSecureString
+ try{& $operator @params}finally{$params.PostgresPassword.Dispose()}
+ return
+}
 $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
 Need (@($task.Actions).Count -eq 1) 'V3_ENTRY_SINGLE_ACTION_REQUIRED'
 $hb=Get-Content -LiteralPath (Join-Path $trading 'State\v3-paper-single-writer-heartbeat.json') -Raw | ConvertFrom-Json
@@ -91,7 +128,6 @@ if($PrecommitPlan){
 if($AdmissionJson){
  Need ((Get-FileHash -LiteralPath $AdmissionJson -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $AdmissionSha256) 'V3_ENTRY_ADMISSION_HASH_HOLD'
 }
-$stage=Join-Path $trading ('Staging\V3Paper-INACTIVE-'+$ReleaseCommit.Substring(0,12))
 if(-not (Test-Path -LiteralPath $stage)){
  & (Join-Path $source 'tools/stage-minipc-v3-paper-inactive.ps1') -SourceRoot $source -ExpectedSourceSha $ReleaseCommit -TradingRoot $trading -Stage -CanonicalGitBytes -RoutineSeriesId $series -Confirm 'V3_SOURCE_ONLY_INACTIVE_NO_TASKS'
 }else{
@@ -119,9 +155,10 @@ if($Mode -ceq 'Prepare'){
 if(-not $ReleaseId){$ReleaseId='V3-ONETIME-'+[guid]::NewGuid().ToString('N')}
 Write-Host ('Gemeinsamer Vorgang / Notebook ReleaseId: '+$ReleaseId)
 $params=@{Mode='PaperRoutineUpdate';PackageRoot=$stage;ExpectedReleaseCommit=$ReleaseCommit;RoutineReleaseId=$ReleaseId;ChainWaitSeconds=$WaitSeconds}
-if($PrecommitPlan){$params.PaperPlanJson=$PrecommitPlan;$params.ExpectedPrecommitPlanSha256=$PrecommitSha256}
+if($PrecommitPlan){$params.PaperPlanJson=$PrecommitPlan}
+if($PrecommitSha256){$params.ExpectedPrecommitPlanSha256=$PrecommitSha256}
 if($AdmissionJson){$params.AuthorityAdmissionJson=$AdmissionJson;$params.ExpectedAuthorityAdmissionSha256=$AdmissionSha256}
 if($CaFile){$params.CaFile=$CaFile}
-# Prompt locally in the isolated process. Never transport credentials.
+# Keep the password in the interactive Mini-PC process.
 $params.PostgresPassword=Read-Host 'Bestehendes Postgres-Passwort (wird nicht gespeichert)' -AsSecureString
 try{& $operator @params}finally{$params.PostgresPassword.Dispose()}
