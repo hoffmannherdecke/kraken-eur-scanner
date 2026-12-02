@@ -1418,6 +1418,21 @@ _R7_ROUTINE_ALLOWED_DELTA = frozenset({
     "tools/v3-one-time-paper-same-series.ps1",
     "tools/v3_experimental_paper_technical_gate.py",
 })
+# PR823 only adds time-bounded, value-free logging to the existing relay.
+# Its response, authority, mutation and budget contracts are unchanged.
+# Admit that exact byte pair, never arbitrary Cloud changes.
+_R7_ROUTINE_RELAY_DIAGNOSTIC = {
+    "previous_sha256": "a42de984087eb3f8393b4af6ca0a133f738afc5b050156adf60f95d8f7e00087",
+    "next_sha256": "216c514a1466aa29b929bbd873c1f05b24699683ba7428e0d1ad19f90b105f9f",
+}
+def _r7_routine_delta_allowed(delta):
+    relay = "supabase/functions/v3-paper-evidence-relay/index.ts"
+    return (bool(delta)
+            and all(isinstance(v, dict) and v.get("previous_sha256") and v.get("next_sha256")
+                    for v in delta.values())
+            and set(delta).issubset(_R7_ROUTINE_ALLOWED_DELTA | {relay})
+            and (relay not in delta or delta[relay] == _R7_ROUTINE_RELAY_DIAGNOSTIC))
+
 def _r7_routine_scope_requested(packet, series):
     binding = packet.get("same_series_runtime_transition")
     return (packet.get("routine_original_scope_reuse") == _R7_ROUTINE_REUSE_KIND
@@ -1606,8 +1621,7 @@ def _same_series_retained_scope_error(root, name, data, packet, series, by_id):
                  if old_inventory.get(p) != new_inventory.get(p)}
         if not delta:
             return prefix + "runtime transition requires actual source delta"
-        if routine and (not set(delta).issubset(_R7_ROUTINE_ALLOWED_DELTA)
-                        or any(not v['previous_sha256'] or not v['next_sha256'] for v in delta.values())):
+        if routine and not _r7_routine_delta_allowed(delta):
             return prefix + "routine proof retention limited to existing operator-only byte changes"
         required_delta = (_R7_SECOND_RECOVERY_REQUIRED_DELTA
                           if previous in (_R7_SECOND_FAILED_ACTIVATION_RUNTIME,
@@ -2300,8 +2314,7 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
     a, b = manifest(old_stage, prev), manifest(stage, nxt)
     delta = {p: {"previous_sha256": a.get(p), "next_sha256": b.get(p)}
              for p in sorted(set(a) | set(b)) if a.get(p) != b.get(p)}
-    need(delta and set(delta).issubset(_R7_ROUTINE_ALLOWED_DELTA)
-         and all(v["previous_sha256"] and v["next_sha256"] for v in delta.values()),
+    need(_r7_routine_delta_allowed(delta),
          "changed physical or strategy scope requires its own current proof")
     prior_root = safe(Path(prior_packet_path).absolute().parent)
     need(prior_root.parent == stage.parent, "original evidence root")
