@@ -328,19 +328,90 @@ function Get-V3PaperRoutineTaskInputs($Task,[string]$Root,[ValidateSet('Ready','
  }
  return $out
 }
-function Assert-V3PaperRoutinePriorHealth($Heartbeat,$TaskInfo,$Context,[datetimeoffset]$Now) {
+# Classification of a terminal read-only failure is not runtime authority.
+# Original package, CMS, source, task, process, fence and aftercare checks remain.
+function Get-V3PaperRoutineRecoveredReadFailure($Heartbeat,[byte[]]$HeartbeatRaw,[byte[]]$ErrorRaw,[datetimeoffset]$Now) {
+ if(-not $HeartbeatRaw -or -not $ErrorRaw){throw 'V3_ROUTINE_UNEXPLAINED_EXIT_HOLD'}
+ $e=Read-V3ReleaseJson -ObjectScopedKeys $ErrorRaw
+ $h=Read-V3ReleaseJson -ObjectScopedKeys $HeartbeatRaw
+ $failure=$h.failure_detail
+ $native=$e.native
+ $checked=[datetimeoffset]::Parse([string]$h.checked_at_utc)
+ $errorAt=[datetimeoffset]::Parse([string]$e.checked_at_utc)
+ if([string]$h.status -cne 'HOLD' -or [int]$h.operating_level -ne 4 -or
+    [string]$e.kind -cne 'V3_ORIGINALHOST_LOCAL_ERROR_V2' -or
+    [string]$e.terminal_heartbeat_sha256 -cne (Get-V3ReleaseSha256 $HeartbeatRaw) -or
+    [string]$h.checked_at_utc -cne [string]$Heartbeat.checked_at_utc -or
+    [int]$e.pid -ne [int]$h.pid -or [int]$h.pid -le 0 -or
+    $null -ne $e.retry_at_utc -or $errorAt -lt $checked -or $errorAt -gt $Now -or
+    ($errorAt-$checked).TotalSeconds -gt 30 -or
+    [string]$h.failure_site.file -cne 'v3_paper_minipc_native_launcher_v1.py' -or
+    [string]$h.failure_site.function -cne 'authenticated_originalhost_release_provider' -or
+    [string]$e.phase -cnotmatch '^[A-Z0-9_]{1,80}$' -or
+    [string]$h.cycle_status -cne ('HOLD_'+[string]$e.phase+'_VALUEERROR') -or
+    [string]$failure.kind -cne 'ORIGINALHOST_READBACK_FAILURE_V1' -or
+    ($failure|ConvertTo-Json -Compress -Depth 8) -cne ($e.failure|ConvertTo-Json -Compress -Depth 8)){
+  throw 'V3_ROUTINE_RECOVERY_TERMINAL_BINDING_HOLD'
+ }
+ foreach($key in @('series_id','release_repo_sha','runtime_bundle_sha256','strategy_sha256','runtime_approval_sha256')){
+  if([string]$e.$key -cne [string]$h.$key -or [string]$h.$key -cne [string]$Heartbeat.$key){throw 'V3_ROUTINE_RECOVERY_IDENTITY_HOLD'}
+ }
+ if($e.paper_only -isnot [bool] -or -not $e.paper_only -or
+    $e.orders -isnot [bool] -or $e.orders -or
+    $e.real_money_actions -isnot [bool] -or $e.real_money_actions){throw 'V3_ROUTINE_RECOVERY_SCOPE_HOLD'}
+ $fields=@($native.PSObject.Properties|ForEach-Object {$_.Name})
+ if(@($fields|Where-Object {$_ -cnotin @('native_error','owner_http_failure','native_guard_failure','aftercare_diagnostic')}).Count){throw 'V3_ROUTINE_RECOVERY_NATIVE_SCHEMA_HOLD'}
+ if([string]$failure.category -ceq 'POWERSHELL_TIMEOUT' -and $fields.Count -eq 0 -and
+    @($failure.PSObject.Properties).Count -eq 2){return 'READBACK_TIMEOUT'}
+ if([string]$failure.category -ceq 'POWERSHELL_REPORTED_FIXED_CODE' -and
+    [string]$failure.reported_code -ceq 'V3_PAPER_ACTUAL_NATIVE_TASK_PROCESS_SOURCE_HOLD' -and
+    $failure.returncode -eq 1 -and 'native_guard_failure' -cin $fields -and
+    'owner_http_failure' -cnotin $fields){
+  $g=$native.native_guard_failure
+  if([string]$g.inventory_status -ceq 'COMPLETE'){
+   if((@($g.failed_checks)-join '|') -ceq 'PARENT_PROCESS|SYSTEM_TOKEN' -and
+      [string]$g.read_failure -cin @('CIM_TIMEOUT','CIM_RPC_BUSY') -and
+      'aftercare_diagnostic' -cnotin $fields){return 'NATIVE_READ_UNAVAILABLE'}
+   if((@($g.failed_checks)-join '|') -ceq 'AFTERCARE_READY' -and
+      $null -eq $g.read_failure -and 'aftercare_diagnostic' -cin $fields){
+    $d=$native.aftercare_diagnostic
+    $states=@([string]$d.lifecycle,[string]$d.cloudsync)
+    if(@($d.PSObject.Properties).Count -eq 2 -and
+       @($states|Where-Object {$_ -cnotin @('READY','RESTART_WAIT','RESTART_EVIDENCE_EXPIRED')}).Count -eq 0 -and
+       @($states|Where-Object {$_ -cin @('RESTART_WAIT','RESTART_EVIDENCE_EXPIRED')}).Count -gt 0){return 'AFTERCARE_RESTART'}
+   }
+  }
+ }
+ if([string]$failure.category -ceq 'POWERSHELL_UNCLASSIFIED_ERROR' -and
+    $failure.returncode -eq 1 -and 'owner_http_failure' -cin $fields -and
+    'native_guard_failure' -cnotin $fields -and 'aftercare_diagnostic' -cnotin $fields){
+  $http=$native.owner_http_failure
+  $status=$http.status
+  $web=[string]$http.web_status
+  if(($web -ceq 'ProtocolError' -and ($status -in @(429,500,502,503,504) -or
+       ($status -eq 403 -and $null -ne $http.remaining -and $http.remaining -eq 0))) -or
+     ($null -eq $status -and $web -cin @('NameResolutionFailure','ConnectFailure','ReceiveFailure','SendFailure',
+       'ConnectionClosed','KeepAliveFailure','Timeout','ProxyNameResolutionFailure'))){return 'OWNER_READ_UNAVAILABLE'}
+ }
+ throw 'V3_ROUTINE_UNEXPLAINED_EXIT_HOLD'
+}
+function Assert-V3PaperRoutinePriorHealth($Heartbeat,$TaskInfo,$Context,[datetimeoffset]$Now,[byte[]]$HeartbeatRaw,[byte[]]$ErrorRaw) {
  $plan=$Context.plan;$auth=$Context.authorization
- # A clean exit and a prior HEALTHY or exact protected-deferred heartbeat
- # from that last run are both required. Neither substitutes for authority.
+ # Clean exit or an exact terminal read-only failure of this signed runtime.
  if($null -eq $TaskInfo -or $null -eq $TaskInfo.LastTaskResult -or
-    $TaskInfo.LastTaskResult -ne 0 -or $null -eq $TaskInfo.LastRunTime){
+    $TaskInfo.LastTaskResult -notin @(0,1) -or $null -eq $TaskInfo.LastRunTime){
   throw 'V3_ROUTINE_UNEXPLAINED_EXIT_HOLD'
+ }
+ $recovery=$null
+ if($TaskInfo.LastTaskResult -eq 1){
+  if(-not $HeartbeatRaw -or -not $ErrorRaw){throw 'V3_ROUTINE_UNEXPLAINED_EXIT_HOLD'}
+  $recovery=Get-V3PaperRoutineRecoveredReadFailure $Heartbeat $HeartbeatRaw $ErrorRaw $Now
  }
  $last=[datetimeoffset]$TaskInfo.LastRunTime
  $at=[datetimeoffset]::Parse([string]$Heartbeat.checked_at_utc,[Globalization.CultureInfo]::InvariantCulture)
  if($last -lt $auth.not_before -or $at -lt $last -or $at -gt $Now -or
     [string]$Heartbeat.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
-    ([string]$Heartbeat.status -cne 'HEALTHY' -and -not (Test-V3PaperDeferredFollowupStartHeartbeat $Heartbeat)) -or
+    (-not $recovery -and [string]$Heartbeat.status -cne 'HEALTHY' -and -not (Test-V3PaperDeferredFollowupStartHeartbeat $Heartbeat)) -or
     [string]$Heartbeat.series_id -cne [string]$plan.series_id -or
     [string]$Heartbeat.release_repo_sha -cne $Context.commit -or
     [string]$Heartbeat.runtime_bundle_sha256 -cne [string]$plan.bundle_sha256 -or
@@ -352,6 +423,7 @@ function Assert-V3PaperRoutinePriorHealth($Heartbeat,$TaskInfo,$Context,[datetim
     $Heartbeat.real_money_actions -isnot [bool] -or $Heartbeat.real_money_actions){
   throw 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
  }
+ return $recovery
 }
 function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit) {
  Assert-V3OriginalInteractiveOwner
@@ -405,8 +477,15 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit) {
   foreach($name in @('CryptoMiniPC-V2R4PaperCandidates','CryptoMiniPC-V2R4PaperWait')){
    if([string](Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction Stop).State -cne 'Disabled'){throw 'V3_ROUTINE_OLD_INTAKE_HOLD'}
   }
-  $heartbeat=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes (Join-Path (Split-Path $ctx.fence -Parent) 'v3-paper-single-writer-heartbeat.json'))
-  Assert-V3PaperRoutinePriorHealth $heartbeat (Get-ScheduledTaskInfo -TaskName $task.TaskName -TaskPath '\' -ErrorAction Stop) $ctx ([datetimeoffset]::UtcNow)
+  $state=Split-Path $ctx.fence -Parent
+  $heartbeatPath=Join-Path $state 'v3-paper-single-writer-heartbeat.json'
+  $errorPath=Join-Path $state 'v3-paper-originalhost-readback-error.json'
+  $heartbeatRaw=Read-V3ReleaseLocalBytes $heartbeatPath
+  $heartbeat=Read-V3ReleaseJson $heartbeatRaw
+  $info=Get-ScheduledTaskInfo -TaskName $task.TaskName -TaskPath '\' -ErrorAction Stop
+  $errorRaw=$null
+  if($info.LastTaskResult -eq 1){$errorRaw=Read-V3ReleaseLocalBytes $errorPath}
+  $recovery=Assert-V3PaperRoutinePriorHealth $heartbeat $info $ctx ([datetimeoffset]::UtcNow) $heartbeatRaw $errorRaw
   $observed=(@(& (Join-Path $Root 'tools/check-minipc-v3-physical-writer-readiness.ps1') -TradingRoot 'C:\Users\ADMIN\Trading') -join "`n")|ConvertFrom-Json -ErrorAction Stop
   $aftercare=Get-V3PaperAftercareRestartDiagnosticOnHost $observed ([string]$plan.series_id)
   if($aftercare.lifecycle -cne 'READY' -or $aftercare.cloudsync -cne 'READY'){throw 'V3_ROUTINE_AFTERCARE_HOLD'}
@@ -417,6 +496,21 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit) {
   $null=Assert-V3PaperFence $ctx @('CLOUD_COMMITTED')
   Assert-V3PaperNoCompetingTasks
   Assert-V3PaperDeadline $ctx
+  if($recovery){
+   # One attempt per terminal heartbeat, using the existing immutable latch.
+   $currentInfo=Get-ScheduledTaskInfo -TaskName $task.TaskName -TaskPath '\' -ErrorAction Stop
+   if($currentInfo.LastRunTime -ne $info.LastRunTime -or $currentInfo.LastTaskResult -ne 1 -or
+      (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $heartbeatPath)) -cne (Get-V3ReleaseSha256 $heartbeatRaw) -or
+      (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $errorPath)) -cne (Get-V3ReleaseSha256 $errorRaw)){
+    throw 'V3_ROUTINE_RECOVERY_ORIGINAL_DRIFT_HOLD'
+   }
+   $failurePin=Get-V3ReleaseSha256 $heartbeatRaw
+   $latch=(Get-V3PaperStateBase $auth.claims.release_id)+'.restart-'+$failurePin+'.attempted.json'
+   Write-V3PaperReceipt $latch @{kind='V3_PAPER_RECOVERED_READ_RESTART_ATTEMPT_V1';release_commit=$commit;
+    series_id=$plan.series_id;runtime_approval_sha256=$auth.approval_sha256;heartbeat_sha256=$failurePin;
+    readback_error_sha256=(Get-V3ReleaseSha256 $errorRaw);recovery_class=$recovery;
+    observed_at_utc=[datetimeoffset]::UtcNow.ToString('o');real_money_actions=$false}
+  }
   $started=[datetimeoffset]::UtcNow
   $attempted=$true
   Start-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop
@@ -436,7 +530,7 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit) {
   }
   if($null -eq $health){throw 'V3_ROUTINE_POST_START_HEALTH_HOLD'}
   return @{kind='V3_PAPER_ROUTINE_RESTART_READBACK_V1';release_commit=$commit;series_id=$plan.series_id;
-   native_health=$health;new_personal_signature=$false;cloud_rebind_performed=$false;paper_operational_claimed=$false}
+   native_health=$health;recovered_read_failure=$recovery;new_personal_signature=$false;cloud_rebind_performed=$false;paper_operational_claimed=$false}
  }catch{
   if($attempted){
    # Preserve HOLD and never re-enable or replay a failed start. Do not
