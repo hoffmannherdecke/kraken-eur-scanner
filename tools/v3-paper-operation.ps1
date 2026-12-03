@@ -355,6 +355,31 @@ if($Mode -ceq 'Prepare'){
  & $operator -Mode PaperRoutinePrepare -PackageRoot $stage -ExpectedReleaseCommit $ReleaseCommit
  return
 }
+# The current source stage is already hash-verified above. Fail before
+# opening the Notebook handoff if the release test output cannot cover the
+# operational changes checked by the independent reviewer.
+$releaseEvidence=Join-Path (Split-Path $stage -Parent) ('V3R7-NACHWEISE-'+$ReleaseCommit.Substring(0,12))
+$logPath=Join-Path $releaseEvidence 'research\routine-current-regression.txt'
+$logItem=Get-Item -LiteralPath $logPath -Force
+Need (-not $logItem.PSIsContainer -and $logItem.Length -gt 0 -and $logItem.Length -le 262144 -and
+ -not [bool]($logItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_OPERATION_EVIDENCE_FILE_HOLD'
+$log=Get-Content -LiteralPath $logPath -Raw
+foreach($test in @('test_exact_current_writer','test_pid_reuse_does_not_carry_stop_across_start',
+ 'test_wrong_runtime_or_malformed_request_is_ignored','test_outage_then_recovery_then_controlled_stop_after_ack',
+ 'test_supervisor_respects_controlled_stop','test_resume_selection_no_replay')){
+ $pattern='(?m)^'+[regex]::Escape($test)+' \([^\r\n]+\) \.\.\. ok\r?
+Write-Host ('Gemeinsamer Vorgang / Notebook ReleaseId: '+$ReleaseId)
+$params=@{Mode='PaperRoutineUpdate';PackageRoot=$stage;ExpectedReleaseCommit=$ReleaseCommit;RoutineReleaseId=$ReleaseId;ChainWaitSeconds=$WaitSeconds}
+if($PrecommitPlan){$params.PaperPlanJson=$PrecommitPlan}
+if($PrecommitSha256){$params.ExpectedPrecommitPlanSha256=$PrecommitSha256}
+if($AdmissionJson){$params.AuthorityAdmissionJson=$AdmissionJson;$params.ExpectedAuthorityAdmissionSha256=$AdmissionSha256}
+if($CaFile){$params.CaFile=$CaFile}
+# Keep the password in the interactive Mini-PC process.
+$params.PostgresPassword=Read-Host 'Bestehendes Postgres-Passwort (wird nicht gespeichert)' -AsSecureString
+try{& $operator @params}finally{$params.PostgresPassword.Dispose()}
+
+ Need ([regex]::Matches($log,$pattern).Count -eq 1) ('V3_ENTRY_OPERATION_EVIDENCE_MISSING: '+$test)
+}
 if(-not $ReleaseId){$ReleaseId='V3-ONETIME-'+[guid]::NewGuid().ToString('N')}
 Write-Host ('Gemeinsamer Vorgang / Notebook ReleaseId: '+$ReleaseId)
 $params=@{Mode='PaperRoutineUpdate';PackageRoot=$stage;ExpectedReleaseCommit=$ReleaseCommit;RoutineReleaseId=$ReleaseId;ChainWaitSeconds=$WaitSeconds}
