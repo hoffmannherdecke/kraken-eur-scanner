@@ -317,7 +317,8 @@ if($routes.ContainsKey($Mode)){
    paper_operational_claimed=$false} | ConvertTo-Json -Compress
   return
  }
- if($nativeMode -in @('PaperRoutineRestart','PaperRoutineStop','PaperStagePositionParameters','PaperResume')){
+ if($nativeMode -cnotin @('InstallPaperCas','PaperOpenEpoch','PaperSealEpoch','PaperCas',
+   'PaperSameSeriesRebind','PaperSameSeriesChain')){
   & $operator @params
   return
  }
