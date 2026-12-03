@@ -109,6 +109,7 @@ if($HandoffTimeoutOnly){
 # Execute the actual Resume dispatch after its database transaction, with
 # inert stand-ins for the independently authenticated response and native host.
 function Test-V3RebindResumeDispatch($EntryAst) {
+ $authorizationModulePath=Join-Path $repo 'tools/v3-one-time-release-authorization.psm1'
  $branch=$EntryAst.Find({param($n)
   $n -is [Management.Automation.Language.IfStatementAst] -and
   $n.Clauses[0].Item1.Extent.Text -ceq '$pending.commit -cne $ReleaseCommit'
@@ -119,7 +120,15 @@ function Test-V3RebindResumeDispatch($EntryAst) {
  })
  if($tail.Count -ne 1){throw 'Resume recovery dispatch missing'}
  $statements=@($branch.Clauses[0].Item2.Statements | Where-Object {$_.Extent.StartOffset -ge $tail[0].Extent.StartOffset})
- $dispatch=[scriptblock]::Create(($statements.Extent.Text -join [Environment]::NewLine))
+ # This fixture substitutes the signed I/O and native host operations. The
+ # real module reload is exercised separately in a fresh Windows process.
+ $dispatchStatements=@($statements.Extent.Text -join [Environment]::NewLine)
+ $dispatch=[scriptblock]::Create($dispatchStatements.Replace(
+  'Microsoft.PowerShell.Core\Import-Module -Name $authorizationModulePath -Scope Local -ErrorAction Stop',
+  'Assert-FixtureAuthorizationModule $authorizationModulePath'))
+ function Assert-FixtureAuthorizationModule([string]$Path) {
+  if(-not (Test-Path -LiteralPath $Path -PathType Leaf)){throw 'Packaged authorization module missing'}
+ }
  function Need([bool]$Ok,[string]$Message){if(-not $Ok){throw $Message}}
  function Set-V3RoutineField($Object,[string]$Name,$Value){$Object | Add-Member NoteProperty $Name $Value -Force}
  function Get-V3RoutinePostcommit { $null }

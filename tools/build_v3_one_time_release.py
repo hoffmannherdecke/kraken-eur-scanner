@@ -65,7 +65,7 @@ function Test-V3Pr661HostedOperatorScope([string]$Root,[string[]]$Tasks) {
 # Original PR661 native owner, separately gated RELEASE CANDIDATE / NOT APPROVED.
 # No CAS, V3 writer start, new task, credential, or Paper rotation.
 $ErrorActionPreference='Stop'
-Import-Module (Join-Path $PSScriptRoot 'v3-one-time-release-authorization.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'v3-one-time-release-authorization.psm1') -Scope Local -ErrorAction Stop
 $script:V3ReleaseContext=$null
 $script:V3ReleaseRoot=''
 '''
