@@ -109,6 +109,7 @@ if($HandoffTimeoutOnly){
 # Execute the actual Resume dispatch after its database transaction, with
 # inert stand-ins for the independently authenticated response and native host.
 function Test-V3RebindResumeDispatch($EntryAst) {
+ $authorizationModulePath=Join-Path $repo 'tools/v3-one-time-release-authorization.psm1'
  $branch=$EntryAst.Find({param($n)
   $n -is [Management.Automation.Language.IfStatementAst] -and
   $n.Clauses[0].Item1.Extent.Text -ceq '$pending.commit -cne $ReleaseCommit'

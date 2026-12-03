@@ -35,7 +35,8 @@ $source=Split-Path $PSScriptRoot -Parent
 Need ($env:OS -ceq 'Windows_NT' -and [Environment]::UserInteractive -and $env:GITHUB_ACTIONS -ne 'true') 'V3_ENTRY_INTERACTIVE_WINDOWS_REQUIRED'
 $manifestPath=Join-Path $source 'v3-paper-inactive-source-manifest.json'
 $installed=Test-Path -LiteralPath $manifestPath -PathType Leaf
-Import-Module (Join-Path $PSScriptRoot 'v3-one-time-release-authorization.psm1') -ErrorAction Stop
+$authorizationModulePath=Join-Path $PSScriptRoot 'v3-one-time-release-authorization.psm1'
+Import-Module $authorizationModulePath -ErrorAction Stop
 if($installed){
  $manifestBytes=Read-V3ReleaseLocalBytes $manifestPath 131072
  $manifest=([Text.Encoding]::UTF8.GetString($manifestBytes)) | ConvertFrom-Json
@@ -237,7 +238,7 @@ COMMIT;
      Need (-not (Test-Path -LiteralPath ($pending.prefix+'.'+$suffix+'.json'))) 'V3_ENTRY_RESUME_RESOLUTION_STATE_CHANGED_HOLD'
     }
     Import-Module (Join-Path $PSScriptRoot 'v3-one-time-originalhost-release.psm1') -Scope Local -ErrorAction Stop
-    Microsoft.PowerShell.Core\Import-Module -Name (Join-Path $PSScriptRoot 'v3-one-time-release-authorization.psm1') -Scope Local -ErrorAction Stop
+    Microsoft.PowerShell.Core\Import-Module -Name $authorizationModulePath -Scope Local -ErrorAction Stop
     $oldContext=[pscustomobject]@{plan=$context.old;commit=$context.old.repo_sha;fence=(Get-V3PaperFencePath);authorization=$context.oldauth}
     $prepared=Test-Path -LiteralPath ($pending.prefix+'.same-series.prepare.completed.json') -PathType Leaf
     Need ($prepared -or -not (Test-Path -LiteralPath ($pending.prefix+'.same-series.prepare.attempted.json'))) 'V3_ENTRY_RESUME_PREPARE_UNCONFIRMED_HOLD'
@@ -325,7 +326,7 @@ COMMIT;
      PaperPlanJson=$row.plan_json;RuntimeSpecJson=$row.runtime_spec_json;ApprovalJson=$row.approval_json;
      ApprovalCms=$row.approval_cms;HostReceiptJson=$row.reader_json;HostReceiptCms=$row.reader_cms}
     $output=Invoke-V3OneTimePaperRelease @phaseInputs
-    Microsoft.PowerShell.Core\Import-Module -Name (Join-Path $PSScriptRoot 'v3-one-time-release-authorization.psm1') -Scope Local -ErrorAction Stop
+    Microsoft.PowerShell.Core\Import-Module -Name $authorizationModulePath -Scope Local -ErrorAction Stop
     if($committed){Publish-V3RoutineOriginalReceipt $context $row.mode $output}
     $output | ConvertTo-Json -Depth 24 -Compress
    }
