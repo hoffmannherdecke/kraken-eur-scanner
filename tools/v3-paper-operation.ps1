@@ -65,7 +65,7 @@ $head=@(& git -C $source rev-parse HEAD)
 Need ($LASTEXITCODE -eq 0 -and $head.Count -eq 1) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
 $checkoutCommit=([string]$head[0]).Trim()
 if(-not $ReleaseCommit){
- Need ($Mode -ceq 'Restart' -or
+ Need ($Mode -cin @('Restart','Update','Notebook','Stage','Prepare') -or
   ($Mode -ceq 'Start' -and (-not $Phase -or $Phase -ceq 'PaperRoutineRestart')) -or
   ($Mode -ceq 'Stop' -and (-not $Phase -or $Phase -ceq 'PaperRoutineStop'))) 'V3_ENTRY_RELEASE_COMMIT_REQUIRED'
  $ReleaseCommit=$checkoutCommit
