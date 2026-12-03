@@ -161,7 +161,7 @@ if($PaperReleaseSignedCurrent){
   if($null -eq $RebindResolution -or $RebindResolution.Count -ne $resolutionFields.Count){
    throw 'V3_PAPER_RELEASE_READER_RESOLUTION_BINDING_HOLD'
   }
-  $resolutionSettings=(foreach($field in $resolutionFields){
+  $resolutionSettings=@(foreach($field in $resolutionFields){
    $pin=[string]$RebindResolution[$field]
    if($pin -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_PAPER_RELEASE_READER_RESOLUTION_BINDING_HOLD'}
    "SET LOCAL v3_same_series.read_${field}='$pin';"
