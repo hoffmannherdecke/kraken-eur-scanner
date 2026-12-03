@@ -362,6 +362,8 @@ names=[
  "tests.test_v3_paper_native_owner_launcher_v1.R7AftercareRestartRecoveryTests.test_strict_marker_only_and_bounded_attempts",
  "tests.test_v3_experimental_paper_technical_gate.R7RoutinePreparationTests",
  "tests.test_v3_owner_read_resilience_v1.R7ScannerNoEntryContinuity",
+ "tests.test_v3_paper_native_owner_launcher_v1.PaperRoutineStopRequestTests",
+ "tests.test_v3_owner_read_resilience_v1.WriterControlFlow.test_outage_then_recovery_then_controlled_stop_after_ack",
 ]
 # Run only established offline fixtures; the complete protected CI is not repeated.
 # The same actual test IDs and result log are available to the independent review.
@@ -379,8 +381,27 @@ class R7EconomicEvidenceTests(unittest.TestCase):
         self.offline("R7-Fehlerisolierung-Test.py")
     def test_native_sweep_observation_aftercare_report(self):
         self.offline("R7-Paper-Nachbetrachtung-Test.py")
+class R7OperationEvidenceTests(unittest.TestCase):
+    def offline_powershell(self, name, *args):
+        import shutil
+        shell=shutil.which("pwsh") or shutil.which("powershell")
+        self.assertIsNotNone(shell,"PowerShell is required for offline operation evidence")
+        env={k:v for k,v in os.environ.items()
+             if not any(x in k.upper() for x in ("SECRET","TOKEN","PASSWORD","API_KEY","PRIVATE_KEY"))
+             and not k.upper().startswith("PG")}
+        path=Path(root)/"tests"/name
+        p=subprocess.run([shell,"-NoProfile","-NonInteractive","-File",str(path),*args],
+                         cwd=root,env=env,capture_output=True,timeout=120)
+        self.assertEqual(p.returncode,0,name+" offline regression failed")
+        return p.stdout
+    def test_supervisor_respects_controlled_stop(self):
+        self.assertTrue(self.offline_powershell("test_v3_one_time_paper_release.ps1"))
+    def test_resume_selection_no_replay(self):
+        output=self.offline_powershell("test_v3_paper_inactive_stage.ps1","-ResumeSelectionOnly")
+        self.assertIn(b"V3_ENTRY_RESUME_SELECTION_OFFLINE_PASS",output)
 suite=unittest.defaultTestLoader.loadTestsFromNames(names)
 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(R7EconomicEvidenceTests))
+suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(R7OperationEvidenceTests))
 expected=suite.countTestCases()
 if not 3 <= expected <= 256:
     raise RuntimeError("bounded targeted evidence count required")
