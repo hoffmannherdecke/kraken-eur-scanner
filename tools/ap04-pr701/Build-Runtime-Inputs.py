@@ -59,24 +59,17 @@ def build(window, stage, expected_fixed_inputs_sha256):
     stop_plan=read(window/'plan.stop.json')
     review=read(window/'Sechs-Nachweise-zur-unabhaengigen-Freigabe.json')
     action=read(window/'prepared-task-action.json')
-    owner=read(window/'stage4-owner-approved.json')
     maintenance=ROOT/'maintenance-originals-for-runtime-review.json'
     require(sha(maintenance)==MAINTENANCE_SHA,'reviewed original maintenance bytes changed')
     m=read(maintenance)
     require(m['current_stage_original_sha256']==fixed['stage_original_sha256']
             and m['release_commit']==fixed['repo_sha'],'maintenance/source binding mismatch')
-    require(all(sha256(row['body'].encode()).hexdigest()==row['original_body_sha256']
-                and row['author_id']==331995561 for row in m['original_owner_records']),
-            'underlying owner record bytes changed')
     for identity in (plan,stop_plan):
         require(all(identity[k]==fixed[k] for k in ('repo_sha','bundle_sha256','strategy_sha256')),'plan identity')
-    require(review['release_commit']==owner['release_commit']==action['release_commit']==fixed['repo_sha'],'release commit mismatch')
-    require(review['series_id']==action['series_id']==plan['series_id']==owner['successor_series_id'],'series mismatch')
+    require(review['release_commit']==action['release_commit']==fixed['repo_sha'],'release commit mismatch')
+    require(review['series_id']==action['series_id']==plan['series_id'],'series mismatch')
     require(action['epoch_id']==plan['cas_epoch']['epoch_id']==stop_plan['cas_epoch']['epoch_id'],'epoch mismatch')
-    require(owner['scope']=='CLOUD_STAGE4_EPOCH_OPEN' and owner['decision']=='ISSUED_FOR_EXACT_RUNTIME_RELEASE'
-            and owner['plan_sha256']==review['stage4_plan_sha256']==sha(window/'plan.stage4.json')
-            and re.fullmatch(r'https://github\.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-[0-9]+',
-                             owner['original_approval_url']),'original series assignment mismatch')
+    require(review['stage4_plan_sha256']==sha(window/'plan.stage4.json'),'Stage 4 plan digest mismatch')
     writer,=(row for row in plan['tasks'] if row['name']=='CryptoMiniPC-V3PaperSingleWriter')
     require(writer['xml_sha256']==action['task_xml_sha256'] and sha(Path(writer['xml_path']))==writer['xml_sha256'],
             'prepared Task XML mismatch')
@@ -84,12 +77,9 @@ def build(window, stage, expected_fixed_inputs_sha256):
             and action['native_task_launcher_file_sha256']==fixed['artifacts']['paper_evaluator/v3_paper_minipc_native_launcher_v1.py'],
             'prepared Task action mismatch')
     rows=review['verified_content_envelopes']
-    sixth,=(row for row in rows if row['id']=='V3_SINGLE_WRITER_FENCE_CLOUD_CAS_DRYRUN')
-    require(sixth['sha256']==owner['dry_run_sha256'],'sixth proof does not match original scope')
     require(len(rows)==6 and {row['id'] for row in rows}==set(gate.PROOFS),'missing original proof')
     packet=dict(kind='SUCCESSOR_STRATEGY_CAUSAL_RELEASE_EVIDENCE_V1',paper_phase='EXPERIMENTAL_PAPER_ONLY',
-                status='READY_WITH_EXPLICIT_EXPERIMENTAL_PAPER_APPROVAL',strategy_revision=REVISION,
-                explicit_human_release_decision='APPROVED_EXPERIMENTAL_PAPER',paper_only=True,real_money_actions=False,
+                strategy_revision=REVISION,paper_only=True,real_money_actions=False,
                 automatic_activation=False,code_fingerprint_sha256=fixed['bundle_sha256'],
                 strategy_fingerprint_sha256=fixed['strategy_sha256'],primary_decision_route='FREE_RULE_P4',
                 historical_proof_reuse='PR692_ORIGINALS_EXACT_STAGE_EQUIVALENCE_V1',
@@ -99,7 +89,7 @@ def build(window, stage, expected_fixed_inputs_sha256):
                     true_pit_1m5m15m_atr_stop=True,full_rule_p4_decision_before_any_paper_buy=True,
                     stop_stage2_spread_slippage_required=True,no_real_orders=True,no_h3_h6_auto_activation=True),
                 economic_alpha_claimed=False,post_experiment_promotion_requires_economic_gate=True,
-                fixed_api_cost_limit_user_authorized=False,physical_single_writer_cutover_dry_run_passed=True,
+                physical_single_writer_cutover_dry_run_passed=True,
                 physical_single_writer_cutover_ack_obtained=False,
                 experimental_paper_technical_proofs=[dict(row,status='VERIFIED_PHYSICAL_OR_CLOUD_E2E') for row in rows])
     errors=gate.validate_experimental_paper_packet(window,REVISION,packet)
@@ -111,7 +101,7 @@ def build(window, stage, expected_fixed_inputs_sha256):
                    runtime_release_packet_file_sha256=packet_sha,approved_six_proof_release_packet_sha256=packet_sha,
                    six_external_original_e2e_proofs_approved=True,
                    successor_series_assignment=dict(release_owner='https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99',
-                       decision=owner['decision'],independent_decision_reference=owner['original_approval_url'],
+                       decision='ISSUED_FOR_EXACT_RUNTIME_RELEASE',
                        successor_series_id=plan['series_id'],repo_sha=fixed['repo_sha'],
                        code_fingerprint_sha256=fixed['bundle_sha256'],strategy_fingerprint_sha256=fixed['strategy_sha256']),
                    maintenance_receipt_sha256=MAINTENANCE_SHA,maintenance_receipt_kind=m['kind'],

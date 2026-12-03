@@ -127,14 +127,12 @@ def _policy_lineage_step(data, current, previous_at, event_at):
             raise ValueError("unexpected or repeated policy migration")
         return digest
     keys = {"previous_exit_policy_sha256", "next_exit_policy_sha256",
-            "effective_from_utc", "owner_strategy_decision_sha256",
-            "economic_evidence_sha256", "strategy_fingerprint_sha256"}
-    if (not isinstance(migration, dict) or set(migration) != keys
+            "effective_from_utc", "strategy_fingerprint_sha256"}
+    legacy = {"owner_strategy_decision_sha256", "economic_evidence_sha256"}
+    if (not isinstance(migration, dict) or set(migration) - legacy != keys
             or migration["previous_exit_policy_sha256"] != current
             or migration["next_exit_policy_sha256"] != digest
-            or not all(isinstance(migration[k],str) and HEX.fullmatch(migration[k]) for k in
-                       ("owner_strategy_decision_sha256", "economic_evidence_sha256",
-                        "strategy_fingerprint_sha256"))
+            or not HEX.fullmatch(str(migration["strategy_fingerprint_sha256"]))
             or not previous_at < clock(migration["effective_from_utc"]) <= event_at):
         raise ValueError("existing protection requires explicit strategy migration")
     return digest
@@ -394,15 +392,16 @@ def financial_snapshot(inv: dict, initial_budget_eur=None) -> dict:
 def validate_position_execution_contract(contract, series_id, strategy_sha256):
     if contract is None:
         return None
-    keys={"kind","series_id","strategy_fingerprint_sha256","explicit_owner_strategy_decision",
-          "owner_strategy_decision_sha256","economic_evidence_sha256","budget_source_sha256",
+    keys={"kind","series_id","strategy_fingerprint_sha256",
           "initial_budget_eur","effective_from_utc","existing_positions_policy","exit_policy","stage2_policy"}
-    if (not isinstance(contract,dict) or set(contract)-{"existing_policy_migrations"}!=keys or contract["kind"]!="V3_POSITION_EXECUTION_CONTRACT_V1"
+    legacy={"explicit_owner_strategy_decision","owner_strategy_decision_sha256",
+            "economic_evidence_sha256","budget_source_sha256"}
+    if (not isinstance(contract,dict) or set(contract)-legacy-{"existing_policy_migrations"}!=keys
+            or contract["kind"]!="V3_POSITION_EXECUTION_CONTRACT_V1"
             or contract["series_id"]!=series_id or contract["strategy_fingerprint_sha256"]!=strategy_sha256
-            or contract["explicit_owner_strategy_decision"]!="APPROVED_PAPER_EXIT_PARAMETERS_AND_BUDGET"
-            or not all(HEX.fullmatch(str(contract[k])) for k in ("strategy_fingerprint_sha256","owner_strategy_decision_sha256","economic_evidence_sha256","budget_source_sha256"))
+            or not HEX.fullmatch(str(contract["strategy_fingerprint_sha256"]))
             or contract["existing_positions_policy"] not in ("ORIGINAL_STOP_ONLY","APPROVED_EXIT_RULES_FROM_CUTOVER")):
-        raise ValueError("exact separately approved position execution contract required")
+        raise ValueError("exact runtime-bound position execution contract required")
     if "existing_policy_migrations" in contract:
         migrations=contract["existing_policy_migrations"]
         if (contract["existing_positions_policy"]!="APPROVED_EXIT_RULES_FROM_CUTOVER"
@@ -484,8 +483,6 @@ def execution_policies(inv,contract,now):
                     "previous_exit_policy_sha256":prior,
                     "next_exit_policy_sha256":digest,
                     "effective_from_utc":contract["effective_from_utc"],
-                    "owner_strategy_decision_sha256":contract["owner_strategy_decision_sha256"],
-                    "economic_evidence_sha256":contract["economic_evidence_sha256"],
                     "strategy_fingerprint_sha256":contract["strategy_fingerprint_sha256"],
                 }
             exits[cid]=policy

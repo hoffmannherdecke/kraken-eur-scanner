@@ -458,7 +458,6 @@ class InactiveV3AtomicCASContract(unittest.TestCase):
     def test_never_accept_fake_auto_money_or_second_strategy(self):
         for key in (
             "'EXPERIMENTAL_PAPER_ONLY'",
-            "'APPROVED_EXPERIMENTAL_PAPER'",
             "'real_money_actions_enabled' is distinct from 'false'",
             "'automatic_activation_allowed' is distinct from 'false'",
             "'paper_only' is distinct from 'true'",

@@ -13,8 +13,7 @@ class ManualTPMKeySourceContract(unittest.TestCase):
   self.s=P.read_text(encoding="utf-8")
 
  def test_explicit_interactive_admin_only_separated_from_system_and_runner(self):
-  for x in ("[switch]$Enroll","$Approval -cne $confirmation",
-            "ENROLL_MANUAL_TPM_SIGNING_KEY_NO_V3_RELEASE",
+  for x in ("[switch]$Enroll",
             "WindowsIdentity]::GetCurrent()","$expected='MINI-PC\\Thomas'",
             "$expectedSid='S-1-5-21-3814592484-1822576909-3594267478-1000'",
             "S-1-5-18","UserInteractive","New-SelfSignedCertificate",
@@ -92,8 +91,6 @@ class ManualTPMKeySourceContract(unittest.TestCase):
   for x in (
     "[switch]$SignPreinvoke",
     "V3_SIGNER_ONE_MODE_ONLY_NO_ENROLL_OR_PROBE",
-    "SIGN_ONE_UNSIGNED_PREINVOKE_CANDIDATE_NO_RELEASE",
-    "V3_SIGNER_CMS_EXPLICIT_MANUAL_APPROVAL_REQUIRED",
     "Test-V3UnsignedPreinvokeCandidate $raw",
     "if(-not $providerReadOnly -or -not $tpmReady -or $null -eq $cert)",
     "Security.Cryptography.Pkcs.SignedCms",
@@ -117,7 +114,6 @@ class ManualTPMKeySourceContract(unittest.TestCase):
   for x in (
     "[switch]$SignCurrentHost",
     "V3_SIGNER_SIGN_MODES_MUTUALLY_EXCLUSIVE",
-    "SIGN_FRESH_ORIGINALHOST_CURRENT_READER_ONLY_NO_RECOVERY",
     "function Test-V3OriginalhostFreshCurrentReader",
     "V3_POSTSTOP_CURRENT_INDEPENDENT_HOST_READER_V1",
     "ce256281af6d36eb883dd2cb34594d0f2231e32a33f58e668d327814c7cfdb40",
@@ -160,7 +156,6 @@ class ManualTPMKeySourceContract(unittest.TestCase):
     "(-not $CaptureCurrentHost)",
     "Test-V3OriginalhostFreshCurrentReader $bytes",
     "Test-V3OriginalhostFreshCurrentReader $raw",
-    "SIGN_FRESH_ORIGINALHOST_CURRENT_READER_ONLY_NO_RECOVERY",
     "current_host_signature_scope_only=$SignCurrentHost",
     "physical_snapshot_not_exclusive_lease=$true",
   ):

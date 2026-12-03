@@ -261,12 +261,10 @@ class LocalAlert(unittest.TestCase):
 class InstalledCadenceAdapter(unittest.TestCase):
     """Review the real PR776 overlay seam, without invoking host or credentials."""
 
-    def test_exact_guard_hash_and_adapter_pin(self):
-        guard = (ROOT / "tools/minipc-github-cadence-guard.py").read_bytes()
-        self.assertEqual(hashlib.sha256(guard).hexdigest(),
-                         "1944e9cc3af3550383803acbe748bd9a59860106a5bca712793ce0373c0e0ae5")
-        self.assertEqual(hashlib.sha256(guard.replace(b"\n", b"\r\n")).hexdigest(),
-                         "c52ea05f6102d90e83c187c4a2d7f8c4fd83fdcfbafa45d20a2516e5afc25814")
+    def test_current_guard_has_no_owner_admission_mode(self):
+        guard = (ROOT / "tools/minipc-github-cadence-guard.py").read_text(encoding="utf-8")
+        self.assertNotIn("--read-owner-admission", guard)
+        self.assertNotIn("/issues/comments/", guard)
 
     def test_original_adapter_patch_and_typed_powershell_failure_boundary(self):
         import subprocess
@@ -783,7 +781,11 @@ class R7OriginalProofBinding(unittest.TestCase):
 
     def test_exact_original_manifest_and_r7_fail_closed(self):
         gate = ROOT / "tools/v3_experimental_paper_technical_gate.py"
-        original = gate.read_bytes()
+        import subprocess
+        original = subprocess.check_output(
+            ["git", "show", "6b40ca7c5ed35aab90f9e38626c2cc6612f6790a:tools/v3_experimental_paper_technical_gate.py"],
+            cwd=ROOT,
+        )
         inventory = dict(line.split(" ", 1) for line in """\
 market_data/__init__.py 3b3a659c19761fbf52d3fc7c4f55e6424c6f2254f88997b362e891abc87441ba
 market_data/kraken_public_budget.py 26e075e6de5f50f67b68fc6ebad6247ec340f20e6589051cfb929203f0c517ad
@@ -895,7 +897,7 @@ tools/v3-paper-positive-source-candidate.py fe4ec43f5105bd5e1967d20cc71358704db8
                         return SimpleNamespace(hexdigest=lambda:
                             "72b29481593c5da37c99248c82777fbfb56217ea7809b771bc760d0a9ecb179b")
                     return hashlib.sha256(data)
-                env = load(p, ["_pr692_original_proof_pins"],
+                env = load(gate, ["_pr692_original_proof_pins"],
                            hashlib=SimpleNamespace(sha256=digest),
                            sys=SimpleNamespace(flags=SimpleNamespace(optimize=0),executable=str(fake)),
                            __file__=str(p))

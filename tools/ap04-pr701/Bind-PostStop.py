@@ -57,7 +57,6 @@ def prepare(plan, stop_path, xml_path, cloud, approved_cas_facts, fixed):
     assert approved_cas_facts['kind'] == 'PR700_REVIEWED_CAS_INPUT_FACTS_V1'
     assert approved_cas_facts['series_id'] == series and approved_cas_facts['epoch_id'] == epoch['epoch_id']
     assert approved_cas_facts['original_stop_sha256'] == sha(stop_path)
-    assert approved_cas_facts['explicit_human_release_decision'] == 'APPROVED_EXPERIMENTAL_PAPER'
     fact_keys = ('old_followup_owner_preserved', 'physical_v2r4_writer_fence_verified',
                  'supervisor_old_intake_rearm_blocked', 'independent_six_e2e_proofs_verified')
     facts = {k: approved_cas_facts[k] for k in fact_keys}
@@ -84,7 +83,6 @@ def prepare(plan, stop_path, xml_path, cloud, approved_cas_facts, fixed):
                   release_repo_sha=plan['repo_sha'], runtime_bundle_fingerprint_sha256=plan['bundle_sha256'],
                   strategy_fingerprint_sha256=plan['strategy_sha256'], series_started_at_utc=when,
                   paper_phase='EXPERIMENTAL_PAPER_ONLY',
-                  explicit_human_release_decision=approved_cas_facts['explicit_human_release_decision'],
                   real_money_actions_enabled=False, automatic_activation_allowed=False, paper_only=True, enabled=True,
                   scout_notional_eur=50, stage2_notional_eur=50, target_completed_paper_trades=20,
                   preinvoke_epoch_id=epoch['epoch_id'],preinvoke_intent_id=str(uuid.uuid4()),

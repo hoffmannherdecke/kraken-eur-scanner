@@ -57,7 +57,6 @@ try{
   writer_xml_sha256=('2'*64)
   host_certificate_sha256=(Get-V3ReleaseSha256 $certs[1].RawData)
   cloud_certificate_sha256=(Get-V3ReleaseSha256 $certs[2].RawData)
-  owner_review_sha256=('5'*64)
   observation_nonce='0123456789abcdef0123456789abcdef'
  }
  $params=@{Approved=$policy;HostPayload=$hostBytes;OriginalHostCms=$originCms;

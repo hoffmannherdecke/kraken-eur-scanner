@@ -13,7 +13,7 @@ $pubTokens=$null;$pubErrors=$null
 $null=[System.Management.Automation.Language.Parser]::ParseFile($publisher,[ref]$pubTokens,[ref]$pubErrors)
 if(@($pubErrors).Count -ne 0){throw ('PR710_ORIGINALHOST_UNC_PUBLISHER_PARSE_HOLD: '+(($pubErrors | ForEach-Object {$_.Message}) -join '; '))}
 $publisherSource=[IO.File]::ReadAllText($publisher)
-foreach($required in @('SIGN_FRESH_ORIGINALHOST_CURRENT_READER_ONLY_NO_RECOVERY',
+foreach($required in @('SignCurrentHost',
  'v3-paper-originalhost-manual-tpm-enroll-INACTIVE.ps1',
  'Assert-V3ReleaseCms','[IO.Directory]::Move($staging,$final)',
  'PR710_ORIGINALHOST_FINAL_BYTE_DRIFT_HOLD','FileMode]::CreateNew')){
@@ -69,7 +69,7 @@ $policy=[pscustomobject]@{
  local_fence_file_sha256=('d'*64);candidates_xml_sha256=('e'*64)
  wait_xml_sha256=('f'*64);cloudsync_xml_sha256=('1'*64);writer_xml_sha256=('2'*64)
  host_certificate_sha256=('3'*64);cloud_certificate_sha256=('4'*64)
- owner_review_sha256=('5'*64);observation_nonce='0123456789abcdef0123456789abcdef'
+ observation_nonce='0123456789abcdef0123456789abcdef'
 }
 $fake=[byte[]](1..450 | ForEach-Object {$_ % 251})
 $held=$false
@@ -211,7 +211,9 @@ $parseTokens=$null;$parseErrors=$null
 $parsed=[System.Management.Automation.Language.Parser]::ParseFile($bridge,[ref]$parseTokens,[ref]$parseErrors)
 if($null -eq $parsed -or @($parseErrors).Count -ne 0){throw 'AP04_BRIDGE_NATIVE_PS51_PARSE_HOLD'}
 $bridgeText=[IO.File]::ReadAllText($bridge)
-foreach($token in @('POSTSTOP_AUTH_PRIOR_ISSUER_ATTEMPT_NO_RETRY',
+$resumeGuard='(?s)if\(\[IO\.File\]::Exists\(\$latch\) -and\s+\[IO\.File\]::Exists\(\$approvalJson\) -and \[IO\.File\]::Exists\(\$approvalCms\) -and \[IO\.File\]::Exists\(\$pinsJson\)\)\{\s*& \$readTerminal\s+return\s*\}'
+if($bridgeText -cnotmatch $resumeGuard){throw 'AP04_BRIDGE_SIGNED_READBACK_BEFORE_DISPATCH_MISSING'}
+foreach($token in @('POSTSTOP_AUTH_PREPARED_ONLY_USE_FRESH_OBSERVATION_NONCE',
  'Assert-V3ReleaseAuthorityAdmission','Get-V3OneTimeReleaseArtifactInventory',
  'PASS_NO_PRODUCTION_EFFECT','POSTSTOP_AUTH_COORDINATOR_HASH_HOLD',
  'POSTSTOP_AUTH_LOCAL_HOST_HASH_HOLD','ComputeSignature',
@@ -280,14 +282,14 @@ foreach($required in @(
  'AP05A_SIGNED_AUTHORIZATION_SCHEMA_HOLD','Assert-V3ReleaseAuthorityAdmission',
  'Assert-V3ReleaseCms','AP05A_DEFINITION_DRIFT_HOLD',
  'AP05A_FRESH_READER_HOLD','AP05A_RECEIPT_DERIVATION_HOLD',
- 'AP05A_OWNER_DECISION_HOLD','AP05A_EXACT_BINDINGS_HOLD',
+ 'AP05A_EXACT_BINDINGS_HOLD',
  '4aa74188a95758989676049f8200d9b920e3942cd78f793b9d975c79a9d82166',
  '96fcbb36d68d6f6544194e4b636f7ee6b24ddf122c961955369876325d9bf2a9',
  'b3f6274308a558f305732bfed98e65a2c077e3a36fb9438a52792a09c8f152bf',
  'v3_cas_inhibit_issuer_actor.nlgzjmqgwueojlyqmoru',
  'FileMode]::CreateNew','AP05A_TIMEOUT_UNKNOWN_NO_RETRY',
  'AP05A_RESULT_UNKNOWN_NO_RETRY','BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED',
- 'record_paper_release_abort_v1','-MaximumRedirection 0'
+ 'record_paper_release_abort_v1'
 )){
  if(-not $target.Contains($required)){throw ('AP05A_TERMINAL_GUARD_MISSING: '+$required)}
 }
@@ -297,7 +299,7 @@ if(([regex]::Matches($target,'SELECT v3_cas_audit.record_paper_release_abort_v1'
  throw 'AP05A_UNEXPECTED_EFFECT_HOLD'
 }
 foreach($required in @('ExpectedIssuerSha256','ExpectedControllerSha256',
- 'AUTHORIZE-EXPIRED-STAGE4-TERMINAL-','AP05A_PREFLIGHT_TERMINAL_OR_DRIFT_HOLD',
+ 'AP05A_PREFLIGHT_TERMINAL_OR_DRIFT_HOLD',
  'AP05A_PREFLIGHT_TOO_OLD_HOLD','AP05A_TERMINAL_INDEPENDENT_READER_HOLD_NO_RETRY',
  'FileMode]::CreateNew','-ExpiredStage4Readback',
  'AP05A_TERMINAL_INDEPENDENT_SIGNED_PASS')){

@@ -96,8 +96,7 @@ def parameter_check(native, trial, envelope, series, strategy_hash, profile):
     api = components("R7-Originaldaten-Vergleich-v2.py")
     return {"profile":profile, "policy_sha256":api["fingerprint"](expected),
             "contract_sha256":api["fingerprint"](validated),
-            "scope":"STRUCTURAL_CHECK_ONLY", "operator_modes":[
-                "PaperSignPositionParameters","PaperStagePositionParameters"]}
+            "scope":"STRUCTURAL_CHECK_ONLY", "operator_modes":["Parameters","Notebook"]}
 
 
 def retain_completed_quotes(adapter, augmented, grouped, acked, matched, output, capture_dir,

@@ -15,7 +15,7 @@ function Get-V3PostStopVerifiedLivePins([object]$Approved,
  'caller_acl_sha256','local_fence_file_sha256','candidates_xml_sha256',
  'wait_xml_sha256','cloudsync_xml_sha256','writer_xml_sha256',
  'host_certificate_sha256','cloud_certificate_sha256',
- 'owner_review_sha256','observation_nonce')
+ 'observation_nonce')
  if($null -eq $Approved -or
     @($Approved.PSObject.Properties.Name).Count -ne $fields.Count -or
     @($Approved.PSObject.Properties.Name | Where-Object {$_ -cnotin $fields}).Count){

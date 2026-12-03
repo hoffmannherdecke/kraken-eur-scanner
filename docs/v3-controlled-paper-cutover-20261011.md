@@ -587,12 +587,11 @@ Die zuständige unabhängige #99-Releaseautorität vergibt die konkrete Serie im
 bestehenden authentifizierten Originalhost-Releasebericht als
 `successor_series_assignment`: `release_owner` = dieses Issue als vollständige
 GitHub-URL, `decision` = `ISSUED_FOR_EXACT_RUNTIME_RELEASE`,
-`successor_series_id`, `repo_sha`, beide `*_fingerprint_sha256` sowie
-`independent_decision_reference` = zugehöriger #99-Originalentscheid-Kommentar.
-Der native Pfad prüft die exakte Zuordnung. Ein Vorschlag, fehlende Entscheidung,
-andere Runtime oder ein fremder Owner bricht vor dem Worker ab. Ein kopiertes
-JSON ist keine Authentifizierung; diese verbleibt unverändert beim vorhandenen
-unabhängigen Releaseprovider. Es gibt keine automatische Serienvergabe.
+`successor_series_id`, `repo_sha` und beide `*_fingerprint_sha256`. Das Notebook
+signiert diese konkrete Paket- und Vorgangsidentität mit dem bereits
+zugelassenen CMS-Schlüssel. Der Mini-PC prüft die Signatur, die bisherige
+Schlüsselbindung und die tatsächlichen Paketbytes gemeinsam. Ein Kommentarlink
+oder eine zusätzliche GitHub-Paketfreigabe ist dafür kein Eingabefeld.
 
 **Phasen / Zirkelschluss:** Die Messung benötigt weder die sechs E2E noch eine
 aktive V3-Serie. Die sechs vorhandenen technischen Nachweise bleiben vor der

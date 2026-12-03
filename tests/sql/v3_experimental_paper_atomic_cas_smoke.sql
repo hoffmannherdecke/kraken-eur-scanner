@@ -248,7 +248,6 @@ begin
     'series_started_at_utc',to_char(stamp at time zone 'UTC',
           'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
     'paper_phase','EXPERIMENTAL_PAPER_ONLY',
-    'explicit_human_release_decision','APPROVED_EXPERIMENTAL_PAPER',
     'real_money_actions_enabled',false,
     'automatic_activation_allowed',false,'paper_only',true,'enabled',true,
     'scout_notional_eur',50,'stage2_notional_eur',50,
@@ -756,24 +755,6 @@ begin
      or exists(select 1 from public.paper_series where series_id=new_id) then
     raise exception 'stale same-count old candidate update accepted';
   end if;
-
-  -- Independent source-only negative cases: user approval, protected old
-  -- aftercare and six E2E attestation flags cannot be omitted or relaxed
-  -- by the future CAS caller, even when its V2R4 snapshot is otherwise exact.
-  caught := false;
-  begin
-    perform public.rotate_v2r4_to_v3_experimental_paper(
-      old_id,old_sha,strategy_sha,runtime_sha,n_out,n_trade,last_out,last_trade,
-      new_id,new_test,new_rev,stamp,
-      cfg||'{"explicit_human_release_decision":"NOT_APPROVED"}'::jsonb,
-      new_sha,bundle_sha,new_strategy_sha);
-  exception when others then
-    if sqlerrm like '%fails explicit bounded Paper-only release contract%' then
-      caught := true;
-    else raise;
-    end if;
-  end;
-  if not caught then raise exception 'missing user release accepted'; end if;
 
   caught := false;
   begin

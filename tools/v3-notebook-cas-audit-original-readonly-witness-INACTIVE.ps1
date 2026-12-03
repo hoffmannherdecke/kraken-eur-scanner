@@ -461,9 +461,35 @@ foreach ($check in $checks) {
         # Scope precisely two static role names. Never pass user-supplied SQL.
         $tlsMode=if($decisionReaderMode){'verify-full'}else{'require'}
         $conn = "host=$hostName port=5432 dbname=postgres user=$($check.Login).$project sslmode=$tlsMode connect_timeout=10"
-        $output = & $psql -X -w -qAt -v ON_ERROR_STOP=1 -d $conn -c $check.Sql 2>&1
         if($PaperReleaseSignedCurrent){
-            if($LASTEXITCODE -ne 0){throw 'V3_PAPER_RELEASE_READER_QUERY_HOLD'}
+            # Windows PowerShell may represent redirected native stderr as
+            # ErrorRecords. Capture it before classifying the exit status.
+            $savedErrorActionPreference=$ErrorActionPreference
+            try{
+                $ErrorActionPreference='Continue'
+                $output=@(& $psql -X -w -qAt -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -d $conn -c $check.Sql 2>&1)
+                $readerExit=$LASTEXITCODE
+            }finally{$ErrorActionPreference=$savedErrorActionPreference}
+            if($readerExit -ne 0){
+                $detail=($output | ForEach-Object {[string]$_}) -join [Environment]::NewLine
+                if($detail -match '(?i)certificate verify failed|certificate verification|root certificate|SSL error|TLS error'){
+                    throw 'V3_PAPER_RELEASE_READER_TLS_HOLD'
+                }
+                if($detail -match '(?i)password authentication failed|no password supplied|tenant or user not found'){
+                    throw 'V3_PAPER_RELEASE_READER_AUTHENTICATION_HOLD'
+                }
+                if($detail -match '(?i)could not translate host name|connection refused|connection timed out|timeout expired'){
+                    throw 'V3_PAPER_RELEASE_READER_NETWORK_HOLD'
+                }
+                if($detail -match '\b(?:ERROR|FATAL):\s*([0-9A-Z]{5}):'){
+                    throw ('V3_PAPER_RELEASE_READER_SQLSTATE_'+$Matches[1])
+                }
+                throw 'V3_PAPER_RELEASE_READER_QUERY_HOLD'
+            }
+        }else{
+            $output = & $psql -X -w -qAt -v ON_ERROR_STOP=1 -d $conn -c $check.Sql 2>&1
+        }
+        if($PaperReleaseSignedCurrent){
             $holdClass='PAPER_RELEASE_READER_PLAN_AND_EPOCH_PINS'
             $wire=($output|Out-String).Trim()
             if($wire.Length -lt 100 -or $wire.Length -gt 4096){throw 'V3_PAPER_RELEASE_READER_WIRE_HOLD'}
@@ -938,6 +964,13 @@ foreach ($check in $checks) {
             Write-Output "READER_PREPARED_ABORT_HOLD_CLASS=$holdClass"
         }
         if($IssuerPrestopSignedCurrent){Write-Output "READER_ISSUER_PRESTOP_HOLD_CLASS=$holdClass"}
+        if($PaperReleaseSignedCurrent){
+            $reason=[string]$_.Exception.Message
+            if($reason -cnotmatch '^V3_(PAPER_RELEASE_READER|PAPER_READER|NOTEBOOK_READER|STAGE3)_[A-Z0-9_]{1,90}$'){
+                $reason='UNSPECIFIED'
+            }
+            Write-Output "READER_PAPER_RELEASE_HOLD_CLASS=$holdClass;REASON=$reason"
+        }
     }
     finally {
         Remove-Item Env:\PGPASSWORD -ErrorAction SilentlyContinue

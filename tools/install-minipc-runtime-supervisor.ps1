@@ -19,6 +19,9 @@ foreach ($p in @($repo,$supervisor,$watchdog)) {
   if (-not (Test-Path $p)) { throw "Required path missing: $p" }
 }
 
+Import-Module (Join-Path $PSScriptRoot 'v3-one-time-release-authorization.psm1') -ErrorAction Stop
+Confirm-V3PaperOperationCode 'InstallRuntimeSupervisor' '' $taskName
+
 Write-Host "=== MINI-PC RUNTIME SUPERVISOR INSTALL ==="
 Write-Host "1/4 Capture + immediate bounded recovery of stale read-only runtimes..."
 

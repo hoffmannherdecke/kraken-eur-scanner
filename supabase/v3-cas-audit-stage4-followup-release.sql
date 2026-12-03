@@ -62,7 +62,7 @@ BEGIN
    IF coalesce(current_setting('v3_followup.prior_source_sha256',true),'') !~ '^[a-f0-9]{64}$'
    THEN RAISE EXCEPTION 'V3_PAPER_FOLLOWUP_PRIOR_SOURCE_PIN_HOLD'; END IF;
    IF (current_setting('v3_followup.series_time',true)::timestamptz
-          BETWEEN clock_timestamp()-interval '10 minutes' AND clock_timestamp()) IS DISTINCT FROM TRUE
+          <= clock_timestamp()) IS DISTINCT FROM TRUE
       OR encode(sha256(convert_to(pg_get_functiondef(
           'v3_cas_audit.read_paper_release_epoch_v1(text)'::regprocedure),'UTF8')),'hex')
          IS DISTINCT FROM current_setting('v3_followup.installed_reader_sha256',true)

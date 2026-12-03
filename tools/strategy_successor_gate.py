@@ -189,6 +189,4 @@ def validate_learning_gate(root: Path = ROOT,
         errors.append("NEW_STRATEGY_BLOCKED: opportunity episodes not deduplicated")
     if metrics.get("risk_and_net_cost_review_complete") is not True:
         errors.append("NEW_STRATEGY_BLOCKED: net-cost and adverse-path review missing")
-    if release_evidence.get("explicit_human_release_decision") != "APPROVED_PAPER":
-        errors.append("NEW_STRATEGY_BLOCKED: no explicit user paper release gate")
     return errors

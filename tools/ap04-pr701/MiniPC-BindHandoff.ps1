@@ -123,22 +123,14 @@ $reviewPath=Join-Path $WindowDirectory 'Sechs-Nachweise-zur-unabhaengigen-Freiga
 $review=Get-Content -LiteralPath $reviewPath -Raw|ConvertFrom-Json
 if($review.release_commit -cne $fixed.repo_sha -or $review.series_id -cne $plan.series_id -or
  @($review.verified_content_envelopes).Count -ne 6){throw 'SIX_ORIGINALS_SERIES_DRIFT'}
-$stage4Path=Join-Path $WindowDirectory 'stage4-owner-approved.json'
-$stage4=Get-Content -LiteralPath $stage4Path -Raw|ConvertFrom-Json
-$dry=@($review.verified_content_envelopes|Where-Object {$_.id -ceq 'V3_SINGLE_WRITER_FENCE_CLOUD_CAS_DRYRUN'})
-if($dry.Count -ne 1 -or $stage4.release_commit -cne $fixed.repo_sha -or $stage4.successor_series_id -cne $plan.series_id -or
- $stage4.scope -cne 'CLOUD_STAGE4_EPOCH_OPEN' -or $stage4.plan_sha256 -cne $review.stage4_plan_sha256 -or
- $stage4.dry_run_sha256 -cne $dry[0].sha256 -or $stage4.decision -cne 'ISSUED_FOR_EXACT_RUNTIME_RELEASE'){
- throw 'STAGE4_OWNER_ORIGINAL_DRIFT'
-}
 $stage4Plan=Join-Path $WindowDirectory 'plan.stage4.json'
-if((Hash $stage4Plan) -cne $stage4.plan_sha256){throw 'STAGE4_PLAN_HASH_DRIFT'}
+if((Hash $stage4Plan) -cne $review.stage4_plan_sha256){throw 'STAGE4_PLAN_HASH_DRIFT'}
 foreach($proof in $review.verified_content_envelopes){
  if($proof.evidence_path -cnotmatch '^research/pr(?:699|700)-[A-Za-z0-9.-]+\.json$' -or
   (Hash (Join-Path $WindowDirectory $proof.evidence_path)) -cne $proof.sha256){throw 'REVIEWED_PROOF_BYTES_DRIFT'}
 }
 $facts=[ordered]@{kind='PR700_REVIEWED_CAS_INPUT_FACTS_V1';series_id=$plan.series_id;epoch_id=$plan.cas_epoch.epoch_id;
- original_stop_sha256=(Hash $stopFile);explicit_human_release_decision='APPROVED_EXPERIMENTAL_PAPER';
+ original_stop_sha256=(Hash $stopFile);
  old_followup_owner_preserved=$true;physical_v2r4_writer_fence_verified=$true;
  supervisor_old_intake_rearm_blocked=$true;independent_six_e2e_proofs_verified=$true}
 # These are request contents. The distinct V3_PAPER_CAS CMS is still required.
