@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
  [Parameter(Mandatory=$true)][ValidateSet('Start','Stop','Restart','Install','Reinstall','Update','Parameters','Resume','Restore','Rollback','Stage','Prepare','Notebook')][string]$Mode,
- [Parameter(Mandatory=$true)][ValidatePattern('^[a-f0-9]{40}$')][string]$ReleaseCommit,
+ [ValidatePattern('^[a-f0-9]{40}$')][string]$ReleaseCommit,
  [ValidatePattern('^V3-ONETIME-[a-f0-9]{32}$')][string]$ReleaseId,
  [string]$PrecommitPlan,
  [ValidatePattern('^[a-f0-9]{64}$')][string]$PrecommitSha256,
@@ -62,7 +62,15 @@ function Get-V3EntryCommittedResumePhase([string[]]$Markers) {
 $source=Split-Path $PSScriptRoot -Parent
 Need ($env:OS -ceq 'Windows_NT' -and [Environment]::UserInteractive -and $env:GITHUB_ACTIONS -ne 'true') 'V3_ENTRY_INTERACTIVE_WINDOWS_REQUIRED'
 $head=@(& git -C $source rev-parse HEAD)
-Need ($LASTEXITCODE -eq 0 -and $head.Count -eq 1 -and ([string]$head[0]).Trim() -ceq $ReleaseCommit) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+Need ($LASTEXITCODE -eq 0 -and $head.Count -eq 1) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+$checkoutCommit=([string]$head[0]).Trim()
+if(-not $ReleaseCommit){
+ Need ($Mode -ceq 'Restart' -or
+  ($Mode -ceq 'Start' -and (-not $Phase -or $Phase -ceq 'PaperRoutineRestart')) -or
+  ($Mode -ceq 'Stop' -and (-not $Phase -or $Phase -ceq 'PaperRoutineStop'))) 'V3_ENTRY_RELEASE_COMMIT_REQUIRED'
+ $ReleaseCommit=$checkoutCommit
+}
+Need ($checkoutCommit -cmatch '^[a-f0-9]{40}$' -and $checkoutCommit -ceq $ReleaseCommit) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
 $dirty=@(& git -C $source status --porcelain --untracked-files=normal)
 Need ($LASTEXITCODE -eq 0 -and $dirty.Count -eq 0) 'V3_ENTRY_CLEAN_CHECKOUT_REQUIRED'
 if($Mode -in @('Notebook','Stage','Prepare','Update')){
