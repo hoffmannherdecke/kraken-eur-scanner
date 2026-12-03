@@ -88,7 +88,7 @@ begin
  begin
   perform v3_cas_audit.rebind_paper_runtime_v1(epoch,raw,digest,repeat('b',64),repeat('c',64),repeat('d',64));
  exception when others then
-  if sqlerrm<>'V3_SAME_SERIES_STALE_OR_UNSAFE_RUNTIME' then raise; end if;
+  if sqlerrm<>'V3_SAME_SERIES_ATTEMPT_BINDING_HOLD' then raise; end if;
   caught:=true;
  end;
  if not caught or (select count(*) from v3_cas_audit.runtime_rebind_v1)<>1 then
@@ -137,3 +137,67 @@ reset role;
 set session authorization postgres;
 rollback to rebind_drift;
 \echo V3_SAME_SERIES_PG17_ATOMIC_REBIND_READER_ACL_AND_DRIFT_PASS
+
+-- Resolve both a lost successful return and a never-executed attempt.
+-- An attempted late dispatch of the terminal record must leave runtime unchanged.
+do $resolve$
+declare committed v3_cas_audit.runtime_rebind_v1%rowtype;
+        original_config jsonb; candidate jsonb; raw text; digest text; r jsonb;
+begin
+ select * into strict committed from v3_cas_audit.runtime_rebind_v1;
+ select config into strict original_config from public.paper_series where status='active';
+ perform set_config('v3_same_series.scope','V3_PAPER_SAME_SERIES_REBIND_RESOLVE',true);
+ r:=v3_cas_audit.rebind_paper_runtime_v1(committed.epoch_id,committed.transition::text,
+   committed.transition_sha256,committed.approval_sha256,committed.stop_receipt_sha256,committed.release_packet_sha256);
+ if r->>'kind' is distinct from 'V3_SAME_SERIES_RUNTIME_REBIND_V1'
+    or r->>'transition_sha256' is distinct from committed.transition_sha256
+    or (select count(*) from v3_cas_audit.runtime_rebind_v1)<>1 then
+  raise exception 'committed attempt was not resolved without replay';
+ end if;
+
+ candidate:=committed.transition||jsonb_build_object(
+   'previous',committed.transition->'next',
+   'next',(committed.transition->'next')||jsonb_build_object('repo_sha',repeat('1',40)),
+   'previous_release_packet_sha256',committed.release_packet_sha256);
+ raw:=candidate::text;
+ digest:=encode(sha256(convert_to(raw,'UTF8')),'hex');
+ r:=v3_cas_audit.rebind_paper_runtime_v1(committed.epoch_id,raw,digest,repeat('b',64),repeat('c',64),repeat('e',64));
+ if r->>'kind' is distinct from 'V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1'
+    or not exists(select from v3_cas_audit.runtime_rebind_v1 where transition_sha256=digest and outcome='NOT_EXECUTED') then
+  raise exception 'non-execution was not made terminal';
+ end if;
+ perform set_config('v3_same_series.scope','V3_PAPER_SAME_SERIES_REBIND',true);
+ begin
+  perform v3_cas_audit.rebind_paper_runtime_v1(committed.epoch_id,raw,digest,repeat('b',64),repeat('c',64),repeat('e',64));
+  raise exception 'late Rebind was accepted';
+ exception when others then
+  if sqlerrm<>'V3_SAME_SERIES_ATTEMPT_CLOSED_HOLD' then raise; end if;
+ end;
+ if (select config from public.paper_series where status='active') is distinct from original_config
+    or (select to_jsonb(x) from v3_cas_audit.runtime_rebind_v1 x where x.transition_sha256=committed.transition_sha256)
+       is distinct from to_jsonb(committed) then
+  raise exception 'resolution changed the runtime or the committed audit row';
+ end if;
+ perform set_config('v3_same_series.read_transition_sha256',digest,true);
+ perform set_config('v3_same_series.read_approval_sha256',repeat('b',64),true);
+ perform set_config('v3_same_series.read_stop_receipt_sha256',repeat('c',64),true);
+ perform set_config('v3_same_series.read_release_packet_sha256',repeat('e',64),true);
+end $resolve$;
+
+set session authorization v3_cas_audit_reader_actor;
+set role v3_cas_audit_reader;
+do $resolved_reader$
+declare r jsonb;
+begin
+ r:=v3_cas_audit.read_paper_release_epoch_v1('V3CAS-AUDIT-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+ if r->>'repo_sha' is distinct from repeat('9',40)
+    or r->'rebind_resolution'->>'outcome' is distinct from 'NOT_EXECUTED' then
+  raise exception 'independent Reader did not correlate terminal non-execution';
+ end if;
+ perform set_config('v3_same_series.read_stop_receipt_sha256',repeat('0',64),true);
+ r:=v3_cas_audit.read_paper_release_epoch_v1('V3CAS-AUDIT-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+ if r ? 'rebind_resolution' then raise exception 'Reader exposed mismatched resolution'; end if;
+end $resolved_reader$;
+reset role;
+set session authorization postgres;
+\echo V3_SAME_SERIES_PG17_RESOLUTION_AND_LATE_DISPATCH_PASS
