@@ -812,7 +812,7 @@ try{
  Reject {ReadRuntimeFixture} 'APPROVAL_EXPIRED_OR_FUTURE_HOLD'
  # Durable latch is crash-safe and cannot be reopened as a second attempt.
  Write-V3PaperReceipt (Join-Path $tmp 'attempt.json') @{state='DISPATCH_UNKNOWN'}
- Reject {Write-V3PaperReceipt (Join-Path $tmp 'attempt.json') @{state='RETRY'}} 'already exists'
+ Reject {Write-V3PaperReceipt (Join-Path $tmp 'attempt.json') @{state='RETRY'}} 'V3_PAPER_RECEIPT_ALREADY_EXISTS_NO_REPLAY'
  Need ((Get-Content (Join-Path $tmp 'attempt.json') -Raw|ConvertFrom-Json).state -ceq 'DISPATCH_UNKNOWN') 'UNKNOWN_OVERWRITTEN'
  # Typed SQL encoding prevents quotes, dollar tags, Unicode and backslashes
  # in config/test identifiers from escaping a data literal.
