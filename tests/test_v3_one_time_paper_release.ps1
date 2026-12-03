@@ -725,7 +725,7 @@ try{
  [IO.File]::WriteAllText((Join-Path $inventoryTmp $rbPaths[2]),'synthetic gate')
  $full=Get-V3PaperReleaseInventory $inventoryTmp
  Need ($full.Count -eq 17) 'SAME_SERIES_INVENTORY_INCOMPLETE'
- foreach($rel in $expectedPaths){
+ foreach($rel in ($legacyPaths+$rbPaths)){
   Need ($full.ContainsKey($rel) -and $full[$rel] -ceq (Get-V3ReleaseSha256 ([IO.File]::ReadAllBytes((Join-Path $inventoryTmp $rel))))) 'SAME_SERIES_INVENTORY_PIN_DRIFT'
  }
 }finally{Remove-Item -LiteralPath $inventoryTmp -Recurse -Force}
