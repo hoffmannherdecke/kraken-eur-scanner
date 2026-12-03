@@ -108,6 +108,7 @@ $entryTokens=$null;$entryErrors=$null
 $entryAst=[System.Management.Automation.Language.Parser]::ParseFile($entryPath,[ref]$entryTokens,[ref]$entryErrors)
 if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-String))}
 & {
+ $codeModule=Join-Path $repo 'tools/v3-one-time-release-authorization.psm1'
  $codeAst=[Management.Automation.Language.Parser]::ParseFile($codeModule,[ref]$entryTokens,[ref]$entryErrors)
  if(@($entryErrors).Count){throw 'V3_ENTRY_CODE_MODULE_PARSE_HOLD'}
  $codeFunction=$codeAst.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
