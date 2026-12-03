@@ -1824,7 +1824,8 @@ function Receive-V3RoutinePhase($C,$Row) {
  Copy-V3RoutineSignedPhase $C.share $C.local $C.id $Row $marker
  # The original native dispatcher rechecks CMS, freshness, latches, plan and scope.
  $ready=ConvertTo-V3RoutineBytes @{release_id=$C.id}
- if($mode -ceq 'PaperSameSeriesStop' -and (Test-Path -LiteralPath $Row.ready_json -PathType Leaf)){
+ if(($mode -ceq 'PaperSameSeriesStop' -or $null -ne $resolution) -and
+    (Test-Path -LiteralPath $Row.ready_json -PathType Leaf)){
   if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $Row.ready_json 16384)) -cne (Get-V3ReleaseSha256 $ready)){
    throw 'V3_ROUTINE_LOCAL_PHASE_INPUT_DRIFT_HOLD'
   }
