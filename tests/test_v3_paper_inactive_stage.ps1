@@ -133,8 +133,9 @@ if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-Stri
 Test-V3EntryResumeSelection $entryAst
 # Execute the actual direct Notebook dispatch against an inert local operator.
 & {
- $f=@($entryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and
-   $n.Clauses[0].Item1.Extent.Text -ceq '$Mode -ceq ''Notebook'''},$true))
+ $f=@($entryAst.EndBlock.Statements | Where-Object {
+   $_ -is [System.Management.Automation.Language.IfStatementAst] -and
+   $_.Clauses[0].Item1.Extent.Text -ceq '$Mode -ceq ''Notebook'''})
  if($f.Count -ne 1){throw 'V3_ENTRY_NOTEBOOK_DISPATCH_MISSING'}
  $need=@($entryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Need'},$true))
  if($need.Count -ne 1){throw 'V3_ENTRY_NOTEBOOK_NEED_MISSING'}
