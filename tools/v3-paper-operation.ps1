@@ -201,10 +201,12 @@ if($Mode -ceq 'Resume' -and -not $ReleaseId){
    }
    $sql=[Text.UTF8Encoding]::new($false,$true).GetString($migrationBytes).TrimEnd()
    $inactive="RAISE EXCEPTION 'V3_SAME_SERIES_SOURCE_INACTIVE_SIGNED_OPERATOR_REQUIRED';"
-   Need ($sql.StartsWith('BEGIN;',[StringComparison]::Ordinal) -and
+   $outerBegin=[regex]::Match($sql,'\A(?:[ \t]*(?:--[^\r\n]*)?\r?\n)*BEGIN;(?=\r?\n)')
+   Need ($outerBegin.Success -and
+    ([regex]::Matches($sql,'(?m)^BEGIN;\r?$')).Count -eq 1 -and
     $sql.EndsWith('COMMIT;',[StringComparison]::Ordinal) -and
     ([regex]::Matches($sql,[regex]::Escape($inactive))).Count -eq 1) 'V3_ENTRY_RESUME_MIGRATION_SOURCE_HOLD'
-   $sql=$sql.Substring(6,$sql.Length-13).Replace($inactive,'-- Existing operation and repair package verified by Resume.')
+   $sql=$sql.Substring($outerBegin.Length,$sql.Length-$outerBegin.Length-7).Replace($inactive,'-- Existing operation and repair package verified by Resume.')
    $transitionB64=[Convert]::ToBase64String($original.transition)
    $definition=[regex]::Matches($sql,'(?s)AS [$]rebind[$](?<body>.*?)END [$]rebind[$];')
    Need ($definition.Count -eq 1) 'V3_ENTRY_RESUME_REBIND_DEFINITION_HOLD'

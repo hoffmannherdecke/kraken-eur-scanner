@@ -1824,7 +1824,8 @@ function Receive-V3RoutinePhase($C,$Row) {
  Copy-V3RoutineSignedPhase $C.share $C.local $C.id $Row $marker
  # The original native dispatcher rechecks CMS, freshness, latches, plan and scope.
  $ready=ConvertTo-V3RoutineBytes @{release_id=$C.id}
- if($mode -ceq 'PaperSameSeriesStop' -and (Test-Path -LiteralPath $Row.ready_json -PathType Leaf)){
+ if(($mode -ceq 'PaperSameSeriesStop' -or $null -ne $resolution) -and
+    (Test-Path -LiteralPath $Row.ready_json -PathType Leaf)){
   if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $Row.ready_json 16384)) -cne (Get-V3ReleaseSha256 $ready)){
    throw 'V3_ROUTINE_LOCAL_PHASE_INPUT_DRIFT_HOLD'
   }
@@ -2021,11 +2022,25 @@ function Invoke-V3RoutineNotebook($C,[string]$Ca) {
     $readerArgs.RebindResolution[$field]=[string]$resolution.$field
    }
   }
-  $wire=@(& $readerPath @readerArgs)
-  $rows=@(foreach($line in $wire){try{$obj=([string]$line|ConvertFrom-Json -ErrorAction Stop);if($obj.kind -ceq 'V3_NOTEBOOK_SIGNED_PRECOMMIT_READER_TRANSFER_V1'){$obj}}catch{}})
-  if($rows.Count -ne 1 -or [string]$rows[0].certificate_sha256 -cne $C.readerpin){throw 'V3_ROUTINE_NATIVE_READER_OUTPUT_HOLD'}
-  $rr=Read-V3ReleaseLocalBytes (Join-Path $rows[0].local_directory 'reader.json') 4096
-  $rc=Read-V3ReleaseLocalBytes (Join-Path $rows[0].local_directory 'reader.cms') 32768
+  $phaseFiles=@('reader.json','reader.cms','approval.json','approval.cms')
+  if($mode -ceq 'PaperActivate'){$phaseFiles+=@('runtime-approval.json','runtime-approval.cms')}
+  $existingFiles=@()
+  if($resolution){
+   $existingFiles=@($phaseFiles | Where-Object {Test-Path -LiteralPath (Join-Path $C.share ($stem+'.'+$_))})
+   if($existingFiles.Count -and $existingFiles.Count -ne $phaseFiles.Count){
+    throw 'V3_ROUTINE_RESUME_INCOMPLETE_SIGNED_PHASE_HOLD'
+   }
+  }
+  if($existingFiles.Count){
+   $rr=Read-V3RoutineSharedBytes $C.share ($stem+'.reader.json') 4096
+   $rc=Read-V3RoutineSharedBytes $C.share ($stem+'.reader.cms') 32768
+  }else{
+   $wire=@(& $readerPath @readerArgs)
+   $rows=@(foreach($line in $wire){try{$obj=([string]$line|ConvertFrom-Json -ErrorAction Stop);if($obj.kind -ceq 'V3_NOTEBOOK_SIGNED_PRECOMMIT_READER_TRANSFER_V1'){$obj}}catch{}})
+   if($rows.Count -ne 1 -or [string]$rows[0].certificate_sha256 -cne $C.readerpin){throw 'V3_ROUTINE_NATIVE_READER_OUTPUT_HOLD'}
+   $rr=Read-V3ReleaseLocalBytes (Join-Path $rows[0].local_directory 'reader.json') 4096
+   $rc=Read-V3ReleaseLocalBytes (Join-Path $rows[0].local_directory 'reader.cms') 32768
+  }
   Assert-V3ReleaseCms $rr $rc $C.readerpin
   $receipt=Read-V3ReleaseJson -ObjectScopedKeys $rr
   if($readerArgs.ContainsKey('RebindResolution')){
@@ -2053,14 +2068,32 @@ function Invoke-V3RoutineNotebook($C,[string]$Ca) {
   if($mode -ceq 'PaperActivate'){
    $runtime=[ordered]@{};foreach($key in $data.bindings.Keys){$runtime[$key]=$data.bindings[$key]}
    $runtime['start_authority']=Get-V3RoutineStartAuthority $C $data.prepared
-   $signed=New-V3RoutineCms $C 'V3_PAPER_RUNTIME_UNTIL_REVOKED' $runtime $certs[0]
-   $files['runtime-approval.json']=$signed.raw;$files['runtime-approval.cms']=$signed.cms
   }
   Write-Host ('NOTEBOOK '+$mode+': CMS und gepruefte Uebergabe')
-  $signed=New-V3RoutineCms $C $data.scope $data.bindings $certs[0]
-  $files['approval.json']=$signed.raw;$files['approval.cms']=$signed.cms
+  $approvals=@(@{name='approval';scope=$data.scope;bindings=$data.bindings})
+  if($mode -ceq 'PaperActivate'){$approvals+=@{name='runtime-approval';scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';bindings=$runtime}}
+  foreach($approval in $approvals){
+   $jsonName=$approval.name+'.json';$cmsName=$approval.name+'.cms'
+   if($existingFiles.Count){
+    $files[$jsonName]=Read-V3RoutineSharedBytes $C.share ($stem+'.'+$jsonName)
+    $files[$cmsName]=Read-V3RoutineSharedBytes $C.share ($stem+'.'+$cmsName) 32768
+    $existing=Assert-V3OneTimeReleaseAuthorization -Payload $files[$jsonName] -Cms $files[$cmsName] -Scope $approval.scope -ReviewedAuthorityCertificateSha256 $C.pin -ExpectedReleaseCommit $C.commit -ExpectedArtifacts $C.inventory
+    Assert-V3PaperRoutineAdmissionCmsBinding $C.admission $existing $C.admissionpin
+    if([string]$existing.claims.release_id -cne $C.id -or
+       (ConvertTo-Json -InputObject $existing.claims.bindings -Depth 24 -Compress) -cne
+       (ConvertTo-Json -InputObject $approval.bindings -Depth 24 -Compress)){
+     throw 'V3_ROUTINE_RESUME_SIGNED_PHASE_DRIFT_HOLD'
+    }
+   }else{
+    $signed=New-V3RoutineCms $C $approval.scope $approval.bindings $certs[0]
+    $files[$jsonName]=$signed.raw;$files[$cmsName]=$signed.cms
+   }
+  }
   $pins=[ordered]@{}
-  foreach($name in $files.Keys){Write-V3RoutineNewBytes (Join-Path $C.share ($stem+'.'+$name)) $files[$name];$pins[$name]=Get-V3ReleaseSha256 $files[$name]}
+  foreach($name in $files.Keys){
+   if(-not $existingFiles.Count){Write-V3RoutineNewBytes (Join-Path $C.share ($stem+'.'+$name)) $files[$name]}
+   $pins[$name]=Get-V3ReleaseSha256 $files[$name]
+  }
   Write-V3RoutineNewBytes (Join-Path $C.share ($stem+'.ready.json')) (ConvertTo-V3RoutineBytes @{release_id=$C.id;mode=$mode;files=$pins})
   Write-Host ('NOTEBOOK '+$mode+' uebergeben nach '+[math]::Round($phaseClock.Elapsed.TotalSeconds,1)+' s')
  }
