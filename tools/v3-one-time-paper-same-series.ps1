@@ -1279,6 +1279,7 @@ function Get-V3RoutineHandoffDirectory([string]$Role,[string]$Id) {
 }
 function Get-V3RoutineRestoreRequestStem([string]$Share,
  [ValidateSet('PaperSameSeriesRestore','PaperSameSeriesReadOnly')][string]$Phase='PaperSameSeriesRestore',[string]$ExpectedCommit='') {
+ if(-not (Test-Path -LiteralPath $Share -ErrorAction Stop)){return}
  $pattern='^('+[regex]::Escape($Phase)+'(?:-[a-f0-9]{32})?)\.request\.json$'
  $pending=@(foreach($request in Get-ChildItem -LiteralPath $Share -File -Filter ($Phase+'*.request.json')){
   if($request.Name -cnotmatch $pattern -or
