@@ -906,6 +906,11 @@ COMMIT;
   $tail=$tail.Replace('__EXPIRY__',$expiry).Replace('__EPOCH__',$epoch).Replace('__ENCODED__',$encoded)
   $tail=$tail.Replace('__TRANSITION__',[string]$plan.transition_sha256).Replace('__APPROVAL__',[string]$Auth.approval_sha256)
   $sql += $tail.Replace('__STOP__',$stopSha).Replace('__PACKET__',[string]$plan.release_packet_sha256)
+  if(-not $CaFile){
+   $projectCa=Join-Path $env:USERPROFILE 'Downloads\prod-ca-2021.crt'
+   if(Test-Path -LiteralPath $projectCa -PathType Leaf -ErrorAction Stop){$CaFile=$projectCa}
+  }
+  if($CaFile){$null=Read-V3ReleaseLocalBytes -Path $CaFile -MaxBytes 65536}
   $ownedPassword=$null
   try{
    if($null -eq $PostgresPassword){
@@ -1168,9 +1173,32 @@ function Invoke-V3SameSeriesPrecommitRestore($Context,$Plan,$Transition,$Reader,
   throw 'V3_REBIND_FAILED_ACTIVATION_FORWARD_ONLY_HOLD'
  }
  if([string]$Context.authorization.claims.scope -cne 'V3_PAPER_SAME_SERIES_PRECOMMIT_RESTORE' -or
-    [IO.File]::Exists($Base+'.cas.attempted.json') -or
+    [IO.File]::Exists($Base+'.cas.returned.json') -or
     [IO.File]::Exists($Base+'.same-series.prepare.attempted.json') -or
     [IO.File]::Exists($Base+'.activate.attempted.json')){throw 'V3_RESTORE_PRECOMMIT_ONLY_HOLD'}
+ $casAttemptPath=$Base+'.cas.attempted.json'
+ $resolvedAttempt=$null
+ if([IO.File]::Exists($casAttemptPath)){
+  # The caller already authenticated the current Reader envelope and its old
+  # runtime/epoch binding. Only that envelope can prove terminal non-execution.
+  $resolved=$Reader.PSObject.Properties['rebind_resolution']
+  $attemptBytes=Read-V3ReleaseLocalBytes $casAttemptPath
+  $attempt=Read-V3ReleaseJson -ObjectScopedKeys $attemptBytes
+  if($null -eq $resolved -or $resolved.Value -isnot [pscustomobject] -or
+     [string]$resolved.Value.outcome -cne 'NOT_EXECUTED' -or
+     [string]$Reader.release_id -cne [string]$Context.authorization.claims.release_id -or
+     [string]$attempt.state -cne 'DISPATCH_UNKNOWN' -or
+     [string]$attempt.transition_sha256 -cne [string]$Plan.transition_sha256 -or
+     [string]$attempt.release_packet_sha256 -cne [string]$Plan.release_packet_sha256 -or
+     [string]$attempt.stop_receipt_sha256 -cne $StopSha){throw 'V3_RESTORE_REBIND_RESOLUTION_HOLD'}
+  foreach($field in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+   if([string]$attempt.$field -cnotmatch '^[a-f0-9]{64}$' -or
+      [string]$resolved.Value.$field -cne [string]$attempt.$field){throw 'V3_RESTORE_REBIND_RESOLUTION_HOLD'}
+  }
+  $resolvedAttempt=Get-V3ReleaseSha256 $attemptBytes
+ }elseif($Reader.PSObject.Properties['rebind_resolution']){
+  throw 'V3_RESTORE_REBIND_RESOLUTION_HOLD'
+ }
  foreach($key in @('previous_runtime_spec_sha256','previous_admission_sha256')){
   if([string]$Plan.$key -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_RESTORE_ORIGINAL_AUTHORITY_PIN_HOLD'}
  }
@@ -1216,7 +1244,12 @@ function Invoke-V3SameSeriesPrecommitRestore($Context,$Plan,$Transition,$Reader,
   }
   Assert-V3PaperDeadline $Context
   Assert-V3PaperDeadline $oldCtx
-  if(-not (Test-V3SameSeriesReaderCurrent $Reader) -or [IO.File]::Exists($Base+'.cas.attempted.json')){
+  if(-not (Test-V3SameSeriesReaderCurrent $Reader) -or
+     [IO.File]::Exists($Base+'.cas.returned.json') -or
+     [IO.File]::Exists($Base+'.same-series.prepare.attempted.json') -or
+     [IO.File]::Exists($Base+'.activate.attempted.json') -or
+     ($resolvedAttempt -and (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $casAttemptPath)) -cne $resolvedAttempt) -or
+     (-not $resolvedAttempt -and [IO.File]::Exists($casAttemptPath))){
    throw 'V3_RESTORE_CURRENT_PRECOMMIT_READER_HOLD'
   }
   Write-V3PaperReceipt ($Base+'.same-series.restore.attempted.json') @{
@@ -1295,7 +1328,7 @@ function Get-V3RoutineRestoreRequestStem([string]$Share,
  if($pending.Count -gt 1){throw 'V3_ROUTINE_RESTORE_REQUEST_AMBIGUOUS'}
  if($pending.Count -eq 1){return $pending[0]}
 }
-function Find-V3RoutineNotebookReleaseId([string]$Commit,[int]$Wait,[switch]$InstalledOperator) {
+function Find-V3RoutineNotebookReleaseId([string]$Commit,[int]$Wait,[switch]$InstalledOperator,[switch]$IncludeRebindRecovery) {
  # Use the same device, drive and directory checks as an explicit handoff.
  $base=Split-Path (Get-V3RoutineHandoffDirectory 'Notebook' ('V3-ONETIME-'+('0'*32))) -Parent
  $cutoff=[datetime]::UtcNow.AddSeconds(-$Wait)
@@ -1306,8 +1339,9 @@ function Find-V3RoutineNotebookReleaseId([string]$Commit,[int]$Wait,[switch]$Ins
   $handoff=Join-Path $base $id
   $readOnlyStem=if($dir.Name -ceq $id){Get-V3RoutineRestoreRequestStem $handoff 'PaperSameSeriesReadOnly' $Commit}
   $readOnlyPending=[bool]$readOnlyStem
-  if(@('minipc.hold.json','notebook.hold.json') |
-     Where-Object {Test-Path -LiteralPath (Join-Path $handoff $_)}){continue}
+  $held=@('minipc.hold.json','notebook.hold.json' |
+     Where-Object {Test-Path -LiteralPath (Join-Path $handoff $_)})
+  if($held.Count -and -not $IncludeRebindRecovery){continue}
   if(-not $readOnlyPending -and (Test-Path -LiteralPath (Join-Path $handoff 'activation.completed.json'))){continue}
   if($dir.Name -cne $id -and (Test-Path -LiteralPath (Join-Path $dir.FullName 'preparation.completed.json')) -and
      -not (Test-Path -LiteralPath (Join-Path $handoff 'handoff.ready.json'))){continue}
@@ -1337,14 +1371,17 @@ function Find-V3RoutineNotebookReleaseId([string]$Commit,[int]$Wait,[switch]$Ins
      $info.LastWriteTimeUtc -lt $cutoff)){continue}
   $request=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $dir.FullName $leaf 16384)
   $candidateCommit=[string]$request.release_commit
+  $resolution=if($IncludeRebindRecovery -and $leaf -cmatch '^(?:PaperSameSeriesRestore|PaperSameSeriesPrepareStart|PaperActivate)[.]request[.]json$' -and
+     $request.PSObject.Properties['rebind_resolution']){$request.rebind_resolution}
+  $repair=$null -ne $resolution -and [string]$resolution.repair_commit -ceq $Commit
   if([string]$request.release_id -ceq $id -and $candidateCommit -cmatch '^[a-f0-9]{40}$' -and
-     ($InstalledOperator -or $candidateCommit -ceq $Commit)){
-   [pscustomobject]@{id=$id;commit=$candidateCommit}
+     ($repair -or (-not $held.Count -and ($InstalledOperator -or $candidateCommit -ceq $Commit)))){
+   [pscustomobject]@{id=$id;commit=$candidateCommit;resolution=$resolution}
   }
  })
  $unique=@($candidates | Sort-Object -Property id,commit -Unique)
  if($unique.Count -ne 1){throw ('V3_ROUTINE_NOTEBOOK_HANDOFF_SELECTION_HOLD: '+$unique.Count)}
- if($InstalledOperator){return $unique[0]}
+ if($InstalledOperator -or $IncludeRebindRecovery){return $unique[0]}
  return [string]$unique[0].id
 }
 function ConvertTo-V3RoutineBytes($Object) {
@@ -1383,11 +1420,54 @@ function Read-V3RoutineSharedBytes([string]$Dir,[string]$Name,[int]$Max=65536,[s
 }
 # Advisory GET wait metadata only, in the existing per-release Mistral handoff.
 # This does not confer authority, change signed evidence or extend phase deadlines.
-function Wait-V3RoutineMarker([string]$Dir,[string]$Name,[int]$Seconds) {
+function Wait-V3RoutineMarker([string]$Dir,[string]$Name,[int]$Seconds,$RebindResolution) {
+ # A new recovery request pins the historical marker bytes. It does not
+ # attribute a cause to the marker or make the request execution authority.
+ $resolutionFields=@('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')
+ $expectedMode=if($null -ne $RebindResolution){
+  if([string]$RebindResolution.outcome -ceq 'NOT_EXECUTED'){'PaperSameSeriesRestore'}
+  elseif([string]$RebindResolution.outcome -ceq 'COMMITTED'){'PaperSameSeriesPrepareStart'}
+ }
+ $recoveryWait=$expectedMode -and ($Name -cmatch ('^'+$expectedMode+
+  $(if($expectedMode -ceq 'PaperSameSeriesRestore'){'(?:-[a-f0-9]{32})?'})+'[.](?:request|ready)[.]json$') -or
+  ($expectedMode -ceq 'PaperSameSeriesPrepareStart' -and
+   $Name -cin @('PaperActivate.request.json','PaperActivate.ready.json','prepared.completed.json','activation.completed.json','operation.reader.ready.json')))
  $watch=[Diagnostics.Stopwatch]::StartNew()
  do{
   foreach($hold in @('minipc.hold.json','notebook.hold.json')){
-   if([IO.File]::Exists((Join-Path $Dir $hold)) -or (Test-Path -LiteralPath (Join-Path $Dir $hold))){throw 'V3_ROUTINE_PEER_HOLD_NO_REPLAY'}
+   if([IO.File]::Exists((Join-Path $Dir $hold)) -or (Test-Path -LiteralPath (Join-Path $Dir $hold))){
+    if(-not $recoveryWait){throw 'V3_ROUTINE_PEER_HOLD_NO_REPLAY'}
+    $heldBytes=Read-V3RoutineSharedBytes $Dir $hold 16384
+    $held=Read-V3ReleaseJson -ObjectScopedKeys $heldBytes
+    $pins=$RebindResolution.PSObject.Properties['hold_pins']
+    if($null -ne $pins){
+     $pin=$pins.Value.PSObject.Properties[$hold]
+     if($null -eq $pin -or [string]$pin.Value -cne (Get-V3ReleaseSha256 $heldBytes)){
+      throw 'V3_ROUTINE_PEER_HOLD_NO_REPLAY'
+     }
+     if((@($held.PSObject.Properties.Name | Sort-Object) -join '|') -ceq
+        'automatic_retry|production_effects_not_assumed_absent|release_id|status' -and
+        [string]$held.release_id -ceq [string]$RebindResolution.release_id -and
+        [string]$held.status -ceq 'HOLD_NO_REPLAY' -and
+        $held.automatic_retry -is [bool] -and -not $held.automatic_retry -and
+        $held.production_effects_not_assumed_absent -is [bool] -and $held.production_effects_not_assumed_absent){continue}
+    }
+    if(-not $held.PSObject.Properties['status'] -or -not $held.PSObject.Properties['phase'] -or
+       -not $held.PSObject.Properties['release_id'] -or
+       [string]$held.status -cne 'HOLD_NO_REPLAY' -or
+       [string]$held.phase -cne 'PaperSameSeriesRebind' -or
+       [string]$held.release_id -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$' -or
+       [string]$held.release_id -cne [string]$RebindResolution.release_id){
+     throw 'V3_ROUTINE_PEER_HOLD_NO_REPLAY'
+    }
+    foreach($field in $resolutionFields){
+     if(-not $held.PSObject.Properties[$field] -or -not $RebindResolution.PSObject.Properties[$field] -or
+        [string]$held.$field -cnotmatch '^[a-f0-9]{64}$' -or
+        [string]$held.$field -cne [string]$RebindResolution.$field){
+      throw 'V3_ROUTINE_PEER_HOLD_NO_REPLAY'
+     }
+    }
+   }
   }
   if(Test-Path -LiteralPath (Join-Path $Dir $Name) -PathType Leaf){
    return (Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $Dir $Name 16384))
@@ -1731,12 +1811,16 @@ function Receive-V3RoutinePhase($C,$Row) {
  $request=[ordered]@{release_id=$C.id;release_commit=$C.commit;mode=$mode;plan_sha256=$data.bindings.plan_sha256;
   action_sha256=$null}
  if($mode -ceq 'PaperSameSeriesPrepareStart'){$request.action_sha256=$data.bindings.expected_native_task_action_sha256}
+ $resolution=if($C.PSObject.Properties['rebind_resolution']){$C.rebind_resolution}
+ if($null -ne $resolution -and $mode -cin @('PaperSameSeriesRestore','PaperSameSeriesPrepareStart','PaperActivate')){
+  $request['rebind_resolution']=$resolution
+ }
  $leaf=$mode+'.request.json'
  $requestBytes=ConvertTo-V3RoutineBytes $request
- if($mode -ceq 'PaperSameSeriesStop' -and (Test-Path -LiteralPath (Join-Path $C.share $leaf) -PathType Leaf)){
+ if(($mode -ceq 'PaperSameSeriesStop' -or $null -ne $resolution) -and (Test-Path -LiteralPath (Join-Path $C.share $leaf) -PathType Leaf)){
   $null=Read-V3RoutineSharedBytes $C.share $leaf 16384 (Get-V3ReleaseSha256 $requestBytes)
  }else{Write-V3RoutineNewBytes (Join-Path $C.share $leaf) $requestBytes}
- $marker=Wait-V3RoutineMarker $C.share ($mode+'.ready.json') $C.wait
+ $marker=Wait-V3RoutineMarker $C.share ($mode+'.ready.json') $C.wait $resolution
  Copy-V3RoutineSignedPhase $C.share $C.local $C.id $Row $marker
  # The original native dispatcher rechecks CMS, freshness, latches, plan and scope.
  $ready=ConvertTo-V3RoutineBytes @{release_id=$C.id}
@@ -1878,12 +1962,38 @@ function Invoke-V3RoutineNotebook($C,[string]$Ca) {
   $stem=if($restoreRequested){$restoreStem}else{$mode}
   $phaseClock=[Diagnostics.Stopwatch]::StartNew()
   Write-Host ('NOTEBOOK '+$mode+': warte auf Originalbelege/Anforderung')
+  $resolution=if($C.PSObject.Properties['rebind_resolution']){$C.rebind_resolution}
   if($mode -ceq 'PaperActivate'){
-   $null=Wait-V3RoutineMarker $C.share 'prepared.completed.json' $C.wait
+   $null=Wait-V3RoutineMarker $C.share 'prepared.completed.json' $C.wait $resolution
    $data=Get-V3RoutinePhaseData $C $mode
    Write-Host 'NOTEBOOK: Signatur der Aktivierungsdaten bindet Paket, vorbereiteten Writer und Runtime.'
   }
-  $request=Wait-V3RoutineMarker $C.share ($stem+'.request.json') $C.wait
+  $requestLeaf=$stem+'.request.json'
+  if($mode -cin @('PaperSameSeriesRestore','PaperSameSeriesPrepareStart','PaperActivate') -and
+     (Test-Path -LiteralPath (Join-Path $C.share $requestLeaf) -PathType Leaf)){
+   # This preliminary read does not grant authority to sign. It only supplies
+   # the binding needed by the waiter and by the independent Cloud Reader.
+   $pending=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $C.share $requestLeaf 16384)
+   if($pending.PSObject.Properties['rebind_resolution']){
+    $resolution=$pending.rebind_resolution
+    $expected=if($mode -ceq 'PaperSameSeriesRestore'){'NOT_EXECUTED'}else{'COMMITTED'}
+    $stop=Get-V3RoutineStop $C
+    if([string]$pending.release_id -cne $C.id -or [string]$pending.release_commit -cne $C.commit -or
+       [string]$pending.mode -cne $mode -or [string]$resolution.release_id -cne $C.id -or
+       [string]$resolution.outcome -cne $expected -or
+       [string]$resolution.transition_sha256 -cne [string]$C.pre.transition_sha256 -or
+       [string]$resolution.release_packet_sha256 -cne [string]$C.pre.release_packet_sha256 -or
+       [string]$resolution.stop_receipt_sha256 -cne $stop.sha){
+     throw 'V3_ROUTINE_REBIND_RESOLUTION_REQUEST_HOLD'
+    }
+    $prior=Assert-V3RoutinePriorPhaseSignature $C 'PaperSameSeriesRebind' ([string]$resolution.approval_sha256) 'V3_PAPER_SAME_SERIES_REBIND'
+    if([string]$prior.bindings.plan_sha256 -cne $C.prepin -or
+       [string]$prior.bindings.stop_receipt_sha256 -cne $stop.sha){
+     throw 'V3_ROUTINE_REBIND_RESOLUTION_ORIGINAL_APPROVAL_HOLD'
+    }
+   }
+  }
+  $request=Wait-V3RoutineMarker $C.share $requestLeaf $C.wait $resolution
   $data=Get-V3RoutinePhaseData $C $mode
   if([string]$request.release_id -cne $C.id -or [string]$request.release_commit -cne $C.commit -or
      [string]$request.mode -cne $mode -or [string]$request.plan_sha256 -cne [string]$data.bindings.plan_sha256){throw 'V3_ROUTINE_REQUEST_PLAN_BINDING_HOLD'}
@@ -1898,13 +2008,37 @@ function Invoke-V3RoutineNotebook($C,[string]$Ca) {
    }
   }else{Write-V3RoutineNewBytes $readerPlan $data.readbytes}
   Write-Host ('NOTEBOOK '+$mode+': unabhaengige Cloud-Lesung')
-  $wire=@(& $readerPath -PaperReleaseSignedCurrent -ReviewedNotebookCertificateSha256 $C.readerpin -PaperPlanJson $readerPlan -PaperReleaseId $C.id -CaFile $Ca)
+  $readerArgs=@{PaperReleaseSignedCurrent=$true;ReviewedNotebookCertificateSha256=$C.readerpin;
+   PaperPlanJson=$readerPlan;PaperReleaseId=$C.id;CaFile=$Ca}
+  $expectedOutcome=if($mode -ceq 'PaperSameSeriesRestore'){'NOT_EXECUTED'}
+   elseif($mode -cin @('PaperSameSeriesPrepareStart','PaperActivate')){'COMMITTED'}
+  if($resolution -and $expectedOutcome){
+   if([string]$resolution.release_id -cne $C.id -or [string]$resolution.outcome -cne $expectedOutcome){
+    throw 'V3_ROUTINE_REBIND_RESOLUTION_PHASE_HOLD'
+   }
+   $readerArgs.RebindResolution=@{}
+   foreach($field in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+    $readerArgs.RebindResolution[$field]=[string]$resolution.$field
+   }
+  }
+  $wire=@(& $readerPath @readerArgs)
   $rows=@(foreach($line in $wire){try{$obj=([string]$line|ConvertFrom-Json -ErrorAction Stop);if($obj.kind -ceq 'V3_NOTEBOOK_SIGNED_PRECOMMIT_READER_TRANSFER_V1'){$obj}}catch{}})
   if($rows.Count -ne 1 -or [string]$rows[0].certificate_sha256 -cne $C.readerpin){throw 'V3_ROUTINE_NATIVE_READER_OUTPUT_HOLD'}
   $rr=Read-V3ReleaseLocalBytes (Join-Path $rows[0].local_directory 'reader.json') 4096
   $rc=Read-V3ReleaseLocalBytes (Join-Path $rows[0].local_directory 'reader.cms') 32768
   Assert-V3ReleaseCms $rr $rc $C.readerpin
   $receipt=Read-V3ReleaseJson -ObjectScopedKeys $rr
+  if($readerArgs.ContainsKey('RebindResolution')){
+   $observed=$receipt.PSObject.Properties['rebind_resolution']
+   if($null -eq $observed -or [string]$observed.Value.outcome -cne $expectedOutcome){
+    throw 'V3_ROUTINE_REBIND_RESOLUTION_OUTCOME_HOLD'
+   }
+   foreach($field in $readerArgs.RebindResolution.Keys){
+    if([string]$observed.Value.$field -cne $readerArgs.RebindResolution[$field]){
+     throw 'V3_ROUTINE_REBIND_RESOLUTION_BINDING_HOLD'
+    }
+   }
+  }
   $age=([datetimeoffset]::UtcNow-[datetimeoffset]$receipt.observed_at_utc).TotalSeconds
   $allowedStates=@('CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE')
   if($rollbackRequested){$allowedStates+='PRECAS_ABORT_SEALED_OLD_ONLY_ZERO_ATTEMPTS'}
@@ -1932,7 +2066,7 @@ function Invoke-V3RoutineNotebook($C,[string]$Ca) {
  }
  if($rollbackRequested){return @{release_id=$C.id;mode='PaperRollback';paper_operational_claimed=$false}}
  if($restoreRequested){return @{release_id=$C.id;mode=$restoreMode;paper_operational_claimed=$false}}
- $done=Wait-V3RoutineMarker $C.share 'activation.completed.json' $C.wait
+ $done=Wait-V3RoutineMarker $C.share 'activation.completed.json' $C.wait $resolution
  if([string]$done.kind -cne 'V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1' -or [string]$done.release_commit -cne $C.commit -or
     [string]$done.series_id -cne $C.series -or [int]$done.writer_pid -le 0){throw 'V3_ROUTINE_FINAL_READBACK_HOLD'}
  $cloudObservation=Publish-V3RoutinePostActivationReader $C $readerPath $dir $Ca
@@ -2451,7 +2585,8 @@ function Get-V3RoutineAckDelta($Before,$After,$Spec,[string]$Series) {
   no_forced_receipts=$true;real_money_actions=$false}
 }
 function Receive-V3RoutinePostActivationReader($C) {
- $ready=Wait-V3RoutineMarker $C.share 'operation.reader.ready.json' $C.wait
+ $resolution=if($C.PSObject.Properties['rebind_resolution']){$C.rebind_resolution}
+ $ready=Wait-V3RoutineMarker $C.share 'operation.reader.ready.json' $C.wait $resolution
  if([string]$ready.release_id -cne $C.id -or [string]$ready.status -cne 'CURRENT_SIGNED_CLOUD_IDENTITY'){throw 'V3_ROUTINE_OPERATION_READER_PENDING'}
  $rr=Read-V3RoutineSharedBytes $C.share 'operation.reader.json' 4096 ([string]$ready.reader_sha256)
  $rc=Read-V3RoutineSharedBytes $C.share 'operation.reader.cms' 32768 ([string]$ready.cms_sha256)

@@ -5,26 +5,67 @@ BEGIN;
 SET LOCAL lock_timeout='5s';
 SET LOCAL statement_timeout='30s';
 DO $install$
+DECLARE migrated boolean;
 BEGIN
+ PERFORM set_config('v3_same_series.migrating_rebind','off',true);
  IF session_user<>'postgres' OR current_user<>'postgres'
     OR current_setting('v3_same_series.scope',true) IS DISTINCT FROM 'V3_PAPER_SAME_SERIES_INSTALL'
     OR NOT pg_try_advisory_xact_lock(82314,4) THEN
   RAISE EXCEPTION 'V3_SAME_SERIES_INSTALL_HOLD';
  END IF;
  RAISE EXCEPTION 'V3_SAME_SERIES_SOURCE_INACTIVE_SIGNED_OPERATOR_REQUIRED';
- IF NOT EXISTS (
+ IF to_regclass('v3_cas_audit.runtime_rebind_v1') IS NULL THEN
+  IF to_regprocedure('v3_cas_audit.rebind_paper_runtime_v1(text,text,text,text,text,text)') IS NOT NULL
+  THEN RAISE EXCEPTION 'V3_SAME_SERIES_PARTIAL_INSTALL_HOLD'; END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_proc p
+    WHERE p.oid=to_regprocedure('v3_cas_audit.read_paper_release_epoch_v1(text)')
+      AND pg_get_userbyid(p.proowner)='postgres' AND p.prosecdef AND p.provolatile='s'
+      AND p.proacl::text='{postgres=X/postgres,v3_cas_audit_reader=X/postgres}'
+      AND encode(sha256(convert_to(pg_get_functiondef(p.oid),'UTF8')),'hex')=
+          'ffb6c5611e2d0c4284854371e9355f9737fd4efd6c24d8589bc4c6a01152f784'
+  ) THEN RAISE EXCEPTION 'V3_SAME_SERIES_ORIGINAL_READER_DRIFT'; END IF;
+ ELSE
+  SELECT EXISTS (SELECT 1 FROM pg_attribute
+    WHERE attrelid=to_regclass('v3_cas_audit.runtime_rebind_v1') AND attname='outcome' AND NOT attisdropped)
+   INTO migrated;
+  -- Resume after a lost COMMIT response only on the exact repair body.
+  IF NOT EXISTS (
+   SELECT 1 FROM pg_proc p
+   WHERE p.oid=to_regprocedure('v3_cas_audit.rebind_paper_runtime_v1(text,text,text,text,text,text)')
+     AND pg_get_userbyid(p.proowner)='postgres' AND NOT p.prosecdef AND p.provolatile='v'
+     AND (CASE WHEN migrated THEN encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')=
+          current_setting('v3_same_series.repair_body_sha256',true)
+         ELSE encode(sha256(convert_to(pg_get_functiondef(p.oid),'UTF8')),'hex')=
+          current_setting('v3_same_series.predecessor_rebind_sha256',true) END)
+     AND NOT EXISTS (SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                     WHERE a.grantee<>p.proowner)
+  ) OR NOT EXISTS (
    SELECT 1 FROM pg_proc p
    WHERE p.oid=to_regprocedure('v3_cas_audit.read_paper_release_epoch_v1(text)')
      AND pg_get_userbyid(p.proowner)='postgres' AND p.prosecdef AND p.provolatile='s'
      AND p.proacl::text='{postgres=X/postgres,v3_cas_audit_reader=X/postgres}'
-     AND encode(sha256(convert_to(pg_get_functiondef(p.oid),'UTF8')),'hex')=
-         'ffb6c5611e2d0c4284854371e9355f9737fd4efd6c24d8589bc4c6a01152f784'
- ) THEN RAISE EXCEPTION 'V3_SAME_SERIES_ORIGINAL_READER_DRIFT'; END IF;
+     AND (migrated OR encode(sha256(convert_to(pg_get_functiondef(p.oid),'UTF8')),'hex')=
+         current_setting('v3_same_series.predecessor_reader_sha256',true))
+  ) OR NOT EXISTS (
+   SELECT 1 FROM pg_class c
+   WHERE c.oid=to_regclass('v3_cas_audit.runtime_rebind_v1')
+     AND c.relkind='r' AND pg_get_userbyid(c.relowner)='postgres' AND c.relrowsecurity
+     AND NOT EXISTS (SELECT 1 FROM aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a
+                     WHERE a.grantee<>c.relowner)
+  ) THEN RAISE EXCEPTION 'V3_SAME_SERIES_INSTALLED_MIGRATION_BINDING_HOLD'; END IF;
+
+  IF NOT migrated THEN
+   ALTER TABLE v3_cas_audit.runtime_rebind_v1
+    ADD COLUMN outcome text NOT NULL DEFAULT 'COMMITTED' CHECK(outcome IN ('COMMITTED','NOT_EXECUTED'));
+  END IF;
+  PERFORM set_config('v3_same_series.migrating_rebind',CASE WHEN migrated THEN 'already' ELSE 'on' END,true);
+ END IF;
 END $install$;
 
--- Historical epoch rows are never updated. Store only new approved transitions
--- inside the existing private audit schema, not the service_role-writable config.
-CREATE TABLE v3_cas_audit.runtime_rebind_v1 (
+-- Historical epoch rows are never updated. Record committed transitions and
+-- terminal non-execution in the same private audit table.
+CREATE TABLE IF NOT EXISTS v3_cas_audit.runtime_rebind_v1 (
  epoch_id text NOT NULL,
  ordinal bigint NOT NULL CHECK(ordinal>0),
  series_id text NOT NULL CHECK(series_id~'^PAPER-V3-[0-9]{8}T[0-9]{6}Z$'),
@@ -35,24 +76,30 @@ CREATE TABLE v3_cas_audit.runtime_rebind_v1 (
  stop_receipt_sha256 text NOT NULL UNIQUE CHECK(stop_receipt_sha256~'^[a-f0-9]{64}$'),
  release_packet_sha256 text NOT NULL CHECK(release_packet_sha256~'^[a-f0-9]{64}$'),
  recorded_at_utc timestamptz NOT NULL DEFAULT clock_timestamp(),
+ outcome text NOT NULL DEFAULT 'COMMITTED' CHECK(outcome IN ('COMMITTED','NOT_EXECUTED')),
  PRIMARY KEY(epoch_id,ordinal)
 );
 ALTER TABLE v3_cas_audit.runtime_rebind_v1 ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON v3_cas_audit.runtime_rebind_v1 FROM PUBLIC,anon,authenticated,service_role,
  v3_cas_audit_reader,v3_cas_audit_reader_actor,v3_cas_audit_writer,v3_cas_executor,v3_cas_executor_actor;
 
-CREATE FUNCTION v3_cas_audit.rebind_paper_runtime_v1(
+CREATE OR REPLACE FUNCTION v3_cas_audit.rebind_paper_runtime_v1(
  p_epoch text,p_transition_text text,p_transition_sha text,p_approval_sha text,
  p_stop_sha text,p_packet_sha text
 ) RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $rebind$
 DECLARE t jsonb; old_id jsonb; new_id jsonb; cfg jsonb; new_cfg jsonb;
- e record; last_binding v3_cas_audit.runtime_rebind_v1%ROWTYPE;
+ e record;
+ attempt v3_cas_audit.runtime_rebind_v1%ROWTYPE;
+ last_binding v3_cas_audit.runtime_rebind_v1%ROWTYPE;
+ resolve_attempt boolean; expected_active jsonb;
  seq bigint; affected integer; k text;
 BEGIN
  -- Only the existing local signed operator may dispatch under the existing
  -- postgres identity. A supplied hash or custom GUC is not a CMS verification.
  IF session_user<>'postgres' OR current_user<>'postgres'
-    OR current_setting('v3_same_series.scope',true) IS DISTINCT FROM 'V3_PAPER_SAME_SERIES_REBIND'
+    OR coalesce(current_setting('v3_same_series.scope',true),'') NOT IN
+       ('V3_PAPER_SAME_SERIES_REBIND','V3_PAPER_SAME_SERIES_REBIND_RESOLVE')
+    OR current_setting('transaction_isolation') IS DISTINCT FROM 'read committed'
     OR NOT pg_try_advisory_xact_lock(82314,4)
     OR p_epoch IS NULL OR p_epoch !~ '^V3CAS-AUDIT-[a-f0-9]{32}$'
     OR p_transition_text IS NULL OR octet_length(p_transition_text)>16384
@@ -61,6 +108,7 @@ BEGIN
     OR p_stop_sha !~ '^[a-f0-9]{64}$' OR p_packet_sha !~ '^[a-f0-9]{64}$'
     OR encode(sha256(convert_to(p_transition_text,'UTF8')),'hex') IS DISTINCT FROM p_transition_sha
  THEN RAISE EXCEPTION 'V3_SAME_SERIES_AUTHORITY_OR_INPUT_HOLD'; END IF;
+ resolve_attempt:=current_setting('v3_same_series.scope',true)='V3_PAPER_SAME_SERIES_REBIND_RESOLVE';
  t:=p_transition_text::jsonb; old_id:=t->'previous'; new_id:=t->'next';
  IF t->>'kind' IS DISTINCT FROM 'V3_SAME_SERIES_RUNTIME_TRANSITION_V1'
     OR coalesce(t->>'series_id','') !~ '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$'
@@ -79,6 +127,29 @@ BEGIN
  -- The existing advisory transaction lock serializes release operations.
  SELECT * INTO e FROM v3_cas_audit.epoch_v1 WHERE epoch_id=p_epoch AND sealed;
  IF NOT FOUND OR e.paper_release_commit IS NULL THEN RAISE EXCEPTION 'V3_SAME_SERIES_EPOCH_HOLD'; END IF;
+ -- Resolve and dispatch both hold the transaction lock before reading or
+ -- writing an attempt. A rollback of the resolution transaction leaves no
+ -- terminal result. A committed terminal row permanently consumes its pins.
+ SELECT * INTO attempt FROM v3_cas_audit.runtime_rebind_v1
+  WHERE transition_sha256=p_transition_sha;
+ IF FOUND THEN
+  IF attempt.epoch_id IS DISTINCT FROM p_epoch
+     OR attempt.series_id IS DISTINCT FROM t->>'series_id'
+     OR attempt.historical_cas_commit IS DISTINCT FROM e.paper_release_commit
+     OR attempt.transition IS DISTINCT FROM t
+     OR attempt.approval_sha256 IS DISTINCT FROM p_approval_sha
+     OR attempt.stop_receipt_sha256 IS DISTINCT FROM p_stop_sha
+     OR attempt.release_packet_sha256 IS DISTINCT FROM p_packet_sha
+  THEN RAISE EXCEPTION 'V3_SAME_SERIES_ATTEMPT_BINDING_HOLD'; END IF;
+  IF NOT resolve_attempt THEN
+   IF attempt.outcome='NOT_EXECUTED' THEN RAISE EXCEPTION 'V3_SAME_SERIES_ATTEMPT_CLOSED_HOLD'; END IF;
+   RAISE EXCEPTION 'V3_SAME_SERIES_ATTEMPT_ALREADY_COMMITTED_HOLD';
+  END IF;
+ ELSIF EXISTS (SELECT 1 FROM v3_cas_audit.runtime_rebind_v1
+               WHERE approval_sha256=p_approval_sha OR stop_receipt_sha256=p_stop_sha) THEN
+  RAISE EXCEPTION 'V3_SAME_SERIES_ATTEMPT_BINDING_HOLD';
+ END IF;
+ expected_active:=CASE WHEN attempt.outcome='COMMITTED' THEN new_id ELSE old_id END;
  SELECT config INTO cfg FROM public.paper_series WHERE status='active' AND series_id=t->>'series_id' FOR UPDATE;
  IF NOT FOUND OR (SELECT count(*) FROM public.paper_series WHERE status='active')<>1
     OR cfg->>'series_id' IS DISTINCT FROM t->>'series_id'
@@ -90,36 +161,45 @@ BEGIN
     OR cfg->>'paper_only' IS DISTINCT FROM 'true'
     OR cfg->>'real_money_actions_enabled' IS DISTINCT FROM 'false'
     OR cfg->>'automatic_activation_allowed' IS DISTINCT FROM 'false'
-    OR cfg->>'release_repo_sha' IS DISTINCT FROM old_id->>'repo_sha'
-    OR cfg->>'runtime_bundle_fingerprint_sha256' IS DISTINCT FROM old_id->>'bundle_sha256'
-    OR cfg->>'strategy_fingerprint_sha256' IS DISTINCT FROM old_id->>'strategy_sha256'
+    OR cfg->>'release_repo_sha' IS DISTINCT FROM expected_active->>'repo_sha'
+    OR cfg->>'runtime_bundle_fingerprint_sha256' IS DISTINCT FROM expected_active->>'bundle_sha256'
+    OR cfg->>'strategy_fingerprint_sha256' IS DISTINCT FROM expected_active->>'strategy_sha256'
  THEN RAISE EXCEPTION 'V3_SAME_SERIES_STALE_OR_UNSAFE_RUNTIME'; END IF;
  SELECT * INTO last_binding FROM v3_cas_audit.runtime_rebind_v1
-  WHERE epoch_id=p_epoch ORDER BY ordinal DESC LIMIT 1;
- IF FOUND THEN
+  WHERE epoch_id=p_epoch AND outcome='COMMITTED' ORDER BY ordinal DESC LIMIT 1;
+ IF attempt.outcome='COMMITTED' THEN
+  IF last_binding.ordinal IS DISTINCT FROM attempt.ordinal
+  THEN RAISE EXCEPTION 'V3_SAME_SERIES_ATTEMPT_SUPERSEDED_HOLD'; END IF;
+ ELSIF FOUND THEN
   IF last_binding.series_id IS DISTINCT FROM t->>'series_id'
      OR last_binding.historical_cas_commit IS DISTINCT FROM e.paper_release_commit
      OR last_binding.transition->'next' IS DISTINCT FROM old_id
      OR last_binding.release_packet_sha256 IS DISTINCT FROM t->>'previous_release_packet_sha256'
   THEN RAISE EXCEPTION 'V3_SAME_SERIES_CHAIN_HOLD'; END IF;
-  seq:=last_binding.ordinal+1;
  ELSE
   IF old_id->>'repo_sha' IS DISTINCT FROM e.paper_release_commit
   THEN RAISE EXCEPTION 'V3_SAME_SERIES_HISTORICAL_ANCHOR_HOLD'; END IF;
-  seq:=1;
  END IF;
- new_cfg:=cfg||jsonb_build_object('release_repo_sha',new_id->>'repo_sha',
-   'runtime_bundle_fingerprint_sha256',new_id->>'bundle_sha256',
-   'strategy_fingerprint_sha256',new_id->>'strategy_sha256');
- UPDATE public.paper_series SET config=new_cfg
-  WHERE status='active' AND series_id=t->>'series_id' AND config=cfg;
- GET DIAGNOSTICS affected=ROW_COUNT;
- IF affected<>1 THEN RAISE EXCEPTION 'V3_SAME_SERIES_CAS_HOLD'; END IF;
- INSERT INTO v3_cas_audit.runtime_rebind_v1(epoch_id,ordinal,series_id,historical_cas_commit,
-  transition,transition_sha256,approval_sha256,stop_receipt_sha256,release_packet_sha256)
- VALUES(p_epoch,seq,t->>'series_id',e.paper_release_commit,t,p_transition_sha,p_approval_sha,p_stop_sha,p_packet_sha);
- RETURN jsonb_build_object('kind','V3_SAME_SERIES_RUNTIME_REBIND_V1','epoch_id',p_epoch,
-  'series_id',t->>'series_id','ordinal',seq,'transition_sha256',p_transition_sha,
+ IF attempt.ordinal IS NULL THEN
+  SELECT coalesce(max(ordinal),0)+1 INTO seq FROM v3_cas_audit.runtime_rebind_v1 WHERE epoch_id=p_epoch;
+  IF NOT resolve_attempt THEN
+   new_cfg:=cfg||jsonb_build_object('release_repo_sha',new_id->>'repo_sha',
+     'runtime_bundle_fingerprint_sha256',new_id->>'bundle_sha256',
+     'strategy_fingerprint_sha256',new_id->>'strategy_sha256');
+   UPDATE public.paper_series SET config=new_cfg
+    WHERE status='active' AND series_id=t->>'series_id' AND config=cfg;
+   GET DIAGNOSTICS affected=ROW_COUNT;
+   IF affected<>1 THEN RAISE EXCEPTION 'V3_SAME_SERIES_CAS_HOLD'; END IF;
+  END IF;
+  INSERT INTO v3_cas_audit.runtime_rebind_v1(epoch_id,ordinal,series_id,historical_cas_commit,
+   transition,transition_sha256,approval_sha256,stop_receipt_sha256,release_packet_sha256,outcome)
+  VALUES(p_epoch,seq,t->>'series_id',e.paper_release_commit,t,p_transition_sha,p_approval_sha,p_stop_sha,p_packet_sha,
+   CASE WHEN resolve_attempt THEN 'NOT_EXECUTED' ELSE 'COMMITTED' END)
+  RETURNING * INTO attempt;
+ END IF;
+ RETURN jsonb_build_object('kind',CASE WHEN attempt.outcome='COMMITTED' THEN 'V3_SAME_SERIES_RUNTIME_REBIND_V1'
+   ELSE 'V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1' END,'epoch_id',p_epoch,
+  'series_id',t->>'series_id','ordinal',attempt.ordinal,'transition_sha256',p_transition_sha,
   'approval_sha256',p_approval_sha,'stop_receipt_sha256',p_stop_sha,'release_packet_sha256',p_packet_sha,
   'previous',old_id,'next',new_id);
 END $rebind$;
@@ -130,13 +210,13 @@ REVOKE ALL ON FUNCTION v3_cas_audit.rebind_paper_runtime_v1(text,text,text,text,
 -- Patch only the exact installed reader predicate. All historical epoch,
 -- actor, ACL, intent, fence and single-active-series checks remain intact.
 DO $reader_patch$
-DECLARE d text; anchor text:=$a$     AND config->>'release_repo_sha'=e.paper_release_commit$a$;
+DECLARE d text; prior text; migrated_anchor text; anchor text:=$a$     AND config->>'release_repo_sha'=e.paper_release_commit$a$;
  replacement text:=$b$     AND (
-       (NOT EXISTS (SELECT 1 FROM v3_cas_audit.runtime_rebind_v1 x WHERE x.epoch_id=p_epoch_id)
+       (NOT EXISTS (SELECT 1 FROM v3_cas_audit.runtime_rebind_v1 x WHERE x.epoch_id=p_epoch_id AND x.outcome='COMMITTED')
         AND config->>'release_repo_sha'=e.paper_release_commit)
        OR EXISTS (
         SELECT 1 FROM (SELECT * FROM v3_cas_audit.runtime_rebind_v1 x
-          WHERE x.epoch_id=p_epoch_id ORDER BY ordinal DESC LIMIT 1) rb
+          WHERE x.epoch_id=p_epoch_id AND x.outcome='COMMITTED' ORDER BY ordinal DESC LIMIT 1) rb
         WHERE rb.series_id=paper_series.series_id AND rb.historical_cas_commit=e.paper_release_commit
           AND rb.transition->'next'->>'repo_sha'=paper_series.config->>'release_repo_sha'
           AND rb.transition->'next'->>'bundle_sha256'=paper_series.config->>'runtime_bundle_fingerprint_sha256'
@@ -149,14 +229,73 @@ DECLARE d text; anchor text:=$a$     AND config->>'release_repo_sha'=e.paper_rel
        'runtime_transition_sha256',rb.transition_sha256,'runtime_transition_approval_sha256',rb.approval_sha256,
        'runtime_transition_stop_receipt_sha256',rb.stop_receipt_sha256,
        'runtime_transition_release_packet_sha256',rb.release_packet_sha256)
-       FROM v3_cas_audit.runtime_rebind_v1 rb WHERE rb.epoch_id=p_epoch_id
+       FROM v3_cas_audit.runtime_rebind_v1 rb WHERE rb.epoch_id=p_epoch_id AND rb.outcome='COMMITTED'
        ORDER BY rb.ordinal DESC LIMIT 1),'{}'::jsonb) ELSE '{}'::jsonb END;$f$;
+ resolution_anchor text:=$a$       ORDER BY rb.ordinal DESC LIMIT 1),'{}'::jsonb) ELSE '{}'::jsonb END;$a$;
+ resolution_extra text:=$a$       ORDER BY rb.ordinal DESC LIMIT 1),'{}'::jsonb) ELSE '{}'::jsonb END
+  || CASE WHEN witness_state='CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' THEN coalesce((
+     SELECT jsonb_build_object('rebind_resolution',jsonb_build_object(
+       'outcome', r.outcome,'transition_sha256',r.transition_sha256,
+       'approval_sha256',r.approval_sha256,'stop_receipt_sha256',r.stop_receipt_sha256,
+       'release_packet_sha256',r.release_packet_sha256))
+     FROM v3_cas_audit.runtime_rebind_v1 r
+     WHERE r.epoch_id=p_epoch_id AND r.historical_cas_commit=e.paper_release_commit
+       AND r.transition_sha256=current_setting('v3_same_series.read_transition_sha256',true)
+       AND r.approval_sha256=current_setting('v3_same_series.read_approval_sha256',true)
+       AND r.stop_receipt_sha256=current_setting('v3_same_series.read_stop_receipt_sha256',true)
+       AND r.release_packet_sha256=current_setting('v3_same_series.read_release_packet_sha256',true)
+       AND EXISTS (
+        SELECT 1 FROM public.paper_series ps WHERE ps.status='active' AND ps.series_id=r.series_id
+         AND ps.config->>'release_repo_sha'=r.transition->(CASE WHEN r.outcome='COMMITTED' THEN 'next' ELSE 'previous' END)->>'repo_sha'
+         AND ps.config->>'runtime_bundle_fingerprint_sha256'=r.transition->(CASE WHEN r.outcome='COMMITTED' THEN 'next' ELSE 'previous' END)->>'bundle_sha256'
+         AND ps.config->>'strategy_fingerprint_sha256'=r.transition->(CASE WHEN r.outcome='COMMITTED' THEN 'next' ELSE 'previous' END)->>'strategy_sha256'
+       )
+       AND (r.outcome='NOT_EXECUTED' OR NOT EXISTS (
+        SELECT 1 FROM v3_cas_audit.runtime_rebind_v1 later
+        WHERE later.epoch_id=r.epoch_id AND later.outcome='COMMITTED' AND later.ordinal>r.ordinal
+       ))
+   ),'{}'::jsonb) ELSE '{}'::jsonb END;$a$;
 BEGIN
  d:=pg_get_functiondef(to_regprocedure('v3_cas_audit.read_paper_release_epoch_v1(text)'));
- IF (length(d)-length(replace(d,anchor,'')))/length(anchor)<>1
-    OR (length(d)-length(replace(d,tail,'')))/length(tail)<>1
- THEN RAISE EXCEPTION 'V3_SAME_SERIES_READER_ANCHOR_HOLD'; END IF;
- EXECUTE replace(replace(d,anchor,replacement),tail,extra);
+ IF current_setting('v3_same_series.migrating_rebind',true) IN ('on','already') THEN
+  prior:=d;
+  IF current_setting('v3_same_series.migrating_rebind',true)='already' THEN
+   IF (length(d)-length(replace(d,resolution_extra,'')))/length(resolution_extra)<>1
+   THEN RAISE EXCEPTION 'V3_SAME_SERIES_READER_RESOLUTION_ANCHOR_HOLD'; END IF;
+   prior:=replace(d,resolution_extra,resolution_anchor);
+  END IF;
+  FOREACH anchor IN ARRAY ARRAY[
+   'x WHERE x.epoch_id=p_epoch_id)',
+   'WHERE x.epoch_id=p_epoch_id ORDER BY ordinal',
+   'rb WHERE rb.epoch_id=p_epoch_id'||chr(10)
+  ] LOOP
+   migrated_anchor:=replace(anchor,'=p_epoch_id',
+    '=p_epoch_id AND '||CASE WHEN left(anchor,2)='rb' THEN 'rb' ELSE 'x' END||'.outcome=''COMMITTED''');
+   IF current_setting('v3_same_series.migrating_rebind',true)='already' THEN
+    IF (length(prior)-length(replace(prior,migrated_anchor,'')))/length(migrated_anchor)<>1
+    THEN RAISE EXCEPTION 'V3_SAME_SERIES_READER_MIGRATION_ANCHOR_HOLD'; END IF;
+    prior:=replace(prior,migrated_anchor,anchor);
+   ELSE
+    IF (length(d)-length(replace(d,anchor,'')))/length(anchor)<>1
+    THEN RAISE EXCEPTION 'V3_SAME_SERIES_READER_MIGRATION_ANCHOR_HOLD'; END IF;
+    d:=replace(d,anchor,migrated_anchor);
+   END IF;
+  END LOOP;
+  IF current_setting('v3_same_series.migrating_rebind',true)='already' THEN
+   IF encode(sha256(convert_to(prior,'UTF8')),'hex') IS DISTINCT FROM
+      current_setting('v3_same_series.predecessor_reader_sha256',true)
+   THEN RAISE EXCEPTION 'V3_SAME_SERIES_READER_MIGRATION_BINDING_HOLD'; END IF;
+   RETURN;
+  END IF;
+ ELSE
+  IF (length(d)-length(replace(d,anchor,'')))/length(anchor)<>1
+     OR (length(d)-length(replace(d,tail,'')))/length(tail)<>1
+  THEN RAISE EXCEPTION 'V3_SAME_SERIES_READER_ANCHOR_HOLD'; END IF;
+  d:=replace(replace(d,anchor,replacement),tail,extra);
+ END IF;
+ IF (length(d)-length(replace(d,resolution_anchor,'')))/length(resolution_anchor)<>1
+ THEN RAISE EXCEPTION 'V3_SAME_SERIES_READER_RESOLUTION_ANCHOR_HOLD'; END IF;
+ EXECUTE replace(d,resolution_anchor,resolution_extra);
  IF NOT EXISTS (SELECT 1 FROM pg_proc p
    WHERE p.oid=to_regprocedure('v3_cas_audit.read_paper_release_epoch_v1(text)')
      AND pg_get_userbyid(p.proowner)='postgres' AND p.prosecdef AND p.provolatile='s'

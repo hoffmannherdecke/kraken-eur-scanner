@@ -32,7 +32,7 @@ param([switch]$PrecommitCloudInventory,[switch]$PostcommitDurableIntent,[string]
  [switch]$PrecommitRestoreCustody,[string]$ReviewedOriginalFenceSha256='',
  [switch]$ForwardT0SignedCurrent,[switch]$PreparedAbortSignedCurrent,
  [switch]$IssuerPrestopSignedCurrent,[switch]$PaperReleaseSignedCurrent,
- [string]$PaperPlanJson='', [string]$PaperReleaseId='')
+ [string]$PaperPlanJson='', [string]$PaperReleaseId='', [hashtable]$RebindResolution)
 if(([int]$PrecommitCloudInventory.IsPresent+[int]$PostcommitDurableIntent.IsPresent+[int]$PrecommitRestoreCustody.IsPresent+[int]$ForwardT0SignedCurrent.IsPresent+[int]$PreparedAbortSignedCurrent.IsPresent+[int]$IssuerPrestopSignedCurrent.IsPresent+[int]$PaperReleaseSignedCurrent.IsPresent) -gt 1){throw 'V3_READER_MODE_CONFLICT'}
 if($PrecommitRestoreCustody -and
    ($ExportSignedPrecommitCloudInventory -or
@@ -56,7 +56,7 @@ if($PaperReleaseSignedCurrent -and
     $PaperReleaseId -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$' -or -not $PaperPlanJson)){
  throw 'V3_PAPER_RELEASE_READER_PINS_REQUIRED'
 }
-if(-not $PaperReleaseSignedCurrent -and ($PaperPlanJson -or $PaperReleaseId)){
+if(-not $PaperReleaseSignedCurrent -and ($PaperPlanJson -or $PaperReleaseId -or $PSBoundParameters.ContainsKey('RebindResolution'))){
  throw 'V3_PAPER_RELEASE_READER_INPUT_OUTSIDE_MODE'
 }
 if($IssuerPrestopSignedCurrent -and $ReviewedNotebookCertificateSha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_ISSUER_PRESTOP_SIGNER_PIN_REQUIRED'}
@@ -155,9 +155,22 @@ if($PaperReleaseSignedCurrent){
  $hash=[Security.Cryptography.SHA256]::Create()
  try{$planSha=([BitConverter]::ToString($hash.ComputeHash($planBytes))).Replace('-','').ToLowerInvariant()}
  finally{$hash.Dispose()}
+ $resolutionFields=@('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')
+ $resolutionSettings=''
+ if($PSBoundParameters.ContainsKey('RebindResolution')){
+  if($null -eq $RebindResolution -or $RebindResolution.Count -ne $resolutionFields.Count){
+   throw 'V3_PAPER_RELEASE_READER_RESOLUTION_BINDING_HOLD'
+  }
+  $resolutionSettings=(foreach($field in $resolutionFields){
+   $pin=[string]$RebindResolution[$field]
+   if($pin -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_PAPER_RELEASE_READER_RESOLUTION_BINDING_HOLD'}
+   "SET LOCAL v3_same_series.read_${field}='$pin';"
+  }) -join [Environment]::NewLine
+ }
  $checks[0].Sql=@"
 SET ROLE v3_cas_audit_reader;
 BEGIN TRANSACTION READ ONLY;
+$resolutionSettings
 SELECT v3_cas_audit.read_paper_release_epoch_v1('$($epoch.epoch_id)')::text;
 COMMIT;
 "@
@@ -494,6 +507,18 @@ foreach ($check in $checks) {
             $wire=($output|Out-String).Trim()
             if($wire.Length -lt 100 -or $wire.Length -gt 4096){throw 'V3_PAPER_RELEASE_READER_WIRE_HOLD'}
             $row=$wire|ConvertFrom-Json -ErrorAction Stop
+            $resolution=$row.PSObject.Properties['rebind_resolution']
+            if($PSBoundParameters.ContainsKey('RebindResolution')){
+                if($null -eq $resolution -or $resolution.Value -isnot [pscustomobject] -or
+                   [string]$resolution.Value.outcome -cnotin @('COMMITTED','NOT_EXECUTED')){
+                    throw 'V3_PAPER_RELEASE_READER_RESOLUTION_UNKNOWN_HOLD'
+                }
+                foreach($field in $resolutionFields){
+                    if([string]$resolution.Value.$field -cne [string]$RebindResolution[$field]){
+                        throw 'V3_PAPER_RELEASE_READER_RESOLUTION_BINDING_HOLD'
+                    }
+                }
+            }elseif($null -ne $resolution){throw 'V3_PAPER_RELEASE_READER_UNREQUESTED_RESOLUTION_HOLD'}
             # The historical CAS commit is not the current runtime commit.
             # Only the exact private audit transition may change that identity.
             $expectedCasCommit=[string]$paperPlan.repo_sha

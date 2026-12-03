@@ -476,3 +476,57 @@ function Confirm-V3PaperOperationCode([string]$Operation,[string]$Commit,[string
  if($answer -cnotmatch '^[0-9]{4}$' -or $answer -cne $code){throw 'V3_ENTRY_OPERATION_CODE_MISMATCH'}
 }
 Export-ModuleMember -Function Confirm-V3PaperOperationCode
+
+function Invoke-V3ReleasePg([string]$Sql,[Security.SecureString]$Password,[string]$Ca,
+ [ValidateSet('postgres','v3_cas_inhibit_issuer_actor','v3_cas_executor_actor')][string]$Actor='postgres') {
+ $exe='C:\Program Files\PostgreSQL\17\bin\psql.exe'
+ $null=Read-V3ReleaseLocalBytes -Path $exe -MaxBytes 67108864
+ $caRoot='system'
+ if($Ca){$null=Read-V3ReleaseLocalBytes -Path $Ca -MaxBytes 65536;$caRoot=[IO.Path]::GetFullPath($Ca)}
+ $start=[Diagnostics.ProcessStartInfo]::new()
+ $start.FileName=$exe
+ $start.Arguments='-X -q -A -t -w -v ON_ERROR_STOP=1 -f -'
+ $start.UseShellExecute=$false;$start.CreateNoWindow=$true
+ $start.RedirectStandardInput=$true;$start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
+ foreach($key in @($start.EnvironmentVariables.Keys)){
+  if([string]$key -match '^PG'){$start.EnvironmentVariables.Remove([string]$key)}
+ }
+ $start.EnvironmentVariables['PGHOST']='aws-1-eu-west-1.pooler.supabase.com'
+ $start.EnvironmentVariables['PGPORT']='5432'
+ $start.EnvironmentVariables['PGDATABASE']='postgres'
+ $start.EnvironmentVariables['PGUSER']=$Actor+'.nlgzjmqgwueojlyqmoru'
+ $start.EnvironmentVariables['PGSSLMODE']='verify-full'
+ $start.EnvironmentVariables['PGSSLROOTCERT']=$caRoot
+ $start.EnvironmentVariables['PGCONNECT_TIMEOUT']='10'
+ $start.EnvironmentVariables['PGAPPNAME']='V3-one-time-release-99'
+ $ptr=[IntPtr]::Zero;$proc=[Diagnostics.Process]::new()
+ try {
+  $ptr=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($Password)
+  $start.EnvironmentVariables['PGPASSWORD']=[Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
+  $proc.StartInfo=$start
+  if(-not $proc.Start()){throw 'V3_RELEASE_PG_START_FAILED'}
+  $out=$proc.StandardOutput.ReadToEndAsync();$err=$proc.StandardError.ReadToEndAsync()
+  $proc.StandardInput.Write($Sql);$proc.StandardInput.Close()
+  if(-not $proc.WaitForExit(60000)){
+   $proc.Kill();throw 'V3_RELEASE_PG_TIMEOUT_OUTCOME_UNKNOWN_NO_RETRY'
+  }
+  $proc.WaitForExit()
+  $output=$out.GetAwaiter().GetResult();$detail=$err.GetAwaiter().GetResult()
+  if($proc.ExitCode -ne 0){
+   $reason='UNSPECIFIED'
+   if($detail -match '(?i)certificate verify failed|certificate verification|root certificate|SSL error|TLS error'){
+    $reason='TLS'
+   }elseif($detail -match '(?i)password authentication failed|no password supplied|tenant or user not found'){
+    $reason='AUTHENTICATION'
+   }elseif($detail -cmatch '(?m)^psql:<stdin>:[0-9]+: ERROR:\s+(V3_(?:SAME_SERIES_(?:AUTHORITY_OR_INPUT|TRANSITION|RUNTIME_PIN|EPOCH|CHAIN|HISTORICAL_ANCHOR|CAS)_HOLD|SAME_SERIES_STALE_OR_UNSAFE_RUNTIME|REBIND_(?:EXPIRED|INSTALLED_DEFINITION_OR_ACL_HOLD)))\s*$'){
+    $reason=$Matches[1]
+   }
+   throw ('V3_RELEASE_PG_FAILED_OUTCOME_UNCONFIRMED_READBACK_REQUIRED_NO_RETRY;REASON='+$reason)
+  }
+  return $output.Trim()
+ }finally {
+  if($ptr -ne [IntPtr]::Zero){[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)}
+  $start.EnvironmentVariables.Remove('PGPASSWORD');$proc.Dispose()
+ }
+}
+Export-ModuleMember -Function Invoke-V3ReleasePg
