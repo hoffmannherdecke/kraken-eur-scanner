@@ -1277,7 +1277,6 @@ class SingleNativeOwnerLauncherTests(unittest.TestCase):
                 "successor_series_id": series_id, "repo_sha": pin,
                 "code_fingerprint_sha256": self.BUNDLE,
                 "strategy_fingerprint_sha256": self.STRATEGY,
-                "independent_decision_reference": "https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-123456789",
             },
             # Strict OS process/task identity fields are MOCK-only here;
             # they cannot grant real independent originalhost authority.
@@ -1942,7 +1941,7 @@ class CompiledRuntimeSnapshotTests(unittest.TestCase):
                     p.write_bytes(old)
                     self.marker.write_bytes(marker)
 
-    def test_binding_and_series_decision_fail_closed(self):
+    def test_binding_and_cms_series_identity_fail_closed(self):
         args = dict(bundle_sha256='b'*64, strategy_sha256='c'*64,
                     repo_sha=self.REPO, series_id=self.SID)
         with patch.object(launcher, '_COMPILED_RUNTIME_BINDING', None):
@@ -1953,8 +1952,16 @@ class CompiledRuntimeSnapshotTests(unittest.TestCase):
             launcher._require_compiled_runtime_binding(args)
             with self.assertRaises(ValueError):
                 launcher._require_compiled_runtime_binding(dict(args, bundle_sha256='d'*64))
+        assignment = {
+            'release_owner': 'https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99',
+            'decision': 'ISSUED_FOR_EXACT_RUNTIME_RELEASE',
+            'successor_series_id': self.SID, 'repo_sha': self.REPO,
+            'code_fingerprint_sha256': 'b'*64,
+            'strategy_fingerprint_sha256': 'c'*64,
+        }
+        launcher.validate_successor_series_assignment(assignment, **args)
         for decision in (None, {}, {'decision': 'PROPOSED_NOT_ISSUED'}):
-            with self.assertRaisesRegex(ValueError, 'issuance'):
+            with self.assertRaisesRegex(ValueError, 'successor-series identity'):
                 launcher.validate_successor_series_assignment(decision, **args)
 
 

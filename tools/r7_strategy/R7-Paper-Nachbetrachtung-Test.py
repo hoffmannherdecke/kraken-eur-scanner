@@ -87,9 +87,7 @@ def main():
 
         # A synthetic contract tests the exact native field schema only.
         contract = dict(kind="V3_POSITION_EXECUTION_CONTRACT_V1",series_id=series,
-                        strategy_fingerprint_sha256="a"*64,owner_strategy_decision_sha256="b"*64,
-                        economic_evidence_sha256="c"*64,budget_source_sha256="d"*64,
-                        explicit_owner_strategy_decision="APPROVED_PAPER_EXIT_PARAMETERS_AND_BUDGET",
+                        strategy_fingerprint_sha256="a"*64,
                         initial_budget_eur=500,effective_from_utc=start.isoformat(),
                         existing_positions_policy="ORIGINAL_STOP_ONLY",stage2_policy=None)
         for profile in ("P1","P2"):

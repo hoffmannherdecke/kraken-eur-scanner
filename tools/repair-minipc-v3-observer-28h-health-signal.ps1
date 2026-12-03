@@ -105,6 +105,8 @@ if((Test-Path $backupPath) -or (Test-Path $receiptPath)){
 }
 # First preserve the original plan bytes in a CREATE_NEW backup, never
 # change created_at_utc/until_utc/Windows task cadence or any other hash.
+Import-Module (Join-Path $PSScriptRoot 'v3-one-time-release-authorization.psm1') -ErrorAction Stop
+Confirm-V3PaperOperationCode 'RepairObserver' $head $taskName
 $stream=[System.IO.File]::Open($backupPath,[System.IO.FileMode]::CreateNew,
  [System.IO.FileAccess]::Write,[System.IO.FileShare]::None)
 try{$stream.Write($oldBytes,0,$oldBytes.Length);$stream.Flush($true)}

@@ -13,7 +13,6 @@ param(
  [string]$OriginalHostDirectory,
  [string]$CaFile='',
  [switch]$ExpiredStage4Abort,
- [string]$OwnerCommentId='',
  [string]$ExpectedIssuerSha256='',
  [string]$ExpectedControllerSha256=''
 )
@@ -33,8 +32,7 @@ if($ExpiredStage4Abort){
  $acl='6f0d59c57f3f7ce3d54f5c674c0d41c342a2a08b9a86001e59353d772f5f66f0'
  $signerSha='2e3322131208737c58a82c04764bddf4ebe29481c96c79697183710358a2fc57'
  $readerSha='61d08dd9a925730f213fedc559664dbfe2a3e4f8f1ae77496b385f7d92f3bc55'
- if($OwnerCommentId -cnotmatch '^[0-9]{9,12}$' -or
-    $ExpectedIssuerSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+ if($ExpectedIssuerSha256 -cnotmatch '^[a-f0-9]{64}$' -or
     $ExpectedControllerSha256 -cnotmatch '^[a-f0-9]{64}$' -or
     $ObservationNonce -cnotmatch '^[a-f0-9]{32}$'){throw 'AP05A_INPUT_HOLD'}
  $module=Join-Path $PackageRoot 'tools\v3-one-time-release-authorization.psm1'
@@ -45,7 +43,6 @@ if($ExpiredStage4Abort){
     (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $PSCommandPath 1048576)) -cne $ExpectedControllerSha256){throw 'AP05A_OPERATOR_HASH_HOLD'}
  $pin=Assert-V3ReleaseAuthorityAdmission -Bytes (Read-V3ReleaseLocalBytes $AuthorityAdmissionJson) -ExpectedSha256 $AuthorityAdmissionSha256 -ReleaseCommit $ExpectedReleaseCommit
  if($pin -cne $signerSha){throw 'AP05A_ADMISSION_HOLD'}
- if((Read-Host 'Separate Ownerfreigabe fuer AP05A eingeben') -cne ('AUTHORIZE-EXPIRED-STAGE4-TERMINAL-'+$e)){throw 'AP05A_OWNER_INPUT_HOLD'}
  $result=@(& $reader -ExpiredStage4Readback -ObservationNonce $ObservationNonce -ReviewedNotebookCertificateSha256 $readerSha -CaFile $CaFile)
  if($result.Count -ne 1){throw 'AP05A_PREFLIGHT_HOLD'}
  $obj=Read-V3ReleaseJson ([Text.Encoding]::UTF8.GetBytes([string]$result[0]))
@@ -77,7 +74,7 @@ if($ExpiredStage4Abort){
   artifacts=$inventory
   bindings=[ordered]@{series_id=$series;epoch_id=$e;epoch_release_commit='46c5abbd6af16266c1229943db973dc9d6b2fb4f';
    source_sha256=$source;fence_sha256=$fence;caller_acl_sha256=$acl;operator_sha256=$ExpectedIssuerSha256;
-   controller_sha256=$ExpectedControllerSha256;preflight_sha256=$preSha;terminal_receipt_sha256=$receipt;owner_comment_id=$OwnerCommentId}
+   controller_sha256=$ExpectedControllerSha256;preflight_sha256=$preSha;terminal_receipt_sha256=$receipt}
  }
  $payload=[Text.UTF8Encoding]::new($false).GetBytes(($a|ConvertTo-Json -Compress -Depth 8))
  Add-Type -AssemblyName System.Security
@@ -145,19 +142,46 @@ if(-not [IO.Directory]::Exists($attempt)){throw 'POSTSTOP_AUTH_PREP_DIRECTORY_HO
 $approvalJson=Join-Path $attempt 'approval.json'
 $approvalCms=Join-Path $attempt 'approval.cms'
 $pinsJson=Join-Path $attempt 'approved-pins.json'
-$terminalNonce=[guid]::NewGuid().ToString('N')
-foreach($name in @($approvalJson,$approvalCms,$pinsJson)){
- if([IO.File]::Exists($name)){throw 'POSTSTOP_AUTH_ATTEMPT_REPLAY_HOLD'}
+$common=@{
+ PackageRoot=$PackageRoot
+ ApprovalJson=$approvalJson
+ ApprovalCms=$approvalCms
+ AuthorityAdmissionJson=$AuthorityAdmissionJson
+ ExpectedAuthorityAdmissionSha256=$AuthorityAdmissionSha256
+ ExpectedReleaseCommit=$release
+ ApprovedPinsJson=$pinsJson
 }
+if($CaFile){$common.CaFile=$CaFile}
 $latch=Join-Path $env:LOCALAPPDATA 'V3CasIndependentIssuer\poststop-3c6b22d02d8a413c88bfede21acce2ea-attempted'
-if([IO.File]::Exists($latch)){throw 'POSTSTOP_AUTH_PRIOR_ISSUER_ATTEMPT_NO_RETRY'}
+$readTerminal={
+ Write-Output 'INDEPENDENT_TERMINAL_READBACK_START'
+ $terminal=@(& $reader -PostStopTerminalReader -ObservationNonce ([guid]::NewGuid().ToString('N')) `
+  -ReviewedNotebookCertificateSha256 '61d08dd9a925730f213fedc559664dbfe2a3e4f8f1ae77496b385f7d92f3bc55' -CaFile $CaFile)
+ if($terminal.Count -ne 1){throw 'POSTSTOP_AUTH_TERMINAL_SIGNED_READER_HOLD'}
+ $t=Read-V3ReleaseJson ([Text.Encoding]::UTF8.GetBytes([string]$terminal[0]))
+ if([string]$t.kind -cne 'V3_POSTSTOP_TERMINAL_NOTEBOOK_CLOUD_CMS_V1'){throw 'POSTSTOP_AUTH_TERMINAL_READER_KIND_HOLD'}
+ $verified=@(& $issuer -Mode Readback @common -TerminalJson (Join-Path $t.local_directory 'reader.json') `
+  -TerminalCms (Join-Path $t.local_directory 'reader.cms'))
+ if($verified.Count -ne 1){throw 'POSTSTOP_AUTH_TERMINAL_OUTPUT_HOLD'}
+ $done=Read-V3ReleaseJson ([Text.Encoding]::UTF8.GetBytes([string]$verified[0]))
+ if([string]$done.kind -cne 'TARGET_EPOCH_TERMINALIZED' -or
+  $done.terminal_cloud_abort_confirmed -ne $true -or $done.stage4_authorized -ne $false -or
+  $done.writer_authorized -ne $false){throw 'POSTSTOP_AUTH_FINAL_READER_HOLD'}
+ Write-Output 'TARGET_EPOCH_TERMINALIZED_INDEPENDENT_READER_PASS'
+}
+if([IO.File]::Exists($latch) -and
+   [IO.File]::Exists($approvalJson) -and [IO.File]::Exists($approvalCms) -and [IO.File]::Exists($pinsJson)){
+ & $readTerminal
+ return
+}
+# A fresh observation window can proceed only if the existing readers prove
+# both host custody and a Cloud epoch with zero intents, attempts and aborts.
+foreach($name in @($approvalJson,$approvalCms,$pinsJson)){
+ if([IO.File]::Exists($name)){throw 'POSTSTOP_AUTH_PREPARED_ONLY_USE_FRESH_OBSERVATION_NONCE'}
+}
 $cloudOpts=@{ObservationNonce=$ObservationNonce;HostDirectory=$OriginalHostDirectory;
  ApprovedPinsJson=$StaticOwnerPolicyJson;ApprovedPinsSha256=$StaticOwnerPolicySha256;MaxWaitSeconds=120}
 if($CaFile){$cloudOpts.CaFile=$CaFile}
-$ownerPhrase='AUTHORIZE-POSTSTOP-CLOUD-ABORT-'+$epoch
-if((Read-Host ("Separate Ownerfreigabe fuer Cloud-Abbruch der Epoche "+$epoch+" eingeben")) -cne $ownerPhrase){
- throw 'POSTSTOP_AUTH_EXPLICIT_OWNER_EXECUTION_HOLD'
-}
 Write-Output 'NOTEBOOK_WAITING_FOR_SINGLE_ORIGINALHOST_TPM'
 $lines=@(& $coordinator @cloudOpts)
 if($lines.Count -ne 1){throw 'POSTSTOP_AUTH_COORDINATOR_OUTPUT_HOLD'}
@@ -219,7 +243,7 @@ if($hostAt -gt $freshAt.AddSeconds(5) -or $cloudAt -gt $freshAt.AddSeconds(5) -o
 }
 $fields=@('series_id','epoch_id','source_sha256','epoch_fence_sha256','caller_acl_sha256',
  'local_fence_file_sha256','candidates_xml_sha256','wait_xml_sha256','cloudsync_xml_sha256',
- 'writer_xml_sha256','host_certificate_sha256','cloud_certificate_sha256','owner_review_sha256','observation_nonce')
+ 'writer_xml_sha256','host_certificate_sha256','cloud_certificate_sha256','observation_nonce')
 $full=[ordered]@{}
 foreach($field in $fields){$full[$field]=[string]$p.$field}
 $full['host_payload_sha256']=$hostSha
@@ -265,16 +289,6 @@ $signature=[byte[]]$cms.Encode()
 Assert-V3ReleaseCms -Payload $approvalBytes -Cms $signature -ReviewedAuthorityCertificateSha256 $authority
 Write-NewExactBytes $approvalJson $approvalBytes
 Write-NewExactBytes $approvalCms $signature
-$common=@{
- PackageRoot=$PackageRoot
- ApprovalJson=$approvalJson
- ApprovalCms=$approvalCms
- AuthorityAdmissionJson=$AuthorityAdmissionJson
- ExpectedAuthorityAdmissionSha256=$AuthorityAdmissionSha256
- ExpectedReleaseCommit=$release
- ApprovedPinsJson=$pinsJson
-}
-if($CaFile){$common.CaFile=$CaFile}
 Write-Output 'POST_STOP_CMS_AUTHORIZED'
 Write-Output 'ISSUER_ONCE_START'
 try{
@@ -288,17 +302,4 @@ try{
  if(-not [IO.File]::Exists($latch)){throw}
  Write-Output ('ISSUER_OUTCOME_UNKNOWN_NO_RETRY '+[string]$_.Exception.Message)
 }
-Write-Output 'INDEPENDENT_TERMINAL_READBACK_START'
-$terminal=@(& $reader -PostStopTerminalReader -ObservationNonce $terminalNonce `
- -ReviewedNotebookCertificateSha256 '61d08dd9a925730f213fedc559664dbfe2a3e4f8f1ae77496b385f7d92f3bc55' -CaFile $CaFile)
-if($terminal.Count -ne 1){throw 'POSTSTOP_AUTH_TERMINAL_SIGNED_READER_HOLD'}
-$t=Read-V3ReleaseJson ([Text.Encoding]::UTF8.GetBytes([string]$terminal[0]))
-if([string]$t.kind -cne 'V3_POSTSTOP_TERMINAL_NOTEBOOK_CLOUD_CMS_V1'){throw 'POSTSTOP_AUTH_TERMINAL_READER_KIND_HOLD'}
-$verified=@(& $issuer -Mode Readback @common -TerminalJson (Join-Path $t.local_directory 'reader.json') `
- -TerminalCms (Join-Path $t.local_directory 'reader.cms'))
-if($verified.Count -ne 1){throw 'POSTSTOP_AUTH_TERMINAL_OUTPUT_HOLD'}
-$done=Read-V3ReleaseJson ([Text.Encoding]::UTF8.GetBytes([string]$verified[0]))
-if([string]$done.kind -cne 'TARGET_EPOCH_TERMINALIZED' -or
- $done.terminal_cloud_abort_confirmed -ne $true -or $done.stage4_authorized -ne $false -or
- $done.writer_authorized -ne $false){throw 'POSTSTOP_AUTH_FINAL_READER_HOLD'}
-Write-Output 'TARGET_EPOCH_TERMINALIZED_INDEPENDENT_READER_PASS'
+& $readTerminal

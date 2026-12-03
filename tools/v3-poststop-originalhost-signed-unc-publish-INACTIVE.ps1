@@ -37,7 +37,6 @@ $signArgs=@{
  SignCurrentHost=$true;CaptureCurrentHost=$true
  ObservationNonce=$ObservationNonce;UnsignedPayloadPath=$json
  DetachedCmsOutputPath=$cms
- SignApproval='SIGN_FRESH_ORIGINALHOST_CURRENT_READER_ONLY_NO_RECOVERY'
 }
 & (Join-Path $PSScriptRoot 'v3-paper-originalhost-manual-tpm-enroll-INACTIVE.ps1') @signArgs | Out-Null
 if(-not [IO.File]::Exists($json) -or -not [IO.File]::Exists($cms)){

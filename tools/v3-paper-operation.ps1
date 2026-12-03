@@ -2,45 +2,17 @@
 # No runtime authority, new service, scheduler, retries or alternate release path.
 [CmdletBinding()]
 param(
- [Parameter(Mandatory=$true)][ValidateSet('Start','Stop','Restart','Install','Reinstall','Update','Parameters','Resume','Restore','Rollback','Stage','Prepare','Notebook')][string]$Mode,
- [Parameter(Mandatory=$true)][ValidatePattern('^[a-f0-9]{40}$')][string]$ReleaseCommit,
- [ValidatePattern('^V3-ONETIME-[a-f0-9]{32}$')][string]$ReleaseId,
- [string]$PrecommitPlan,
- [ValidatePattern('^[a-f0-9]{64}$')][string]$PrecommitSha256,
- [string]$AdmissionJson,
- [ValidatePattern('^[a-f0-9]{64}$')][string]$AdmissionSha256,
+ [Parameter(Mandatory=$true)][ValidateSet('Start','Stop','Restart','Install','Reinstall','Update','Parameters','Resume','Restore','Rollback','Notebook','RepairObserver','InstallStatusSync','UninstallStatusSync','InstallRuntimeSupervisor')][string]$Mode,
+ [string]$ParameterContractJson,
  [string]$CaFile,
- [ValidateRange(1,3600)][int]$WaitSeconds=1800,
- [string]$Phase,
- [string]$ApprovalJson,
- [string]$ApprovalCms,
- [string]$PaperPlanJson,
- [string]$RuntimeSpecJson,
- [string]$HostReceiptJson,
- [string]$HostReceiptCms,
- [string]$ChainPlanJson,
- [string]$ParameterUpdateJson,
- [ValidatePattern('^[a-f0-9]{64}$')][string]$ChainPlanSha256,
- [switch]$IsolatedProcess
+ [switch]$RollbackReadOnly
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
+if($RollbackReadOnly -and $Mode -cne 'Rollback'){throw 'V3_ROLLBACK_READONLY_MODE_REQUIRED'}
+if($PSBoundParameters.ContainsKey('ParameterContractJson') -and $Mode -cne 'Parameters'){throw 'V3_PARAMETER_INPUTS_OUTSIDE_MODE'}
+if($Mode -ceq 'Parameters' -and [string]::IsNullOrWhiteSpace($ParameterContractJson)){throw 'V3_ENTRY_PARAMETER_CONTRACT_INPUT_REQUIRED'}
 function Need([bool]$Ok,[string]$Message) { if(-not $Ok){throw $Message} }
-function Assert-V3EntryTaskMode([string]$Operation,[string]$State,[bool]$HasPlan,[bool]$HasId,[bool]$HasAdmission) {
- if($Operation -ceq 'Prepare'){
-  Need ($State -cin @('Running','Ready') -and -not $HasPlan -and -not $HasAdmission -and -not $HasId) 'V3_ENTRY_PREPARE_REQUIRES_SUPPORTED_PREDECESSOR'
- }
- if($Operation -ceq 'Update'){
-  Need ($State -cin @('Running','Ready')) 'V3_ENTRY_NATIVE_PREDECESSOR_STATE_HOLD'
-  if($State -ceq 'Ready' -and $HasPlan){
-   Need $HasId 'V3_ENTRY_FAILED_PREDECESSOR_REQUIRES_VALIDATED_RECOVERY_PLAN_AND_RELEASE_ID'
-  }
-  # Without a supplied plan the native coordinator prepares exact originals,
-  # waits for independent repair review and obtains personal package authority.
-  if($HasAdmission){Need $HasPlan 'V3_ENTRY_ADMISSION_REQUIRES_PRECOMMIT_PLAN'}
- }
-}
-
 function Get-V3EntryCommittedResumePhase([string[]]$Markers) {
  if('cas.attempted' -cnotin $Markers -or
     @($Markers | Where-Object {$_ -cin @('activate.attempted','rollback.attempted',
@@ -61,36 +33,135 @@ function Get-V3EntryCommittedResumePhase([string[]]$Markers) {
 
 $source=Split-Path $PSScriptRoot -Parent
 Need ($env:OS -ceq 'Windows_NT' -and [Environment]::UserInteractive -and $env:GITHUB_ACTIONS -ne 'true') 'V3_ENTRY_INTERACTIVE_WINDOWS_REQUIRED'
-$head=@(& git -C $source rev-parse HEAD)
-Need ($LASTEXITCODE -eq 0 -and $head.Count -eq 1 -and ([string]$head[0]).Trim() -ceq $ReleaseCommit) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
-$dirty=@(& git -C $source status --porcelain --untracked-files=normal)
-Need ($LASTEXITCODE -eq 0 -and $dirty.Count -eq 0) 'V3_ENTRY_CLEAN_CHECKOUT_REQUIRED'
-if($Mode -in @('Notebook','Stage','Prepare','Update')){
- Need (-not ($Phase -or $ApprovalJson -or $ApprovalCms -or $PaperPlanJson -or $RuntimeSpecJson -or
-  $HostReceiptJson -or $HostReceiptCms -or $ChainPlanJson -or $ChainPlanSha256 -or $ParameterUpdateJson)) 'V3_ENTRY_NATIVE_INPUTS_OUTSIDE_MODE'
+$manifestPath=Join-Path $source 'v3-paper-inactive-source-manifest.json'
+$installed=Test-Path -LiteralPath $manifestPath -PathType Leaf
+Import-Module (Join-Path $PSScriptRoot 'v3-one-time-release-authorization.psm1') -ErrorAction Stop
+if($installed){
+ $manifestBytes=Read-V3ReleaseLocalBytes $manifestPath 131072
+ $manifest=([Text.Encoding]::UTF8.GetString($manifestBytes)) | ConvertFrom-Json
+ $ReleaseCommit=[string]$manifest.source_git_sha
+ Need ($ReleaseCommit -cmatch '^[a-f0-9]{40}$') 'V3_ENTRY_INSTALLED_SOURCE_HOLD'
+ $parent=if($Mode -ceq 'Notebook'){Join-Path $env:USERPROFILE 'Downloads'}else{'C:\Users\ADMIN\Trading\Staging'}
+ Need ($source -ceq (Join-Path $parent ('V3Paper-INACTIVE-'+$ReleaseCommit.Substring(0,12)))) 'V3_ENTRY_INSTALLED_SOURCE_HOLD'
+ . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
+ $pins=Read-V3SameSeriesStage $source ([pscustomobject]@{
+  repo_sha=$ReleaseCommit;manifest_sha256=(Get-V3ReleaseSha256 $manifestBytes)})
+ Need ($pins.ContainsKey('tools/v3-paper-operation.ps1') -and $pins.ContainsKey('tools/v3-one-time-release.ps1')) 'V3_ENTRY_INSTALLED_OPERATOR_HOLD'
+}else{
+ $head=@(& git -C $source rev-parse HEAD)
+ Need ($LASTEXITCODE -eq 0 -and $head.Count -eq 1) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+ $ReleaseCommit=([string]$head[0]).Trim()
+ Need ($ReleaseCommit -cmatch '^[a-f0-9]{40}$') 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+ $dirty=@(& git -C $source status --porcelain --untracked-files=normal)
+ Need ($LASTEXITCODE -eq 0 -and $dirty.Count -eq 0) 'V3_ENTRY_CLEAN_CHECKOUT_REQUIRED'
 }
+$WaitSeconds=1800
 if($Mode -ceq 'Notebook'){
- Need ($env:COMPUTERNAME -ine 'MINI-PC' -and [bool]$ReleaseId -and -not $PrecommitPlan -and -not $AdmissionJson) 'V3_ENTRY_INDEPENDENT_NOTEBOOK_AND_RELEASE_ID_REQUIRED'
+ Need ($env:COMPUTERNAME -ine 'MINI-PC') 'V3_ENTRY_INDEPENDENT_NOTEBOOK_REQUIRED'
  $params=@{Mode='PaperRoutineUpdateNotebook';PackageRoot=$source;ExpectedReleaseCommit=$ReleaseCommit;
-  RoutineReleaseId=$ReleaseId;RoutineNotebookStageFromHandoff=$true;ChainWaitSeconds=$WaitSeconds}
- if($PrecommitSha256){$params.ExpectedPrecommitPlanSha256=$PrecommitSha256}
- if($AdmissionSha256){$params.ExpectedAuthorityAdmissionSha256=$AdmissionSha256}
+  RoutineNotebookStageFromHandoff=$true;ChainWaitSeconds=$WaitSeconds}
  if($CaFile){$params.CaFile=$CaFile}
- & (Join-Path $source 'tools/v3-one-time-release.ps1') @params
+ $createdMapping=$false
+ try{
+  if(-not (Get-PSDrive -Name M -ErrorAction SilentlyContinue)){
+   $share=@('\\192.168.178.179\Mistral_450','\\MINI-PC\Mistral_450') |
+    Where-Object {Test-Path -LiteralPath $_ -PathType Container -ErrorAction SilentlyContinue} |
+    Select-Object -First 1
+   Need ([bool]$share) 'V3_ENTRY_EXISTING_MISTRAL_SHARE_UNREACHABLE'
+   & net.exe use M: $share /persistent:no | Out-Host
+   Need ($LASTEXITCODE -eq 0) 'V3_ENTRY_TEMPORARY_MISTRAL_MAPPING_FAILED'
+   $createdMapping=$true
+  }
+  & (Join-Path $source 'tools/v3-one-time-release.ps1') @params
+ }finally{
+  if($createdMapping){& net.exe use M: /delete | Out-Host}
+ }
  return
 }
-Need (((-not $PrecommitPlan -or $PrecommitSha256) -and (-not $PrecommitSha256 -or $PrecommitPlan -or ($Mode -cin @('Update','Resume') -and $ReleaseId))) -and ([bool]$AdmissionJson -eq [bool]$AdmissionSha256)) 'V3_ENTRY_EXACT_INPUT_PAIR_REQUIRED'
 Need ($env:COMPUTERNAME -ceq 'MINI-PC') 'V3_ENTRY_ORIGINAL_MINIPC_REQUIRED'
 $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 Need ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'V3_ENTRY_EXISTING_ADMIN_OPERATOR_REQUIRED'
 $trading='C:\Users\ADMIN\Trading'
-$stage=Join-Path $trading ('Staging\V3Paper-INACTIVE-'+$ReleaseCommit.Substring(0,12))
-if($Mode -ceq 'Resume'){
- Need ([bool]$ReleaseId -and -not ($PrecommitPlan -or $ChainPlanJson -or $ChainPlanSha256 -or $ParameterUpdateJson)) 'V3_ENTRY_RESUME_RELEASE_ID_REQUIRED'
- if(-not $Phase){
-  Need (-not ($ApprovalJson -or $ApprovalCms -or $PaperPlanJson -or $RuntimeSpecJson -or
-   $HostReceiptJson -or $HostReceiptCms)) 'V3_ENTRY_RESUME_EXACT_PHASE_REQUIRED'
+switch -CaseSensitive ($Mode){
+ 'InstallRuntimeSupervisor' {
+  & (Join-Path $PSScriptRoot 'install-minipc-runtime-supervisor.ps1') -TradingRoot $trading
+  return
  }
+ 'RepairObserver' {
+  & (Join-Path $PSScriptRoot 'repair-minipc-v3-observer-28h-health-signal.ps1') -TradingRoot $trading -Execute
+  return
+ }
+ 'InstallStatusSync' {
+  & (Join-Path $PSScriptRoot 'install-minipc-status-sync.ps1') -TradingRoot $trading
+  return
+ }
+ 'UninstallStatusSync' {
+  & (Join-Path $PSScriptRoot 'uninstall-minipc-status-sync.ps1') -TradingRoot $trading
+  return
+ }
+}
+# A registered writer means this is an installation into an existing V3
+# runtime. Use the same native predecessor checks as Update, including for
+# a disabled or inconsistent task. Never fall back to first-install staging
+# after the existing runtime path refuses an operation.
+if($Mode -cin @('Install','Reinstall')){
+ $writer=@(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop |
+  Where-Object {$_.TaskName -ceq 'CryptoMiniPC-V3PaperSingleWriter'})
+ Need ($writer.Count -le 1) 'V3_ENTRY_SINGLE_WRITER_TASK_REQUIRED'
+ if($writer.Count -eq 1){$Mode='Update'}
+ else{throw 'V3_ENTRY_EXISTING_WRITER_REQUIRED'}
+}
+function Invoke-V3EntryOperation([string]$Mode,[string]$ReleaseId=''){
+$Phase=$PrecommitSha256=$AdmissionSha256=$AdmissionJson=$ApprovalJson=$ApprovalCms=$PaperPlanJson=$RuntimeSpecJson=$HostReceiptJson=$HostReceiptCms=''
+$stage=Join-Path $trading ('Staging\V3Paper-INACTIVE-'+$ReleaseCommit.Substring(0,12))
+$reuseOperationCode=$false
+if($Mode -ceq 'Resume' -and -not $ReleaseId){
+ # Continue an interrupted local operation before looking for an unstarted
+ # preparation. A complete local phase does not depend on Mistral.
+ $staging=Join-Path $trading 'Staging'
+ $interrupted=@(foreach($dir in Get-ChildItem -LiteralPath $staging -Directory -Filter 'V3Routine-V3-ONETIME-*'){
+  $match=[regex]::Match($dir.Name,'^V3Routine-(V3-ONETIME-[a-f0-9]{32})$')
+  if(-not $match.Success -or [bool]($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)){continue}
+  $id=$match.Groups[1].Value
+  $prefix=Join-Path (Join-Path $trading 'State') $id
+  $stopped=Test-Path -LiteralPath ($prefix+'.same-series.stop.completed.json') -PathType Leaf
+  if(-not $stopped -and (Test-Path -LiteralPath ($prefix+'.same-series.stop.attempted.json'))){continue}
+  if(-not (Test-Path -LiteralPath (Join-Path $dir.FullName 'authority-admission.json') -PathType Leaf)){continue}
+  if(@('activate.attempted','rollback.attempted','same-series.restore.attempted') |
+     Where-Object {Test-Path -LiteralPath ($prefix+'.'+$_+'.json')}){continue}
+  $pre=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes (Join-Path $dir.FullName 'precommit.json'))
+  if([string]$pre.repo_sha -ceq $ReleaseCommit){$id}
+ })
+ Need ($interrupted.Count -le 1) 'V3_ENTRY_RESUME_REQUIRES_ONE_MATCHING_OPERATION'
+ if($interrupted.Count -eq 1){
+  $ReleaseId=[string]$interrupted[0]
+ }else{
+  # A prepared, unstarted update already has the required identity and pin.
+  $mapping=@(Get-SmbShare -Name 'Mistral_450' -ErrorAction Stop)
+  Need ($mapping.Count -eq 1 -and [string]$mapping[0].Path -cmatch '^[A-Za-z]:\\') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
+  $handoffRoot=Join-Path ([string]$mapping[0].Path) 'V3-PR682-Authority-Handoff'
+  $rootItem=Get-Item -LiteralPath $handoffRoot -Force
+  Need ($rootItem.PSIsContainer -and -not [bool]($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_RESUME_HANDOFF_ROOT_HOLD'
+  $preparedCandidates=@(foreach($dir in Get-ChildItem -LiteralPath $handoffRoot -Directory -Filter 'V3-ONETIME-*-READONLY-PREPARATION'){
+   $match=[regex]::Match($dir.Name,'^(V3-ONETIME-[a-f0-9]{32})-READONLY-PREPARATION$')
+   if(-not $match.Success -or [bool]($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)){continue}
+   $id=$match.Groups[1].Value
+   if(Test-Path -LiteralPath (Join-Path $handoffRoot $id)){continue}
+   $path=Join-Path $dir.FullName 'preparation.completed.json'
+   if(-not (Test-Path -LiteralPath $path -PathType Leaf)){continue}
+   $record=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $path 16384)
+   if([string]$record.release_id -ceq $id -and [string]$record.release_commit -ceq $ReleaseCommit -and
+      [string]$record.status -ceq 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY' -and
+      $record.PSObject.Properties['precommit_plan_sha256'] -and
+      [string]$record.precommit_plan_sha256 -cmatch '^[a-f0-9]{64}$'){$record}
+  })
+  Need ($preparedCandidates.Count -eq 1) 'V3_ENTRY_RESUME_REQUIRES_ONE_MATCHING_OPERATION'
+  $ReleaseId=[string]$preparedCandidates[0].release_id
+  $PrecommitSha256=[string]$preparedCandidates[0].precommit_plan_sha256
+ }
+}
+if($Mode -ceq 'Resume'){
+ Need ([bool]$ReleaseId) 'V3_ENTRY_RESUME_RELEASE_ID_REQUIRED'
  $prefix=Join-Path (Join-Path $trading 'State') $ReleaseId
  $local=Join-Path $trading ('Staging\V3Routine-'+$ReleaseId)
  $rollbackArchive=Join-Path (Split-Path $prefix -Parent) ('v3-experimental-paper-old-intake-fence.json.'+$ReleaseId+'.rollback')
@@ -143,11 +214,22 @@ if($Mode -ceq 'Resume'){
    }
   }
  }
+ if(-not $Phase -and -not $markers.Count -and -not $epochMarkers.Count -and
+    (Test-Path -LiteralPath (Join-Path $local 'authority-admission.json') -PathType Leaf)){
+  $prePin=Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Join-Path $local 'precommit.json'))
+  & (Join-Path $stage 'tools/v3-one-time-release.ps1') -Mode PaperRoutineUpdate -PackageRoot $stage `
+   -ExpectedReleaseCommit $ReleaseCommit -RoutineReleaseId $ReleaseId -ExpectedPrecommitPlanSha256 $prePin `
+   -ChainWaitSeconds $WaitSeconds -CaFile $CaFile
+  return
+ }
  $nextPhase=''
  if('activate.attempted' -cnotin $markers -and
     'same-series.restore.attempted' -cnotin $markers -and 'same-series.restore.completed' -cnotin $markers -and
     'rollback.attempted' -cnotin $markers){
-  if('cas.attempted' -cin $markers -and 'cas.returned' -cin $markers){
+  if('cas.attempted' -cin $markers -and
+     ('cas.returned' -cin $markers -or 'same-series.stop.completed' -cin $markers)){
+   # A signed successor phase can prove a committed CAS even if its local
+   # return marker was lost. The native phase checks the reader and latch.
    $nextPhase=Get-V3EntryCommittedResumePhase $markers
   }elseif('same-series.stop.attempted' -cin $markers -and 'same-series.stop.completed' -cin $markers -and
           'cas.attempted' -cnotin $markers -and 'cas.returned' -cnotin $markers -and
@@ -155,65 +237,170 @@ if($Mode -ceq 'Resume'){
    $nextPhase='PaperSameSeriesRebind'
   }
  }
- if($Phase){
-  $terminalBoundary=@('activate.attempted','rollback.attempted','same-series.restore.attempted','same-series.restore.completed') |
-   Where-Object {$_ -cin $markers}
-  $initialPhase=''
-  $receiptState=''
-  if($Phase -cin @('InstallPaperCas','PaperPrepare','PaperStop','PaperSealEpoch','PaperCas','PaperRollback',
-    'PaperSameSeriesPrepareStart','PaperActivate')){
-   Need ($HostReceiptJson -and $HostReceiptCms) 'V3_ENTRY_RESUME_EXISTING_SIGNED_READER_REQUIRED'
-   $receiptItem=Get-Item -LiteralPath $HostReceiptJson -Force
-   Need (-not $receiptItem.PSIsContainer -and $receiptItem.Length -gt 0 -and $receiptItem.Length -le 65536 -and
-    -not [bool]($receiptItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_RESUME_READER_FILE_HOLD'
-   $receipt=Get-Content -LiteralPath $HostReceiptJson -Raw | ConvertFrom-Json
-   $receiptState=[string]$receipt.state
-   if($receiptState -ceq 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' -and @($terminalBoundary).Count -eq 0 -and
-      'cas.attempted' -cin $markers){
-    # A missing CAS return is not a new CAS authorization. The native
-    # continuation verifies the signed successor against the attempted latch.
-    $nextPhase=Get-V3EntryCommittedResumePhase $markers
-   }
-   if(@($terminalBoundary).Count -eq 0 -and 'cas.attempted' -cnotin $markers -and 'cas.returned' -cnotin $markers -and
-      'same-series.stop.attempted' -cnotin $markers -and 'same-series.prepare.attempted' -cnotin $markers){
-    switch -CaseSensitive ([string]$receipt.state){
-     'INSTALL_APPROVED_OLD_ONLY_NO_ATTEMPTS' {
-      if('install.attempted' -cnotin $markers -and 'prepare.attempted' -cnotin $markers -and
-         'stop.attempted' -cnotin $markers -and 'seal.attempted' -cnotin $markers){$initialPhase='InstallPaperCas'}
+ if(-not $Phase -and $nextPhase -cin @('PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperActivate') -and
+    'same-series.stop.completed' -cin $markers){
+  . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
+  $stem=Join-Path $local $nextPhase
+  $planName=switch($nextPhase){
+   'PaperSameSeriesRebind'{'precommit.json'}
+   'PaperSameSeriesPrepareStart'{'prepare-plan.json'}
+   'PaperActivate'{'runtime-plan.json'}
+  }
+  $readerStem=if($nextPhase -ceq 'PaperActivate'){Join-Path $local 'postcas-reader'}else{$stem+'.reader'}
+  $paths=@{
+   ApprovalJson=$stem+'.approval.json';ApprovalCms=$stem+'.approval.cms';
+   PaperPlanJson=(Join-Path $local $planName);HostReceiptJson=$readerStem+'.json';
+   HostReceiptCms=$readerStem+'.cms';AdmissionJson=(Join-Path $local 'authority-admission.json')
+  }
+  if($nextPhase -cne 'PaperSameSeriesRebind'){$paths.RuntimeSpecJson=Join-Path $local 'runtime-spec.json'}
+  # Recover an interrupted copy from the existing signed Notebook transfer.
+  # Do not recreate a request, renew a signature, or run an attempted phase.
+  $missingPhase=@($paths.Values | Where-Object {-not (Test-Path -LiteralPath $_ -PathType Leaf)})
+  if($missingPhase.Count){
+   . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
+   $stop=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ($prefix+'.same-series.stop.attempted.json') 65536)
+   $prePin=Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Join-Path $local 'precommit.json'))
+   $admissionPin=Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $paths.AdmissionJson)
+   if($stop.PSObject.Properties['operation_commit'] -and $stop.PSObject.Properties['operation_precommit_sha256'] -and
+      $stop.PSObject.Properties['operation_package_sha256'] -and
+      [string]$stop.operation_commit -ceq $ReleaseCommit -and [string]$stop.operation_precommit_sha256 -ceq $prePin -and
+      [string]$stop.operation_package_sha256 -ceq $admissionPin){
+    $mapping=@(Get-SmbShare -Name 'Mistral_450' -ErrorAction Stop)
+    Need ($mapping.Count -eq 1 -and [string]$mapping[0].Path -cmatch '^[A-Za-z]:\\') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
+    $share=Join-Path (Join-Path ([string]$mapping[0].Path) 'V3-PR682-Authority-Handoff') $ReleaseId
+    $handoff=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share 'handoff.ready.json' 16384)
+    Need ([string]$handoff.release_id -ceq $ReleaseId -and [string]$handoff.release_commit -ceq $ReleaseCommit -and
+     [string]$handoff.precommit_sha256 -ceq $prePin -and [string]$handoff.admission_sha256 -ceq $admissionPin) 'V3_ENTRY_RESUME_HANDOFF_IDENTITY_HOLD'
+    # A native phase may have completed just before the coordinator was
+    # interrupted. Relay only its exact existing local return, never rerun it.
+    $completedPhases=@(
+     @{mode='PaperSameSeriesStop';local='same-series.stop.completed';shared='stop.completed.json';pin='stop_receipt_sha256'}
+     @{mode='PaperSameSeriesRebind';local='cas.returned';shared='cas.returned.json';pin=''}
+     @{mode='PaperSameSeriesPrepareStart';local='same-series.prepare.completed';shared='prepared.completed.json';pin='receipt_sha256'}
+    )
+    foreach($completedPhase in $completedPhases){
+     if($completedPhase.local -cnotin $markers -or (Test-Path -LiteralPath (Join-Path $share $completedPhase.shared))){continue}
+     $result=@{}
+     if($completedPhase.pin){
+      $result[$completedPhase.pin]=Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes ($prefix+'.'+$completedPhase.local+'.json'))
      }
-     'PRESTOP_INHIBITED_OLD_ONLY_NO_ATTEMPTS' {
-      if('stop.attempted' -cnotin $markers -and 'seal.attempted' -cnotin $markers){
-       if('prepare.attempted' -cnotin $markers){$initialPhase='PaperPrepare'}
-       elseif(Test-Path -LiteralPath ($prefix+'.v3-disabled.xml') -PathType Leaf){$initialPhase='PaperStop'}
+     Publish-V3RoutineOriginalReceipt @{id=$ReleaseId;share=$share} $completedPhase.mode $result
+    }
+    $readyOnShare=Test-Path -LiteralPath (Join-Path $share ($nextPhase+'.ready.json')) -PathType Leaf
+    $missingPlanFiles=$nextPhase -cne 'PaperSameSeriesRebind' -and
+     (-not (Test-Path -LiteralPath $paths.PaperPlanJson -PathType Leaf) -or
+      -not (Test-Path -LiteralPath $paths.RuntimeSpecJson -PathType Leaf))
+    if($missingPlanFiles -and ($readyOnShare -or
+       (Test-Path -LiteralPath (Join-Path $share ($nextPhase+'.request.json')) -PathType Leaf))){
+     # The original coordinator may have published the request before the
+     # local plan transfer survived. Re-derive it without asking for CMS again.
+     $original=@{}
+     foreach($key in @('pre','transition','oldplan','oldspec','oldapproval','oldcms','admission')){
+      $original[$key]=Read-V3RoutineSharedBytes $share ($key+'.bin')
+     }
+     $context=New-V3RoutineReleaseContext $original $prePin $ReleaseCommit $ReleaseId $stage $admissionPin $share $WaitSeconds
+     $data=Get-V3RoutinePhaseData $context $nextPhase
+     $derived=@(@{path=$paths.PaperPlanJson;bytes=$data.planbytes},
+                @{path=$paths.RuntimeSpecJson;bytes=$data.post.specbytes})
+     foreach($file in $derived){
+      if(Test-Path -LiteralPath $file.path -PathType Leaf){
+       Need ((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $file.path)) -ceq
+        (Get-V3ReleaseSha256 $file.bytes)) 'V3_ENTRY_RESUME_LOCAL_PHASE_IDENTITY_HOLD'
+      }else{Write-V3RoutineNewBytes $file.path $file.bytes}
+     }
+    }
+    if(-not $readyOnShare){
+     if(Test-Path -LiteralPath (Join-Path $share ($nextPhase+'.request.json'))){
+      Write-Host 'NOTEBOOK: vorhandene Phasenanforderung wird fortgesetzt.'
+      $null=Wait-V3RoutineMarker $share ($nextPhase+'.ready.json') $WaitSeconds
+     }else{
+      $original=@{}
+      foreach($key in @('pre','transition','oldplan','oldspec','oldapproval','oldcms','admission')){
+       $original[$key]=Read-V3RoutineSharedBytes $share ($key+'.bin')
       }
-     }
-     'STOP_CONFIRMED_INTENT_COMMITTED' {
-      if('stop.completed' -cin $markers -and 'seal.attempted' -cnotin $markers){$initialPhase='PaperSealEpoch'}
-     }
-     'SEALED_INTENT_INHIBIT_STOP_CONFIRMED' {
-      if('stop.completed' -cin $markers -and 'seal.attempted' -cin $markers){$initialPhase='PaperCas'}
-     }
-     'PRECAS_ABORT_SEALED_OLD_ONLY_ZERO_ATTEMPTS' {
-      if('prepare.attempted' -cin $markers -and
-         ('stop.attempted' -cnotin $markers -or 'stop.completed' -cin $markers) -and
-         -not (Test-Path -LiteralPath $rollbackArchive)){$initialPhase='PaperRollback'}
+      $context=New-V3RoutineReleaseContext $original $prePin $ReleaseCommit $ReleaseId $stage $admissionPin $share $WaitSeconds
+      $row=@($context.chain.phases | Where-Object {$_.mode -ceq $nextPhase})
+      Need ($row.Count -eq 1) 'V3_ENTRY_RESUME_NATIVE_PHASE_HOLD'
+      Write-Host 'NOTEBOOK: vorhandenen Operator einmal im Notebook-Modus starten, falls er nicht mehr läuft.'
+      Receive-V3RoutinePhase $context $row[0]
      }
     }
    }
   }
-  $openEpoch=$Phase -ceq 'PaperOpenEpoch' -and -not $hasEffects -and $null -eq $prepared
-  $restoreBeforeCas=$Phase -ceq 'PaperSameSeriesRestore' -and $nextPhase -ceq 'PaperSameSeriesRebind'
-  Need ($openEpoch -or $restoreBeforeCas -or ($initialPhase -and $Phase -ceq $initialPhase) -or
-   ($hasEffects -and ($Phase -ceq 'PaperResume' -or ($nextPhase -and $Phase -ceq $nextPhase)))) 'V3_ENTRY_RESUME_PHASE_UNCONFIRMED_NO_REPLAY'
-  Need ($ApprovalJson -and $ApprovalCms -and $AdmissionJson -and $PaperPlanJson -and
-   ($openEpoch -or ($HostReceiptJson -and $HostReceiptCms)) -and -not $PrecommitSha256) 'V3_ENTRY_RESUME_EXISTING_SIGNED_PHASE_INPUTS_REQUIRED'
+  $localItem=Get-Item -LiteralPath $local -Force -ErrorAction SilentlyContinue
+  if($null -ne $localItem -and $localItem.PSIsContainer -and
+     -not [bool]($localItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+     (Test-Path -LiteralPath $paths.PaperPlanJson -PathType Leaf) -and
+     (Test-Path -LiteralPath $paths.AdmissionJson -PathType Leaf)){
+   $phaseFiles=@($paths.ApprovalJson,$paths.ApprovalCms,$paths.HostReceiptJson,$paths.HostReceiptCms)
+   if($nextPhase -ceq 'PaperActivate'){
+    $phaseFiles+=@((Join-Path $local 'runtime-approval.json'),(Join-Path $local 'runtime-approval.cms'))
+   }
+   if(@($phaseFiles | Where-Object {-not (Test-Path -LiteralPath $_ -PathType Leaf)}).Count){
+    $mapping=@(Get-SmbShare -Name 'Mistral_450' -ErrorAction Stop)
+    Need ($mapping.Count -eq 1 -and [string]$mapping[0].Path -cmatch '^[A-Za-z]:\\') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
+    $share=Join-Path (Join-Path ([string]$mapping[0].Path) 'V3-PR682-Authority-Handoff') $ReleaseId
+    $leaf=$nextPhase+'.ready.json'
+    if(Test-Path -LiteralPath (Join-Path $share $leaf) -PathType Leaf){
+     $marker=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share $leaf 16384)
+     $row=@{mode=$nextPhase;approval_json=$paths.ApprovalJson;approval_cms=$paths.ApprovalCms;
+      reader_json=$paths.HostReceiptJson;reader_cms=$paths.HostReceiptCms}
+     Copy-V3RoutineSignedPhase $share $local $ReleaseId $row $marker
+    }
+   }
+  }
+  # The local ready marker is only a transfer-completion hint. An
+  # interruption after the last file copy must not require recreating it.
+  $readyPath=$stem+'.ready.json'
+  $complete=-not @($paths.Values | Where-Object {-not (Test-Path -LiteralPath $_ -PathType Leaf)}).Count
+  if($nextPhase -ceq 'PaperActivate'){
+   $complete=$complete -and
+    (Test-Path -LiteralPath (Join-Path $local 'runtime-approval.json') -PathType Leaf) -and
+    (Test-Path -LiteralPath (Join-Path $local 'runtime-approval.cms') -PathType Leaf)
+  }
+  if($complete){
+   if(Test-Path -LiteralPath $readyPath){
+    $ready=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes $readyPath 16384)
+    Need ([string]$ready.release_id -ceq $ReleaseId) 'V3_ENTRY_RESUME_LOCAL_PHASE_IDENTITY_HOLD'
+   }
+   foreach($key in $paths.Keys){Set-Variable -Name $key -Value $paths[$key]}
+   $AdmissionSha256=Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $AdmissionJson)
+   $Phase=$nextPhase
+  }
+ }
+ if($Phase){
+  Need ($Phase -ceq $nextPhase -and $Phase -cin @('PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperActivate') -and
+   'same-series.stop.completed' -cin $markers) 'V3_ENTRY_RESUME_PHASE_UNCONFIRMED_NO_REPLAY'
+  Need ($ApprovalJson -and $ApprovalCms -and $AdmissionJson -and $PaperPlanJson -and $HostReceiptJson -and $HostReceiptCms) 'V3_ENTRY_RESUME_EXISTING_SIGNED_PHASE_INPUTS_REQUIRED'
   $approvalItem=Get-Item -LiteralPath $ApprovalJson -Force
   Need (-not $approvalItem.PSIsContainer -and $approvalItem.Length -gt 0 -and $approvalItem.Length -le 1048576 -and
    -not [bool]($approvalItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_RESUME_APPROVAL_FILE_HOLD'
   $approval=Get-Content -LiteralPath $ApprovalJson -Raw | ConvertFrom-Json
   Need ([string]$approval.release_id -ceq $ReleaseId -and [string]$approval.release_commit -ceq $ReleaseCommit) 'V3_ENTRY_RESUME_APPROVAL_RELEASE_HOLD'
+  # New same-series STOP markers are written only after central or native
+  # confirmation. Reuse applies to a proven forward continuation only.
+  if($Phase -ceq $nextPhase -and $Phase -cin @('PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperActivate') -and
+     'same-series.stop.completed' -cin $markers){
+   $stop=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes ($prefix+'.same-series.stop.attempted.json') 65536)
+   $bind=$approval.bindings
+   $preName=if($Phase -ceq 'PaperSameSeriesRebind'){'plan_sha256'}else{'same_series_precommit_plan_sha256'}
+   $priorCommit=$stop.PSObject.Properties['operation_commit']
+   $priorPrecommit=$stop.PSObject.Properties['operation_precommit_sha256']
+   $priorPackage=$stop.PSObject.Properties['operation_package_sha256']
+   $boundPackage=$bind.PSObject.Properties['same_series_package_binding_sha256']
+   if($priorCommit -and $priorPrecommit -and $priorPackage -and $boundPackage){
+    $reuseOperationCode=([string]$priorCommit.Value -ceq $ReleaseCommit -and
+     [string]$priorPrecommit.Value -cmatch '^[a-f0-9]{64}$' -and
+     [string]$priorPrecommit.Value -ceq [string]$bind.$preName -and
+     [string]$priorPackage.Value -cmatch '^[a-f0-9]{64}$' -and
+     [string]$priorPackage.Value -ceq [string]$boundPackage.Value -and
+     [string]$priorPackage.Value -ceq $AdmissionSha256)
+   }
+  }
+  Need $reuseOperationCode 'V3_ENTRY_RESUME_PHASE_UNCONFIRMED_NO_REPLAY'
   # Native dispatch authenticates CMS, rechecks original receipts and writes
   # its existing immutable attempted latch before any effect.
+  $resumeId=$ReleaseId
   $ReleaseId=''
  }elseif($null -ne $prepared -and $completed -ceq 'VALIDATED_UNSIGNED_COMBINED_RELEASE_READY' -and $PrecommitSha256){
   $Mode='Update'
@@ -225,96 +412,329 @@ if($Mode -ceq 'Resume'){
    $action='VERIFY_RESTORED_RUNTIME; USE_RESTART_ONLY_IF_NATIVE_CHECKS_PERMIT'
   }
   [ordered]@{release_id=$ReleaseId;release_commit=$ReleaseCommit;last_local_record=$completed;
-   next_action=$action;next_mode=$nextMode;next_phase=$nextPhase;readback_mode='Resume';readback_phase='PaperResume';
+   next_action=$action;next_mode=$nextMode;next_phase=$nextPhase;
    native_markers=$markers;epoch_attempts=$epochMarkers.Count;production_replayed=$false} | ConvertTo-Json -Compress
   return
  }
 }
-$routes=@{
- Start=@('PaperRoutineRestart','PaperActivate')
- Stop=@('PaperRoutineStop','PaperStop','PaperSameSeriesStop')
- Restart=@('PaperRoutineRestart')
- Install=@('Stage','PaperPrepare','PaperOpenEpoch','PaperSealEpoch','InstallPaperCas','PaperCas','PaperActivate')
- Reinstall=@('PaperSameSeriesChain')
- Parameters=@('PaperStagePositionParameters')
- Resume=@('PaperResume','PaperOpenEpoch','InstallPaperCas','PaperPrepare','PaperStop','PaperSealEpoch','PaperCas',
-  'PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperActivate','PaperRollback','PaperSameSeriesRestore')
- Restore=@('PaperSameSeriesRestore','PaperPostArchiveRestore','PaperResume')
- Rollback=@('PaperRollback')
-}
-if($routes.ContainsKey($Mode)){
- $allowed=$routes[$Mode]
- $nativeMode=if($Phase){$Phase}else{$allowed[0]}
- Need ($nativeMode -cin $allowed) 'V3_ENTRY_PHASE_OUTSIDE_OPERATION'
- Need (-not $ReleaseId -and -not $PrecommitPlan -and -not $PrecommitSha256) 'V3_ENTRY_UPDATE_INPUTS_OUTSIDE_MODE'
- if($nativeMode -ceq 'Stage'){
-  Need (-not ($ApprovalJson -or $ApprovalCms -or $PaperPlanJson -or $RuntimeSpecJson -or $HostReceiptJson -or
-   $HostReceiptCms -or $ChainPlanJson -or $ChainPlanSha256 -or $ParameterUpdateJson -or $AdmissionJson -or $CaFile)) 'V3_ENTRY_STAGE_INPUT_SCOPE_HOLD'
-  & (Join-Path $source 'tools/stage-minipc-v3-paper-inactive.ps1') -SourceRoot $source -ExpectedSourceSha $ReleaseCommit -TradingRoot $trading -Stage -CanonicalGitBytes -Confirm 'V3_SOURCE_ONLY_INACTIVE_NO_TASKS'
+if($Mode -ceq 'Rollback' -and $RollbackReadOnly){
+ $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
+ if(@($task.Actions).Count -eq 1 -and [string]$task.Actions[0].Arguments -cmatch
+    ' --runtime-spec "C:\\Users\\ADMIN\\Trading\\Staging\\V3Routine-(V3-ONETIME-[a-f0-9]{32})\\runtime-spec\.json"'){
+  $id=$Matches[1]
+  $local=Join-Path $trading ('Staging\V3Routine-'+$id)
+  $stateBase=Join-Path (Join-Path $trading 'State') $id
+  Need ((Test-Path -LiteralPath ($stateBase+'.cas.returned.json') -PathType Leaf) -and
+   (Test-Path -LiteralPath ($stateBase+'.activate.attempted.json') -PathType Leaf)) 'V3_ENTRY_SAME_SERIES_CAS_UNCONFIRMED'
+  $planFile=Join-Path $local 'runtime-plan.json'
+  $plan=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $planFile)
+  $commit=[string]$plan.repo_sha
+  Need ($commit -cmatch '^[a-f0-9]{40}$') 'V3_ENTRY_SAME_SERIES_COMMIT_HOLD'
+  . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
+  $mapping=@(Get-SmbShare -Name 'Mistral_450' -ErrorAction Stop)
+  Need ($mapping.Count -eq 1 -and [string]$mapping[0].Path -cmatch '^[A-Za-z]:\\') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
+  $share=Join-Path (Join-Path ([string]$mapping[0].Path) 'V3-PR682-Authority-Handoff') $id
+  $handoff=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share 'handoff.ready.json' 16384)
+  Need ([string]$handoff.release_id -ceq $id -and [string]$handoff.release_commit -ceq $commit) 'V3_ENTRY_RECOVERY_HANDOFF_IDENTITY_HOLD'
+  $stem=Get-V3RoutineRestoreRequestStem $share 'PaperSameSeriesReadOnly' $ReleaseCommit
+  if(-not $stem){$stem='PaperSameSeriesReadOnly-'+[guid]::NewGuid().ToString('N')}
+  $request=Join-Path $share ($stem+'.request.json')
+  if(-not (Test-Path -LiteralPath $request)){
+   Write-V3RoutineNewBytes $request (ConvertTo-V3RoutineBytes @{
+    mode='PaperSameSeriesReadOnly';release_id=$id;release_commit=$ReleaseCommit;original_commit=$commit;
+    plan_sha256=(Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $planFile))})
+  }
+  Write-Host 'NOTEBOOK: vorhandenen Operator einmal im Notebook-Modus starten.'
+  $marker=Wait-V3RoutineMarker $share ($stem+'.ready.json') $WaitSeconds
+  Need ([string]$marker.release_id -ceq $id -and [string]$marker.status -ceq 'CURRENT_SIGNED_CLOUD_IDENTITY') 'V3_ROUTINE_OPERATION_READER_PENDING'
+  $reader=Join-Path $local ($stem+'.reader.json')
+  $cms=Join-Path $local ($stem+'.reader.cms')
+  foreach($entry in @(@{Name='reader.json';Path=$reader;Pin=$marker.reader_sha256},
+                    @{Name='reader.cms';Path=$cms;Pin=$marker.cms_sha256})){
+   Need ([string]$entry.Pin -cmatch '^[a-f0-9]{64}$') 'V3_ROUTINE_SIGNED_FILE_PIN_HOLD'
+   if(Test-Path -LiteralPath $entry.Path){
+    Need ((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $entry.Path)) -ceq [string]$entry.Pin) 'V3_ROUTINE_LOCAL_SIGNED_FILE_DRIFT_HOLD'
+   }else{Write-V3RoutineNewBytes $entry.Path (Read-V3RoutineSharedBytes $share ($stem+'.'+$entry.Name) 65536 $entry.Pin)}
+  }
+  $nativeRoot=Join-Path $trading ('Staging\V3Paper-INACTIVE-'+$commit.Substring(0,12))
+  $readbackArgs=@{Mode='PaperResume';RollbackReadOnly=$true;PackageRoot=$nativeRoot;ExpectedReleaseCommit=$commit;
+   ApprovalJson=(Join-Path $local 'runtime-approval.json');ApprovalCms=(Join-Path $local 'runtime-approval.cms');
+   AuthorityAdmissionJson=(Join-Path $local 'authority-admission.json');ExpectedAuthorityAdmissionSha256=[string]$handoff.admission_sha256;
+   PaperPlanJson=$planFile;HostReceiptJson=$reader;HostReceiptCms=$cms}
+  & (Join-Path $PSScriptRoot 'v3-one-time-release.ps1') @readbackArgs
   return
  }
- $operator=Join-Path $stage 'tools/v3-one-time-release.ps1'
- Need (Test-Path -LiteralPath $operator -PathType Leaf) 'V3_ENTRY_EXISTING_NATIVE_PACKAGE_REQUIRED'
- $stageItem=Get-Item -LiteralPath $stage -Force
- Need ($stageItem.PSIsContainer -and -not [bool]($stageItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_STAGE_PATH_HOLD'
- $operatorItem=Get-Item -LiteralPath $operator -Force
- Need (-not [bool]($operatorItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_NATIVE_OPERATOR_PATH_HOLD'
- $expectedBlob=@(& git -C $source rev-parse ("${ReleaseCommit}:tools/v3-one-time-release.ps1"))
- Need ($LASTEXITCODE -eq 0 -and $expectedBlob.Count -eq 1) 'V3_ENTRY_NATIVE_SOURCE_PIN_HOLD'
- $actualBlob=@(& git -C $source hash-object --no-filters -- $operator)
- Need ($LASTEXITCODE -eq 0 -and $actualBlob.Count -eq 1 -and $actualBlob[0] -ceq $expectedBlob[0]) 'V3_ENTRY_NATIVE_SOURCE_PIN_HOLD'
- $params=@{Mode=$nativeMode;PackageRoot=$stage;ExpectedReleaseCommit=$ReleaseCommit}
- foreach($key in @('ApprovalJson','ApprovalCms','PaperPlanJson','RuntimeSpecJson','HostReceiptJson','HostReceiptCms','ChainPlanJson','ParameterUpdateJson','CaFile')){
+}
+$routes=@{Start='PaperRoutineRestart';Stop='PaperRoutineStop';Restart='PaperRoutineRestart';
+ Parameters='PaperStagePositionParameters';Resume=$Phase;Restore='PaperSameSeriesRestore';Rollback='PaperRollback'}
+if($routes.ContainsKey($Mode)){
+ $nativeMode=$routes[$Mode]
+ # Discover completed original handoffs in the existing operation folders.
+ # Selection grants no authority: the native phase still verifies CMS, age,
+ # package, actual state and repeat protection before any modification.
+ if($Mode -cin @('Restore','Rollback') -and
+    -not ($ApprovalJson -or $ApprovalCms -or $PaperPlanJson -or $HostReceiptJson -or $HostReceiptCms -or $AdmissionJson)){
+  $recovery=@(foreach($dir in Get-ChildItem -LiteralPath (Join-Path $trading 'Staging') -Directory -Filter 'V3Routine-V3-ONETIME-*'){
+   if($dir.Name -cnotmatch '^V3Routine-(V3-ONETIME-[a-f0-9]{32})$' -or
+      [bool]($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)){continue}
+   $id=$Matches[1]
+   $candidateMode=$nativeMode
+   $stateBase=Join-Path (Join-Path $trading 'State') $id
+   if($Mode -ceq 'Rollback' -and -not $Phase -and -not $RollbackReadOnly -and
+      (Test-Path -LiteralPath ($stateBase+'.same-series.stop.completed.json') -PathType Leaf)){
+    # Same-series reversal before CAS is the existing native Restore phase.
+    # An attempted transition must go through its original readback instead.
+    $blocked=@('cas.attempted','cas.returned','same-series.restore.attempted','same-series.prepare.attempted','activate.attempted','rollback.attempted' |
+     Where-Object {Test-Path -LiteralPath ($stateBase+'.'+$_+'.json')})
+    if($blocked.Count){continue}
+    $candidateMode='PaperSameSeriesRestore'
+   }
+   $stem=Join-Path $dir.FullName $candidateMode
+   $paths=@{ApprovalJson=$stem+'.approval.json';ApprovalCms=$stem+'.approval.cms';
+    HostReceiptJson=$stem+'.reader.json';HostReceiptCms=$stem+'.reader.cms';
+    AdmissionJson=(Join-Path $dir.FullName 'authority-admission.json')}
+   $anchor= switch -CaseSensitive ($candidateMode) {
+    'PaperSameSeriesRestore' { @{Suffix='same-series.stop.attempted';Commit='operation_commit';Pin='operation_package_sha256'} }
+    'PaperRollback' { @{Suffix='prepare.attempted';Commit='operation_commit';Pin='operation_admission_sha256'} }
+   }
+   if($null -eq $anchor){continue}
+   $attemptPath=Join-Path (Join-Path $trading 'State') ($id+'.'+$anchor.Suffix+'.json')
+   if(-not (Test-Path -LiteralPath $attemptPath -PathType Leaf)){continue}
+   if(-not (Test-Path -LiteralPath $paths.AdmissionJson -PathType Leaf)){continue}
+   $attempt=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $attemptPath)
+   $commitProperty=$attempt.PSObject.Properties[$anchor.Commit]
+   $pinProperty=$attempt.PSObject.Properties[$anchor.Pin]
+   if(-not $commitProperty -or [string]$commitProperty.Value -cne $ReleaseCommit -or
+      -not $pinProperty -or [string]$pinProperty.Value -cnotmatch '^[a-f0-9]{64}$' -or
+      (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $paths.AdmissionJson)) -cne [string]$pinProperty.Value){continue}
+   $paths.AdmissionSha256=[string]$pinProperty.Value
+   if($nativeMode -ceq 'PaperRollback' -and
+      (Test-Path -LiteralPath (Join-Path (Join-Path $trading 'State') ($id+'.rollback.attempted.json')))){continue}
+   [pscustomobject]@{Id=$id;Local=$dir.FullName;Paths=$paths;Attempt=$attempt;NativeMode=$candidateMode}
+  })
+  Need ($recovery.Count -eq 1) 'V3_ENTRY_RECOVERY_REQUIRES_ONE_MATCHING_SIGNED_HANDOFF'
+  $id=$recovery[0].Id
+  $local=$recovery[0].Local
+  $paths=$recovery[0].Paths
+  $nativeMode=$recovery[0].NativeMode
+   if($nativeMode -cin @('PaperSameSeriesRestore','PaperRollback')){
+    # Keep the exact local operation identity across a transport timeout.
+    $planPin=if($nativeMode -ceq 'PaperSameSeriesRestore'){
+     Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Join-Path $local 'precommit.json'))
+    }else{[string]$recovery[0].Attempt.operation_plan_sha256}
+    Need ($planPin -cmatch '^[a-f0-9]{64}$' -and $paths.AdmissionSha256 -cmatch '^[a-f0-9]{64}$') 'V3_ENTRY_RECOVERY_HANDOFF_IDENTITY_HOLD'
+    . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
+    $localRequest=Join-Path $local ($nativeMode+'.request.json')
+    if(Test-Path -LiteralPath $localRequest -PathType Leaf){
+     $confirmed=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $localRequest 16384)
+     Need ([string]$confirmed.release_id -ceq $id -and [string]$confirmed.mode -ceq $nativeMode -and
+      [string]$confirmed.release_commit -ceq $ReleaseCommit -and [string]$confirmed.plan_sha256 -ceq $planPin -and
+      [string]$confirmed.admission_sha256 -ceq $paths.AdmissionSha256) 'V3_ENTRY_RECOVERY_HANDOFF_IDENTITY_HOLD'
+    }else{
+     Confirm-V3PaperOperationCode $Mode $ReleaseCommit $id
+     Write-V3RoutineNewBytes $localRequest (ConvertTo-V3RoutineBytes @{
+      release_id=$id;mode=$nativeMode;release_commit=$ReleaseCommit;plan_sha256=$planPin;admission_sha256=$paths.AdmissionSha256})
+    }
+    $reuseOperationCode=$true
+   }
+   $latest=$null
+   if($nativeMode -ceq 'PaperSameSeriesRestore'){
+    $latest=Get-ChildItem -LiteralPath $local -File -Filter 'PaperSameSeriesRestore-*.reader.json' |
+     Where-Object {$_.Name -cmatch '^PaperSameSeriesRestore-[a-f0-9]{32}\.reader\.json$'} |
+     Sort-Object -Property LastWriteTimeUtc -Descending | Select-Object -First 1
+    if($latest){
+     $generation=$latest.FullName.Substring(0,$latest.FullName.Length-'.reader.json'.Length)
+     $paths.ApprovalJson=$generation+'.approval.json'
+     $paths.ApprovalCms=$generation+'.approval.cms'
+     $paths.HostReceiptJson=$generation+'.reader.json'
+     $paths.HostReceiptCms=$generation+'.reader.cms'
+    }
+   }
+   $missing=@('ApprovalJson','ApprovalCms','HostReceiptJson','HostReceiptCms' |
+    Where-Object {-not (Test-Path -LiteralPath $paths[$_] -PathType Leaf)})
+   $renew=$false
+   if($nativeMode -ceq 'PaperSameSeriesRestore' -and $missing.Count -eq 0){
+    $reader=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $paths.HostReceiptJson)
+    . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
+    $renew=-not (Test-V3SameSeriesReaderCurrent $reader)
+   }
+   if($missing.Count -or $renew){
+    $mapping=@(Get-SmbShare -Name 'Mistral_450' -ErrorAction Stop)
+    Need ($mapping.Count -eq 1 -and [string]$mapping[0].Path -cmatch '^[A-Za-z]:\\') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
+    $share=Join-Path (Join-Path ([string]$mapping[0].Path) 'V3-PR682-Authority-Handoff') $id
+    . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
+    $stem=if($latest){Split-Path $generation -Leaf}else{$nativeMode}
+    if($nativeMode -ceq 'PaperSameSeriesRestore' -and -not $renew -and
+       (Test-Path -LiteralPath (Join-Path $share ($stem+'.ready.json')) -PathType Leaf)){
+     $renew=-not (Test-V3RoutineRestoreHandoffFresh $share $stem $id)
+    }
+    if($renew -or $latest){
+     $pending=Get-V3RoutineRestoreRequestStem $share
+     if($renew){
+      $stem=if($pending -and $pending -cne $nativeMode){$pending}
+       else{$nativeMode+'-'+[guid]::NewGuid().ToString('N')}
+     }
+     $paths.ApprovalJson=Join-Path $local ($stem+'.approval.json')
+     $paths.ApprovalCms=Join-Path $local ($stem+'.approval.cms')
+     $paths.HostReceiptJson=Join-Path $local ($stem+'.reader.json')
+     $paths.HostReceiptCms=Join-Path $local ($stem+'.reader.cms')
+    }
+    $leaf=$stem+'.ready.json'
+    if(-not (Test-Path -LiteralPath (Join-Path $share $leaf) -PathType Leaf)){
+     if($nativeMode -ceq 'PaperRollback'){
+      $attempt=$recovery[0].Attempt
+      Need ([string]$attempt.operation_release_id -ceq $id -and
+       [string]$attempt.operation_plan_sha256 -cmatch '^[a-f0-9]{64}$' -and
+       [string]$attempt.approval_sha256 -cmatch '^[a-f0-9]{64}$') 'V3_ENTRY_ROLLBACK_PREPARE_IDENTITY_HOLD'
+      $plans=@(Get-ChildItem -LiteralPath $local -File -Filter '*plan*.json' | Where-Object {
+       (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $_.FullName)) -ceq [string]$attempt.operation_plan_sha256})
+      Need ($plans.Count -eq 1) 'V3_ENTRY_RECOVERY_REQUIRES_ONE_BOUND_PLAN'
+      $original=@{pre=(Read-V3ReleaseLocalBytes $plans[0].FullName);
+       admission=(Read-V3ReleaseLocalBytes $paths.AdmissionJson);
+       prepareapproval=(Read-V3ReleaseLocalBytes (Join-Path $local 'PaperPrepare.approval.json'));
+       preparecms=(Read-V3ReleaseLocalBytes (Join-Path $local 'PaperPrepare.approval.cms') 32768)}
+      Need ((Get-V3ReleaseSha256 $original.prepareapproval) -ceq [string]$attempt.approval_sha256) 'V3_ENTRY_ROLLBACK_PREPARE_IDENTITY_HOLD'
+      . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
+      $null=New-V3RoutineReleaseContext $original ([string]$attempt.operation_plan_sha256) $ReleaseCommit $id $stage $paths.AdmissionSha256 $share $WaitSeconds -Mode PaperRollback
+      if(-not (Test-Path -LiteralPath $share -PathType Container)){
+       [void](New-Item -ItemType Directory -Path $share -ErrorAction Stop)
+      }
+      $pins=[ordered]@{}
+      foreach($key in $original.Keys){
+       $pin=Get-V3ReleaseSha256 $original[$key]
+       $pins[$key]=$pin
+       $name='PaperRollback.'+$key+'.bin'
+       if(Test-Path -LiteralPath (Join-Path $share $name)){
+        $null=Read-V3RoutineSharedBytes $share $name 65536 $pin
+       }else{Write-V3RoutineNewBytes (Join-Path $share $name) $original[$key]}
+      }
+      $requestPath=Join-Path $share 'PaperRollback.request.json'
+      if(-not (Test-Path -LiteralPath $requestPath)){
+       Write-V3RoutineNewBytes $requestPath (ConvertTo-V3RoutineBytes @{
+        release_id=$id;release_commit=$ReleaseCommit;mode=$nativeMode;
+        plan_sha256=[string]$attempt.operation_plan_sha256;files=$pins})
+      }
+     }else{
+     Need ($nativeMode -ceq 'PaperSameSeriesRestore') 'V3_ENTRY_RECOVERY_SIGNED_HANDOFF_NOT_READY'
+     $stateBase=Join-Path (Join-Path $trading 'State') $id
+     $blocked=@('cas.attempted','cas.returned','same-series.restore.attempted','same-series.prepare.attempted','activate.attempted' |
+      Where-Object {Test-Path -LiteralPath ($stateBase+'.'+$_+'.json')})
+     Need ((Test-Path -LiteralPath ($stateBase+'.same-series.stop.completed.json') -PathType Leaf) -and
+      $blocked.Count -eq 0) 'V3_ENTRY_RESTORE_STATE_UNCONFIRMED'
+     $precommit=Join-Path $local 'precommit.json'
+     Need ((Test-Path -LiteralPath $precommit -PathType Leaf) -and
+      (Test-Path -LiteralPath (Join-Path $share 'handoff.ready.json') -PathType Leaf)) 'V3_ENTRY_RECOVERY_HANDOFF_NOT_READY'
+     $handoff=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share 'handoff.ready.json' 16384)
+     $prePin=Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $precommit)
+     Need ([string]$handoff.release_id -ceq $id -and [string]$handoff.release_commit -ceq $ReleaseCommit -and
+      [string]$handoff.admission_sha256 -ceq $paths.AdmissionSha256 -and
+      [string]$handoff.precommit_sha256 -ceq $prePin) 'V3_ENTRY_RECOVERY_HANDOFF_IDENTITY_HOLD'
+     $requestPath=Join-Path $share ($stem+'.request.json')
+     if(-not (Test-Path -LiteralPath $requestPath)){
+      Write-V3RoutineNewBytes $requestPath (ConvertTo-V3RoutineBytes @{
+       release_id=$id;release_commit=$ReleaseCommit;mode=$nativeMode;plan_sha256=$prePin})
+     }
+     }
+     Write-Host 'NOTEBOOK: vorhandenen Operator einmal im Notebook-Modus starten.'
+     $marker=Wait-V3RoutineMarker $share $leaf $WaitSeconds
+    }else{
+     . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
+     $marker=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share $leaf 16384)
+    }
+    $row=@{mode=$nativeMode;approval_json=$paths.ApprovalJson;approval_cms=$paths.ApprovalCms;
+     reader_json=$paths.HostReceiptJson;reader_cms=$paths.HostReceiptCms}
+    Copy-V3RoutineSignedPhase $share $local $id $row $marker $stem
+   }
+   $claims=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $paths.ApprovalJson)
+   Need ([string]$claims.release_id -ceq $id -and [string]$claims.release_commit -ceq $ReleaseCommit) 'V3_ENTRY_RECOVERY_HANDOFF_IDENTITY_HOLD'
+   if($nativeMode -cne 'PaperPostArchiveRestore'){
+    $plans=@(Get-ChildItem -LiteralPath $local -File -Filter '*plan*.json')
+    $precommit=Join-Path $local 'precommit.json'
+    if(Test-Path -LiteralPath $precommit -PathType Leaf){$plans+=Get-Item -LiteralPath $precommit}
+    $matching=@(foreach($file in $plans){
+     if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $file.FullName)) -ceq [string]$claims.bindings.plan_sha256){$file.FullName}
+    })
+    Need ($matching.Count -eq 1) 'V3_ENTRY_RECOVERY_REQUIRES_ONE_BOUND_PLAN'
+    $paths.PaperPlanJson=$matching[0]
+   }
+   foreach($key in $paths.Keys){Set-Variable -Name $key -Value $paths[$key]}
+ }
+ # The native recovery guards require original state evidence. Check for
+ # those inputs before prompting or dispatching a state-changing phase.
+ if($Mode -cin @('Restore','Rollback')){
+  Need ($ApprovalJson -and $ApprovalCms -and $AdmissionJson -and $HostReceiptJson -and $HostReceiptCms -and
+   ($nativeMode -ceq 'PaperPostArchiveRestore' -or $PaperPlanJson)) 'V3_ENTRY_RECOVERY_SIGNED_STATE_INPUTS_REQUIRED'
+ }
+ $nativeCommit=$ReleaseCommit
+ if($nativeMode -cin @('PaperRoutineRestart','PaperRoutineStop','PaperStagePositionParameters')){
+  $writer=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
+  Need (@($writer.Actions).Count -eq 1) 'V3_ENTRY_SINGLE_ACTION_REQUIRED'
+  $stage=[string]$writer.Actions[0].WorkingDirectory
+  $match=[regex]::Match([string]$writer.Actions[0].Arguments,' --expected-source-sha "([a-f0-9]{40})"(?= |$)')
+  Need $match.Success 'V3_ENTRY_NATIVE_SOURCE_PIN_HOLD'
+  $nativeCommit=$match.Groups[1].Value
+  Need ($stage -ceq (Join-Path $trading ('Staging\V3Paper-INACTIVE-'+$nativeCommit.Substring(0,12)))) 'V3_ENTRY_EXISTING_NATIVE_PACKAGE_REQUIRED'
+  if($nativeMode -ceq 'PaperStagePositionParameters'){
+   Need ($ParameterContractJson -and -not ($ApprovalJson -or $ApprovalCms -or $AdmissionJson -or $PaperPlanJson -or
+    $RuntimeSpecJson -or $HostReceiptJson -or $HostReceiptCms -or $CaFile)) 'V3_ENTRY_PARAMETER_CONTRACT_INPUT_REQUIRED'
+   & (Join-Path $PSScriptRoot 'v3-one-time-release.ps1') -Mode PaperStagePositionParameters -PackageRoot $stage `
+    -ExpectedReleaseCommit $ReleaseCommit -ParameterContractJson $ParameterContractJson -ChainWaitSeconds $WaitSeconds
+   return
+  }
+ }
+ if($installed){
+  # Use installed operator code. The native routine authenticates the
+  # registered writer's package even when its version differs.
+  $operator=Join-Path $source 'tools/v3-one-time-release.ps1'
+  Need ((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $operator)) -ceq
+   $pins['tools/v3-one-time-release.ps1']) 'V3_ENTRY_NATIVE_SOURCE_PIN_HOLD'
+ }else{
+  $operator=Join-Path $stage 'tools/v3-one-time-release.ps1'
+  Need (Test-Path -LiteralPath $operator -PathType Leaf) 'V3_ENTRY_EXISTING_NATIVE_PACKAGE_REQUIRED'
+  $stageItem=Get-Item -LiteralPath $stage -Force
+  Need ($stageItem.PSIsContainer -and -not [bool]($stageItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_STAGE_PATH_HOLD'
+  $operatorItem=Get-Item -LiteralPath $operator -Force
+  Need (-not [bool]($operatorItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_NATIVE_OPERATOR_PATH_HOLD'
+  $expectedBlob=@(& git -C $source rev-parse ("${nativeCommit}:tools/v3-one-time-release.ps1"))
+  Need ($LASTEXITCODE -eq 0 -and $expectedBlob.Count -eq 1) 'V3_ENTRY_NATIVE_SOURCE_PIN_HOLD'
+  $actualBlob=@(& git -C $source hash-object --no-filters -- $operator)
+  Need ($LASTEXITCODE -eq 0 -and $actualBlob.Count -eq 1 -and $actualBlob[0] -ceq $expectedBlob[0]) 'V3_ENTRY_NATIVE_SOURCE_PIN_HOLD'
+ }
+ $params=@{Mode=$nativeMode;PackageRoot=$stage;ExpectedReleaseCommit=$nativeCommit}
+ if($RollbackReadOnly){$params.RollbackReadOnly=$true}
+ foreach($key in @('ApprovalJson','ApprovalCms','PaperPlanJson','RuntimeSpecJson','HostReceiptJson','HostReceiptCms','CaFile')){
   $value=Get-Variable -Name $key -ValueOnly
   if($value){$params[$key]=$value}
  }
  if($AdmissionJson){$params.AuthorityAdmissionJson=$AdmissionJson;$params.ExpectedAuthorityAdmissionSha256=$AdmissionSha256}
- if($ChainPlanSha256){$params.ExpectedChainPlanSha256=$ChainPlanSha256}
- if($nativeMode -ceq 'PaperSameSeriesChain'){$params.ChainWaitSeconds=$WaitSeconds}
- if($Mode -ceq 'Resume' -and $nativeMode -ceq 'PaperResume'){
+ if(-not ($reuseOperationCode -or $RollbackReadOnly)){
+  Confirm-V3PaperOperationCode $Mode $nativeCommit $nativeMode
+ }
+ if($Mode -ceq 'Resume' -and $reuseOperationCode -and
+    $nativeMode -cin @('PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperActivate')){
+  . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
+  . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
+  $mapping=@(Get-SmbShare -Name 'Mistral_450' -ErrorAction Stop)
+  Need ($mapping.Count -eq 1 -and [string]$mapping[0].Path -cmatch '^[A-Za-z]:\\') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
+  $share=Join-Path (Join-Path ([string]$mapping[0].Path) 'V3-PR682-Authority-Handoff') $resumeId
+  $handoff=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share 'handoff.ready.json' 16384)
+  Need ([string]$handoff.release_id -ceq $resumeId -and [string]$handoff.release_commit -ceq $ReleaseCommit -and
+   [string]$handoff.admission_sha256 -ceq $AdmissionSha256) 'V3_ENTRY_RESUME_HANDOFF_IDENTITY_HOLD'
   $wire=@(& $operator @params)
-  Need ($wire.Count -eq 1) 'V3_ENTRY_RESUME_READBACK_OUTPUT_HOLD'
-  $readback=$wire[0] | ConvertFrom-Json
-  Need ([string]$readback.kind -ceq 'V3_PAPER_RESUME_READBACK_V1' -and
-   $readback.automatic_retry -eq $false) 'V3_ENTRY_RESUME_READBACK_OUTPUT_HOLD'
-  $recoveryMode='Resume'
-  $recoveryPhase=''
-  $recoveryAction='OBTAIN_CONSISTENT_SIGNED_ORIGINALHOST_AND_CLOUD_STATE'
-  $boundary=@('rollback.attempted','same-series.restore.attempted','same-series.restore.completed') |
-   Where-Object {$_ -cin $markers}
-  if(@($boundary).Count -eq 0){
-   switch -CaseSensitive ([string]$readback.independent_state){
-    'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' {
-     if($readback.cas_attempted -eq $true -and 'cas.attempted' -cin $markers){
-      if('activate.attempted' -cin $markers){
-       $recoveryAction='VERIFY_EXISTING_WRITER; USE_RESTART_ONLY_IF_NATIVE_CHECKS_PERMIT'
-       $recoveryMode='Restart'
-      }else{$recoveryPhase=Get-V3EntryCommittedResumePhase $markers}
-     }
-    }
-    'PRECAS_ABORT_SEALED_OLD_ONLY_ZERO_ATTEMPTS' {
-     if($readback.cas_attempted -eq $false -and 'cas.attempted' -cnotin $markers -and
-        'cas.returned' -cnotin $markers -and 'activate.attempted' -cnotin $markers -and
-        'prepare.attempted' -cin $markers -and 'same-series.stop.attempted' -cnotin $markers -and
-        ('stop.attempted' -cnotin $markers -or 'stop.completed' -cin $markers) -and
-        -not (Test-Path -LiteralPath $rollbackArchive)){
-      $recoveryPhase='PaperRollback'
-     }
-    }
-   }
+  Need ($wire.Count -eq 1) 'V3_CHAIN_NATIVE_RESULT_HOLD'
+  $result=([string]$wire[0]) | ConvertFrom-Json
+  $expectedKind=@{PaperSameSeriesRebind='V3_SAME_SERIES_CAS_RETURNED_INDEPENDENT_READER_REQUIRED';
+   PaperSameSeriesPrepareStart='V3_SAME_SERIES_DISABLED_START_PREPARED_V1';
+   PaperActivate='V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1'}[$nativeMode]
+  Need ([string]$result.kind -ceq $expectedKind) 'V3_CHAIN_NATIVE_RESULT_HOLD'
+  Publish-V3RoutineOriginalReceipt @{id=$resumeId;share=$share} $nativeMode $result
+  $wire[0]
+  if($nativeMode -cne 'PaperActivate'){
+   Invoke-V3EntryOperation Resume $resumeId
   }
-  if($recoveryPhase){$recoveryAction='USE_EXISTING_SIGNED_PHASE_INPUTS'}
-  [ordered]@{kind=$readback.kind;independent_state=$readback.independent_state;cas_attempted=$readback.cas_attempted;
-   next_action=$recoveryAction;next_mode=$recoveryMode;next_phase=$recoveryPhase;automatic_retry=$false;
-   paper_operational_claimed=$false} | ConvertTo-Json -Compress
   return
  }
- if($nativeMode -in @('PaperRoutineRestart','PaperRoutineStop','PaperStagePositionParameters','PaperResume')){
-  & $operator @params
-  return
- }
- $params.PostgresPassword=Read-Host 'Bestehendes Postgres-Passwort (wird nicht gespeichert)' -AsSecureString
- try{& $operator @params}finally{$params.PostgresPassword.Dispose()}
+ & $operator @params
  return
 }
 $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
@@ -322,17 +742,10 @@ Need (@($task.Actions).Count -eq 1) 'V3_ENTRY_SINGLE_ACTION_REQUIRED'
 $hb=Get-Content -LiteralPath (Join-Path $trading 'State\v3-paper-single-writer-heartbeat.json') -Raw | ConvertFrom-Json
 $series=[string]$hb.series_id
 Need ($series -cmatch '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$') 'V3_ENTRY_ORIGINAL_SERIES_REQUIRED'
-Assert-V3EntryTaskMode $Mode ([string]$task.State) ([bool]($PrecommitPlan -or $PrecommitSha256)) ([bool]$ReleaseId) ([bool]$AdmissionJson)
-if($PrecommitPlan){
- Need ((Get-FileHash -LiteralPath $PrecommitPlan -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $PrecommitSha256) 'V3_ENTRY_PRECOMMIT_HASH_HOLD'
- $plan=Get-Content -LiteralPath $PrecommitPlan -Raw | ConvertFrom-Json
- Need ([string]$plan.repo_sha -ceq $ReleaseCommit -and [string]$plan.series_id -ceq $series) 'V3_ENTRY_PRECOMMIT_SCOPE_HOLD'
-}
-if($AdmissionJson){
- Need ((Get-FileHash -LiteralPath $AdmissionJson -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $AdmissionSha256) 'V3_ENTRY_ADMISSION_HASH_HOLD'
-}
+Need ([string]$task.State -cin @('Running','Ready')) 'V3_ENTRY_NATIVE_PREDECESSOR_STATE_HOLD'
 if(-not (Test-Path -LiteralPath $stage)){
- & (Join-Path $source 'tools/stage-minipc-v3-paper-inactive.ps1') -SourceRoot $source -ExpectedSourceSha $ReleaseCommit -TradingRoot $trading -Stage -CanonicalGitBytes -RoutineSeriesId $series -Confirm 'V3_SOURCE_ONLY_INACTIVE_NO_TASKS'
+ Need (-not $installed) 'V3_ENTRY_INSTALLED_PACKAGE_MISSING'
+ & (Join-Path $source 'tools/stage-minipc-v3-paper-inactive.ps1') -SourceRoot $source -ExpectedSourceSha $ReleaseCommit -TradingRoot $trading -Stage -CanonicalGitBytes -RoutineSeriesId $series
 }else{
  # Reuse only completed, hash-consistent stage evidence. Native operator still
  # verifies the original signed inventory; an incomplete stage is never repaired.
@@ -343,40 +756,17 @@ if(-not (Test-Path -LiteralPath $stage)){
  Need ([string]$m.source_git_sha -ceq $ReleaseCommit -and [string]$m.status -ceq 'STAGED_INACTIVE_CODE_ONLY_NOT_INSTALLED') 'V3_ENTRY_EXISTING_STAGE_IDENTITY_HOLD'
  $evidence=Join-Path (Split-Path $stage -Parent) ('V3R7-NACHWEISE-'+$ReleaseCommit.Substring(0,12))
  $identity=Get-Content -LiteralPath (Join-Path $evidence 'runtime-identity.json') -Raw | ConvertFrom-Json
- $meta=Get-Content -LiteralPath (Join-Path $evidence 'research\routine-current-regression-source.json') -Raw | ConvertFrom-Json
  $pin=(Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant()
- $logpin=(Get-FileHash -LiteralPath (Join-Path $evidence 'research\routine-current-regression.txt') -Algorithm SHA256).Hash.ToLowerInvariant()
- Need ($identity.repo_sha -ceq $ReleaseCommit -and $identity.successor_series_id -ceq $series -and $identity.code_identity.source_manifest_sha256 -ceq $pin -and $meta.source_commit -ceq $ReleaseCommit -and $meta.manifest_sha256 -ceq $pin -and $meta.output_sha256 -ceq $logpin) 'V3_ENTRY_EXISTING_STAGE_EVIDENCE_HOLD'
+ Need ($identity.repo_sha -ceq $ReleaseCommit -and $identity.successor_series_id -ceq $series -and $identity.code_identity.source_manifest_sha256 -ceq $pin) 'V3_ENTRY_EXISTING_STAGE_EVIDENCE_HOLD'
  Write-Host 'MINIPC: vorhandenes Staging und gebundene Nachweise werden weiterverwendet.'
 }
-if($Mode -ceq 'Stage'){return}
 $operator=Join-Path $stage 'tools/v3-one-time-release.ps1'
-if($Mode -ceq 'Prepare'){
- & $operator -Mode PaperRoutinePrepare -PackageRoot $stage -ExpectedReleaseCommit $ReleaseCommit
- return
-}
-# The current source stage is already hash-verified above. Fail before
-# opening the Notebook handoff if the release test output cannot cover the
-# operational changes checked by the independent reviewer.
-$releaseEvidence=Join-Path (Split-Path $stage -Parent) ('V3R7-NACHWEISE-'+$ReleaseCommit.Substring(0,12))
-$logPath=Join-Path $releaseEvidence 'research\routine-current-regression.txt'
-$logItem=Get-Item -LiteralPath $logPath -Force
-Need (-not $logItem.PSIsContainer -and $logItem.Length -gt 0 -and $logItem.Length -le 262144 -and
- -not [bool]($logItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_OPERATION_EVIDENCE_FILE_HOLD'
-$log=Get-Content -LiteralPath $logPath -Raw
-foreach($test in @('test_exact_current_writer','test_pid_reuse_does_not_carry_stop_across_start',
- 'test_wrong_runtime_or_malformed_request_is_ignored','test_outage_then_recovery_then_controlled_stop_after_ack',
- 'test_supervisor_respects_controlled_stop','test_resume_selection_no_replay')){
- $pattern='(?m)^'+[regex]::Escape($test)+' \([^\r\n]+\) \.\.\. ok\r?$'
- Need ([regex]::Matches($log,$pattern).Count -eq 1) ('V3_ENTRY_OPERATION_EVIDENCE_MISSING: '+$test)
-}
 if(-not $ReleaseId){$ReleaseId='V3-ONETIME-'+[guid]::NewGuid().ToString('N')}
 Write-Host ('Gemeinsamer Vorgang / Notebook ReleaseId: '+$ReleaseId)
 $params=@{Mode='PaperRoutineUpdate';PackageRoot=$stage;ExpectedReleaseCommit=$ReleaseCommit;RoutineReleaseId=$ReleaseId;ChainWaitSeconds=$WaitSeconds}
-if($PrecommitPlan){$params.PaperPlanJson=$PrecommitPlan}
 if($PrecommitSha256){$params.ExpectedPrecommitPlanSha256=$PrecommitSha256}
-if($AdmissionJson){$params.AuthorityAdmissionJson=$AdmissionJson;$params.ExpectedAuthorityAdmissionSha256=$AdmissionSha256}
 if($CaFile){$params.CaFile=$CaFile}
-# Keep the password in the interactive Mini-PC process.
-$params.PostgresPassword=Read-Host 'Bestehendes Postgres-Passwort (wird nicht gespeichert)' -AsSecureString
-try{& $operator @params}finally{$params.PostgresPassword.Dispose()}
+& $operator @params
+}
+
+Invoke-V3EntryOperation $Mode

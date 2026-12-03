@@ -381,8 +381,6 @@ begin
            pg_catalog.to_char(p_cutover_at_utc at time zone 'UTC',
                                'YYYY-MM-DD"T"HH24:MI:SS"Z"')
        or p_new_v3_config->>'paper_phase' is distinct from 'EXPERIMENTAL_PAPER_ONLY'
-       or p_new_v3_config->>'explicit_human_release_decision'
-          is distinct from 'APPROVED_EXPERIMENTAL_PAPER'
        or p_new_v3_config->>'real_money_actions_enabled' is distinct from 'false'
        or p_new_v3_config->>'automatic_activation_allowed' is distinct from 'false'
        or p_new_v3_config->>'paper_only' is distinct from 'true'

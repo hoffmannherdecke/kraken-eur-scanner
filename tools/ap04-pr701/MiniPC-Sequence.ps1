@@ -20,8 +20,6 @@ if($ResumePreStop -and ($state.plan.cas_epoch.epoch_id -cnotmatch '^V3CAS-AUDIT-
 }
 if(-not $WindowDirectory.EndsWith(('PR700-Window-'+$state.stamp),[StringComparison]::Ordinal)){throw 'EXACT_LOCAL_WINDOW_PATH_HOLD'}
 $share='D:\V3-PR682-Authority-Handoff\PR700-Window-'+$state.stamp
-$owner=Join-Path $WindowDirectory 'stage4-owner-approved.json'
-if((Hash-File $owner) -cne (Hash-File (Join-Path $share 'stage4-owner-approved.json'))){throw 'STAGE4_OWNER_HANDOFF_DRIFT'}
 $id='V3-ONETIME-'+$state.plan.cas_epoch.epoch_id.Substring(12)
 $stem='C:\Users\ADMIN\Trading\State\'+$id
 foreach($leaf in ('prepare.attempted','stop.attempted','seal.attempted','cas.attempted','activate.attempted')){

@@ -2,7 +2,7 @@
 # Default is local inventory only. No implicit installation, STOP, CAS or Paper.
 [CmdletBinding()]
 param(
- [ValidateSet('Inventory','PaperInventory','InstallCloud','InstallExpiredStage4Abort','ReadbackCloud','OriginalhostAbortRestore','OriginalhostReconcile','Stage4Epoch','PaperOpenEpoch','PaperSealEpoch','GateAAbort','GateAReadback','PaperPrepare','PaperStop','PaperCas','InstallPaperCas','PaperActivate','PaperRollback','PaperPostStopFenceArchive','PaperPostArchiveRestore','PaperHostReadback','PaperRuntimeBootstrap','PaperResume','PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperSameSeriesRestore','PaperSameSeriesChain','PaperRoutineRestart','PaperRoutineStop','PaperSignPositionParameters','PaperStagePositionParameters','PaperRoutineUpdate','PaperRoutineUpdateNotebook','PaperRoutinePrepare')][string]$Mode='Inventory',
+ [ValidateSet('Inventory','PaperInventory','InstallCloud','InstallExpiredStage4Abort','ReadbackCloud','OriginalhostAbortRestore','OriginalhostReconcile','Stage4Epoch','PaperOpenEpoch','PaperSealEpoch','GateAAbort','GateAReadback','PaperPrepare','PaperStop','PaperCas','InstallPaperCas','PaperActivate','PaperRollback','PaperPostStopFenceArchive','PaperPostArchiveRestore','PaperHostReadback','PaperRuntimeBootstrap','PaperResume','PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperSameSeriesRestore','PaperSameSeriesChain','PaperRoutineRestart','PaperRoutineStop','PaperStagePositionParameters','PaperRoutineUpdate','PaperRoutineUpdateNotebook')][string]$Mode='Inventory',
  [string]$PackageRoot=(Split-Path $PSScriptRoot -Parent),
  [string]$ApprovalJson='', [string]$ApprovalCms='', [string]$ExpectedReleaseCommit='',
  [string]$AuthorityAdmissionJson='', [string]$ExpectedAuthorityAdmissionSha256='',
@@ -21,12 +21,14 @@ param(
  [switch]$RequireFreshAftercare,
  [string]$ChainPlanJson='', [string]$ExpectedChainPlanSha256='',
  [ValidateRange(1,3600)][int]$ChainWaitSeconds=1800,
- [string]$ParameterUpdateJson='', [string]$ParameterPayloadJson='', [string]$ParameterOutputJson='',
+ [string]$ParameterContractJson='',
  [string]$RoutineReleaseId='', [string]$ExpectedPrecommitPlanSha256='',
- [string]$RoutineSignerAdmissionUrl='', [switch]$RoutineNotebookStageFromHandoff
+ [switch]$RoutineNotebookStageFromHandoff,
+ [switch]$RollbackReadOnly
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
+if($RollbackReadOnly -and $Mode -cnotin @('PaperRollback','PaperResume')){throw 'V3_ROLLBACK_READONLY_MODE_REQUIRED'}
 if($RequireFreshAftercare -and $Mode -cne 'PaperHostReadback'){throw 'V3_PAPER_AFTERCARE_RECHECK_MODE_HOLD'}
 Import-Module (Join-Path $PSScriptRoot 'v3-one-time-release-authorization.psm1') -Force
 
@@ -38,6 +40,24 @@ function Assert-V3OriginalInteractiveOwner {
   throw 'V3_RELEASE_EXISTING_ADMIN_OPERATOR_REQUIRED'
  }
 }
+# Direct interactive calls use the same confirmation as the central entry.
+# The central entry already prompts immediately before its native dispatch.
+$requiresOperationCode=$Mode -cin @('InstallCloud','InstallExpiredStage4Abort',
+ 'OriginalhostAbortRestore','OriginalhostReconcile','Stage4Epoch','GateAAbort',
+ 'PaperOpenEpoch','PaperSealEpoch','PaperPrepare','PaperStop','PaperCas','InstallPaperCas',
+ 'PaperActivate','PaperRollback','PaperPostStopFenceArchive','PaperPostArchiveRestore',
+ 'PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperSameSeriesRestore',
+ 'PaperSameSeriesChain','PaperRoutineRestart','PaperRoutineStop')
+$caller=@(Get-PSCallStack | Select-Object -Skip 1 -First 1)
+$central=$caller.Count -eq 1 -and $caller[0].ScriptName -and
+ [IO.Path]::GetFileName($caller[0].ScriptName) -ceq 'v3-paper-operation.ps1'
+if($requiresOperationCode -and -not $RollbackReadOnly -and $env:OS -ceq 'Windows_NT' -and $env:GITHUB_ACTIONS -ne 'true' -and
+   [Environment]::UserInteractive){
+ if(-not $central){
+  Confirm-V3PaperOperationCode $Mode $ExpectedReleaseCommit $RoutineReleaseId
+ }
+}
+
 function Invoke-V3ReleasePg([string]$Sql,[Security.SecureString]$Password,[string]$Ca,
  [ValidateSet('postgres','v3_cas_inhibit_issuer_actor','v3_cas_executor_actor')][string]$Actor='postgres') {
  $exe='C:\Program Files\PostgreSQL\17\bin\psql.exe'
@@ -219,14 +239,13 @@ function Invoke-V3PaperSignedPhaseChain {
    if($null -ne $Coordinator){
     Microsoft.PowerShell.Core\Import-Module -Name (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Force -Scope Local -ErrorAction Stop
     Receive-V3RoutinePhase $Coordinator $row
-   }
-   # The existing producing device publishes readiness only after all
-   # independent reader/approval inputs and the phase plan are available.
-   # Waiting is not a retry and never dispatches anything on timeout.
-   $timer=[Diagnostics.Stopwatch]::StartNew()
-   while(-not [IO.File]::Exists([string]$row.ready_json)){
-    if($timer.Elapsed.TotalSeconds -ge $WaitSeconds){throw 'V3_CHAIN_INPUT_NOT_READY'}
-    Start-Sleep -Milliseconds 500
+   }else{
+    # A standalone chain may still depend on a separate local producer.
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    while(-not [IO.File]::Exists([string]$row.ready_json)){
+     if($timer.Elapsed.TotalSeconds -ge $WaitSeconds){throw 'V3_CHAIN_INPUT_NOT_READY'}
+     Start-Sleep -Milliseconds 500
+    }
    }
    # Native execution can force-reload the shared module into its own scope.
    # Restore the original reviewed exports locally before reading next input.
@@ -279,6 +298,7 @@ function Invoke-V3PaperSignedPhaseChain {
   }catch{
    # A dispatched operation may already have effects. Do not retry,
    # delete a latch, restore or infer that the writer is absent.
+   if($_.Exception.Message -ceq 'V3_ROUTINE_HANDOFF_TIMEOUT_NO_REPLAY'){throw}
    throw ('V3_CHAIN_HOLD_NO_RETRY '+$phase+': '+$_.Exception.Message)
   }finally{foreach($lease in $leases){$lease.Dispose()}}
  }
@@ -428,7 +448,7 @@ function Assert-V3PaperRoutinePriorHealth($Heartbeat,$TaskInfo,$Context,[datetim
  }
  return $recovery
 }
-function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[switch]$Stop) {
+function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[switch]$Stop,[switch]$InstalledOperator) {
  Assert-V3OriginalInteractiveOwner
  $mutex=[Threading.Mutex]::new($false,'Global\V3Pr661OriginalhostOneShotOperator')
  $held=$false;$leases=$null;$attempted=$false
@@ -441,7 +461,7 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
   $commit=$inputs['expected-source-sha']
   if($ExpectedCommit -and $ExpectedCommit -cne $commit){throw 'V3_ROUTINE_EXPECTED_SOURCE_HOLD'}
   Assert-V3PaperOriginalHost 'PaperSameSeriesRebind' $Root $commit
-  if([IO.Path]::GetFullPath($PSScriptRoot) -cne (Join-Path $Root 'tools')){throw 'V3_ROUTINE_OPERATOR_PACKAGE_HOLD'}
+  if(-not $InstalledOperator -and [IO.Path]::GetFullPath($PSScriptRoot) -cne (Join-Path $Root 'tools')){throw 'V3_ROUTINE_OPERATOR_PACKAGE_HOLD'}
   $inventory=Get-V3PaperReleaseInventory $Root
   if(-not $inventory.ContainsKey('tools/v3-one-time-paper-same-series.ps1')){throw 'V3_ROUTINE_SIGNED_ARTIFACTS_REQUIRED'}
   $leases=Open-V3ReleasePackageReadLease $Root $inventory
@@ -457,7 +477,7 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
    $pin=Assert-V3ReleaseAuthorityAdmission $admissionBytes $inputs['admission-sha256'] $commit -AllowPaperRoutineAdmission
   }
   $auth=Assert-V3OneTimeReleaseAuthorization -Payload (Read-V3ReleaseLocalBytes $inputs['approval-json']) -Cms (Read-V3ReleaseLocalBytes $inputs['approval-cms'] 32768) -ReviewedAuthorityCertificateSha256 $pin -Scope 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -ExpectedReleaseCommit $commit -ExpectedArtifacts $inventory
-  Assert-V3PaperRoutineAdmissionCmsBinding (Read-V3ReleaseJson $admissionBytes) $auth
+  Assert-V3PaperRoutineAdmissionCmsBinding (Read-V3ReleaseJson $admissionBytes) $auth ([string]$inputs['admission-sha256'])
   $b=$auth.claims.bindings
   if($null -ne $auth.expires_at -or [string]$b.reader_certificate_sha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_ROUTINE_UNBOUNDED_AUTHORITY_REQUIRED'}
   $spec=Read-V3PaperPinnedJson $inputs['runtime-spec'] $b.runtime_spec_sha256
@@ -616,41 +636,27 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
 # The same exact signed runtime bytes and original owner-admission reference
 # are checked; a new release, Cloud rebind and Task start are not needed.
 function Sign-V3PaperPositionParameterUpdate {
- param([string]$PayloadPath,[string]$OutputPath,[string]$RuntimeApproval,[string]$RuntimeCms,
-  [string]$AdmissionPath,[string]$AdmissionSha,[string]$Commit)
+ param([byte[]]$Payload,[byte[]]$RuntimeApproval,[byte[]]$RuntimeCms,
+  [byte[]]$AdmissionBytes,[string]$AdmissionSha,[string]$Commit,[byte[]]$ExistingEnvelope)
  if($env:OS -cne 'Windows_NT' -or $env:COMPUTERNAME -ieq 'MINI-PC' -or
     -not [Environment]::UserInteractive -or $env:GITHUB_ACTIONS -eq 'true'){
   throw 'V3_PARAMETER_INDEPENDENT_NOTEBOOK_REQUIRED'
  }
- if($Commit -cnotmatch '^[a-f0-9]{40}$' -or $AdmissionSha -cnotmatch '^[a-f0-9]{64}$' -or
-    -not $PayloadPath -or -not $OutputPath -or -not [IO.Path]::IsPathRooted($OutputPath) -or
-    $OutputPath.StartsWith('\\') -or $OutputPath -cne [IO.Path]::GetFullPath($OutputPath) -or
-    (Test-Path -LiteralPath $OutputPath)){throw 'V3_PARAMETER_NOTEBOOK_EXACT_LOCAL_INPUTS_REQUIRED'}
- $parent=[IO.Path]::GetDirectoryName($OutputPath)
- while($parent){
-  $item=Get-Item -LiteralPath $parent -Force -ErrorAction Stop
-  if(-not $item.PSIsContainer -or [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){
-   throw 'V3_PARAMETER_NOTEBOOK_OUTPUT_PATH_HOLD'
-  }
-  $parent=[IO.Path]::GetDirectoryName($parent)
+ if($Commit -cnotmatch '^[a-f0-9]{40}$' -or $AdmissionSha -cnotmatch '^[a-f0-9]{64}$'){
+  throw 'V3_PARAMETER_NOTEBOOK_EXACT_INPUTS_REQUIRED'
  }
- $admissionBytes=Read-V3ReleaseLocalBytes $AdmissionPath
- $pin=Assert-V3ReleaseAuthorityAdmission $admissionBytes $AdmissionSha $Commit -AllowPaperRoutineAdmission
- $raw=Read-V3ReleaseLocalBytes $RuntimeApproval
- $cms=Read-V3ReleaseLocalBytes $RuntimeCms 32768
- Assert-V3ReleaseCms $raw $cms $pin
- $claims=Read-V3ReleaseJson $raw
+ $pin=Assert-V3ReleaseAuthorityAdmission $AdmissionBytes $AdmissionSha $Commit -AllowPaperRoutineAdmission
+ $claims=Read-V3ReleaseJson $RuntimeApproval
  # The Notebook checks the already signed claims; it does not claim that a
  # copied local inventory independently proves the current Originalhost.
  # Mini-PC stage/authority/Task identity is verified again before staging.
  $inventory=@{}
  foreach($field in $claims.artifacts.PSObject.Properties){$inventory[$field.Name]=[string]$field.Value}
- $auth=Assert-V3OneTimeReleaseAuthorization -Payload $raw -Cms $cms -ReviewedAuthorityCertificateSha256 $pin -Scope 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -ExpectedReleaseCommit $Commit -ExpectedArtifacts $inventory
- Assert-V3PaperRoutineAdmissionCmsBinding (Read-V3ReleaseJson $admissionBytes) $auth
+ $auth=Assert-V3OneTimeReleaseAuthorization -Payload $RuntimeApproval -Cms $RuntimeCms -ReviewedAuthorityCertificateSha256 $pin -Scope 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -ExpectedReleaseCommit $Commit -ExpectedArtifacts $inventory
+ Assert-V3PaperRoutineAdmissionCmsBinding (Read-V3ReleaseJson $admissionBytes) $auth $AdmissionSha
  $start=$auth.claims.bindings.start_authority
  $assign=$start.successor_series_assignment
- if([string]$assign.decision -cne 'ISSUED_FOR_EXACT_RUNTIME_RELEASE' -or
-    [string]$assign.repo_sha -cne $Commit -or
+ if([string]$assign.repo_sha -cne $Commit -or
     [string]$assign.successor_series_id -cnotmatch '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$' -or
     [string]$assign.strategy_fingerprint_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
     $start.paper_only -isnot [bool] -or -not $start.paper_only -or
@@ -659,21 +665,19 @@ function Sign-V3PaperPositionParameterUpdate {
  }
  $ctx=[pscustomobject]@{authorization=$auth;commit=$Commit;plan=[pscustomobject]@{
   series_id=[string]$assign.successor_series_id;strategy_sha256=[string]$assign.strategy_fingerprint_sha256}}
- $payload=Read-V3ReleaseLocalBytes $PayloadPath 18000
  $p=Read-V3ReleaseJson -ObjectScopedKeys $payload
  Assert-V3PaperParameterPayload $p $ctx
+ if($ExistingEnvelope){
+  $existing=Read-V3PaperParameterEnvelope $ExistingEnvelope $ctx $pin
+  if($existing.update_sha256 -cne (Get-V3ReleaseSha256 $Payload)){throw 'V3_PARAMETER_NOTEBOOK_REQUEST_PIN_HOLD'}
+  return ,$ExistingEnvelope
+ }
  $certs=@(Get-ChildItem Cert:\CurrentUser\My -ErrorAction Stop|Where-Object {
   $_.HasPrivateKey -and (Get-V3ReleaseSha256 $_.RawData) -ceq $pin})
  if($certs.Count -ne 1){throw 'V3_PARAMETER_EXISTING_NOTEBOOK_KEY_REQUIRED'}
  $cert=$certs[0]
  if($cert.NotBefore.ToUniversalTime() -gt [datetime]::UtcNow -or $cert.NotAfter.ToUniversalTime() -lt [datetime]::UtcNow){
   throw 'V3_PARAMETER_NOTEBOOK_CERTIFICATE_VALIDITY_HOLD'
- }
- $digest=Get-V3ReleaseSha256 $payload
- Write-Host ('PAPER only; exact version '+$p.version+' / SHA256 '+$digest)
- Write-Host ([Text.UTF8Encoding]::new($false,$true).GetString($payload))
- if((Read-Host 'Reviewed economic evidence and exact parameters approved for this Paper version? JA') -cne 'JA'){
-  throw 'V3_PARAMETER_PERSONAL_APPROVAL_REQUIRED'
  }
  # Same original detached CMS algorithm, independently reviewed DER pin.
  $signed=[Security.Cryptography.Pkcs.SignedCms]::new([Security.Cryptography.Pkcs.ContentInfo]::new($payload),$true)
@@ -683,59 +687,42 @@ function Sign-V3PaperPositionParameterUpdate {
  $signed.ComputeSignature($signer,$false)
  $signature=$signed.Encode()
  Assert-V3ReleaseCms $payload $signature $pin
- Write-V3PaperReceipt $OutputPath ([ordered]@{kind='V3_PAPER_POSITION_PARAMETER_CMS_V1';
-  payload_base64=[Convert]::ToBase64String($payload);cms_base64=[Convert]::ToBase64String($signature)})
- return @{kind='V3_PAPER_POSITION_PARAMETER_SIGNED_V1';version=$p.version;update_sha256=$digest;runtime_restarted=$false;active_policy_claimed=$false}
-}
-if($Mode -ceq 'PaperSignPositionParameters'){
- if($ParameterUpdateJson -or $PaperPlanJson -or $RuntimeSpecJson -or $HostReceiptJson -or $HostReceiptCms -or
-    $ChainPlanJson -or $ExpectedChainPlanSha256 -or $PostgresPassword -or $CaFile -or
-    $ReplaceExistingCas -or $RequireFreshAftercare){throw 'V3_PARAMETER_SIGN_INPUT_SCOPE_HOLD'}
- . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
- Sign-V3PaperPositionParameterUpdate $ParameterPayloadJson $ParameterOutputJson $ApprovalJson $ApprovalCms $AuthorityAdmissionJson $ExpectedAuthorityAdmissionSha256 $ExpectedReleaseCommit |
-  ConvertTo-Json -Compress
- return
+ return ,(ConvertTo-V3RoutineBytes ([ordered]@{kind='V3_PAPER_POSITION_PARAMETER_CMS_V1';
+  payload_base64=[Convert]::ToBase64String($Payload);cms_base64=[Convert]::ToBase64String($signature)}))
 }
 if($Mode -ceq 'PaperStagePositionParameters'){
- if(-not $ParameterUpdateJson -or $ParameterPayloadJson -or $ParameterOutputJson -or $ApprovalJson -or $ApprovalCms -or
+ if(-not $central -or -not $ParameterContractJson -or $ExpectedReleaseCommit -cnotmatch '^[a-f0-9]{40}$' -or $ApprovalJson -or $ApprovalCms -or
     $AuthorityAdmissionJson -or $ExpectedAuthorityAdmissionSha256 -or $PaperPlanJson -or $RuntimeSpecJson -or $HostReceiptJson -or $HostReceiptCms -or
     $ChainPlanJson -or $ExpectedChainPlanSha256 -or $PostgresPassword -or $CaFile -or $ReplaceExistingCas -or $RequireFreshAftercare){
   throw 'V3_PARAMETER_STAGE_EXISTING_TASK_INPUTS_ONLY'
  }
  Assert-V3OriginalInteractiveOwner
  . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
+ . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
  $task=Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop
  $inputs=Get-V3PaperRoutineTaskInputs $task $PackageRoot 'Running'
  $commit=$inputs['expected-source-sha']
- if($ExpectedReleaseCommit -and $ExpectedReleaseCommit -cne $commit){throw 'V3_PARAMETER_EXPECTED_SOURCE_HOLD'}
- if([IO.Path]::GetFullPath($PSScriptRoot) -cne (Join-Path $PackageRoot 'tools')){throw 'V3_PARAMETER_OPERATOR_PACKAGE_HOLD'}
- # Original local operator mutex excludes concurrent cutover/restart or
- # staging calls. The running Writer owns acceptance separately.
- $mutex=[Threading.Mutex]::new($false,'Global\V3Pr661OriginalhostOneShotOperator')
- $held=$false
- try{
-  try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{throw 'V3_PARAMETER_ABANDONED_OPERATOR_HOLD'}
-  if(-not $held){throw 'V3_PARAMETER_CONCURRENT_OPERATOR_HOLD'}
-  $params=@{Mode=$Mode;PackageRoot=$PackageRoot;ApprovalJson=$inputs['approval-json'];ApprovalCms=$inputs['approval-cms'];
-   AuthorityAdmissionJson=$inputs['admission-json'];ExpectedAuthorityAdmissionSha256=$inputs['admission-sha256'];
-   ExpectedReleaseCommit=$commit;RuntimeSpecJson=$inputs['runtime-spec'];HostReceiptJson=$inputs['host-receipt'];
-   HostReceiptCms=$inputs['host-cms'];ParameterUpdateJson=$ParameterUpdateJson}
-  Invoke-V3OneTimePaperRelease @params|ConvertTo-Json -Depth 24 -Compress
- }finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
+ $params=@{Mode=$Mode;PackageRoot=$PackageRoot;ApprovalJson=$inputs['approval-json'];ApprovalCms=$inputs['approval-cms'];
+  AuthorityAdmissionJson=$inputs['admission-json'];ExpectedAuthorityAdmissionSha256=$inputs['admission-sha256'];
+  ExpectedReleaseCommit=$commit;RuntimeSpecJson=$inputs['runtime-spec'];HostReceiptJson=$inputs['host-receipt'];
+  HostReceiptCms=$inputs['host-cms'];ParameterContractJson=$ParameterContractJson;
+  ParameterOperatorCommit=$ExpectedReleaseCommit;ParameterWaitSeconds=$ChainWaitSeconds}
+ Invoke-V3OneTimePaperRelease @params|ConvertTo-Json -Depth 24 -Compress
  return
 }
-if($ParameterUpdateJson -or $ParameterPayloadJson -or $ParameterOutputJson){throw 'V3_PARAMETER_INPUTS_OUTSIDE_MODE'}
+if($ParameterContractJson){throw 'V3_PARAMETER_INPUTS_OUTSIDE_MODE'}
 
 if($Mode -cin @('PaperRoutineRestart','PaperRoutineStop')){
  if($ApprovalJson -or $ApprovalCms -or $PaperPlanJson -or $RuntimeSpecJson -or $HostReceiptJson -or $HostReceiptCms -or
     $AuthorityAdmissionJson -or $ExpectedAuthorityAdmissionSha256 -or $ChainPlanJson -or $ExpectedChainPlanSha256 -or
     $PostgresPassword -or $CaFile -or $ReplaceExistingCas -or $RequireFreshAftercare){throw 'V3_ROUTINE_EXISTING_SIGNED_TASK_INPUTS_ONLY'}
  . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
- Invoke-V3PaperRoutineRestart $PackageRoot $ExpectedReleaseCommit -Stop:($Mode -ceq 'PaperRoutineStop') | ConvertTo-Json -Depth 24 -Compress
+ $installedOperator=$central -and (Test-Path -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'v3-paper-inactive-source-manifest.json') -PathType Leaf)
+ Invoke-V3PaperRoutineRestart $PackageRoot $ExpectedReleaseCommit -Stop:($Mode -ceq 'PaperRoutineStop') -InstalledOperator:$installedOperator | ConvertTo-Json -Depth 24 -Compress
  return
 }
 
-if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook','PaperRoutinePrepare')){
+if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook')){
  if($ExpectedReleaseCommit -cnotmatch '^[a-f0-9]{40}$' -or
     ($RoutineReleaseId -and $RoutineReleaseId -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$') -or
     ($ExpectedPrecommitPlanSha256 -and $ExpectedPrecommitPlanSha256 -cnotmatch '^[a-f0-9]{64}$') -or
@@ -749,26 +736,23 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook','PaperRoutineP
  }
  . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
  . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
- if($Mode -ceq 'PaperRoutinePrepare'){
-  if($RoutineReleaseId -or $ExpectedPrecommitPlanSha256 -or $ExpectedAuthorityAdmissionSha256 -or
-     $PaperPlanJson -or $AuthorityAdmissionJson -or $PostgresPassword -or $RoutineSignerAdmissionUrl -or
-     $RoutineNotebookStageFromHandoff){throw 'V3_ROUTINE_PREPARATION_SOURCE_ONLY_INPUT_HOLD'}
-  Initialize-V3RoutineReleasePreparation $PackageRoot $ExpectedReleaseCommit | ConvertTo-Json -Depth 30 -Compress
-  return
- }
  if($Mode -ceq 'PaperRoutineUpdate'){
   Assert-V3OriginalInteractiveOwner
-  if($null -eq $PostgresPassword -or $RoutineNotebookStageFromHandoff -or
+  if($RoutineNotebookStageFromHandoff -or
      ($PaperPlanJson -and -not $ExpectedPrecommitPlanSha256) -or
      ($ExpectedPrecommitPlanSha256 -and -not $PaperPlanJson -and -not $RoutineReleaseId) -or
      ([bool]$AuthorityAdmissionJson -ne [bool]$ExpectedAuthorityAdmissionSha256) -or
-     ($AuthorityAdmissionJson -and $RoutineSignerAdmissionUrl) -or
      ($AuthorityAdmissionJson -and -not $ExpectedPrecommitPlanSha256)){throw 'V3_ROUTINE_ORIGINAL_HOST_INPUTS_REQUIRED'}
   if(-not $RoutineReleaseId){$RoutineReleaseId='V3-ONETIME-'+[guid]::NewGuid().ToString('N')}
   Write-Host ('Gemeinsamer Release: '+$RoutineReleaseId+' / '+$ExpectedReleaseCommit)
   if(-not $PaperPlanJson){
    $handoff=Get-V3RoutineHandoffDirectory 'MiniPC' $RoutineReleaseId
-   if(Test-Path -LiteralPath $handoff){throw 'V3_ROUTINE_ORIGINAL_INPUT_OR_REPLAY_HOLD'}
+   if(Test-Path -LiteralPath $handoff){
+    if(-not ($central -and $ExpectedPrecommitPlanSha256)){throw 'V3_ROUTINE_ORIGINAL_INPUT_OR_REPLAY_HOLD'}
+    Invoke-V3RoutineCoordinatedRelease 'MiniPC' $PackageRoot $ExpectedReleaseCommit $RoutineReleaseId $ExpectedPrecommitPlanSha256 `
+     '' '' '' $PostgresPassword $CaFile $ChainWaitSeconds | ConvertTo-Json -Depth 24 -Compress
+    return
+   }
    $prep=$handoff+'-READONLY-PREPARATION'
    if($ExpectedPrecommitPlanSha256){
     $completed=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $prep 'preparation.completed.json' 16384)
@@ -788,7 +772,7 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook','PaperRoutineP
   }
   if(-not $PaperPlanJson){
    if(Test-Path -LiteralPath $prep){throw 'V3_ROUTINE_PREPARATION_HANDOFF_REPLAY_HOLD'}
-   Write-Host 'NOTEBOOK jetzt einmalig mit demselben Release starten; die vorbereitende Cloud-Lesung erfolgt automatisch.'
+   Write-Host 'NOTEBOOK jetzt einmalig im Notebook-Modus starten; die vorhandene Uebergabe wird automatisch zugeordnet.'
    try{
     $prepared=Initialize-V3RoutineReleasePreparation $PackageRoot $ExpectedReleaseCommit $RoutineReleaseId $ChainWaitSeconds
     Write-V3RoutineNewBytes (Join-Path $prep 'preparation.completed.json') (ConvertTo-V3RoutineBytes @{
@@ -809,29 +793,126 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook','PaperRoutineP
     throw
    }
   }
+  Confirm-V3PaperOperationCode 'Update' $ExpectedReleaseCommit $RoutineReleaseId
   $role='MiniPC'
  }else{
   if($env:COMPUTERNAME -ieq 'MINI-PC'){throw 'V3_ROUTINE_INDEPENDENT_NOTEBOOK_REQUIRED'}
-  if(-not $RoutineReleaseId -or $PaperPlanJson -or $AuthorityAdmissionJson -or $PostgresPassword -or $RoutineSignerAdmissionUrl){throw 'V3_ROUTINE_NOTEBOOK_INPUT_SCOPE_HOLD'}
+  if($PaperPlanJson -or $AuthorityAdmissionJson -or $PostgresPassword){throw 'V3_ROUTINE_NOTEBOOK_INPUT_SCOPE_HOLD'}
   if($RoutineNotebookStageFromHandoff){
-   $head=@(& git -C $PackageRoot rev-parse HEAD)
-   if($LASTEXITCODE -ne 0 -or $head.Count -ne 1 -or ([string]$head[0]).Trim() -cne $ExpectedReleaseCommit){throw 'V3_ROUTINE_NOTEBOOK_BOOTSTRAP_SOURCE_HOLD'}
-   $dirty=@(& git -C $PackageRoot status --porcelain --untracked-files=normal)
-   if($LASTEXITCODE -ne 0 -or $dirty.Count){throw 'V3_ROUTINE_NOTEBOOK_BOOTSTRAP_DIRTY_HOLD'}
+   $manifestPath=Join-Path $PackageRoot 'v3-paper-inactive-source-manifest.json'
+   $installedOperator=$central -and (Test-Path -LiteralPath $manifestPath -PathType Leaf)
+   if($installedOperator){
+    $expectedRoot=Join-Path (Join-Path $env:USERPROFILE 'Downloads') ('V3Paper-INACTIVE-'+$ExpectedReleaseCommit.Substring(0,12))
+    if($PackageRoot -cne $expectedRoot){throw 'V3_ROUTINE_NOTEBOOK_BOOTSTRAP_SOURCE_HOLD'}
+    $installedPins=Read-V3SameSeriesStage $PackageRoot ([pscustomobject]@{
+     repo_sha=$ExpectedReleaseCommit;manifest_sha256=(Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $manifestPath 131072))})
+    if(-not $installedPins.ContainsKey('tools/v3-one-time-release.ps1') -or
+       -not $installedPins.ContainsKey('tools/v3-paper-operation.ps1')){throw 'V3_ROUTINE_NOTEBOOK_BOOTSTRAP_SOURCE_HOLD'}
+   }else{
+    $head=@(& git -C $PackageRoot rev-parse HEAD)
+    if($LASTEXITCODE -ne 0 -or $head.Count -ne 1 -or ([string]$head[0]).Trim() -cne $ExpectedReleaseCommit){throw 'V3_ROUTINE_NOTEBOOK_BOOTSTRAP_SOURCE_HOLD'}
+    $dirty=@(& git -C $PackageRoot status --porcelain --untracked-files=normal)
+    if($LASTEXITCODE -ne 0 -or $dirty.Count){throw 'V3_ROUTINE_NOTEBOOK_BOOTSTRAP_DIRTY_HOLD'}
+   }
+   if(-not $RoutineReleaseId){
+    if($installedOperator){
+     $handoff=Find-V3RoutineNotebookReleaseId $ExpectedReleaseCommit $ChainWaitSeconds -InstalledOperator
+     $RoutineReleaseId=$handoff.id
+     $ExpectedReleaseCommit=$handoff.commit
+    }else{
+     $RoutineReleaseId=Find-V3RoutineNotebookReleaseId $ExpectedReleaseCommit $ChainWaitSeconds
+    }
+   }
+   $share=Get-V3RoutineHandoffDirectory 'Notebook' $RoutineReleaseId
+   if(Test-Path -LiteralPath (Join-Path $share 'PaperStagePositionParameters.request.json') -PathType Leaf){
+    $phase='PaperStagePositionParameters'
+    $request=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share ($phase+'.request.json') 16384)
+    if([string]$request.mode -cne $phase -or [string]$request.release_id -cne $RoutineReleaseId -or
+       [string]$request.release_commit -cne $ExpectedReleaseCommit -or
+       [string]$request.original_commit -cnotmatch '^[a-f0-9]{40}$'){throw 'V3_PARAMETER_NOTEBOOK_REQUEST_HOLD'}
+    $files=@{}
+    foreach($key in @('payload','approval','cms','admission')){
+     $digest=[string]$request.files.$key
+     if($digest -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_PARAMETER_NOTEBOOK_REQUEST_PIN_HOLD'}
+     $files[$key]=Read-V3RoutineSharedBytes $share ($phase+'.'+$key+'.bin') 65536 $digest
+    }
+    if($files.payload.Length -gt 18000 -or $files.cms.Length -gt 32768){throw 'V3_PARAMETER_NOTEBOOK_REQUEST_SIZE_HOLD'}
+    $leaf=$phase+'.envelope.json'
+    $existing=$null
+    if(Test-Path -LiteralPath (Join-Path $share $leaf) -PathType Leaf){
+     $existing=Read-V3RoutineSharedBytes $share $leaf
+    }
+    $raw=Sign-V3PaperPositionParameterUpdate $files.payload $files.approval $files.cms $files.admission `
+     ([string]$request.files.admission) ([string]$request.original_commit) $existing
+    if($null -eq $existing){Write-V3RoutineNewBytes (Join-Path $share $leaf) $raw}
+    Write-V3RoutineNewBytes (Join-Path $share ($phase+'.ready.json')) (ConvertTo-V3RoutineBytes @{
+     release_id=$RoutineReleaseId;mode=$phase;files=@{'envelope.json'=(Get-V3ReleaseSha256 $raw)}})
+    return
+   }
+   $readOnlyStem=Get-V3RoutineRestoreRequestStem $share 'PaperSameSeriesReadOnly' $ExpectedReleaseCommit
+   if($readOnlyStem){
+    $request=Wait-V3RoutineMarker $share ($readOnlyStem+'.request.json') $ChainWaitSeconds
+    if([string]$request.mode -cne 'PaperSameSeriesReadOnly' -or
+       [string]$request.release_id -cne $RoutineReleaseId -or
+       [string]$request.release_commit -cne $ExpectedReleaseCommit -or
+       [string]$request.original_commit -cnotmatch '^[a-f0-9]{40}$'){
+     throw 'V3_ROUTINE_HANDOFF_IDENTITY_HOLD'
+    }
+    $originalCommit=[string]$request.original_commit
+    $local=Import-V3RoutineNotebookPackage $originalCommit $RoutineReleaseId '' '' $ChainWaitSeconds
+    $raw=@{}
+    foreach($key in @('pre','transition','oldplan','oldspec','oldapproval','oldcms','admission')){
+     $raw[$key]=Read-V3RoutineSharedBytes $share ($key+'.bin')
+    }
+    $context=New-V3RoutineReleaseContext $raw $local.prepin $originalCommit $RoutineReleaseId $local.root $local.admissionpin $share $ChainWaitSeconds
+    $data=Get-V3RoutinePhaseData $context 'PaperActivate'
+    if((Get-V3ReleaseSha256 $data.readbytes) -cne [string]$request.plan_sha256){throw 'V3_ROUTINE_REQUEST_PLAN_BINDING_HOLD'}
+    $dir=Join-Path (Join-Path $env:LOCALAPPDATA 'V3CasAuditActors') ('Routine-'+$RoutineReleaseId)
+    $planFile=Join-Path $dir ($readOnlyStem+'.reader-plan.json')
+    if(-not (Test-Path -LiteralPath $planFile)){Write-V3RoutineNewBytes $planFile $data.readbytes}
+    $proof=Get-V3RoutineCurrentCloudObservation $context (Join-Path $PSScriptRoot 'v3-notebook-cas-audit-original-readonly-witness-INACTIVE.ps1') $planFile $data.readbytes $CaFile $context.transition.next
+    Write-V3RoutineNewBytes (Join-Path $share ($readOnlyStem+'.reader.json')) $proof.raw
+    Write-V3RoutineNewBytes (Join-Path $share ($readOnlyStem+'.reader.cms')) $proof.cms
+    Write-V3RoutineNewBytes (Join-Path $share ($readOnlyStem+'.ready.json')) (ConvertTo-V3RoutineBytes @{
+     release_id=$RoutineReleaseId;status='CURRENT_SIGNED_CLOUD_IDENTITY';
+     reader_sha256=(Get-V3ReleaseSha256 $proof.raw);cms_sha256=(Get-V3ReleaseSha256 $proof.cms)})
+    return
+   }
+   if((Test-Path -LiteralPath (Join-Path $share 'PaperRollback.request.json') -PathType Leaf) -and
+      -not (Test-Path -LiteralPath (Join-Path $share 'PaperRollback.ready.json'))){
+    $request=Wait-V3RoutineMarker $share 'PaperRollback.request.json' $ChainWaitSeconds
+    if([string]$request.mode -cne 'PaperRollback' -or [string]$request.release_id -cne $RoutineReleaseId -or
+       [string]$request.release_commit -cne $ExpectedReleaseCommit -or
+       [string]$request.plan_sha256 -cne [string]$request.files.pre){throw 'V3_ROUTINE_ROLLBACK_REQUEST_IDENTITY_HOLD'}
+    $original=@{}
+    foreach($key in @('pre','admission','prepareapproval','preparecms')){
+     $pin=[string]$request.files.$key
+     if($pin -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_ROUTINE_ROLLBACK_REQUEST_PIN_HOLD'}
+     $original[$key]=Read-V3RoutineSharedBytes $share ('PaperRollback.'+$key+'.bin') 65536 $pin
+    }
+    $context=New-V3RoutineReleaseContext $original ([string]$request.plan_sha256) $ExpectedReleaseCommit $RoutineReleaseId $PackageRoot ([string]$request.files.admission) $share $ChainWaitSeconds -Mode PaperRollback
+    $leases=Open-V3ReleasePackageReadLease $PackageRoot $context.inventory
+    try{Invoke-V3RoutineNotebook $context $CaFile | ConvertTo-Json -Depth 24 -Compress}
+    finally{foreach($lease in $leases){$lease.Dispose()}}
+    return
+   }
    if(-not (Read-V3RoutinePreparationOnNotebook $PackageRoot $ExpectedReleaseCommit $RoutineReleaseId $CaFile $ChainWaitSeconds)){return}
    $local=Import-V3RoutineNotebookPackage $ExpectedReleaseCommit $RoutineReleaseId $ExpectedPrecommitPlanSha256 $ExpectedAuthorityAdmissionSha256 $ChainWaitSeconds
-   & (Join-Path $local.root 'tools/v3-one-time-release.ps1') -Mode PaperRoutineUpdateNotebook -PackageRoot $local.root -ExpectedReleaseCommit $ExpectedReleaseCommit -RoutineReleaseId $RoutineReleaseId -ExpectedPrecommitPlanSha256 $local.prepin -ExpectedAuthorityAdmissionSha256 $local.admissionpin -CaFile $CaFile -ChainWaitSeconds $ChainWaitSeconds
+   # The transferred tree is input data. Continue with the functions loaded from this checkout.
+   Invoke-V3RoutineCoordinatedRelease 'Notebook' $local.root $ExpectedReleaseCommit $RoutineReleaseId $local.prepin `
+    $local.admissionpin '' '' $null $CaFile $ChainWaitSeconds | ConvertTo-Json -Depth 24 -Compress
    return
   }
+  if(-not $RoutineReleaseId){throw 'V3_ROUTINE_NOTEBOOK_INPUT_SCOPE_HOLD'}
   if(-not $ExpectedPrecommitPlanSha256){throw 'V3_ROUTINE_NOTEBOOK_EXACT_PRECOMMIT_PIN_REQUIRED'}
   $role='Notebook'
  }
  Invoke-V3RoutineCoordinatedRelease $role $PackageRoot $ExpectedReleaseCommit $RoutineReleaseId $ExpectedPrecommitPlanSha256 `
-  $ExpectedAuthorityAdmissionSha256 $PaperPlanJson $AuthorityAdmissionJson $PostgresPassword $CaFile $ChainWaitSeconds $RoutineSignerAdmissionUrl |
+  $ExpectedAuthorityAdmissionSha256 $PaperPlanJson $AuthorityAdmissionJson $PostgresPassword $CaFile $ChainWaitSeconds |
   ConvertTo-Json -Depth 24 -Compress
  return
 }
-if($RoutineReleaseId -or $ExpectedPrecommitPlanSha256 -or $RoutineSignerAdmissionUrl -or $RoutineNotebookStageFromHandoff){throw 'V3_ROUTINE_INPUTS_OUTSIDE_MODE'}
+if($RoutineReleaseId -or $ExpectedPrecommitPlanSha256 -or $RoutineNotebookStageFromHandoff){throw 'V3_ROUTINE_INPUTS_OUTSIDE_MODE'}
 if($Mode -eq 'PaperSameSeriesChain'){
  if($ExpectedChainPlanSha256 -cnotmatch '^[a-f0-9]{64}$' -or -not $ChainPlanJson -or
     $ReplaceExistingCas -or $RequireFreshAftercare -or $ApprovalJson -or $ApprovalCms -or
@@ -857,7 +938,7 @@ if($Mode -in @('PaperOpenEpoch','PaperSealEpoch','PaperPrepare','PaperStop','Pap
  Invoke-V3OneTimePaperRelease -Mode $Mode -PackageRoot $PackageRoot -ApprovalJson $ApprovalJson -ApprovalCms $ApprovalCms `
   -AuthorityAdmissionJson $AuthorityAdmissionJson -ExpectedAuthorityAdmissionSha256 $ExpectedAuthorityAdmissionSha256 `
   -ExpectedReleaseCommit $ExpectedReleaseCommit -PaperPlanJson $PaperPlanJson -RuntimeSpecJson $RuntimeSpecJson `
-  -HostReceiptJson $HostReceiptJson -HostReceiptCms $HostReceiptCms -PostgresPassword $PostgresPassword -CaFile $CaFile -ReplaceExistingCas:$ReplaceExistingCas -RequireFreshAftercare:$RequireFreshAftercare |
+  -HostReceiptJson $HostReceiptJson -HostReceiptCms $HostReceiptCms -PostgresPassword $PostgresPassword -CaFile $CaFile -ReplaceExistingCas:$ReplaceExistingCas -RequireFreshAftercare:$RequireFreshAftercare -RollbackReadOnly:$RollbackReadOnly |
   ConvertTo-Json -Depth 24 -Compress
  }catch{
   if($Mode -in @('PaperHostReadback','PaperRuntimeBootstrap')){

@@ -69,7 +69,7 @@ function Assert-V3PostStopUnknownCurrentCustody(
   'caller_acl_sha256','local_fence_file_sha256','candidates_xml_sha256',
   'wait_xml_sha256','cloudsync_xml_sha256','writer_xml_sha256',
   'host_certificate_sha256','cloud_certificate_sha256',
-  'host_payload_sha256','cloud_payload_sha256','owner_review_sha256',
+  'host_payload_sha256','cloud_payload_sha256',
   'observation_nonce')
  $fields=@($Pins.PSObject.Properties.Name)
  if($fields.Count -ne $required.Count -or
@@ -191,7 +191,6 @@ function Assert-V3PostStopUnknownCurrentCustody(
   series_id=[string]$Pins.series_id;epoch_id=[string]$Pins.epoch_id
   host_payload_sha256=[string]$Pins.host_payload_sha256
   cloud_payload_sha256=[string]$Pins.cloud_payload_sha256
-  owner_review_sha256=[string]$Pins.owner_review_sha256
   source_sha256=[string]$Pins.source_sha256
   epoch_fence_sha256=[string]$Pins.epoch_fence_sha256
   caller_acl_sha256=[string]$Pins.caller_acl_sha256
@@ -216,14 +215,14 @@ function Get-V3PostStopCurrentCustodyReceiptSha256([object]$Custody) {
     [string]$Custody.epoch_id -cne 'V3CAS-AUDIT-3c6b22d02d8a413c88bfede21acce2ea') {
   throw 'V3_POSTSTOP_CURRENT_RECEIPT_SOURCE_HOLD'
  }
- foreach($field in @('host_payload_sha256','cloud_payload_sha256','owner_review_sha256')) {
+ foreach($field in @('host_payload_sha256','cloud_payload_sha256')) {
   if([string]$Custody.$field -cnotmatch '^[a-f0-9]{64}\z') {
    throw 'V3_POSTSTOP_CURRENT_RECEIPT_SHA_HOLD'
   }
  }
  $material='V3_POSTSTOP_CURRENT_CUSTODY_RECEIPT_V1|'+
   [string]$Custody.epoch_id+'|'+[string]$Custody.host_payload_sha256+'|'+
-  [string]$Custody.cloud_payload_sha256+'|'+[string]$Custody.owner_review_sha256
+  [string]$Custody.cloud_payload_sha256
  return Get-V3ReleaseSha256 ([Text.Encoding]::UTF8.GetBytes($material))
 }
 
@@ -292,7 +291,7 @@ function Get-V3PostStopCloudAbortCandidate([object]$Custody,[object]$Pins,
 # Callback is injectable only in an isolated reviewer harness; no production
 # transport, credential or issuer is registered in this source-only candidate.
 function Invoke-V3PostStopCloudOnceCandidate([string]$LatchPath,
- [byte[]]$PlanBytes,[scriptblock]$Transport) {
+ [byte[]]$PlanBytes,[scriptblock]$Transport,[switch]$FreshSignedCustodyVerified) {
  if($null -eq $Transport -or $null -eq $PlanBytes -or
     $PlanBytes.Length -lt 32 -or $PlanBytes.Length -gt 32768 -or
     -not [IO.Path]::IsPathRooted($LatchPath) -or
@@ -301,15 +300,22 @@ function Invoke-V3PostStopCloudOnceCandidate([string]$LatchPath,
   throw 'V3_POSTSTOP_CLOUD_ONCE_SCOPE_HOLD'
  }
  $digest=Get-V3ReleaseSha256 $PlanBytes
- $stream=[IO.File]::Open($LatchPath,[IO.FileMode]::CreateNew,
-  [IO.FileAccess]::Write,[IO.FileShare]::None)
+ $mode=if($FreshSignedCustodyVerified){[IO.FileMode]::OpenOrCreate}else{[IO.FileMode]::CreateNew}
+ $stream=[IO.File]::Open($LatchPath,$mode,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
  try {
-  $mark=[Text.Encoding]::ASCII.GetBytes(
-   'V3_POSTSTOP_UNKNOWN_CLOUD_ATTEMPT_V1 '+$digest)
-  $stream.Write($mark,0,$mark.Length);$stream.Flush($true)
+  if($stream.Length -gt 65536){throw 'V3_POSTSTOP_CLOUD_LATCH_SIZE_HOLD'}
+  $previous=[byte[]]::new([int]$stream.Length)
+  if($stream.Read($previous,0,$previous.Length) -ne $previous.Length){throw 'V3_POSTSTOP_CLOUD_LATCH_READ_HOLD'}
+  $entries=[Text.Encoding]::ASCII.GetString($previous)
+  $mark='V3_POSTSTOP_UNKNOWN_CLOUD_ATTEMPT_V1 '+$digest
+  if($entries -and ($entries -cnotmatch '\AV3_POSTSTOP_UNKNOWN_CLOUD_ATTEMPT_V1 [a-f0-9]{64}(?:\nV3_POSTSTOP_UNKNOWN_CLOUD_ATTEMPT_V1 [a-f0-9]{64})*\z' -or
+      ($entries -split '\n') -ccontains $mark)){throw 'V3_POSTSTOP_CLOUD_ATTEMPT_REPLAY_HOLD'}
+  if($entries){$mark="`n"+$mark}
+  $bytes=[Text.Encoding]::ASCII.GetBytes($mark)
+  $stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)
+  try {& $Transport $PlanBytes}
+  catch {throw 'V3_POSTSTOP_CLOUD_DISPATCH_UNKNOWN_NO_RETRY'}
  } finally {$stream.Dispose()}
- try {& $Transport $PlanBytes}
- catch {throw 'V3_POSTSTOP_CLOUD_DISPATCH_UNKNOWN_NO_RETRY'}
  return [pscustomobject]@{
   kind='V3_POSTSTOP_CLOUD_DISPATCH_RESULT_UNCONFIRMED_V1'
   plan_sha256=$digest

@@ -21,6 +21,9 @@ foreach ($p in @($repo,$python,$tool,$health,$token)) {
   if (-not (Test-Path $p)) { throw "Required path missing: $p" }
 }
 
+Import-Module (Join-Path $PSScriptRoot 'v3-one-time-release-authorization.psm1') -ErrorAction Stop
+Confirm-V3PaperOperationCode 'InstallStatusSync' '' $taskName
+
 Write-Host "=== MINI-PC STATUS SYNC INSTALL ==="
 Write-Host "1/3 Compile + authenticated one-shot status upload..."
 & $python -m py_compile $tool

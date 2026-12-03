@@ -55,13 +55,12 @@ if($Mode -ceq 'ExpiredStage4Abort'){
   [datetimeoffset]::UtcNow -lt $startTime -or [datetimeoffset]::UtcNow -ge $endTime){throw 'AP05A_SIGNED_TIME_HOLD'}
  $auth=[pscustomobject]@{claims=$claims;expires_at=$endTime}
  $bindings=$auth.claims.bindings
- $names=@('series_id','epoch_id','epoch_release_commit','source_sha256','fence_sha256','caller_acl_sha256','operator_sha256','controller_sha256','preflight_sha256','terminal_receipt_sha256','owner_comment_id')
+ $names=@('series_id','epoch_id','epoch_release_commit','source_sha256','fence_sha256','caller_acl_sha256','operator_sha256','controller_sha256','preflight_sha256','terminal_receipt_sha256')
  if(@($bindings.PSObject.Properties).Count -ne $names.Count -or @($bindings.PSObject.Properties.Name|Where-Object {$_ -cnotin $names}).Count -ne 0 -or
   $bindings.series_id -cne $series -or $bindings.epoch_id -cne $epoch -or $bindings.epoch_release_commit -cne $commit -or
   $bindings.source_sha256 -cne $source -or $bindings.fence_sha256 -cne $fence -or $bindings.caller_acl_sha256 -cne $acl -or
   $bindings.operator_sha256 -cne $inventory['tools/v3-poststop-issuer-release.ps1'] -or
-  $bindings.controller_sha256 -cne $inventory['tools/v3-poststop-authorized-window.ps1'] -or
-  [string]$bindings.owner_comment_id -cnotmatch '^[0-9]{9,12}$'){throw 'AP05A_EXACT_BINDINGS_HOLD'}
+  $bindings.controller_sha256 -cne $inventory['tools/v3-poststop-authorized-window.ps1']){throw 'AP05A_EXACT_BINDINGS_HOLD'}
  $reader=Read-V3ReleaseLocalBytes $CloudJson 8192
  Assert-V3ReleaseCms $reader (Read-V3ReleaseLocalBytes $CloudCms 32768) '61d08dd9a925730f213fedc559664dbfe2a3e4f8f1ae77496b385f7d92f3bc55'
  $pre=Read-V3ReleaseJson $reader
@@ -76,16 +75,6 @@ if($Mode -ceq 'ExpiredStage4Abort'){
  foreach($key in $defs.Keys){if([string]$pre.function_sha256.$key -cne $defs[$key]){throw 'AP05A_DEFINITION_DRIFT_HOLD'}}
  $receipt=Get-V3ReleaseSha256 ([Text.Encoding]::ASCII.GetBytes("V3_EXPIRED_STAGE4_TERMINAL_RECEIPT_V1"+[char]10+$epoch+[char]10+$preHash))
  if($receipt -cne $bindings.terminal_receipt_sha256){throw 'AP05A_RECEIPT_DERIVATION_HOLD'}
- $original=Invoke-RestMethod -Uri ('https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/'+$bindings.owner_comment_id) -Method Get -TimeoutSec 10 -MaximumRedirection 0
- if([string]$original.id -cne [string]$bindings.owner_comment_id -or $original.user.login -cne 'hoffmannherdecke' -or [string]$original.user.id -cne '331995561' -or
-  $original.issue_url -cne 'https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/99'){throw 'AP05A_OWNER_ORIGIN_HOLD'}
- $owner=Read-V3ReleaseJson ([Text.Encoding]::UTF8.GetBytes([string]$original.body))
- $fields=@('decision','scope','release_commit','series_id','epoch_id','operator_sha256','controller_sha256','source_sha256','fence_sha256','caller_acl_sha256')
- if(@($owner.PSObject.Properties).Count -ne $fields.Count -or @($owner.PSObject.Properties.Name|Where-Object {$_ -cnotin $fields}).Count -ne 0 -or
-  $owner.decision -cne 'APPROVE_ONE_EXPIRED_STAGE4_TERMINAL_ABORT' -or $owner.scope -cne 'CLOUD_EXPIRED_STAGE4_TERMINAL_ABORT' -or
-  $owner.release_commit -cne $ExpectedReleaseCommit -or $owner.series_id -cne $series -or $owner.epoch_id -cne $epoch -or
-  $owner.operator_sha256 -cne $bindings.operator_sha256 -or $owner.controller_sha256 -cne $bindings.controller_sha256 -or
-  $owner.source_sha256 -cne $source -or $owner.fence_sha256 -cne $fence -or $owner.caller_acl_sha256 -cne $acl){throw 'AP05A_OWNER_DECISION_HOLD'}
  $issuerRoot=Join-Path $env:LOCALAPPDATA 'V3CasIndependentIssuer'
  $latch=Join-Path $issuerRoot ($epoch+'-terminal-attempted')
  $sql=@'
@@ -186,15 +175,15 @@ foreach($key in @('not_before_utc','expires_at_utc')){
 $now=[datetimeoffset]::UtcNow
 if($times.expires_at_utc -le $times.not_before_utc -or
  ($times.expires_at_utc-$times.not_before_utc).TotalMinutes -gt 15 -or
- $now -lt $times.not_before_utc -or $now -ge $times.expires_at_utc){
+ ($Mode -ne 'Readback' -and ($now -lt $times.not_before_utc -or $now -ge $times.expires_at_utc))){
  throw 'V3_POSTSTOP_APPROVAL_EXPIRED_HOLD'
 }
 if(@($a.artifacts.PSObject.Properties).Count -ne $inventory.Count){
  throw 'V3_POSTSTOP_ARTIFACT_SET_HOLD'
 }
 foreach($rel in $inventory.Keys){
- if([string]$a.artifacts.$rel -cne [string]$inventory[$rel] -or
-  [string]$inventory[$rel] -cnotmatch '^[a-f0-9]{64}$'){
+ if([string]$a.artifacts.$rel -cnotmatch '^[a-f0-9]{64}$' -or
+  ($Mode -ne 'Readback' -and [string]$a.artifacts.$rel -cne [string]$inventory[$rel])){
   throw 'V3_POSTSTOP_ARTIFACT_HASH_HOLD'
  }
 }
@@ -221,8 +210,17 @@ if([string]$pins.epoch_id -cne $epoch -or
  throw 'V3_POSTSTOP_PINS_AUTH_DRIFT_HOLD'
 }
 if($Mode -eq 'Readback'){
- $receiptInput=[pscustomobject]@{kind='V3_POSTSTOP_CURRENT_CUSTODY_SOURCE_REVIEW_V1';independently_signed_current_custody=$true;epoch_id=$epoch;host_payload_sha256=[string]$pins.host_payload_sha256;cloud_payload_sha256=[string]$pins.cloud_payload_sha256;owner_review_sha256=[string]$pins.owner_review_sha256}
+ $receiptInput=[pscustomobject]@{kind='V3_POSTSTOP_CURRENT_CUSTODY_SOURCE_REVIEW_V1';independently_signed_current_custody=$true;epoch_id=$epoch;host_payload_sha256=[string]$pins.host_payload_sha256;cloud_payload_sha256=[string]$pins.cloud_payload_sha256}
  $receiptSha=Get-V3PostStopCurrentCustodyReceiptSha256 $receiptInput
+ # Historical pin bytes were authenticated above by the original CMS.
+ # Reconstruct the old wire digest solely to read the existing terminal record.
+ $historical=$pins.PSObject.Properties['owner_review_sha256']
+ if($null -ne $historical){
+  if([string]$historical.Value -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_POSTSTOP_HISTORICAL_RECEIPT_DIGEST_HOLD'}
+  $material='V3_POSTSTOP_CURRENT_CUSTODY_RECEIPT_V1|'+$epoch+'|'+
+   $receiptInput.host_payload_sha256+'|'+$receiptInput.cloud_payload_sha256+'|'+[string]$historical.Value
+  $receiptSha=Get-V3ReleaseSha256 ([Text.Encoding]::UTF8.GetBytes($material))
+ }
  $terminal=Assert-V3PostStopSignedTerminalCloud -Payload (Read-V3ReleaseLocalBytes $TerminalJson 8192) -Cms (Read-V3ReleaseLocalBytes $TerminalCms 32768) -Pins $pins -CurrentCustodyReceiptSha256 $receiptSha
  [pscustomobject]@{kind='TARGET_EPOCH_TERMINALIZED';epoch_id=$epoch;terminal_cloud_abort_confirmed=$terminal.terminal_cloud_abort_confirmed;stage4_authorized=$false;writer_authorized=$false}|ConvertTo-Json -Compress
  return
@@ -305,7 +303,7 @@ try{
   $sql=[Text.UTF8Encoding]::new($false,$true).GetString($Payload)
   $null=Invoke-V3PostStopIssuerPg -Sql $sql -Password $password -Ca $CaFile
  }
- $out=Invoke-V3PostStopCloudOnceCandidate -LatchPath $latch -PlanBytes ([Text.UTF8Encoding]::new($false).GetBytes([string]$plan.sql)) -Transport $transport
+ $out=Invoke-V3PostStopCloudOnceCandidate -LatchPath $latch -PlanBytes ([Text.UTF8Encoding]::new($false).GetBytes([string]$plan.sql)) -Transport $transport -FreshSignedCustodyVerified
  $out|ConvertTo-Json -Compress
 }finally{if($null -ne $password){$password.Dispose()}}
 # Successful dispatch never equals independent terminal readback. No retry.

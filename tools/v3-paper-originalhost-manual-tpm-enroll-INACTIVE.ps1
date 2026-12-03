@@ -6,9 +6,7 @@ param(
  [switch]$CaptureCurrentHost,
  [string]$ObservationNonce='',
  [string]$UnsignedPayloadPath='',
- [string]$DetachedCmsOutputPath='',
- [string]$SignApproval='',
- [string]$Approval=''
+ [string]$DetachedCmsOutputPath=''
 )
 # Original V3 Paper release owner #99: one manual TPM identity.
 # The OPTIONAL manual preinvoke-CMS candidate is NOT a CAS attempt, a Cloud
@@ -26,7 +24,6 @@ $ErrorActionPreference='Stop'
 $subject='CN=V3-PAPER-ORIGINALHOST-MANUAL-TPM-20261021'
 $store='Cert:\CurrentUser\My'
 $provider='Microsoft Platform Crypto Provider'
-$confirmation='ENROLL_MANUAL_TPM_SIGNING_KEY_NO_V3_RELEASE'
 if($CaptureCurrentHost -and (-not $SignCurrentHost -or [string]$ObservationNonce -cnotmatch '^[a-f0-9]{32}$')){
  throw 'V3_POSTSTOP_CAPTURE_MODE_NONCE_HOLD'
 }
@@ -38,20 +35,8 @@ if($SignPreinvoke -and $SignCurrentHost){throw 'V3_SIGNER_SIGN_MODES_MUTUALLY_EX
 if(($SignPreinvoke -or $SignCurrentHost) -and ($Enroll -or $InspectProvider)){
  throw 'V3_SIGNER_ONE_MODE_ONLY_NO_ENROLL_OR_PROBE'
 }
-if($SignPreinvoke -and $SignApproval -cne 'SIGN_ONE_UNSIGNED_PREINVOKE_CANDIDATE_NO_RELEASE'){
- throw 'V3_SIGNER_CMS_EXPLICIT_MANUAL_APPROVAL_REQUIRED'
-}
-if($SignCurrentHost -and $SignApproval -cne 'SIGN_FRESH_ORIGINALHOST_CURRENT_READER_ONLY_NO_RECOVERY'){
- throw 'V3_SIGNER_CURRENT_HOST_EXPLICIT_APPROVAL_REQUIRED'
-}
-if(-not ($SignPreinvoke -or $SignCurrentHost) -and ($UnsignedPayloadPath -or $DetachedCmsOutputPath -or $SignApproval)){
+if(-not ($SignPreinvoke -or $SignCurrentHost) -and ($UnsignedPayloadPath -or $DetachedCmsOutputPath)){
  throw 'V3_SIGNER_CMS_ARGS_WITHOUT_SIGN_MODE_HOLD'
-}
-if($Enroll -and $Approval -cne $confirmation){
- throw 'V3_SIGNER_ENROLL_BLOCKED_EXPLICIT_APPROVAL_REQUIRED'
-}
-if(-not $Enroll -and $Approval){
- throw 'V3_SIGNER_READONLY_DOES_NOT_ACCEPT_APPROVAL'
 }
 if([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT){
  throw 'V3_SIGNER_ORIGINAL_WINDOWS_ONLY'

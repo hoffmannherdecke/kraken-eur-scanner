@@ -320,26 +320,24 @@ def _require_compiled_runtime_binding(phase_args: dict[str, Any]) -> None:
 
 
 def validate_successor_series_assignment(assignment: Any, *, series_id: str,
-        repo_sha: str, bundle_sha256: str, strategy_sha256: str) -> None:
-    """Correlate the EXISTING independently authenticated owner's decision.
+        repo_sha: str, bundle_sha256: str, strategy_sha256: str,
+        same_series: bool = False) -> None:
+    """Correlate the exact successor identity carried by the Notebook CMS.
 
-    This parser does not issue IDs or authenticate JSON. The originalhost
-    release provider remains responsible for authenticating the decision.
-    No time-derived default, source digest promotion or self-approval exists.
+    The caller verifies the detached CMS against the already trusted Notebook
+    key before validating this assignment. No GitHub comment is an input.
     """
     expected = {
-        "release_owner": "https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99",
-        "decision": "ISSUED_FOR_EXACT_RUNTIME_RELEASE",
         "successor_series_id": series_id, "repo_sha": repo_sha,
         "code_fingerprint_sha256": bundle_sha256,
         "strategy_fingerprint_sha256": strategy_sha256,
     }
+    if not same_series:
+        expected.update(release_owner="https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99",
+                        decision="ISSUED_FOR_EXACT_RUNTIME_RELEASE")
     if (not isinstance(assignment, dict)
-            or any(assignment.get(k) != v for k, v in expected.items())
-            or not isinstance(assignment.get("independent_decision_reference"), str)
-            or not re.fullmatch(r"https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-[0-9]+",
-                                assignment["independent_decision_reference"])):
-        raise ValueError("independent exact runtime successor-series issuance required")
+            or any(assignment.get(k) != v for k, v in expected.items())):
+        raise ValueError("CMS-bound exact runtime successor-series identity required")
     datetime.strptime(series_id, "PAPER-V3-%Y%m%dT%H%M%SZ")
 
 
@@ -644,14 +642,14 @@ def dispatch_after_native_release_readback(*,
         raise ValueError("originalhost release parent observation invalid") from exc
     if parent_birth > parent_observed:
         raise ValueError("originalhost release parent born after observation")
-    if (not isinstance(report.get("approved_six_proof_release_packet_sha256"), str)
-            or report["approved_six_proof_release_packet_sha256"]
-                != expected_release_packet_sha256):
-        raise ValueError("independent originalhost approved different six-proof release packet")
+    if report.get("runtime_release_packet_file_sha256",
+                  report.get("approved_six_proof_release_packet_sha256")) != expected_release_packet_sha256:
+        raise ValueError("independent originalhost bound a different release packet" if same_series_transition
+                         else "independent originalhost approved different six-proof release packet")
     validate_successor_series_assignment(report.get("successor_series_assignment"),
         series_id=series_id, repo_sha=pin,
         bundle_sha256=phase_args["bundle_sha256"],
-        strategy_sha256=phase_args["strategy_sha256"])
+        strategy_sha256=phase_args["strategy_sha256"], same_series=same_series_transition)
     expected = {
         "kind": "V3_NATIVE_ONE_OWNER_POST_CAS_ORIGINALHOST_READBACK_V1",
         "source": "ORIGINAL_MINIPC_WINDOWS_TASK_PROCESS_AND_FENCE",
@@ -677,49 +675,43 @@ def dispatch_after_native_release_readback(*,
         "old_lifecycle_task_running": True,
         "old_cloudsync_task_running": True,
         "independent_cloud_cas_committed": True,
-        "six_external_original_e2e_proofs_approved": True,
         "paper_only": True,
         "real_money_actions": False,
     }
     if any(report.get(key) != value or type(report.get(key)) is not type(value)
            for key, value in expected.items()):
         raise ValueError("native V3 Paper task, fence, aftercare or release gate unverified")
-    # Maintenance belongs to the already required original MINIPC physical
-    # supervisor/stop-start/source release proof, not a seventh technical
-    # proof. The final V3 Paper phase may never accept a PRE-MAINTENANCE
-    # host report, even if old six-proof/Cloud fields appear positive.
-    # The original release owner must independently corroborate the actual
-    # maintenance receipt, restored V2R4 operation, source/SHA, Windows
-    # readiness, and its physical origin. A client-made dict is not authority.
-    # UPS/USV is optional hardware resilience, not a Paper release precondition.
-    maintenance_fields = (
-        "maintenance_cpu_bios_boot_thermal_originalhost_pass",
-        "maintenance_windows_drivers_reboots_originalhost_pass",
-        "maintenance_scripts_originalhost_source_ack_pass",
-        "maintenance_v2r4_restart_and_aftercare_originalhost_pass",
-    )
-    if (any(report.get(key) is not True or type(report.get(key)) is not bool
-            for key in maintenance_fields)
-            or report.get("maintenance_release_repo_sha") != pin
-            or report.get("maintenance_receipt_kind") !=
-                "V3_EXISTING_MINIPC_MAINTENANCE_ORIGINALHOST_ACK_V1"
-            or not isinstance(report.get("maintenance_receipt_sha256"), str)
-            or not FILE_SHA.fullmatch(report["maintenance_receipt_sha256"])):
-        raise ValueError("final V3 Paper activation blocked until physical maintenance and script acceptance")
-    # Both observations use real clock; maintenance may precede the runtime
-    # report but cannot claim to occur after it. An already edited SHA is not
-    # a current executable source acknowledgement.
-    try:
-        maintained = datetime.fromisoformat(
-            report["maintenance_completed_at_utc"].replace("Z", "+00:00"))
-        observed = datetime.fromisoformat(
-            report["observed_at_utc"].replace("Z", "+00:00"))
-        if (maintained.tzinfo is None or maintained.utcoffset() is None
-                or observed.tzinfo is None or observed.utcoffset() is None
-                or maintained > observed):
-            raise ValueError("maintenance receipt time missing or after originalhost readback")
-    except (KeyError, AttributeError, TypeError, OverflowError) as exc:
-        raise ValueError("originalhost maintenance time invalid") from exc
+    if not same_series_transition:
+        if report.get("six_external_original_e2e_proofs_approved") is not True:
+            raise ValueError("historical cutover proof unverified")
+        maintenance_fields = (
+            "maintenance_cpu_bios_boot_thermal_originalhost_pass",
+            "maintenance_windows_drivers_reboots_originalhost_pass",
+            "maintenance_scripts_originalhost_source_ack_pass",
+            "maintenance_v2r4_restart_and_aftercare_originalhost_pass",
+        )
+        if (any(report.get(key) is not True or type(report.get(key)) is not bool
+                for key in maintenance_fields)
+                or report.get("maintenance_release_repo_sha") != pin
+                or report.get("maintenance_receipt_kind") !=
+                    "V3_EXISTING_MINIPC_MAINTENANCE_ORIGINALHOST_ACK_V1"
+                or not isinstance(report.get("maintenance_receipt_sha256"), str)
+                or not FILE_SHA.fullmatch(report["maintenance_receipt_sha256"])):
+            raise ValueError("final V3 Paper activation blocked until physical maintenance and script acceptance")
+        # Both observations use real clock; maintenance may precede the runtime
+        # report but cannot claim to occur after it. An already edited SHA is not
+        # a current executable source acknowledgement.
+        try:
+            maintained = datetime.fromisoformat(
+                report["maintenance_completed_at_utc"].replace("Z", "+00:00"))
+            observed = datetime.fromisoformat(
+                report["observed_at_utc"].replace("Z", "+00:00"))
+            if (maintained.tzinfo is None or maintained.utcoffset() is None
+                    or observed.tzinfo is None or observed.utcoffset() is None
+                    or maintained > observed):
+                raise ValueError("maintenance receipt time missing or after originalhost readback")
+        except (KeyError, AttributeError, TypeError, OverflowError) as exc:
+            raise ValueError("originalhost maintenance time invalid") from exc
 
     # No stale host assertion may authorize even the first public Kraken GET.
     try:

@@ -158,51 +158,35 @@ try {
    $checks++
   }finally{[IO.Directory]::Delete($fixture,$true)}
  }
- # A local file/hash/accepted flag cannot confer authority without the
- # original #99 decision. Mock HTTPS only in this disposable unit test.
- $admission=[ordered]@{kind='V3_INDEPENDENT_RELEASE_AUTHORITY_ADMISSION_V1';certificate_sha256=$pin;
-  release_commit=('1'*40);independent_key_custody_accepted=$true;
-  original_approval_url='https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-1000000000'}
+ # The separately pinned local certificate identity needs no GitHub record.
+ $admission=[ordered]@{kind='V3_INDEPENDENT_RELEASE_AUTHORITY_ADMISSION_V1';certificate_sha256=$pin;release_commit=('1'*40)}
  $admissionBytes=[Text.Encoding]::UTF8.GetBytes(($admission|ConvertTo-Json -Compress))
  $admissionHash=Get-V3ReleaseSha256 $admissionBytes
- $decision=@{kind=$admission.kind;certificate_sha256=$pin;release_commit=('1'*40);independent_key_custody_accepted=$true}|ConvertTo-Json -Compress
- $fixture=[pscustomobject]@{count=0;comment=[pscustomobject]@{
-  id='1000000000';user=[pscustomobject]@{login='hoffmannherdecke';id='331995561'};
-  issue_url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/99';body=$decision}}
- $offlineTransport={
-  param($Request)
-  if(-not $Request.UseBasicParsing -or $Request.Uri -cne 'https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/comments/1000000000' -or
-     $Request.Method -cne 'Get' -or $Request.MaximumRedirection -ne 0 -or $Request.TimeoutSec -lt 1 -or $Request.TimeoutSec -gt 10 -or
-     $Request.Headers.Accept -cne 'application/vnd.github+json' -or $Request.ErrorAction -cne 'Stop'){throw 'TEST_UNBOUNDED_ADMISSION_REQUEST'}
-  $fixture.count++
-  $bytes=[Text.UTF8Encoding]::new($false,$true).GetBytes(($fixture.comment|ConvertTo-Json -Depth 10 -Compress))
-  return [pscustomobject]@{Headers=@{'X-RateLimit-Remaining'='50'};RawContentStream=[IO.MemoryStream]::new($bytes)}
- }.GetNewClosure()
- $previousOffline=$env:V3_GITHUB_OFFLINE
- try{
-  $env:V3_GITHUB_OFFLINE='1'
+ $accepted=Assert-V3ReleaseAuthorityAdmission $admissionBytes $admissionHash ('1'*40)
+ if($accepted -cne $pin){throw 'RELEASE_PINNED_CERTIFICATE_REJECTED'};$checks++
+  $routine=[ordered]@{
+   kind='V3_PAPER_ROUTINE_CMS_PACKAGE_BINDING_V1';release_commit=('1'*40);certificate_sha256=$pin
+   release_id=('V3-ONETIME-'+('2'*32));series_id='PAPER-V3-20261124T140152Z'
+   precommit_plan_sha256=('3'*64);transition_sha256=('4'*64);release_packet_sha256=('5'*64)
+   manifest_sha256=('6'*64);bundle_sha256=('7'*64);strategy_sha256=('8'*64)
+   previous_maintenance_receipt_sha256=('9'*64);runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED'
+   expires_at_utc=$null;existing_maintenance_continuity_accepted=$true;paper_only=$true;real_money_actions=$false
+  }
+  $routineJson=$routine|ConvertTo-Json -Compress
+  $routineBytes=[Text.Encoding]::UTF8.GetBytes($routineJson)
+  $routineHash=Get-V3ReleaseSha256 $routineBytes
+  $accepted=Assert-V3ReleaseAuthorityAdmission $routineBytes $routineHash ('1'*40) -AllowPaperRoutineAdmission
+  if($accepted -cne $pin){throw 'RELEASE_ROUTINE_GITHUB_PACKAGE_READ_REMAINS'};$checks++
+  $routine.release_commit='2'*40
+  $wrongPin=$routine|ConvertTo-Json -Compress
+  $wrongPinBytes=[Text.Encoding]::UTF8.GetBytes($wrongPin)
+  $wrongPinHash=Get-V3ReleaseSha256 $wrongPinBytes
   $denied=$false
-  try{$null=Assert-V3ReleaseAuthorityAdmission $admissionBytes $admissionHash ('1'*40)}catch{
-   if($_.Exception.Message -cne 'V3_RELEASE_GITHUB_OFFLINE_TRANSPORT_HOLD'){throw}
+  try{$null=Assert-V3ReleaseAuthorityAdmission $wrongPinBytes $wrongPinHash ('1'*40) -AllowPaperRoutineAdmission}catch{
+   if($_.Exception.Message -cne 'V3_RELEASE_ROUTINE_PACKAGE_ADMISSION_HOLD'){throw}
    $denied=$true
   }
-  if(-not $denied){throw 'RELEASE_OFFLINE_TRANSPORT_GUARD_MISSING'};$checks++
-  $accepted=Assert-V3ReleaseAuthorityAdmission $admissionBytes $admissionHash ('1'*40) -OfflineTransport $offlineTransport
-  if($accepted -cne $pin){throw 'RELEASE_ORIGINAL_ADMISSION_REJECTED'};$checks++
-  $fixture.comment.user.login='wrong-author'
-  $denied=$false
-  try{$null=Assert-V3ReleaseAuthorityAdmission $admissionBytes $admissionHash ('1'*40) -OfflineTransport $offlineTransport}catch{$denied=$true}
-  if(-not $denied){throw 'RELEASE_LOCAL_ADMISSION_ACCEPTED_WITH_WRONG_ORIGIN'};$checks++
-  $fixture.comment.user.login='hoffmannherdecke'
-  $fixture.comment.issue_url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/353'
-  $denied=$false
-  try{$null=Assert-V3ReleaseAuthorityAdmission $admissionBytes $admissionHash ('1'*40) -OfflineTransport $offlineTransport}catch{$denied=$true}
-  if(-not $denied){throw 'RELEASE_ADMISSION_WRONG_OWNER_ACCEPTED'};$checks++
-  if($fixture.count -ne 3){throw 'RELEASE_ORIGINAL_ADMISSION_READ_COUNT_HOLD'}
- }finally{
-  $env:V3_GITHUB_OFFLINE=$previousOffline
-  Remove-Variable -Name V3RoutineOwnerReadQuota -Scope Global -ErrorAction SilentlyContinue
- }
+  if(-not $denied){throw 'RELEASE_ROUTINE_WRONG_CERTIFICATE_ACCEPTED'};$checks++
  # Unsigned/default execution is inventory only on every platform.
  $wire=& (Join-Path $root 'tools/v3-one-time-release.ps1')
  $inventory=($wire -join "`n")|ConvertFrom-Json
@@ -475,7 +459,7 @@ try {
   cloud_certificate_sha256=(Get-V3ReleaseSha256 $cc.RawData)
   host_payload_sha256=(Get-V3ReleaseSha256 $hs.Payload)
   cloud_payload_sha256=(Get-V3ReleaseSha256 $cs.Payload)
-  owner_review_sha256=('3'*64);observation_nonce=('b'*32)
+  observation_nonce=('b'*32)
  }
  function Check-Custody($hp,$hcBytes,$cp,$ccBytes,$pins,$clock) {
   return Assert-V3PostStopUnknownCurrentCustody -HostPayload $hp -HostCms $hcBytes -CloudPayload $cp -CloudCms $ccBytes -Pins $pins -Now $clock
@@ -612,7 +596,6 @@ Write-Output ('V3_POSTSTOP_SOURCE_ONLY_SHA256='+(Get-V3ReleaseSha256 ([IO.File]:
 
 # Post-STOP cloud candidate and disposable transport ambiguity.
 $custody=[pscustomobject]@{kind='V3_POSTSTOP_CURRENT_CUSTODY_SOURCE_REVIEW_V1';series_id='PAPER-V3-20261114T104214Z';epoch_id='V3CAS-AUDIT-3c6b22d02d8a413c88bfede21acce2ea';independently_signed_current_custody=$true;production_authorized=$false;host_payload_sha256=('a'*64);cloud_payload_sha256=('b'*64);source_sha256=('c'*64);epoch_fence_sha256=('d'*64);caller_acl_sha256=('e'*64)}
-$custody|Add-Member -NotePropertyName owner_review_sha256 -NotePropertyValue ('7'*64)
 $receiptHash=Get-V3PostStopCurrentCustodyReceiptSha256 $custody
 $pins=[pscustomobject]@{host_payload_sha256=('a'*64);cloud_payload_sha256=('b'*64);source_sha256=('c'*64);epoch_fence_sha256=('d'*64);caller_acl_sha256=('e'*64)}
 $plan=Get-V3PostStopCloudAbortCandidate -Custody $custody -Pins $pins -CurrentCustodyReceiptSha256 $receiptHash -Expiry ([datetimeoffset]::UtcNow.AddSeconds(40))

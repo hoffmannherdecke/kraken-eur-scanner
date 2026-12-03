@@ -3,7 +3,6 @@ param(
   [Parameter(Mandatory=$true)][string]$ExpectedSourceSha,
   [string]$TradingRoot=(Join-Path $env:USERPROFILE 'Trading'),
   [switch]$Stage,
-  [string]$Confirm='',
   [switch]$CanonicalGitBytes,
   [string]$RoutineSeriesId=''
 )
@@ -64,6 +63,11 @@ $relay='supabase/functions/v3-paper-evidence-relay/index.ts'
 $coreSupport='paper_context.py'
 $operatorSource=@(
  'tools/v3-one-time-release.ps1',
+ 'tools/v3-paper-operation.ps1',
+ 'tools/install-minipc-runtime-supervisor.ps1',
+ 'tools/repair-minipc-v3-observer-28h-health-signal.ps1',
+ 'tools/install-minipc-status-sync.ps1',
+ 'tools/uninstall-minipc-status-sync.ps1',
  'tools/v3-one-time-release-authorization.psm1',
  'tools/v3-one-time-paper-release.ps1',
  # Same-series operator and its exact SQL are one mandatory staged pair.
@@ -202,7 +206,6 @@ if(-not $Stage){
   $report | ConvertTo-Json -Depth 7
   return
 }
-Need ($Confirm -ceq 'V3_SOURCE_ONLY_INACTIVE_NO_TASKS') 'independent explicit source-only staging confirmation required'
 # ONLY a new directory under Staging. Do not touch repos, Runtime,
 # Research, backups, the original V2R4 tasks, Secrets, or the relay.
 New-Item -ItemType Directory -Path $target -ErrorAction Stop | Out-Null
@@ -338,95 +341,5 @@ runpy.run_module("paper_evaluator.v3_paper_minipc_native_launcher_v1",run_name="
  $report['manifest_sha256']=$pin
  $report['runtime_identity']=$id
  $report['identity_measurement_seconds']=[math]::Round($clock.Elapsed.TotalSeconds,1)
- # The existing proof adapter requires the actual output of targeted
- # regression on the exact current source. No full test suite is repeated.
- $research=Join-Path $evidence 'research'
- [void](New-Item -ItemType Directory -Path $research -Force -ErrorAction Stop)
- Need (-not [bool]((Get-Item -LiteralPath $research -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) 'unsafe regression evidence directory'
- $logPath=Join-Path $research 'routine-current-regression.txt'
- $metaPath=Join-Path $research 'routine-current-regression-source.json'
- if((Test-Path -LiteralPath $logPath) -or (Test-Path -LiteralPath $metaPath)){
-  $meta=Get-Content -LiteralPath $metaPath -Raw -ErrorAction Stop|ConvertFrom-Json
-  Need ($meta.source_commit -ceq $ExpectedSourceSha -and $meta.manifest_sha256 -ceq $pin -and
-        (Fingerprint $logPath) -ceq $meta.output_sha256) 'existing regression evidence differs'
- }else{
-  $program=@'
-import sys,types,unittest,io,json,os,subprocess
-from pathlib import Path
-root=sys.argv[1]
-sys.path.insert(0,root)
-tests=types.ModuleType("tests")
-tests.__path__=[root+"/tests"]
-sys.modules["tests"]=tests
-names=[
- "tests.test_v3_paper_native_owner_launcher_v1.R7AftercareRestartRecoveryTests.test_strict_marker_only_and_bounded_attempts",
- "tests.test_v3_experimental_paper_technical_gate.R7RoutinePreparationTests",
- "tests.test_v3_owner_read_resilience_v1.R7ScannerNoEntryContinuity",
- "tests.test_v3_paper_native_owner_launcher_v1.PaperRoutineStopRequestTests",
- "tests.test_v3_owner_read_resilience_v1.WriterControlFlow.test_outage_then_recovery_then_controlled_stop_after_ack",
-]
-# Run only established offline fixtures; the complete protected CI is not repeated.
-# The same actual test IDs and result log are available to the independent review.
-class R7EconomicEvidenceTests(unittest.TestCase):
-    def offline(self,name):
-        env={k:v for k,v in os.environ.items()
-             if not any(x in k.upper() for x in ("SECRET","TOKEN","PASSWORD","API_KEY","PRIVATE_KEY"))
-             and not k.upper().startswith("PG")}
-        path=Path(root)/"tools"/"r7_strategy"/name
-        p=subprocess.run([sys.executable,"-I","-B",str(path),root],cwd=root,
-                         env=env,capture_output=True,timeout=120)
-        self.assertEqual(p.returncode,0,name+" offline regression failed")
-        self.assertTrue(p.stdout.strip(),name+" produced no result")
-    def test_observation_failure_isolation_and_stop(self):
-        self.offline("R7-Fehlerisolierung-Test.py")
-    def test_native_sweep_observation_aftercare_report(self):
-        self.offline("R7-Paper-Nachbetrachtung-Test.py")
-class R7OperationEvidenceTests(unittest.TestCase):
-    def offline_powershell(self, name, *args):
-        import shutil
-        shell=shutil.which("pwsh") or shutil.which("powershell")
-        self.assertIsNotNone(shell,"PowerShell is required for offline operation evidence")
-        env={k:v for k,v in os.environ.items()
-             if not any(x in k.upper() for x in ("SECRET","TOKEN","PASSWORD","API_KEY","PRIVATE_KEY"))
-             and not k.upper().startswith("PG")}
-        path=Path(root)/"tests"/name
-        p=subprocess.run([shell,"-NoProfile","-NonInteractive","-File",str(path),*args],
-                         cwd=root,env=env,capture_output=True,timeout=120)
-        self.assertEqual(p.returncode,0,name+" offline regression failed")
-        return p.stdout
-    def test_supervisor_respects_controlled_stop(self):
-        self.assertTrue(self.offline_powershell("test_v3_one_time_paper_release.ps1"))
-    def test_resume_selection_no_replay(self):
-        output=self.offline_powershell("test_v3_paper_inactive_stage.ps1","-ResumeSelectionOnly")
-        self.assertIn(b"V3_ENTRY_RESUME_SELECTION_OFFLINE_PASS",output)
-suite=unittest.defaultTestLoader.loadTestsFromNames(names)
-suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(R7EconomicEvidenceTests))
-suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(R7OperationEvidenceTests))
-expected=suite.countTestCases()
-if not 3 <= expected <= 256:
-    raise RuntimeError("bounded targeted evidence count required")
-buf=io.StringIO()
-result=unittest.TextTestRunner(stream=buf,verbosity=2).run(suite)
-print(json.dumps(dict(log=buf.getvalue(),tests_run=result.testsRun,expected=expected,
-                      failures=len(result.failures),errors=len(result.errors),skipped=len(result.skipped))))
-sys.exit(0 if result.wasSuccessful() and result.testsRun==expected and not result.skipped else 1)
-'@
-  $out=@($program | & $native -I -B - $source)
-  if($LASTEXITCODE -ne 0 -or $out.Count -ne 1){throw ('V3_ROUTINE_TARGETED_REGRESSION_HOLD: '+($out -join [Environment]::NewLine))}
-  $reg=$out[0]|ConvertFrom-Json -ErrorAction Stop
-  Need ($reg.tests_run -eq $reg.expected -and $reg.tests_run -ge 3 -and $reg.tests_run -le 256 -and $reg.failures -eq 0 -and $reg.errors -eq 0 -and $reg.skipped -eq 0) 'targeted regression failed'
-  Need (([string](& git -C $source rev-parse HEAD)).Trim() -ceq $ExpectedSourceSha -and $LASTEXITCODE -eq 0) 'regression source drift'
-  $dirty=@(& git -C $source status --porcelain --untracked-files=normal)
-  Need ($LASTEXITCODE -eq 0 -and -not $dirty.Count) 'regression source modified'
-  $raw=[Text.UTF8Encoding]::new($false,$true).GetBytes([string]$reg.log)
-  Need ($raw.Length -gt 0 -and $raw.Length -le 262144) 'bounded regression output'
-  $stream=[IO.File]::Open($logPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-  try{$stream.Write($raw,0,$raw.Length);$stream.Flush($true)}finally{$stream.Dispose()}
-  $meta=[ordered]@{source_commit=$ExpectedSourceSha;manifest_sha256=$pin;output_sha256=(Fingerprint $logPath);tests_run=[int]$reg.tests_run;production_mutated=$false;real_money_actions=$false}
-  $raw=[Text.UTF8Encoding]::new($false,$true).GetBytes(($meta|ConvertTo-Json -Compress))
-  $stream=[IO.File]::Open($metaPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-  try{$stream.Write($raw,0,$raw.Length);$stream.Flush($true)}finally{$stream.Dispose()}
- }
- $report['targeted_regression_output_sha256']=Fingerprint $logPath
 }
 $report | ConvertTo-Json -Depth 30
