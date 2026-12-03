@@ -367,17 +367,7 @@ $log=Get-Content -LiteralPath $logPath -Raw
 foreach($test in @('test_exact_current_writer','test_pid_reuse_does_not_carry_stop_across_start',
  'test_wrong_runtime_or_malformed_request_is_ignored','test_outage_then_recovery_then_controlled_stop_after_ack',
  'test_supervisor_respects_controlled_stop','test_resume_selection_no_replay')){
- $pattern='(?m)^'+[regex]::Escape($test)+' \([^\r\n]+\) \.\.\. ok\r?
-Write-Host ('Gemeinsamer Vorgang / Notebook ReleaseId: '+$ReleaseId)
-$params=@{Mode='PaperRoutineUpdate';PackageRoot=$stage;ExpectedReleaseCommit=$ReleaseCommit;RoutineReleaseId=$ReleaseId;ChainWaitSeconds=$WaitSeconds}
-if($PrecommitPlan){$params.PaperPlanJson=$PrecommitPlan}
-if($PrecommitSha256){$params.ExpectedPrecommitPlanSha256=$PrecommitSha256}
-if($AdmissionJson){$params.AuthorityAdmissionJson=$AdmissionJson;$params.ExpectedAuthorityAdmissionSha256=$AdmissionSha256}
-if($CaFile){$params.CaFile=$CaFile}
-# Keep the password in the interactive Mini-PC process.
-$params.PostgresPassword=Read-Host 'Bestehendes Postgres-Passwort (wird nicht gespeichert)' -AsSecureString
-try{& $operator @params}finally{$params.PostgresPassword.Dispose()}
-
+ $pattern='(?m)^'+[regex]::Escape($test)+' \([^\r\n]+\) \.\.\. ok\r?$'
  Need ([regex]::Matches($log,$pattern).Count -eq 1) ('V3_ENTRY_OPERATION_EVIDENCE_MISSING: '+$test)
 }
 if(-not $ReleaseId){$ReleaseId='V3-ONETIME-'+[guid]::NewGuid().ToString('N')}
