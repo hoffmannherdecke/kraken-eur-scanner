@@ -262,7 +262,7 @@ COMMIT;
      $password=Read-Host 'Bestehendes Postgres-Passwort (wird nicht gespeichert)' -AsSecureString
      try{$wire=Invoke-V3ReleasePg -Sql $sql -Password $password -Ca $CaFile}
      finally{$password.Dispose()}
-     $result=Read-V3ReleaseJson ([Text.Encoding]::UTF8.GetBytes($wire))
+     $result=Read-V3ReleaseJson -ObjectScopedKeys ([Text.Encoding]::UTF8.GetBytes($wire))
     }
     Need ([string]$result.kind -cin @('V3_SAME_SERIES_RUNTIME_REBIND_V1','V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1') -and
      [string]$result.epoch_id -ceq $epoch -and [string]$result.series_id -ceq $context.series -and
