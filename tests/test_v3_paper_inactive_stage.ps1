@@ -3,6 +3,16 @@
 # a temporary CI sandbox. Never accesses real Mini-PC/Cloud/Scheduler/model.
 param([switch]$ResumeSelectionOnly)
 $ErrorActionPreference='Stop'
+trap {
+ if($env:GITHUB_ACTIONS -eq 'true'){
+  $line=[Math]::Max(1,[int]$_.InvocationInfo.ScriptLineNumber)
+  $message=([string]$_.Exception.Message) -replace '[\r\n]',' '
+  if($message.Length -gt 480){$message=$message.Substring(0,480)}
+  $message=$message.Replace('%','%25')
+  Write-Host ('::error file=tests/test_v3_paper_inactive_stage.ps1,line='+$line+'::'+$message)
+ }
+ break
+}
 $repo=Split-Path $PSScriptRoot -Parent
 # Feed recorded and interrupted transitions through the same continuation
 # selector used by local markers and by the signed Cloud readback.
