@@ -869,8 +869,16 @@ class PhysicalReadinessPolicyTests(unittest.TestCase):
         self.assertIn("independent_attempt_history_complete=$false",notebook)
         self.assertIn("v3_paper_release_authorized=$false",notebook)
         catch=notebook.split("    catch {",1)[1].split("    finally {",1)[0]
+        paper_release = """if($PaperReleaseSignedCurrent){
+            $reason=[string]$_.Exception.Message
+            if($reason -cnotmatch '^V3_(PAPER_RELEASE_READER|PAPER_READER|NOTEBOOK_READER|STAGE3)_[A-Z0-9_]{1,90}$'){
+                $reason='UNSPECIFIED'
+            }
+            Write-Output "READER_PAPER_RELEASE_HOLD_CLASS=$holdClass;REASON=$reason"
+        }"""
+        self.assertEqual(catch.count(paper_release), 1)
         for forbidden in ("Write-Output $output","Write-Output $_","Write-Error","Exception.Message"):
-            self.assertNotIn(forbidden,catch)
+            self.assertNotIn(forbidden,catch.replace(paper_release, "", 1))
         self.assertEqual(catch.count("READER_PRECOMMIT_HOLD_CLASS="),1)
         self.assertNotIn("Invoke-RestMethod",notebook)
         self.assertNotIn("Start-ScheduledTask",notebook)
