@@ -743,7 +743,7 @@ $pin=Get-V3ReleaseSha256 $cert.RawData
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ('v3-paper-test-'+[guid]::NewGuid().ToString('N'))
 $null=New-Item $tmp -ItemType Directory
 try{
- $ctx=[pscustomobject]@{commit=('a'*40);authorization=@{claims=@{release_id='V3-ONETIME-test';bindings=@{reader_certificate_sha256=$pin;plan_sha256=('b'*64)}}}}
+ $ctx=[pscustomobject]@{commit=('a'*40);authorization=@{claims=@{scope='V3_PAPER_ROLLBACK';release_id='V3-ONETIME-test';bindings=@{reader_certificate_sha256=$pin;plan_sha256=('b'*64)}}}}
  $r=[ordered]@{release_commit=('a'*40);release_id='V3-ONETIME-test';plan_sha256=('b'*64);observed_at_utc=[datetimeoffset]::UtcNow.ToString('o');state='TEST_ONLY'}
  function SaveSigned($row){
   $bytes=[Text.Encoding]::UTF8.GetBytes(($row|ConvertTo-Json -Depth 12 -Compress))
@@ -788,15 +788,9 @@ try{
  $packetBytes=[Text.Encoding]::UTF8.GetBytes('{"primary_decision_route":"FREE_RULE_P4","bounded_research_scope":{"max_candidates":4,"max_observation_days":1}}')
  [IO.File]::WriteAllBytes($packetPath,$packetBytes)
  $static=[ordered]@{native_task_action_sha256=('a'*64);native_task_launcher_file_sha256=('b'*64);
-  approved_six_proof_release_packet_sha256=('a'*64);runtime_release_packet_file_sha256=(Get-V3ReleaseSha256 $packetBytes);
-  six_external_original_e2e_proofs_approved=$true;
-  successor_series_assignment=@{release_owner='https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99';
-   decision='ISSUED_FOR_EXACT_RUNTIME_RELEASE';
+  runtime_release_packet_file_sha256=(Get-V3ReleaseSha256 $packetBytes);
+  successor_series_assignment=@{
    successor_series_id=$sid;repo_sha=$commit;code_fingerprint_sha256=$plan.bundle_sha256;strategy_fingerprint_sha256=$plan.strategy_sha256};
-  maintenance_release_repo_sha=$commit;maintenance_receipt_kind='V3_EXISTING_MINIPC_MAINTENANCE_ORIGINALHOST_ACK_V1';
-  maintenance_receipt_sha256=('c'*64);maintenance_completed_at_utc=[datetimeoffset]::UtcNow.AddDays(-1).ToString('o');
-  maintenance_cpu_bios_boot_thermal_originalhost_pass=$true;maintenance_windows_drivers_reboots_originalhost_pass=$true;
-  maintenance_scripts_originalhost_source_ack_pass=$true;maintenance_v2r4_restart_and_aftercare_originalhost_pass=$true;
   paper_only=$true;real_money_actions=$false}
  $artifacts=@{'tools/a.ps1'=('a'*64);'tools/b.ps1'=('b'*64)}
  $claims=[ordered]@{kind='V3_ONE_TIME_RELEASE_AUTHORIZATION_V1';release_id=$id;scope='V3_PAPER_RUNTIME_REPEATED';
@@ -947,7 +941,9 @@ try{
  $script:plan.series_id='PAPER-V3-'+[datetimeoffset]::UtcNow.AddMinutes(11).ToString("yyyyMMdd'T'HHmmss'Z'")
  $openPw=ConvertTo-SecureString 'OFFLINE-NOT-A-CREDENTIAL' -AsPlainText -Force
  Reject {Invoke-V3OneTimePaperRelease -Mode PaperOpenEpoch -PostgresPassword $openPw @common} 'SUCCESSOR_SERIES_OUTSIDE_CAS_WINDOW'
- Need (@(Get-ChildItem -LiteralPath $tmp -Filter 'run*.epoch.attempted.json').Count -eq 0) 'EXPIRED_EPOCH_CREATED_DISPATCH_LATCH'
+ Need (@(Get-ChildItem -LiteralPath $tmp -Filter 'run*.epoch.attempted.json').Count -eq 0) 'FUTURE_EPOCH_CREATED_DISPATCH_LATCH'
+ $pastSuccessor='PAPER-V3-'+[datetimeoffset]::UtcNow.AddMinutes(-11).ToString("yyyyMMdd'T'HHmmss'Z'")
+ $null=Assert-V3PaperCurrentSuccessor $pastSuccessor
  $script:plan.series_id='PAPER-V3-'+[datetimeoffset]::UtcNow.ToString("yyyyMMdd'T'HHmmss'Z'")
  Need ((Get-V3PaperSupersessionSettings $script:plan).prior_epoch_id -ceq $script:plan.supersession.prior_epoch_id) 'FRESH_SIGNED_EPOCH_NOT_PREPARABLE'
 
@@ -1049,7 +1045,7 @@ try{
  $runtimeBindings.host_receipt_sha256=$common.ExpectedAuthorityAdmissionSha256
  $runtimeBindings.start_authority=@{native_task_action_sha256=(Get-V3PaperTaskActionSha256 $script:nativeAction);
   native_task_launcher_file_sha256=('e'*64)}
- $script:runtime=@{claims=@{release_id='test';bindings=$runtimeBindings};approval_sha256=('9'*64);
+ $script:runtime=@{claims=@{release_id='test';scope='V3_PAPER_RUNTIME_REPEATED';bindings=$runtimeBindings};approval_sha256=('9'*64);
   not_before=[datetimeoffset]::UtcNow.AddMinutes(-1);expires_at=[datetimeoffset]::UtcNow.AddMinutes(5)}
  function Get-V3PaperNativeActionArguments {return $reviewedArguments}
  $reviewedArguments=$script:nativeArguments
@@ -1702,8 +1698,8 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
  Reject {Assert-V3PaperRoutineAdmissionCmsBinding $a $auth $hash} 'V3_RELEASE_ROUTINE_CMS_PREPARED_RECEIPT_HOLD'
  $auth.claims.bindings.same_series_prepared_receipt_sha256='7'*64
  $auth.claims.scope='V3_PAPER_RUNTIME_UNTIL_REVOKED'
- $auth.claims.bindings|Add-Member NoteProperty start_authority ([pscustomobject]@{approved_six_proof_release_packet_sha256=$pre.release_packet_sha256;
-  successor_series_assignment=[pscustomobject]@{decision='ISSUED_FOR_EXACT_RUNTIME_RELEASE';successor_series_id=$series;
+ $auth.claims.bindings|Add-Member NoteProperty start_authority ([pscustomobject]@{runtime_release_packet_file_sha256=$pre.release_packet_sha256;
+  successor_series_assignment=[pscustomobject]@{successor_series_id=$series;
    repo_sha=$commit;code_fingerprint_sha256=$t.next.bundle_sha256;strategy_fingerprint_sha256=$t.next.strategy_sha256}})
  Assert-V3PaperRoutineAdmissionCmsBinding $a $auth $hash
  $auth.claims.bindings.start_authority.successor_series_assignment.strategy_fingerprint_sha256='0'*64
@@ -1809,6 +1805,8 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
   $reader.repo_sha='f'*40
   Reject {Assert-V3RoutineObservationReader $ctx (ConvertTo-V3RoutineBytes $reader) $fakeCms $plan $identity} 'V3_ROUTINE_OBSERVATION_READER_RUNTIME_HOLD'
   $reader.repo_sha=$identity.repo_sha;$reader.observed_at_utc=[datetimeoffset]::UtcNow.AddMinutes(-3).ToString('o')
+ $null=Assert-V3RoutineObservationReader $ctx (ConvertTo-V3RoutineBytes $reader) $fakeCms $plan $identity
+ $reader.observed_at_utc=[datetimeoffset]::UtcNow.AddMinutes(3).ToString('o')
   Reject {Assert-V3RoutineObservationReader $ctx (ConvertTo-V3RoutineBytes $reader) $fakeCms $plan $identity} 'V3_ROUTINE_OBSERVATION_READER_IDENTITY_HOLD'
   Write-Output 'V3_ROUTINE_OBSERVATION_ACK_AND_READER_OFFLINE_PASS'
  }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
