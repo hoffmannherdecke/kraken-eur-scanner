@@ -846,11 +846,11 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
    return Invoke-V3SameSeriesPrecommitRestore $ctx $plan $t $reader $PackageRoot $base $stopSha
   }
   if($null -eq $PostgresPassword){throw 'V3_REBIND_EXISTING_ADMIN_CREDENTIAL_REQUIRED'}
-  $sqlRel='supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql'
-  $sqlBytes=Read-V3ReleaseLocalBytes (Join-Path $PackageRoot $sqlRel) 1048576
-  if((Get-V3ReleaseSha256 $sqlBytes) -cne $Inventory[$sqlRel]){throw 'V3_REBIND_SQL_ARTIFACT_HOLD'}
-  $sql=[Text.UTF8Encoding]::new($false,$true).GetString($sqlBytes)
   if($plan.cloud_install_required){
+   $sqlRel='supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql'
+   $sqlBytes=Read-V3ReleaseLocalBytes (Join-Path $PackageRoot $sqlRel) 1048576
+   if((Get-V3ReleaseSha256 $sqlBytes) -cne $Inventory[$sqlRel]){throw 'V3_REBIND_SQL_ARTIFACT_HOLD'}
+   $sql=[Text.UTF8Encoding]::new($false,$true).GetString($sqlBytes)
    $lock="RAISE EXCEPTION 'V3_SAME_SERIES_SOURCE_INACTIVE_SIGNED_OPERATOR_REQUIRED';"
    if(([regex]::Matches($sql,[regex]::Escape($lock))).Count -ne 1 -or
       ([regex]::Matches($sql,'(?m)^BEGIN;\s*$')).Count -ne 1 -or
