@@ -60,8 +60,13 @@ $programs=@($stageAst.FindAll({param($n)
 if($programs.Count -ne 1){throw 'V3_ROUTINE_REGRESSION_PROGRAM_MISSING'}
 $regPython=Get-Command -Name python -CommandType Application -ErrorAction Stop | Select-Object -First 1
 $regOut=@($programs[0].Value | & ([string]$regPython.Source) -I -B - $repo)
-if($LASTEXITCODE -ne 0 -or $regOut.Count -ne 1){throw ('V3_ROUTINE_REGRESSION_PROGRAM_FAILED '+($regOut -join [Environment]::NewLine))}
+$regExit=$LASTEXITCODE
+if($regOut.Count -ne 1){throw 'V3_ROUTINE_REGRESSION_OUTPUT_INVALID'}
 $regResult=$regOut[0]|ConvertFrom-Json
+if($regExit -ne 0){
+ $failures=@($regResult.log -split '\r?\n' | Where-Object {$_ -match '^(ERROR:|FAIL:|AssertionError:|ImportError:|ModuleNotFoundError:)'})
+ throw ('V3_ROUTINE_REGRESSION_PROGRAM_FAILED '+($failures -join ' | '))
+}
 if($regResult.tests_run -le 3 -or $regResult.tests_run -ne $regResult.expected -or
    $regResult.errors -ne 0 -or $regResult.failures -ne 0 -or $regResult.skipped -ne 0 -or
    $regResult.log -notmatch 'R7ScannerNoEntryContinuity' -or
