@@ -199,6 +199,33 @@ try {
   try{$null=Assert-V3ReleaseAuthorityAdmission $admissionBytes $admissionHash ('1'*40) -OfflineTransport $offlineTransport}catch{$denied=$true}
   if(-not $denied){throw 'RELEASE_ADMISSION_WRONG_OWNER_ACCEPTED'};$checks++
   if($fixture.count -ne 3){throw 'RELEASE_ORIGINAL_ADMISSION_READ_COUNT_HOLD'}
+  $fixture.comment.issue_url='https://api.github.com/repos/hoffmannherdecke/kraken-eur-scanner/issues/99'
+  $routine=[ordered]@{
+   kind='V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2';release_commit=('1'*40);certificate_sha256=$pin
+   signer_admission_url='https://github.com/hoffmannherdecke/kraken-eur-scanner/issues/99#issuecomment-1000000001'
+   release_id=('V3-ONETIME-'+('2'*32));series_id='PAPER-V3-20261124T140152Z'
+   precommit_plan_sha256=('3'*64);transition_sha256=('4'*64);release_packet_sha256=('5'*64)
+   manifest_sha256=('6'*64);bundle_sha256=('7'*64);strategy_sha256=('8'*64)
+   previous_maintenance_receipt_sha256=('9'*64);runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED'
+   expires_at_utc=$null;existing_maintenance_continuity_accepted=$true;paper_only=$true;real_money_actions=$false
+   original_approval_url=$admission.original_approval_url
+  }
+  $routineJson=$routine|ConvertTo-Json -Compress
+  $routineBytes=[Text.Encoding]::UTF8.GetBytes($routineJson)
+  $routineHash=Get-V3ReleaseSha256 $routineBytes
+  $ownerDecision=$routineJson|ConvertFrom-Json
+  $ownerDecision.PSObject.Properties.Remove('original_approval_url')
+  $fixture.comment.body=$ownerDecision|ConvertTo-Json -Compress
+  $accepted=Assert-V3ReleaseAuthorityAdmission $routineBytes $routineHash ('1'*40) -AllowPaperRoutineAdmission -OfflineTransport $offlineTransport
+  if($accepted -cne $pin -or $fixture.count -ne 4){throw 'RELEASE_ROUTINE_SINGLE_PACKAGE_LOOKUP_HOLD'};$checks++
+  $ownerDecision.certificate_sha256='0'*64
+  $fixture.comment.body=$ownerDecision|ConvertTo-Json -Compress
+  $denied=$false
+  try{$null=Assert-V3ReleaseAuthorityAdmission $routineBytes $routineHash ('1'*40) -AllowPaperRoutineAdmission -OfflineTransport $offlineTransport}catch{
+   if($_.Exception.Message -cne 'V3_RELEASE_ROUTINE_ADMISSION_VALUE_HOLD'){throw}
+   $denied=$true
+  }
+  if(-not $denied -or $fixture.count -ne 5){throw 'RELEASE_ROUTINE_WRONG_CERTIFICATE_ACCEPTED'};$checks++
  }finally{
   $env:V3_GITHUB_OFFLINE=$previousOffline
   Remove-Variable -Name V3RoutineOwnerReadQuota -Scope Global -ErrorAction SilentlyContinue

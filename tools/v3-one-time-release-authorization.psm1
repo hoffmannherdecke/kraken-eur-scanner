@@ -546,10 +546,6 @@ function Get-V3PaperRoutineSignerDecision([string]$Certificate) {
   scope='V3_PAPER_SAME_SERIES_SIGNING_ONLY';authorized=$true;expires_at_utc=$null;
   paper_only=$true;real_money_actions=$false}
 }
-function Assert-V3PaperRoutineSignerAdmission([string]$Url,[string]$Certificate,[scriptblock]$QuotaWait,[scriptblock]$OfflineTransport) {
- $decision=Read-V3ReleaseOriginalOwnerDecision $Url -QuotaWait $QuotaWait -OfflineTransport $OfflineTransport
- Assert-V3ReleaseExactAdmissionFields $decision (Get-V3PaperRoutineSignerDecision $Certificate)
-}
 # Flat package-specific owner decision. The independent durable signer
 # admission is not a package approval; the owner must still approve these
 # exact bytes and the new CMS must bind the actual later prepared receipt.
@@ -625,12 +621,6 @@ function Assert-V3ReleaseAuthorityAdmission([byte[]]$Bytes,[string]$ExpectedSha2
  if([string]$a.kind -ceq 'V3_PAPER_ROUTINE_PACKAGE_ADMISSION_V2'){
   if(-not $AllowPaperRoutineAdmission){throw 'V3_RELEASE_ROUTINE_ADMISSION_SCOPE_HOLD'}
   $expected=Get-V3PaperRoutinePackageDecision $a $ReleaseCommit
-  # The running, separately released runtime checks its own revocable package
-  # decision via the existing cadence, not a second GET on every worker cycle.
-  # Fresh signing/installation checks the currently authorized signer as well.
-  if(-not $UseExistingCadenceRead){
-   Assert-V3PaperRoutineSignerAdmission $a.signer_admission_url $a.certificate_sha256 -QuotaWait $QuotaWait -OfflineTransport $OfflineTransport
-  }
   $decision=Read-V3ReleaseOriginalOwnerDecision $a.original_approval_url -UseExistingCadenceRead:$UseExistingCadenceRead -QuotaWait $QuotaWait -OfflineTransport $OfflineTransport
   Assert-V3ReleaseExactAdmissionFields $decision $expected
   return [string]$a.certificate_sha256
@@ -676,7 +666,7 @@ function Open-V3ReleasePackageReadLease([string]$PackageRoot,[hashtable]$Invento
  }catch{foreach($stream in $streams){$stream.Dispose()};throw}
 }
 
-Export-ModuleMember -Function Get-V3ReleaseSha256,Read-V3ReleaseJson,Assert-V3ReleaseCms,Assert-V3OneTimeReleaseAuthorization,Read-V3ReleaseLocalBytes,Get-V3OneTimeReleaseArtifactInventory,Assert-V3ReleaseAuthorityAdmission,Open-V3ReleasePackageReadLease,Get-V3PaperRoutineSignerDecision,Assert-V3PaperRoutineSignerAdmission,Get-V3PaperRoutinePackageDecision,Assert-V3ReleaseExactAdmissionFields,Assert-V3PaperRoutineAdmissionCmsBinding
+Export-ModuleMember -Function Get-V3ReleaseSha256,Read-V3ReleaseJson,Assert-V3ReleaseCms,Assert-V3OneTimeReleaseAuthorization,Read-V3ReleaseLocalBytes,Get-V3OneTimeReleaseArtifactInventory,Assert-V3ReleaseAuthorityAdmission,Open-V3ReleasePackageReadLease,Get-V3PaperRoutineSignerDecision,Get-V3PaperRoutinePackageDecision,Assert-V3ReleaseExactAdmissionFields,Assert-V3PaperRoutineAdmissionCmsBinding
 
 # Existing signed issuer-prestop reader receipt is the only accepted source.
 # Its original exact UTF-8 bytes are durable evidence; freshness is separately
