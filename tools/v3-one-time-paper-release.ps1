@@ -46,7 +46,13 @@ function Assert-V3PaperRuntimeSpec([object]$Spec,[object]$Plan) {
 }
 function Write-V3PaperReceipt([string]$Path,[object]$Value) {
  $bytes=[Text.UTF8Encoding]::new($false).GetBytes(($Value|ConvertTo-Json -Depth 24 -Compress))
- $f=[IO.File]::Open($Path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+ try{
+  $f=[IO.File]::Open($Path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+ }catch [IO.IOException]{
+  # EEXIST on Unix and ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS on Windows.
+  if($_.Exception.HResult -in @(17,-2147024816,-2147024713)){throw 'V3_PAPER_RECEIPT_ALREADY_EXISTS_NO_REPLAY'}
+  throw
+ }
  try{$f.Write($bytes,0,$bytes.Length);$f.Flush($true)}finally{$f.Dispose()}
 }
 function Assert-V3PaperDeadline([object]$Context) {
