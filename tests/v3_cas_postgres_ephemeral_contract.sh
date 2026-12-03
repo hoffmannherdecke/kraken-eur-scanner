@@ -1519,10 +1519,10 @@ fi
 grep -Fq V3_PAPER_FOLLOWUP_TERMINAL_HISTORY_HOLD "$transition_tmp/supersede-live.err" || { cat "$transition_tmp/supersede-live.err" >&2; exit 1; }
 prior_fence="$(pg -Atc "select original_fence_sha256 from v3_cas_audit.epoch_v1 where epoch_id='$prior_epoch'")"
 issuer_transaction -c "SELECT v3_cas_audit.record_paper_release_abort_v1('$prior_epoch','$prior_commit','$prior_source','$prior_fence','$followup_acl','$prior_receipt');" >/dev/null
-if supersede_sql 660 >/dev/null 2>"$transition_tmp/supersede-expired.err"; then
- echo 'FAIL_SUPERSESSION_ACCEPTED_EXPIRED_SERIES' >&2; exit 1
+if supersede_sql -660 >/dev/null 2>"$transition_tmp/supersede-future.err"; then
+ echo 'FAIL_SUPERSESSION_ACCEPTED_FUTURE_SERIES' >&2; exit 1
 fi
-grep -Fq V3_PAPER_FOLLOWUP_SUPERSESSION_BINDING_HOLD "$transition_tmp/supersede-expired.err" || { cat "$transition_tmp/supersede-expired.err" >&2; exit 1; }
+grep -Fq V3_PAPER_FOLLOWUP_SUPERSESSION_BINDING_HOLD "$transition_tmp/supersede-future.err" || { cat "$transition_tmp/supersede-future.err" >&2; exit 1; }
 test "$(pg -Atc 'select count(*) from v3_cas_audit.epoch_v1')" = 2
 # Negative: a well-formed but wrong historic source MUST not bind the old
 # terminal epoch; a missing prior pin MUST be rejected before any write.
@@ -1556,7 +1556,8 @@ for drift_case in reader issuer cas receipt acl; do
  test "$(pg -Atc 'select count(*) from v3_cas_audit.attempt_v1')" = 0
 done
 echo 'V3_PG17_FOLLOWUP_READER_ISSUER_CAS_RECEIPT_ACL_DRIFT_FAILCLOSED_PASS'
-supersede_sql 1 >/dev/null
+# A past series timestamp beyond the former ten-minute window remains valid.
+supersede_sql 660 >/dev/null
 test "$(definition_sha "$rpc_sig")" = "$cas_before"
 if supersede_sql 1 >/dev/null 2>&1; then
  echo 'FAIL_SUPERSESSION_REPLAY' >&2; exit 1
