@@ -689,7 +689,12 @@ $legacyPaths=@(
 $rbPaths=@('tools/v3-one-time-paper-same-series.ps1',
  'supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql',
  'tools/v3_experimental_paper_technical_gate.py')
-$expectedPaths=@($legacyPaths+$rbPaths)
+$installedOperatorPaths=@('tools/v3-paper-operation.ps1',
+ 'tools/install-minipc-runtime-supervisor.ps1',
+ 'tools/repair-minipc-v3-observer-28h-health-signal.ps1',
+ 'tools/install-minipc-status-sync.ps1',
+ 'tools/uninstall-minipc-status-sync.ps1')
+$expectedPaths=@($legacyPaths+$rbPaths+$installedOperatorPaths)
 Need ($inventory.production_authorized -eq $false -and $inventory.cloud_contacted -eq $false -and
  $inventory.host_mutated -eq $false -and @($inventory.artifacts.PSObject.Properties).Count -eq $expectedPaths.Count) 'PRODUCTIVE_INVENTORY_NOT_INERT_OR_INCOMPLETE'
 foreach($rel in $expectedPaths){
