@@ -380,10 +380,21 @@ try {
   foreach($required in $economicsPaths){
     if($manifestPaths -cnotcontains $required){throw ('Missing staged economics source '+$required)}
   }
+  $installedOperatorPaths=@(
+    'tools/v3-paper-operation.ps1',
+    'tools/install-minipc-runtime-supervisor.ps1',
+    'tools/repair-minipc-v3-observer-28h-health-signal.ps1',
+    'tools/install-minipc-status-sync.ps1',
+    'tools/uninstall-minipc-status-sync.ps1'
+  )
+  foreach($required in $installedOperatorPaths){
+    if($manifestPaths -cnotcontains $required){throw ('Missing staged operator source '+$required)}
+  }
   foreach($file in @($stored.source_manifest)){
     $relative=[string]$file.relative_path
     if($closurePaths -cnotcontains $relative -and
        $economicsPaths -cnotcontains $relative -and
+       $installedOperatorPaths -cnotcontains $relative -and
        $relative -notmatch '^(paper_evaluator|market_data)/[a-zA-Z0-9_]+\.py$' -and
        $relative -cne 'paper_context.py' -and
        $relative -cne 'research/v3/v3-experimental-paper-all-lessons-bundle-20261011.json' -and
