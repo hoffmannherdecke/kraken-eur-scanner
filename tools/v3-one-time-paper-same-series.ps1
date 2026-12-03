@@ -1803,7 +1803,7 @@ function Publish-V3RoutinePostActivationReader($C,[string]$ReaderPath,[string]$D
   return 'CURRENT_CLOUD_READBACK_PENDING'
  }
 }
-function Invoke-V3RoutineNotebook($C,[string]$Root,[string]$Ca) {
+function Invoke-V3RoutineNotebook($C,[string]$Ca) {
  Add-Type -AssemblyName System.Security -ErrorAction Stop
  $certs=@(Get-ChildItem Cert:\CurrentUser\My -ErrorAction Stop|Where-Object {$_.HasPrivateKey -and (Get-V3ReleaseSha256 $_.RawData) -ceq $C.pin})
  if($certs.Count -ne 1){throw 'V3_ROUTINE_NOTEBOOK_EXISTING_KEY_REQUIRED'}
@@ -1817,7 +1817,7 @@ function Invoke-V3RoutineNotebook($C,[string]$Root,[string]$Ca) {
  }elseif((Read-Host 'Persoenliche Freigabe STOP, gleichseriengebundene Cloud-Neubindung und deaktivierte Vorbereitung? JA') -cne 'JA'){
   throw 'V3_ROUTINE_PERSONAL_APPROVAL_REQUIRED'
  }
- $readerPath=Join-Path $Root 'tools/v3-notebook-cas-audit-original-readonly-witness-INACTIVE.ps1'
+ $readerPath=Join-Path $PSScriptRoot 'tools/v3-notebook-cas-audit-original-readonly-witness-INACTIVE.ps1'
  foreach($row in $C.chain.phases){
   $mode=[string]$row.mode
   $phaseClock=[Diagnostics.Stopwatch]::StartNew()
@@ -2762,7 +2762,7 @@ function Invoke-V3RoutineCoordinatedRelease([string]$Role,[string]$Root,[string]
   }
   $c=New-V3RoutineReleaseContext $raw $PrePin $Commit $Id $Root $AdmissionPin $share $Wait
   $leases=Open-V3ReleasePackageReadLease $Root $c.inventory
-  return Invoke-V3RoutineNotebook $c $Root $Ca
+  return Invoke-V3RoutineNotebook $c $Ca
  }catch{
   if($started){
    $name=if($Role -ceq 'MiniPC'){'minipc.hold.json'}else{'notebook.hold.json'}
