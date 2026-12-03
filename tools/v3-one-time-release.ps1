@@ -793,7 +793,8 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook')){
     throw
    }
   }
-  Confirm-V3PaperOperationCode 'Update' $ExpectedReleaseCommit $RoutineReleaseId
+  Microsoft.PowerShell.Core\Import-Module -Name (Join-Path $PSScriptRoot 'v3-one-time-release-authorization.psm1') -Scope Local -Force -ErrorAction Stop
+  v3-one-time-release-authorization\Confirm-V3PaperOperationCode 'Update' $ExpectedReleaseCommit $RoutineReleaseId
   $role='MiniPC'
  }else{
   if($env:COMPUTERNAME -ieq 'MINI-PC'){throw 'V3_ROUTINE_INDEPENDENT_NOTEBOOK_REQUIRED'}
