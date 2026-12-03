@@ -14,6 +14,47 @@ trap {
  break
 }
 $root=Split-Path $PSScriptRoot -Parent
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+ $probe = {
+  $ErrorActionPreference = 'Stop'
+  $tools = Join-Path (Get-Location).Path 'tools'
+  $authorization = Join-Path $tools 'v3-one-time-release-authorization.psm1'
+  $originalhost = Join-Path $tools 'v3-one-time-originalhost-release.psm1'
+  Import-Module $authorization -ErrorAction Stop
+  & {
+   . (Join-Path $tools 'v3-one-time-paper-release.ps1')
+   . (Join-Path $tools 'v3-one-time-paper-same-series.ps1')
+   Import-Module $originalhost -Scope Local -ErrorAction Stop
+   foreach ($name in @('Read-V3ReleaseLocalBytes','Read-V3ReleaseJson','Get-V3ReleaseSha256',
+    'Assert-V3OriginalInteractiveOwner','Assert-V3ReleaseCms','Invoke-V3ReleasePg','Confirm-V3PaperOperationCode')) {
+    if ((Get-Command $name -CommandType Function -ErrorAction Stop).Module.Path -cne $authorization) {
+     throw "Wrong authorization module for $name"
+    }
+   }
+   if ((Get-Command Invoke-V3OneTimeOriginalhostRelease -CommandType Function).Module.Path -cne $originalhost) {
+    throw 'Wrong originalhost module'
+   }
+   foreach ($name in @('Invoke-V3OneTimePaperRelease','Invoke-V3SameSeriesPrecommitRestore',
+    'Get-V3RoutinePostcommit','Invoke-V3PaperSameSeriesPrepareStart','Publish-V3RoutineOperationObservation')) {
+    $command = Get-Command $name -CommandType Function -ErrorAction Stop
+    if ((Split-Path -Parent $command.ScriptBlock.File) -cne $tools) {
+     throw "Wrong native implementation for $name"
+    }
+   }
+   $sql = Join-Path (Get-Location).Path 'supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql'
+   if ((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $sql 1048576)) -ne (Get-FileHash $sql).Hash) {
+    throw 'Packaged SQL byte reader hash mismatch'
+   }
+  }
+  $null = Get-Command Read-V3ReleaseLocalBytes -CommandType Function -ErrorAction Stop
+ }
+ Push-Location -LiteralPath $root
+ try {
+  $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe.ToString()))
+  & (Join-Path $PSHOME 'powershell.exe') -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded
+  if ($LASTEXITCODE -ne 0) { throw 'V3_RELEASE_PACKAGED_MODULE_SCOPE_HOLD' }
+ } finally { Pop-Location }
+}
 Import-Module (Join-Path $root 'tools/v3-one-time-release-authorization.psm1') -Force
 . (Join-Path $root 'tools/v3-one-time-paper-release.ps1')
 function Need($x,$why){if(-not $x){throw $why}}
