@@ -32,14 +32,6 @@ if($RollbackReadOnly -and $Mode -cnotin @('PaperRollback','PaperResume')){throw 
 if($RequireFreshAftercare -and $Mode -cne 'PaperHostReadback'){throw 'V3_PAPER_AFTERCARE_RECHECK_MODE_HOLD'}
 Import-Module (Join-Path $PSScriptRoot 'v3-one-time-release-authorization.psm1') -Force
 
-function Assert-V3OriginalInteractiveOwner {
- if($env:OS -cne 'Windows_NT' -or $env:COMPUTERNAME -cne 'MINI-PC' -or
-    $env:GITHUB_ACTIONS -eq 'true' -or -not [Environment]::UserInteractive){throw 'V3_RELEASE_ORIGINAL_INTERACTIVE_MINIPC_REQUIRED'}
- $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
- if(-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){
-  throw 'V3_RELEASE_EXISTING_ADMIN_OPERATOR_REQUIRED'
- }
-}
 # Direct interactive calls use the same confirmation as the central entry.
 # The central entry already prompts immediately before its native dispatch.
 $requiresOperationCode=$Mode -cin @('InstallCloud','InstallExpiredStage4Abort',

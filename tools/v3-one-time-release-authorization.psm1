@@ -530,3 +530,13 @@ function Invoke-V3ReleasePg([string]$Sql,[Security.SecureString]$Password,[strin
  }
 }
 Export-ModuleMember -Function Invoke-V3ReleasePg
+
+function Assert-V3OriginalInteractiveOwner {
+ if($env:OS -cne 'Windows_NT' -or $env:COMPUTERNAME -cne 'MINI-PC' -or
+    $env:GITHUB_ACTIONS -eq 'true' -or -not [Environment]::UserInteractive){throw 'V3_RELEASE_ORIGINAL_INTERACTIVE_MINIPC_REQUIRED'}
+ $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+ if(-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){
+  throw 'V3_RELEASE_EXISTING_ADMIN_OPERATOR_REQUIRED'
+ }
+}
+Export-ModuleMember -Function Assert-V3OriginalInteractiveOwner
