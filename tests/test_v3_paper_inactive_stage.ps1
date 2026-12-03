@@ -25,6 +25,11 @@ if($HandoffTimeoutOnly){
   if($null -eq $def){throw "Missing function $name"}
   . ([scriptblock]::Create($def.Extent.Text))
  }
+ function Get-V3ReleaseSha256([byte[]]$Bytes){
+  $sha=[Security.Cryptography.SHA256]::Create()
+  try{return ([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-','').ToLowerInvariant()}
+  finally{$sha.Dispose()}
+ }
  function Read-V3ReleaseJson([byte[]]$Bytes,[switch]$ObjectScopedKeys){
   [Text.Encoding]::UTF8.GetString($Bytes) | ConvertFrom-Json
  }
@@ -53,9 +58,123 @@ if($HandoffTimeoutOnly){
   $hold=''
   try{$null=Wait-V3RoutineMarker $share 'PaperSameSeriesStop.ready.json' 1}catch{$hold=$_.Exception.Message}
   if($hold -cne 'V3_ROUTINE_PEER_HOLD_NO_REPLAY'){throw 'Technical hold was bypassed'}
+  $holdPath=Join-Path $share 'notebook.hold.json'
+  $resolution=[pscustomobject]@{release_id=$id;outcome='COMMITTED';transition_sha256=('a'*64);
+   approval_sha256=('b'*64);stop_receipt_sha256=('c'*64);release_packet_sha256=('d'*64)}
+  $rebindHold=[ordered]@{release_id=$id;status='HOLD_NO_REPLAY';phase='PaperSameSeriesRebind';
+   transition_sha256=$resolution.transition_sha256;approval_sha256=$resolution.approval_sha256;
+   stop_receipt_sha256=$resolution.stop_receipt_sha256;release_packet_sha256=$resolution.release_packet_sha256}
+  $prepareReady='PaperSameSeriesPrepareStart.ready.json'
+  $restoreReady='PaperSameSeriesRestore-'+('f'*32)+'.ready.json'
+  foreach($leaf in @($prepareReady,$restoreReady)){
+   [IO.File]::WriteAllText((Join-Path $share $leaf),$record)
+  }
+  # The old package writes the generic HOLD without phase or attempt pins.
+  $legacyHold=@{release_id=$id;status='HOLD_NO_REPLAY';production_effects_not_assumed_absent=$true;automatic_retry=$false}
+  $legacyBytes=$legacyHold | ConvertTo-Json -Compress
+  [IO.File]::WriteAllText($holdPath,$legacyBytes)
+  $hold=''
+  try{$null=Wait-V3RoutineMarker $share $prepareReady 1 $resolution}catch{$hold=$_.Exception.Message}
+  if($hold -cne 'V3_ROUTINE_PEER_HOLD_NO_REPLAY' -or
+     [IO.File]::ReadAllText($holdPath) -cne $legacyBytes){
+   throw 'Old package generic HOLD was bypassed or changed without a phase binding'
+  }
+  $legacyPin=Get-V3ReleaseSha256 ([IO.File]::ReadAllBytes($holdPath))
+  $resolution | Add-Member NoteProperty hold_pins ([pscustomobject]@{'notebook.hold.json'=$legacyPin})
+  if((Wait-V3RoutineMarker $share $prepareReady 1 $resolution).release_id -cne $id -or
+     [IO.File]::ReadAllText($holdPath) -cne $legacyBytes){
+   throw 'Bound legacy HOLD could not be preserved during the recovery wait'
+  }
+  $resolution.PSObject.Properties.Remove('hold_pins')
+  [IO.File]::WriteAllText($holdPath,($rebindHold | ConvertTo-Json -Compress))
+  if((Wait-V3RoutineMarker $share $prepareReady 1 $resolution).release_id -cne $id){
+   throw 'Resolved committed Rebind did not allow the matching PrepareStart wait'
+  }
+  $resolution.outcome='NOT_EXECUTED'
+  if((Wait-V3RoutineMarker $share $restoreReady 1 $resolution).release_id -cne $id){
+   throw 'Resolved non-execution did not allow the matching Restore wait'
+  }
+  $hold=''
+  try{$null=Wait-V3RoutineMarker $share $prepareReady 1 $resolution}catch{$hold=$_.Exception.Message}
+  if($hold -cne 'V3_ROUTINE_PEER_HOLD_NO_REPLAY'){throw 'Non-execution permitted the successor wait'}
+  $resolution.stop_receipt_sha256='e'*64
+  $hold=''
+  try{$null=Wait-V3RoutineMarker $share $restoreReady 1 $resolution}catch{$hold=$_.Exception.Message}
+  if($hold -cne 'V3_ROUTINE_PEER_HOLD_NO_REPLAY'){throw 'Different STOP receipt bypassed the HOLD'}
   'R7_HANDOFF_TIMEOUT_PENDING_REQUEST_PASS'
  }finally{Remove-Item -LiteralPath $fixture -Recurse -Force}
  return
+}
+
+# Execute the actual Resume dispatch after its database transaction, with
+# inert stand-ins for the independently authenticated response and native host.
+function Test-V3RebindResumeDispatch($EntryAst) {
+ $branch=$EntryAst.Find({param($n)
+  $n -is [Management.Automation.Language.IfStatementAst] -and
+  $n.Clauses[0].Item1.Extent.Text -ceq '$pending.commit -cne $ReleaseCommit'
+ },$true)
+ if(-not $branch){throw 'Resume recovery branch missing'}
+ $tail=@($branch.Clauses[0].Item2.Statements | Where-Object {
+  $_.Extent.Text.StartsWith('$committed=[string]$result.kind')
+ })
+ if($tail.Count -ne 1){throw 'Resume recovery dispatch missing'}
+ $statements=@($branch.Clauses[0].Item2.Statements | Where-Object {$_.Extent.StartOffset -ge $tail[0].Extent.StartOffset})
+ $dispatch=[scriptblock]::Create(($statements.Extent.Text -join [Environment]::NewLine))
+ function Need([bool]$Ok,[string]$Message){if(-not $Ok){throw $Message}}
+ function Set-V3RoutineField($Object,[string]$Name,$Value){$Object | Add-Member NoteProperty $Name $Value -Force}
+ function Get-V3RoutinePostcommit { $null }
+ function Receive-V3RoutinePhase($C,$Row){$fixture.requested.Add([string]$Row.mode)}
+ function Read-V3ReleaseLocalBytes {return ,([byte[]](42))}
+ function Assert-V3ReleaseCms {}
+ function Read-V3ReleaseJson {return $fixture.observed}
+ function Test-V3SameSeriesReaderCurrent {return $fixture.current}
+ function Publish-V3RoutineOriginalReceipt {}
+ function Publish-V3RoutineOperationObservation {$fixture.observations++}
+ function Invoke-V3OneTimePaperRelease {
+  param($Mode,$PackageRoot,$ExpectedReleaseCommit,$AuthorityAdmissionJson,$ExpectedAuthorityAdmissionSha256,
+   $PaperPlanJson,$RuntimeSpecJson,$ApprovalJson,$ApprovalCms,$HostReceiptJson,$HostReceiptCms)
+  if($ExpectedReleaseCommit -cne $pending.commit -or $PackageRoot -cne $originalRoot){
+   throw 'Resume lost the original package identity'
+  }
+  $fixture.invoked.Add([string]$Mode)
+ }
+ $ReleaseId='V3-ONETIME-'+('a'*32);$ReleaseCommit='b'*40
+ $pending=@{commit=('c'*40)}
+ $epoch='V3CAS-AUDIT-'+('d'*32);$admissionPin='e'*64
+ $originalRoot=$PSScriptRoot;$holdPins=@{}
+ $rows=foreach($phase in @('PaperSameSeriesPrepareStart','PaperActivate')){
+  [pscustomobject]@{mode=$phase;plan_json='plan';runtime_spec_json='spec';approval_json='approval';
+   approval_cms='cms';reader_json='reader';reader_cms='reader.cms'}
+ }
+ foreach($case in @('NOT_EXECUTED','COMMITTED','UNVERIFIED','INTERRUPTED_AFTER_PREPARE')){
+  $prepared=$case -ceq 'INTERRUPTED_AFTER_PREPARE'
+  $successor=$case -cin @('COMMITTED','INTERRUPTED_AFTER_PREPARE')
+  $context=[pscustomobject]@{local=$PSScriptRoot;readerpin=('f'*64);chain=@{phases=$rows}}
+  $result=[pscustomobject]@{kind=$(if($successor){'V3_SAME_SERIES_RUNTIME_REBIND_V1'}else{'V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1'});
+   transition_sha256=('1'*64);approval_sha256=('2'*64);stop_receipt_sha256=('3'*64);release_packet_sha256=('4'*64)}
+  $observed=[pscustomobject]@{release_id=$ReleaseId;epoch_id=$epoch;rebind_resolution=[pscustomobject]@{
+   outcome=$(if($successor){'COMMITTED'}else{'NOT_EXECUTED'});
+   transition_sha256=$result.transition_sha256;approval_sha256=$result.approval_sha256;
+   stop_receipt_sha256=$result.stop_receipt_sha256;release_packet_sha256=$result.release_packet_sha256}}
+  $fixture=@{observed=$observed;current=($case -cne 'UNVERIFIED');requested=[Collections.Generic.List[string]]::new();
+   invoked=[Collections.Generic.List[string]]::new();observations=0}
+  $failure=''
+  try{& $dispatch | Out-Null}catch{$failure=$_.Exception.Message}
+  $expected=switch($case){
+   'NOT_EXECUTED' {'PaperSameSeriesRestore'}
+   'COMMITTED' {'PaperSameSeriesPrepareStart|PaperActivate'}
+   'INTERRUPTED_AFTER_PREPARE' {'PaperActivate'}
+   'UNVERIFIED' {''}
+  }
+  $expectedRequests=if($case -ceq 'UNVERIFIED'){'PaperSameSeriesRestore'}else{$expected}
+  if(($fixture.invoked -join '|') -cne $expected -or
+     ($fixture.requested -join '|') -cne $expectedRequests -or
+     $fixture.observations -ne [int]($successor) -or
+     ($case -ceq 'UNVERIFIED' -and $failure -cne 'V3_ENTRY_RESUME_SIGNED_RESOLUTION_HOLD') -or
+     ($case -cne 'UNVERIFIED' -and $failure)){
+   throw ('Resume recovery dispatch drift: '+$case+' '+$failure)
+  }
+ }
 }
 
 # Feed recorded and interrupted transitions through the same continuation
@@ -87,6 +206,7 @@ if($ResumeSelectionOnly){
   (Join-Path $repo 'tools/v3-paper-operation.ps1'),[ref]$tokens,[ref]$errors)
  if(@($errors).Count){throw 'V3_ENTRY_RESUME_PARSE_FAILED'}
  Test-V3EntryResumeSelection $entryAst
+ Test-V3RebindResumeDispatch $entryAst
  Write-Output 'V3_ENTRY_RESUME_SELECTION_OFFLINE_PASS'
  return
 }
@@ -131,6 +251,7 @@ if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-Stri
 
 }
 Test-V3EntryResumeSelection $entryAst
+Test-V3RebindResumeDispatch $entryAst
 # Execute the actual direct Notebook dispatch against an inert local operator.
 & {
  $f=@($entryAst.EndBlock.Statements | Where-Object {

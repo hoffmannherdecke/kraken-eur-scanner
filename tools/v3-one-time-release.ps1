@@ -58,48 +58,6 @@ if($requiresOperationCode -and -not $RollbackReadOnly -and $env:OS -ceq 'Windows
  }
 }
 
-function Invoke-V3ReleasePg([string]$Sql,[Security.SecureString]$Password,[string]$Ca,
- [ValidateSet('postgres','v3_cas_inhibit_issuer_actor','v3_cas_executor_actor')][string]$Actor='postgres') {
- $exe='C:\Program Files\PostgreSQL\17\bin\psql.exe'
- $null=Read-V3ReleaseLocalBytes -Path $exe -MaxBytes 67108864
- $caRoot='system'
- if($Ca){$null=Read-V3ReleaseLocalBytes -Path $Ca -MaxBytes 65536;$caRoot=[IO.Path]::GetFullPath($Ca)}
- $start=[Diagnostics.ProcessStartInfo]::new()
- $start.FileName=$exe
- $start.Arguments='-X -q -A -t -w -v ON_ERROR_STOP=1 -f -'
- $start.UseShellExecute=$false;$start.CreateNoWindow=$true
- $start.RedirectStandardInput=$true;$start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
- foreach($key in @($start.EnvironmentVariables.Keys)){
-  if([string]$key -match '^PG'){$start.EnvironmentVariables.Remove([string]$key)}
- }
- $start.EnvironmentVariables['PGHOST']='aws-1-eu-west-1.pooler.supabase.com'
- $start.EnvironmentVariables['PGPORT']='5432'
- $start.EnvironmentVariables['PGDATABASE']='postgres'
- $start.EnvironmentVariables['PGUSER']=$Actor+'.nlgzjmqgwueojlyqmoru'
- $start.EnvironmentVariables['PGSSLMODE']='verify-full'
- $start.EnvironmentVariables['PGSSLROOTCERT']=$caRoot
- $start.EnvironmentVariables['PGCONNECT_TIMEOUT']='10'
- $start.EnvironmentVariables['PGAPPNAME']='V3-one-time-release-99'
- $ptr=[IntPtr]::Zero;$proc=[Diagnostics.Process]::new()
- try {
-  $ptr=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($Password)
-  $start.EnvironmentVariables['PGPASSWORD']=[Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
-  $proc.StartInfo=$start
-  if(-not $proc.Start()){throw 'V3_RELEASE_PG_START_FAILED'}
-  $out=$proc.StandardOutput.ReadToEndAsync();$err=$proc.StandardError.ReadToEndAsync()
-  $proc.StandardInput.Write($Sql);$proc.StandardInput.Close()
-  if(-not $proc.WaitForExit(60000)){
-   $proc.Kill();throw 'V3_RELEASE_PG_TIMEOUT_OUTCOME_UNKNOWN_NO_RETRY'
-  }
-  $proc.WaitForExit()
-  $output=$out.GetAwaiter().GetResult();$null=$err.GetAwaiter().GetResult()
-  if($proc.ExitCode -ne 0){throw 'V3_RELEASE_PG_FAILED_OUTCOME_UNCONFIRMED_READBACK_REQUIRED_NO_RETRY'}
-  return $output.Trim()
- }finally {
-  if($ptr -ne [IntPtr]::Zero){[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)}
-  $start.EnvironmentVariables.Remove('PGPASSWORD');$proc.Dispose()
- }
-}
 function Invoke-V3GateAOnce([string]$LatchPath,[byte[]]$Receipt,[string]$Sql,
  [Security.SecureString]$Password,[string]$Ca) {
  # Persist before any network dispatch. An error, timeout or lost result never
@@ -815,16 +773,35 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook')){
     $dirty=@(& git -C $PackageRoot status --porcelain --untracked-files=normal)
     if($LASTEXITCODE -ne 0 -or $dirty.Count){throw 'V3_ROUTINE_NOTEBOOK_BOOTSTRAP_DIRTY_HOLD'}
    }
+   $repairCommit=$ExpectedReleaseCommit
+   $recovery=$null
    if(-not $RoutineReleaseId){
-    if($installedOperator){
-     $handoff=Find-V3RoutineNotebookReleaseId $ExpectedReleaseCommit $ChainWaitSeconds -InstalledOperator
+    $handoff=Find-V3RoutineNotebookReleaseId $ExpectedReleaseCommit $ChainWaitSeconds -InstalledOperator:$installedOperator -IncludeRebindRecovery:$central
+    if($central -or $installedOperator){
      $RoutineReleaseId=$handoff.id
      $ExpectedReleaseCommit=$handoff.commit
-    }else{
-     $RoutineReleaseId=Find-V3RoutineNotebookReleaseId $ExpectedReleaseCommit $ChainWaitSeconds
-    }
+     if($handoff.PSObject.Properties['resolution']){$recovery=$handoff.resolution}
+    }else{$RoutineReleaseId=$handoff}
    }
    $share=Get-V3RoutineHandoffDirectory 'Notebook' $RoutineReleaseId
+   if($null -ne $recovery){
+    if(-not $central -or [string]$recovery.repair_commit -cne $repairCommit){throw 'V3_ROUTINE_NOTEBOOK_RECOVERY_SOURCE_HOLD'}
+    $ready=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share 'handoff.ready.json' 16384)
+    if([string]$ready.release_id -cne $RoutineReleaseId -or [string]$ready.release_commit -cne $ExpectedReleaseCommit){
+     throw 'V3_ROUTINE_HANDOFF_IDENTITY_HOLD'
+    }
+    $original=@{}
+    foreach($key in @('pre','transition','oldplan','oldspec','oldapproval','oldcms','admission')){
+     $original[$key]=Read-V3RoutineSharedBytes $share ($key+'.bin')
+    }
+    $originalRoot=Join-Path $share 'package'
+    $context=New-V3RoutineReleaseContext $original ([string]$ready.precommit_sha256) $ExpectedReleaseCommit $RoutineReleaseId $originalRoot ([string]$ready.admission_sha256) $share $ChainWaitSeconds
+    Set-V3RoutineField $context 'rebind_resolution' $recovery
+    $leases=Open-V3ReleasePackageReadLease $originalRoot $context.inventory
+    try{Invoke-V3RoutineNotebook $context $CaFile | ConvertTo-Json -Depth 24 -Compress}
+    finally{foreach($lease in $leases){$lease.Dispose()}}
+    return
+   }
    if(Test-Path -LiteralPath (Join-Path $share 'PaperStagePositionParameters.request.json') -PathType Leaf){
     $phase='PaperStagePositionParameters'
     $request=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share ($phase+'.request.json') 16384)
