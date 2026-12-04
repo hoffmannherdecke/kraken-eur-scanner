@@ -331,7 +331,9 @@ function Test-V3RebindResumeDispatch($EntryAst) {
   [pscustomobject]@{mode=$phase;plan_json='plan';runtime_spec_json='spec';approval_json='approval';
    approval_cms='cms';reader_json='reader';reader_cms='reader.cms'}
  }
- foreach($case in @('NOT_EXECUTED','COMMITTED','UNVERIFIED','INTERRUPTED_AFTER_PREPARE')){
+ function Invoke-V3EntryOperation([string]$Mode){$fixture.invoked.Add($Mode)}
+ foreach($case in @('NOT_EXECUTED','FAILED_PREDECESSOR','COMMITTED','UNVERIFIED','INTERRUPTED_AFTER_PREPARE')){
+  $stop=[pscustomobject]@{value=[pscustomobject]@{failed_writer_no_restart=($case -ceq 'FAILED_PREDECESSOR')}}
   $prepared=$case -ceq 'INTERRUPTED_AFTER_PREPARE'
   $successor=$case -cin @('COMMITTED','INTERRUPTED_AFTER_PREPARE')
   $context=[pscustomobject]@{local=$PSScriptRoot;readerpin=('f'*64);chain=@{phases=$rows}}
@@ -347,11 +349,16 @@ function Test-V3RebindResumeDispatch($EntryAst) {
   try{& $dispatch | Out-Null}catch{$failure=$_.Exception.Message}
   $expected=switch($case){
    'NOT_EXECUTED' {'PaperSameSeriesRestore'}
+   'FAILED_PREDECESSOR' {'Update'}
    'COMMITTED' {'PaperSameSeriesPrepareStart|PaperActivate'}
    'INTERRUPTED_AFTER_PREPARE' {'PaperActivate'}
    'UNVERIFIED' {''}
   }
-  $expectedRequests=if($case -ceq 'UNVERIFIED'){'PaperSameSeriesRestore'}else{$expected}
+  $expectedRequests=switch($case){
+   'UNVERIFIED' {'PaperSameSeriesRestore'}
+   'FAILED_PREDECESSOR' {''}
+   default {$expected}
+  }
   if(($fixture.invoked -join '|') -cne $expected -or
      ($fixture.requested -join '|') -cne $expectedRequests -or
      $fixture.observations -ne [int]($successor) -or
