@@ -1,3 +1,10 @@
+function Get-V3PaperNativeModule {
+ $path=Join-Path $PSScriptRoot 'v3-one-time-originalhost-release.psm1'
+ $module=@(Get-Module v3-one-time-originalhost-release | Where-Object Path -IEQ $path)
+ if($module.Count -ne 1){throw 'V3_PAPER_NATIVE_PACKAGE_MODULE_REQUIRED'}
+ return $module[0]
+}
+
 # Productive Paper integration of the existing #99 operator. No new task,
 # scheduler, database, writer or credential is created by this module.
 Set-StrictMode -Version Latest
@@ -389,7 +396,7 @@ function Assert-V3PaperTaskPins([object]$Plan,[switch]$AllowDisabledIntake,[swit
   if($xml -cne $expected){
    $isIntake=$row.name -cin @('CryptoMiniPC-V2R4PaperCandidates','CryptoMiniPC-V2R4PaperWait')
    # Reuse the existing XML semantic guard, not a permissive string replace.
-   $native=Get-Module v3-one-time-originalhost-release
+   $native=Get-V3PaperNativeModule
    $writerMatch=($AllowRunningWriter -and $row.name -ceq 'CryptoMiniPC-V3PaperSingleWriter' -and
     (& $native {param($enabled,$disabled) Test-V3Pr515DisabledOnlyXmlDifference $enabled $disabled} $xml $expected))
    if(-not $writerMatch -and (-not $AllowDisabledIntake -or -not $isIntake -or
@@ -667,7 +674,7 @@ function Assert-V3PaperEpochPlan([object]$Context,[hashtable]$Inventory) {
     [string]$e.source_sha256 -cne $Inventory['supabase/v3-experimental-paper-atomic-cas-INACTIVE-20261013.sql'] -or
     [string]$e.fence_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
     [string]$e.caller_acl_sha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_PAPER_FOLLOWUP_PLAN_EPOCH_PINS_HOLD'}
- $native=Get-Module v3-one-time-originalhost-release
+ $native=Get-V3PaperNativeModule
  $marker=& $native {param($plan) New-V3Pr515PreparedArmedMarker $plan.series_id $plan.repo_sha $plan.bundle_sha256 $plan.strategy_sha256} $p
  $bytes=[Text.UTF8Encoding]::new($false).GetBytes(($marker|ConvertTo-Json -Depth 24 -Compress))
  if((Get-V3ReleaseSha256 $bytes) -cne [string]$e.fence_sha256){throw 'V3_PAPER_FOLLOWUP_PREPARED_FENCE_DRIFT'}
@@ -802,7 +809,7 @@ END `$v3_cas_replace_verify`$;
  return $transaction+"`n"+$inhibit+"`n"+$Source.Replace($lock,$gate)+"`n"+$membership+"`nCOMMIT;"
 }
 function Open-V3PaperIntakePair {
- $native=Get-Module v3-one-time-originalhost-release
+ $native=Get-V3PaperNativeModule
  return (& $native {Open-V3Pr661DisabledIntakeLeasePairSOURCE_ONLY @('CryptoMiniPC-V2R4PaperCandidates','CryptoMiniPC-V2R4PaperWait')})
 }
 function Assert-V3PaperOriginalHost([string]$Mode,[string]$PackageRoot,[string]$ExpectedReleaseCommit) {
@@ -924,7 +931,7 @@ function Invoke-V3PaperPostStopFenceArchive($Auth,[string]$TerminalJson,[string]
  Import-Module (Join-Path $PSScriptRoot 'v3-one-time-originalhost-release.psm1') -Force
  # The native module force-reloads authorization into its own scope.
  Import-Module (Join-Path $PSScriptRoot 'v3-one-time-release-authorization.psm1') -Scope Local
- $native=Get-Module v3-one-time-originalhost-release
+ $native=Get-V3PaperNativeModule
  $mutex=[Threading.Mutex]::new($false,'Global\V3Pr661OriginalhostOneShotOperator')
  $held=$false
  try{
@@ -1854,7 +1861,7 @@ function Invoke-V3OneTimePaperRelease {
    $xmlBytes=[Text.Encoding]::UTF8.GetBytes($taskXml)
    $xmlFile=[IO.File]::Open($xmlPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
    try{$xmlFile.Write($xmlBytes,0,$xmlBytes.Length);$xmlFile.Flush($true)}finally{$xmlFile.Dispose()}
-   $native=Get-Module v3-one-time-originalhost-release
+   $native=Get-V3PaperNativeModule
    $marker=& $native {param($sid,$sha,$bundle,$strategy) New-V3Pr515PreparedArmedMarker $sid $sha $bundle $strategy} $plan.series_id $ctx.commit $plan.bundle_sha256 $plan.strategy_sha256
    Write-V3PaperReceipt $ctx.fence $marker
    $acl=Get-Acl $ctx.fence
