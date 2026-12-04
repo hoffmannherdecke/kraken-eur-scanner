@@ -975,18 +975,16 @@ END $installed$;
     $source=Read-V3ReleaseLocalBytes (Join-Path $PackageRoot $sqlRel) 1048576
     if((Get-V3ReleaseSha256 $source) -cne $Inventory[$sqlRel]){throw 'V3_REBIND_SQL_ARTIFACT_HOLD'}
    }
-   $repairDefinition='FALSE'
-   if($null -ne $repair){
-    # Reuse the exact repair-body pin used by the existing resolution path.
-    $repairBodyPin=Get-V3RoutineRebindRepairBodySha256 ([Text.UTF8Encoding]::new($false,$true).GetString($source))
-    $repairDefinition=@"
+   # Both the new-transition inventory and the resume repair context verify these bytes.
+   if($null -eq $source){throw 'V3_REBIND_SQL_ARTIFACT_HOLD'}
+   $repairBodyPin=Get-V3RoutineRebindRepairBodySha256 ([Text.UTF8Encoding]::new($false,$true).GetString($source))
+   $repairDefinition=@"
 p.provolatile='v'
     AND p.prolang=(SELECT oid FROM pg_language WHERE lanname='plpgsql')
     AND p.prorettype='jsonb'::regtype AND NOT p.proretset
     AND p.proconfig=ARRAY['search_path=pg_catalog']
     AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')='$repairBodyPin'
 "@
-   }
    $sql=$sql.Replace('__REBIND_REPAIR_DEFINITION__',$repairDefinition)
    if($null -ne $source){
     $text=[Text.UTF8Encoding]::new($false,$true).GetString($source)
