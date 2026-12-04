@@ -28,7 +28,7 @@ function Read-V3SameSeriesTradingBytes([string]$Path,[int]$Limit=65536) {
 function Get-V3SameSeriesWriterProcesses {
  Get-V3PaperNativeWriterProcesses
 }
-function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped,[switch]$AlreadyFailed) {
+function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped,[switch]$AlreadyFailed,$Heartbeat=$null) {
  if($Stopped -and $AlreadyFailed){throw 'V3_REBIND_STOP_MODE_HOLD'}
  Assert-V3PaperTaskPins $OldContext.plan -AllowDisabledIntake -AllowRunningWriter:(-not $Stopped)
  Assert-V3PaperProcesses $OldContext.plan -Absent
@@ -62,8 +62,8 @@ function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped,[switch]$Alr
   if($writer.State -cne 'Running' -or $writer.Settings.Enabled -ne $true){
    throw 'V3_REBIND_RUNNING_WRITER_IDENTITY_HOLD'
   }
-  $hb=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
-  $identity=Get-V3PaperNativeWriterIdentity $writer.Actions[0] ([int]$hb.pid) ([datetimeoffset]$hb.checked_at_utc)
+  if($null -eq $Heartbeat){$Heartbeat=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')}
+  $identity=Get-V3PaperLiveWriterIdentity $writer.Actions[0] $Heartbeat $OldContext.plan ([string]$OldContext.commit) ([string]$Plan.previous_runtime_approval_sha256) $null
   if($null -eq $identity){throw 'V3_REBIND_RUNNING_WRITER_IDENTITY_HOLD'}
  }
  return $writer
@@ -482,13 +482,6 @@ function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transiti
   throw 'V3_REBIND_PROOF_DRIFT_HOLD'
  }
 }
-function Test-V3SameSeriesNormalStopHeartbeat($Heartbeat,[double]$AgeSeconds) {
- # Reuse the exact protected-deferred cycle admitted by PR816/818. The
- # original STOP identity, authority, fence and process checks still apply.
- return ($AgeSeconds -ge -30 -and $AgeSeconds -le 180 -and
-  ([string]$Heartbeat.status -ceq 'HEALTHY' -or
-   ($AgeSeconds -ge 0 -and $AgeSeconds -le 90 -and (Test-V3PaperDeferredFollowupStartHeartbeat $Heartbeat))))
-}
 # The repair source is the calling operator's exact checkout. No Writer
 # package file, local receipt, or phase input can select the SQL path.
 function Get-V3RoutineRebindRepairBodySha256([string]$Sql) {
@@ -722,22 +715,11 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
     }
     Assert-V3RoutineStoppedPredecessorAudit $reader $originalStop
    }
-   $writer=Assert-V3SameSeriesHost $ctx $plan -AlreadyFailed:($failedMode -and -not $reuseStop) -Stopped:($failedActivation -or $reuseStop)
-   if($failedActivation){Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $PackageRoot $writer}
    $hbRaw=Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json'
    $hb=Read-V3ReleaseJson -ObjectScopedKeys $hbRaw
+   $writer=Assert-V3SameSeriesHost $ctx $plan -AlreadyFailed:($failedMode -and -not $reuseStop) -Stopped:($failedActivation -or $reuseStop) -Heartbeat $hb
+   if($failedActivation){Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $PackageRoot $writer}
    if($failedMode){Assert-V3SameSeriesFailedPredecessor $plan $t $writer $hbRaw -Stopped:$reuseStop}
-   $hbAge=([datetimeoffset]::UtcNow-[datetimeoffset]::Parse([string]$hb.checked_at_utc)).TotalSeconds
-   if(-not $failedActivation -and ((-not $failedMode -and (-not (Test-V3SameSeriesNormalStopHeartbeat $hb $hbAge))) -or
-      [string]$hb.series_id -cne [string]$t.series_id -or
-      [string]$hb.release_repo_sha -cne [string]$t.previous.repo_sha -or
-      [string]$hb.runtime_bundle_sha256 -cne [string]$t.previous.bundle_sha256 -or
-      [string]$hb.strategy_sha256 -cne [string]$t.previous.strategy_sha256 -or
-      [string]$hb.runtime_approval_sha256 -cne [string]$plan.previous_runtime_approval_sha256 -or
-      [string]$hb.runtime_scope -cne 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -or $null -ne $hb.expires_at_utc -or
-      $hb.paper_only -ne $true -or $hb.orders -ne $false -or $hb.real_money_actions -ne $false)){
-    throw 'V3_REBIND_PREVIOUS_HEARTBEAT_HOLD'
-   }
    if($failedMode -and -not $reuseStop){
     $writer=Assert-V3SameSeriesHost $ctx $plan -AlreadyFailed
     Assert-V3SameSeriesFailedPredecessor $plan $t $writer (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
@@ -754,11 +736,12 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
     operation_package_sha256=if($b.PSObject.Properties['same_series_package_binding_sha256']){
      [string]$b.same_series_package_binding_sha256
     }else{''}}
-   if(-not $failedActivation -and -not $reuseStop){Disable-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop|Out-Null}
-   if(-not $failedActivation -and -not $reuseStop -and (-not $failedMode -or @(Get-V3SameSeriesWriterProcesses).Count -gt 0 -or
-      (Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter').State -ceq 'Running')){
-    Stop-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
+   if(-not $failedActivation -and -not $failedMode){
+    $info=Get-ScheduledTaskInfo -TaskName $writer.TaskName -TaskPath '\' -ErrorAction Stop
+    $null=Invoke-V3PaperControlledStop $writer $info $hb $old $plan.previous_runtime_approval_sha256 (Split-Path $ctx.fence -Parent)
    }
+   Assert-V3PaperDeadline $ctx
+   if(-not $failedActivation -and -not $reuseStop){Disable-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop|Out-Null}
    $until=[datetimeoffset]::UtcNow.AddSeconds(40)
    do{
     $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'
@@ -1276,7 +1259,7 @@ function Invoke-V3SameSeriesPrecommitRestore($Context,$Plan,$Transition,$Reader,
    Enable-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop|Out-Null
    $startedAt=[datetimeoffset]::UtcNow
    Start-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
-   $until=$startedAt.AddSeconds(150)
+   $until=$startedAt.AddSeconds((Get-V3PaperStartObservationSeconds))
    do{
     $health=Get-V3PaperRepeatedHealth $oldCtx $runtime $task.Actions[0] $startedAt
     if($null -ne $health){
@@ -2903,18 +2886,9 @@ function Get-V3RoutinePretransitionCloudReader($Original,[byte[]]$OldPlan,[byte[
 # General failed-predecessor ORIGINAL observation only, independent of failure
 # taxonomy. Never admits a recovery plan, bypasses a gate or restarts a task.
 function Assert-V3RoutineFailedObservationIdentity($Hb,$Transition,$Plan,[datetimeoffset]$LastRun,[datetimeoffset]$Now) {
- if([string]$Hb.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
-    [string]$Hb.series_id -cne [string]$Transition.series_id -or
-    [string]$Hb.release_repo_sha -cne [string]$Transition.previous.repo_sha -or
-    [string]$Hb.runtime_bundle_sha256 -cne [string]$Transition.previous.bundle_sha256 -or
-    [string]$Hb.strategy_sha256 -cne [string]$Transition.previous.strategy_sha256 -or
-    [string]$Hb.runtime_approval_sha256 -cne [string]$Plan.previous_runtime_approval_sha256 -or
-    [string]$Hb.runtime_scope -cne 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -or
-    $null -ne $Hb.expires_at_utc -or
-    $Hb.paper_only -isnot [bool] -or -not $Hb.paper_only -or
-    $Hb.orders -isnot [bool] -or $Hb.orders -or
-    $Hb.real_money_actions -isnot [bool] -or $Hb.real_money_actions -or
-    ($Hb.pid -isnot [int] -and $Hb.pid -isnot [long]) -or $Hb.pid -le 0){
+ $identityPlan=[pscustomobject]@{series_id=$Transition.series_id;bundle_sha256=$Transition.previous.bundle_sha256;
+  strategy_sha256=$Transition.previous.strategy_sha256}
+ if(-not (Test-V3PaperHeartbeatBinding $Hb $identityPlan ([string]$Transition.previous.repo_sha) ([string]$Plan.previous_runtime_approval_sha256) $null)){
   throw 'V3_ROUTINE_FAILED_ORIGINAL_HEARTBEAT_IDENTITY_HOLD'
  }
  $at=Convert-V3SameSeriesFailureUtc $Hb.checked_at_utc
@@ -3132,21 +3106,10 @@ function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit,[s
  }else{
  # Actual current native read-only observation, not a physical STOP/restore
  # test or the independent WORK review needed by the six-proof validator.
- $writer=Assert-V3SameSeriesHost $original.context $p
  $heartbeatBytes=Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json'
  $heartbeat=Read-V3ReleaseJson -ObjectScopedKeys $heartbeatBytes
+ $writer=Assert-V3SameSeriesHost $original.context $p -Heartbeat $heartbeat
  $now=[datetimeoffset]::UtcNow
- $age=($now-[datetimeoffset]$heartbeat.checked_at_utc).TotalSeconds
- if(-not (Test-V3SameSeriesNormalStopHeartbeat $heartbeat $age) -or
-    [string]$heartbeat.series_id -cne [string]$old.series_id -or
-    [string]$heartbeat.release_repo_sha -cne [string]$previous.repo_sha -or
-    [string]$heartbeat.runtime_bundle_sha256 -cne [string]$previous.bundle_sha256 -or
-    [string]$heartbeat.strategy_sha256 -cne [string]$previous.strategy_sha256 -or
-    [string]$heartbeat.runtime_approval_sha256 -cne $original.auth.approval_sha256 -or
-    $heartbeat.paper_only -ne $true -or $heartbeat.orders -ne $false -or $heartbeat.real_money_actions -ne $false -or
-    $null -eq (Get-V3PaperNativeWriterIdentity $writer.Actions[0] ([int]$heartbeat.pid) ([datetimeoffset]$heartbeat.checked_at_utc))){
-  throw 'V3_ROUTINE_PREPARATION_LIVE_PREDECESSOR_HEARTBEAT_HOLD'
- }
  $nativeObservation=[ordered]@{kind='V3_ROUTINE_CURRENT_NATIVE_PRETRANSITION_READBACK_V1';computer_name='MINI-PC';
   proposed_release_commit=$Commit;series_id=[string]$old.series_id;observed_active_runtime=$previous;
   prior_signed_packet_sha256=$transition.previous_release_packet_sha256;previous_plan_sha256=$plan.previous_plan_sha256;
@@ -3374,22 +3337,16 @@ function Publish-V3RoutineOperationObservation($C,$Result,$Timings) {
   $hb=Read-V3ReleaseJson -ObjectScopedKeys $raw
   $heartbeatAt=[datetimeoffset]::Parse([string]$hb.checked_at_utc)
   $firstAt=[datetimeoffset]::Parse([string]$Result.heartbeat_at_utc)
-  $age=([datetimeoffset]::UtcNow-$heartbeatAt).TotalSeconds
+  $identityPlan=[pscustomobject]@{series_id=$C.series;bundle_sha256=$C.transition.next.bundle_sha256;strategy_sha256=$C.transition.next.strategy_sha256}
   if($Result.kind -cne 'V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1' -or
      [string]$Result.series_id -cne $C.series -or [string]$Result.release_commit -cne $C.commit -or
-     $hb.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
-     [string]$hb.series_id -cne $C.series -or [string]$hb.release_repo_sha -cne $C.commit -or
-     [string]$hb.runtime_bundle_sha256 -cne [string]$C.transition.next.bundle_sha256 -or
-     [string]$hb.strategy_sha256 -cne [string]$C.transition.next.strategy_sha256 -or
-     [int]$hb.pid -ne [int]$Result.writer_pid -or [string]$hb.runtime_approval_sha256 -cne [string]$Result.runtime_approval_sha256 -or
-     $age -lt 0 -or $age -gt 90 -or $heartbeatAt -lt $firstAt -or
-     [string]$hb.status -cnotin @('HEALTHY','DEGRADED_SCANNER_INPUT','DEGRADED_FOLLOWUP_SOURCE','DEGRADED_CLOUD_READ','DEGRADED_CLOUD_ACK','DEGRADED_AUTHORITY_READ') -or
-     $hb.paper_only -isnot [bool] -or -not $hb.paper_only -or $hb.orders -isnot [bool] -or $hb.orders -or
-     $hb.real_money_actions -isnot [bool] -or $hb.real_money_actions){throw 'V3_ROUTINE_OBSERVATION_HEARTBEAT_IDENTITY_HOLD'}
+     -not (Test-V3PaperHeartbeatBinding $hb $identityPlan ([string]$C.commit) ([string]$Result.runtime_approval_sha256) $null) -or
+     [int]$hb.pid -ne [int]$Result.writer_pid -or
+     -not (Test-V3PaperActiveHeartbeatState $hb) -or $heartbeatAt -lt $firstAt){throw 'V3_ROUTINE_OBSERVATION_HEARTBEAT_IDENTITY_HOLD'}
   $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
   if([string]$task.State -cne 'Running' -or @($task.Actions).Count -ne 1 -or
      (Get-V3PaperTaskActionSha256 $task.Actions[0]) -cne [string]$Result.task_action_sha256){throw 'V3_ROUTINE_OBSERVATION_TASK_IDENTITY_HOLD'}
-  $identity=Get-V3PaperNativeWriterIdentity $task.Actions[0] ([int]$hb.pid) $heartbeatAt
+  $identity=Get-V3PaperLiveWriterIdentity $task.Actions[0] $hb $identityPlan ([string]$C.commit) ([string]$Result.runtime_approval_sha256) $null ([datetimeoffset]::MinValue) 90
   if($null -eq $identity -or $identity.worker_pid -ne [int]$hb.pid){throw 'V3_ROUTINE_OBSERVATION_PROCESS_IDENTITY_HOLD'}
   $workerStartedAt=[datetimeoffset]::Parse([string]$identity.worker_started_at_utc)
   # The same PID alone is not evidence that the activation process survived.

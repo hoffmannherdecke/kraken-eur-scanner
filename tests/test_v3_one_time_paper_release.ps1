@@ -90,9 +90,8 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
  }
  Write-Output 'V3_ARCHIVED_FAILED_PREDECESSOR_CONTRACTS_CANNOT_AUTHORIZE_PASS'
 }
-# The observed fourth R7 startup completed the protected deferred-followup
-# cycle. Exercise the actual readback and supervisor classifier together,
-# not a second production start. All task/CIM/receipt IO is disposable.
+# Exercise common live identity separately from functional health. All
+# task/CIM/receipt IO is disposable; no activation or recovery authority.
 & {
  $dir=Join-Path ([IO.Path]::GetTempPath()) ('r7-deferred-'+[guid]::NewGuid().ToString('N'))
  [void][IO.Directory]::CreateDirectory($dir)
@@ -103,8 +102,8 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
   $ctx=[pscustomobject]@{plan=$plan;commit=('a'*40);authorization=[pscustomobject]@{expires_at=$null}}
   $runtime=[pscustomobject]@{approval_sha256=('d'*64);expires_at=$null}
   $action=[pscustomobject]@{Execute='fixture-python';Arguments='fixture arguments';WorkingDirectory=$dir}
-  $fixture=@{identity=$true;state='Running'}
-  function Assert-V3PaperNoCompetingTasks {}
+  $fixture=@{identity=$true;state='Running';competing=$false}
+  function Assert-V3PaperNoCompetingTasks {if($fixture.competing){throw 'COMPETING_TASK_HOLD'}}
   function Assert-V3PaperProcesses {}
   function Assert-V3PaperFence {}
   function Get-V3PaperFencePath {Join-Path $dir 'fence.json'}
@@ -117,7 +116,7 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
    cycle_status='FOLLOWUP_DEFERRED_MODEL_NOT_FINAL';operating_level=3;checked_at_utc=$now.AddSeconds(-1).ToString('o');
    series_id=$plan.series_id;release_repo_sha=$ctx.commit;runtime_bundle_sha256=$plan.bundle_sha256;
    strategy_sha256=$plan.strategy_sha256;runtime_approval_sha256=$runtime.approval_sha256;pid=8524;
-   expires_at_utc=$null;paper_only=$true;orders=$false;real_money_actions=$false}
+   runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';expires_at_utc=$null;paper_only=$true;orders=$false;real_money_actions=$false}
   $marker=[pscustomobject]@{proposed_successor_series_id=$plan.series_id;successor_task_name='CryptoMiniPC-V3PaperSingleWriter';
    proposed_v3_repo_sha=$ctx.commit;proposed_v3_bundle_sha256=$plan.bundle_sha256;proposed_v3_strategy_sha256=$plan.strategy_sha256;
    paper_only=$true;orders_enabled=$false;real_money_actions=$false}
@@ -130,7 +129,7 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
   . ([scriptblock]::Create($fn.Extent.Text))
   $task=Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter'
   $observation=Get-V3PaperSuccessorReadOnlyObservation -FenceMode 'CLOUD_COMMITTED' -Marker $marker -NativeTask $task -Heartbeat $hb -ObservedUtc $now.UtcDateTime
-  Need ($observation.status -ceq 'LOCAL_TASK_AND_DEGRADED_SCANNER_HEARTBEAT_MATCH_NOT_RELEASE_PROOF' -and
+  Need ($observation.status -ceq 'LOCAL_TASK_AND_DEGRADED_HEARTBEAT_MATCH_NOT_RELEASE_PROOF' -and
    $observation.v3_auto_restart_authorized -eq $false -and $observation.independent_cloud_or_host_proof_verified -eq $false) 'R7_RESTRICTED_SUPERVISOR_CLASSIFICATION_HOLD'
   $sup=[pscustomobject]@{kind='MINIPC_RUNTIME_SUPERVISOR_V1';status='WARNING';error=$null;
    checked_at_utc=$now.ToString('o');v3_paper_old_intake_fence=[pscustomobject]@{mode='CLOUD_COMMITTED';marker_present=$true};
@@ -139,26 +138,42 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
    [IO.File]::WriteAllText((Join-Path $dir 'v3-paper-single-writer-heartbeat.json'),($hb|ConvertTo-Json -Compress))
    [IO.File]::WriteAllText((Join-Path $dir 'minipc-runtime-supervisor.json'),($sup|ConvertTo-Json -Compress -Depth 6))
   }
-  Publish-Fixture
-  Need ($null -eq (Get-V3PaperRepeatedHealth $ctx $runtime $action $started)) 'DEFAULT_READBACK_POLICY_WEAKENED'
-  $r=Get-V3PaperRepeatedHealth $ctx $runtime $action $started -AllowDeferredFollowupStart
-  Need ($r.initial_start_deferred_followup -and -not $r.paper_operational_claimed) 'R7_EXACT_RESTRICTED_START_REJECTED'
-  # The legacy classification is not a positive observation. The direct
-  # current exact task/heartbeat/fence/identity checks must still all pass.
-  $sup.v3_paper_successor_readonly.status='HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN'
-  Publish-Fixture
-  $r=Get-V3PaperRepeatedHealth $ctx $runtime $action $started -AllowDeferredFollowupStart
-  Need ($r.initial_start_deferred_followup -and $r.legacy_supervisor_classification_replaced_by_exact_current_readback) 'R7_INSTALLED_LEGACY_SUPERVISOR_BLOCKED_EXACT_START'
+  # No historical cycle or supervisor snapshot is required to identify the
+  # exact live task; the readback never claims functional health.
+  foreach($state in @('HEALTHY','DEGRADED_SCANNER_INPUT','DEGRADED_FOLLOWUP_SOURCE','DEGRADED_CLOUD_READ','DEGRADED_CLOUD_ACK','DEGRADED_AUTHORITY_READ')){
+   $hb.status=$state;$hb.operating_level=if($state -ceq 'HEALTHY'){2}else{3}
+   $hb.cycle_status='POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD';Publish-Fixture
+   $r=Get-V3PaperRepeatedHealth $ctx $runtime $action $started
+   Need ($null -ne $r -and $r.writer_status -ceq $state -and $r.operating_level -eq $hb.operating_level -and -not $r.paper_operational_claimed) 'LIVE_STATE_IDENTITY_REJECTED'
+  }
+  $hb.status='HEALTHY';$hb.operating_level=1;Publish-Fixture
+  Need ($null -ne (Get-V3PaperRepeatedHealth $ctx $runtime $action $started)) 'LEVEL1_REJECTED'
+  Remove-Item -LiteralPath (Join-Path $dir 'minipc-runtime-supervisor.json')
+  Need ($null -ne (Get-V3PaperRepeatedHealth $ctx $runtime $action $started)) 'PERIODIC_SUPERVISOR_DUPLICATE_GATE'
   $fixture.identity=$false
-  Need ($null -eq (Get-V3PaperRepeatedHealth $ctx $runtime $action $started -AllowDeferredFollowupStart)) 'R7_UNKNOWN_WRITER_ACCEPTED'
-  $fixture.identity=$true
-  $hb.cycle_status='POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD';Publish-Fixture
-  Need ($null -eq (Get-V3PaperRepeatedHealth $ctx $runtime $action $started -AllowDeferredFollowupStart)) 'R7_UNPROTECTED_CYCLE_ACCEPTED'
-  $hb.cycle_status='FOLLOWUP_DEFERRED_MODEL_NOT_FINAL';$hb.release_repo_sha=('f'*40);Publish-Fixture
-  Need ($null -eq (Get-V3PaperRepeatedHealth $ctx $runtime $action $started -AllowDeferredFollowupStart)) 'R7_FOREIGN_HEARTBEAT_ACCEPTED'
-  $hb.release_repo_sha=$ctx.commit;$sup.v3_paper_successor_readonly.status='HOLD_NATIVE_SUCCESSOR_TASK_NOT_RUNNING';Publish-Fixture
-  Need ($null -eq (Get-V3PaperRepeatedHealth $ctx $runtime $action $started -AllowDeferredFollowupStart)) 'R7_OTHER_SUPERVISOR_HOLD_ACCEPTED'
-  Write-Output 'V3_R7_PROTECTED_DEFERRED_START_AND_SUPERVISOR_PASS'
+  Need ($null -eq (Get-V3PaperRepeatedHealth $ctx $runtime $action $started)) 'UNKNOWN_WRITER_ACCEPTED'
+  $fixture.identity=$true;$fixture.competing=$true
+  Reject {Get-V3PaperRepeatedHealth $ctx $runtime $action $started} 'COMPETING_TASK_HOLD'
+  $fixture.competing=$false
+  foreach($state in @('HOLD','EXPIRED','STOPPED_BY_OPERATOR','STARTING','UNKNOWN')){
+   $hb.status=$state;$hb.operating_level=3;Publish-Fixture
+   Need ($null -eq (Get-V3PaperRepeatedHealth $ctx $runtime $action $started)) 'TERMINAL_OR_UNKNOWN_HEARTBEAT_ADMITTED'
+  }
+  $hb.status='DEGRADED_SCANNER_INPUT';$hb.operating_level=2;Publish-Fixture
+  Need ($null -eq (Get-V3PaperRepeatedHealth $ctx $runtime $action $started)) 'INCONSISTENT_LEVEL_ADMITTED'
+  $hb.operating_level=3
+  foreach($field in @('series_id','release_repo_sha','runtime_bundle_sha256','strategy_sha256','runtime_approval_sha256','runtime_scope','paper_only','orders','real_money_actions','pid','expires_at_utc')){
+   $saved=$hb.$field;$hb.$field='foreign';Publish-Fixture
+   Need ($null -eq (Get-V3PaperRepeatedHealth $ctx $runtime $action $started)) 'FOREIGN_OR_MALFORMED_HEARTBEAT_ADMITTED'
+   $hb.$field=$saved
+  }
+  foreach($stamp in @($now.AddSeconds(-200),$now.AddSeconds(30))){
+   $hb.checked_at_utc=$stamp.ToString('o');Publish-Fixture
+   Need ($null -eq (Get-V3PaperRepeatedHealth $ctx $runtime $action $started)) 'STALE_OR_FUTURE_HEARTBEAT_ADMITTED'
+  }
+  $hb.checked_at_utc=$now.ToString('o');$fixture.state='Ready';Publish-Fixture
+  Need ($null -eq (Get-V3PaperRepeatedHealth $ctx $runtime $action $started)) 'IDLE_TASK_FALSE_LIVE_OBSERVATION'
+  Write-Output 'V3_SHARED_ACTIVE_WRITER_IDENTITY_AND_RESTRICTED_STATE_PASS'
  }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
 }
 # Windows venv topology: one proxy and its exact heartbeat worker, not two
@@ -229,7 +244,10 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
  function Assert-V3PaperNoCompetingTasks {}
  function Assert-V3PaperFence {}
  $fenceBytes=[Text.Encoding]::UTF8.GetBytes('fixture fence')
- $heartbeatBytes=[Text.Encoding]::UTF8.GetBytes((@{pid=16204;checked_at_utc=$now.ToString('o')}|ConvertTo-Json -Compress))
+ $heartbeatBytes=[Text.Encoding]::UTF8.GetBytes((@{kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1';status='DEGRADED_SCANNER_INPUT';operating_level=3;
+  pid=16204;checked_at_utc=$now.ToString('o');series_id='PAPER-V3-20261124T140152Z';release_repo_sha=('a'*40);
+  runtime_bundle_sha256=('b'*64);strategy_sha256=('c'*64);runtime_approval_sha256=('d'*64);
+  runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';expires_at_utc=$null;paper_only=$true;orders=$false;real_money_actions=$false}|ConvertTo-Json -Compress))
  $readbackBytes=$null
  function Read-V3ReleaseLocalBytes {
   param($Path,$MaxBytes)
@@ -249,9 +267,9 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
   return @{State=$fixture.state;Actions=@($action);Settings=@{
    Enabled=$fixture.enabled;RestartCount=0;MultipleInstances='IgnoreNew';ExecutionTimeLimit='PT0S'}}
  }
- $ctx=[pscustomobject]@{plan=@{};fence='fixture-fence'}
+ $ctx=[pscustomobject]@{plan=@{series_id='PAPER-V3-20261124T140152Z';bundle_sha256=('b'*64);strategy_sha256=('c'*64)};commit=('a'*40);fence='fixture-fence'}
  $plan=[pscustomobject]@{previous_fence_sha256=(Get-V3ReleaseSha256 $fenceBytes);
-  previous_writer_action_sha256=(Get-V3PaperTaskActionSha256 $action)}
+  previous_writer_action_sha256=(Get-V3PaperTaskActionSha256 $action);previous_runtime_approval_sha256=('d'*64)}
  $null=Assert-V3SameSeriesHost $ctx $plan
  $fixture.rows=@($parent,$child,$extra)
  Reject {Assert-V3SameSeriesHost $ctx $plan} 'V3_REBIND_RUNNING_WRITER_IDENTITY_HOLD'
@@ -282,7 +300,6 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
  $fixture.rows=@()
  $series='PAPER-V3-20261124T140152Z'
  $t=[pscustomobject]@{series_id=$series;previous=[pscustomobject]@{repo_sha=('a'*40);bundle_sha256=('b'*64);strategy_sha256=('c'*64)}}
- $plan|Add-Member -NotePropertyName previous_runtime_approval_sha256 -NotePropertyValue ('d'*64)
  $heartbeat=[pscustomobject]@{kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1';status='HOLD';cycle_status='HOLD_FOLLOWUP_6H24H72H_VALUEERROR';operating_level=4;
   pid=16204;series_id=$series;release_repo_sha=$t.previous.repo_sha;runtime_bundle_sha256=$t.previous.bundle_sha256;
   strategy_sha256=$t.previous.strategy_sha256;runtime_approval_sha256=$plan.previous_runtime_approval_sha256;
@@ -1221,7 +1238,7 @@ try{
      'PaperSameSeriesPrepareStart'{return @{kind='V3_SAME_SERIES_DISABLED_START_PREPARED_V1';writer_started=$false}}
      'PaperActivate'{
       $out=@{kind='V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1';release_commit=$commit;series_id=$series;writer_pid=123;paper_operational_claimed=$false}
-      if($fixture.deferred){$out.writer_status='DEGRADED_SCANNER_INPUT';$out.initial_start_deferred_followup=$true}
+      if($fixture.deferred){$out.writer_status='DEGRADED_SCANNER_INPUT';$out.operating_level=3}
       return $out
      }
     }
@@ -1233,7 +1250,7 @@ try{
    $fixture.calls=@();$fixture.deferred=$true
    $restricted=Invoke-V3PaperSignedPhaseChain $p $commit $root 'fixture' ('c'*64) $null '' 1
    Need (($fixture.calls -join '|') -ceq ($modes -join '|')) 'CHAIN_RESTRICTED_START_REPLAY'
-   Need ($restricted.completed_phases.Count -eq 4 -and $restricted.native_start_readback.initial_start_deferred_followup -and
+   Need ($restricted.completed_phases.Count -eq 4 -and $restricted.native_start_readback.operating_level -eq 3 -and
     $restricted.native_start_readback.writer_status -ceq 'DEGRADED_SCANNER_INPUT' -and -not $restricted.paper_operational_claimed -and
     -not $restricted.retry_authorized) 'CHAIN_RESTRICTED_START_MISCLASSIFIED'
    $fixture.deferred=$false
@@ -1278,6 +1295,7 @@ try{
 # Routine restart is deliberately distinct from failed activation recovery.
 # Load the actual source guards only; no task, CMS signer or Cloud is invoked.
 & {
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
  $t=$null;$e=$null
  $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'tools/v3-one-time-release.ps1'),[ref]$t,[ref]$e)
  Need ($e.Count -eq 0) 'ROUTINE_RESTART_PARSE_FAILURE'
@@ -1295,7 +1313,7 @@ try{
  $ctx=[pscustomobject]@{commit=$commit;plan=[pscustomobject]@{series_id=$series;bundle_sha256=$bundle;strategy_sha256=$strategy};
   authorization=[pscustomobject]@{not_before=$now.AddDays(-2);approval_sha256=$approval}}
  $info=[pscustomobject]@{LastTaskResult=0;LastRunTime=$now.AddDays(-1)}
- $hb=[pscustomobject]@{kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1';status='HEALTHY';series_id=$series;
+ $hb=[pscustomobject]@{kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1';status='HEALTHY';operating_level=2;cycle_status='FOLLOWUP_DEFERRED_MODEL_NOT_FINAL';runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';series_id=$series;
   release_repo_sha=$commit;runtime_bundle_sha256=$bundle;strategy_sha256=$strategy;runtime_approval_sha256=$approval;
   checked_at_utc=$now.AddHours(-2).ToString('o');expires_at_utc=$null;pid=123;paper_only=$true;orders=$false;real_money_actions=$false}
  Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now
@@ -1306,8 +1324,7 @@ try{
  Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
  $info.LastRunTime=$now.AddDays(-1)
  $hb.status='DEGRADED_SCANNER_INPUT'
- $hb | Add-Member NoteProperty cycle_status 'FOLLOWUP_DEFERRED_MODEL_NOT_FINAL'
- $hb | Add-Member NoteProperty operating_level 3
+ $hb.cycle_status='FOLLOWUP_DEFERRED_MODEL_NOT_FINAL';$hb.operating_level=3
  Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now
  $info.LastTaskResult=267014
  Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_UNEXPLAINED_EXIT_HOLD'
@@ -1315,7 +1332,7 @@ try{
  $hb.operating_level=2
  Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
  $hb.operating_level=3;$hb.cycle_status='POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD'
- Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
+ Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now
  # Feed the exact stopped heartbeat through the real Supervisor and restart guards.
  $st=$null;$se=$null
  $superAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'tools/minipc-runtime-supervisor.ps1'),[ref]$st,[ref]$se)
@@ -1344,7 +1361,7 @@ try{
  $hb.runtime_approval_sha256=$approval
  $hb.status='HOLD_CLOUD_RECEIPT_ACK_VALUEERROR'
  Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
- $hb.status='HEALTHY';$hb.runtime_approval_sha256='e'*64
+ $hb.status='HEALTHY';$hb.operating_level=2;$hb.runtime_approval_sha256='e'*64
  Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
  $hb.runtime_approval_sha256=$approval;$hb.real_money_actions=$true
  Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
@@ -1374,7 +1391,7 @@ try{
  $readbacks=@($routine[0].FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Get-V3PaperRepeatedHealth'},$true))
  Need ($readbacks.Count -eq 2) 'ROUTINE_FINAL_READBACK_REQUIRED'
  foreach($readback in $readbacks){
-  Need ($readback.Extent.Text.Contains('-AllowDeferredFollowupStart')) 'ROUTINE_RESTRICTED_START_NOT_CLASSIFIED'
+  Need (-not $readback.Extent.Text.Contains('-AllowDeferredFollowupStart')) 'HISTORICAL_START_EXCEPTION_REINTRODUCED'
  }
  Need ($source.Contains("Scope 'V3_PAPER_RUNTIME_UNTIL_REVOKED'") -and $source.Contains('Read-V3PaperIndependentReceipt') -and
        $source.Contains('Assert-V3PaperTaskPins') -and $source.Contains('Get-V3PaperRepeatedHealth') -and
@@ -1407,24 +1424,66 @@ try{
  Write-Output 'V3_PAPER_PARAMETER_PAYLOAD_OFFLINE_PASS'
 }
 
-# Normal planned same-series STOP accepts exactly the same protected-deferred
-# predecessor as PR816/818; unknown failures remain on their separate gates.
+# Shared STOP must retain terminal journal/ACK evidence, not just absence.
 & {
  . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
- $hb=[pscustomobject]@{status='HEALTHY';cycle_status='FOLLOWUP_DEFERRED_MODEL_NOT_FINAL';operating_level=3}
- Need (Test-V3SameSeriesNormalStopHeartbeat $hb 180) 'STOP_HEALTHY_REGRESSION'
- Need (-not (Test-V3SameSeriesNormalStopHeartbeat $hb 181)) 'STOP_STALE_HEALTHY_ADMITTED'
- $hb.status='DEGRADED_SCANNER_INPUT'
- Need (Test-V3SameSeriesNormalStopHeartbeat $hb 90) 'STOP_PROTECTED_DEFERRED_REJECTED'
- Need (-not (Test-V3SameSeriesNormalStopHeartbeat $hb 91)) 'STOP_STALE_DEFERRED_ADMITTED'
- Need (-not (Test-V3SameSeriesNormalStopHeartbeat $hb -1)) 'STOP_FUTURE_DEFERRED_ADMITTED'
- $hb.operating_level=2
- Need (-not (Test-V3SameSeriesNormalStopHeartbeat $hb 1)) 'STOP_UNPROTECTED_LEVEL_ADMITTED'
- $hb.operating_level=3;$hb.cycle_status='POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD'
- Need (-not (Test-V3SameSeriesNormalStopHeartbeat $hb 1)) 'STOP_UNPROTECTED_CYCLE_ADMITTED'
- $hb.cycle_status='FOLLOWUP_DEFERRED_MODEL_NOT_FINAL';$hb.status='HOLD'
- Need (-not (Test-V3SameSeriesNormalStopHeartbeat $hb 1)) 'STOP_GENERIC_HOLD_ADMITTED'
- Write-Output 'V3_NORMAL_STOP_PROTECTED_DEFERRED_PASS'
+ $hb=[pscustomobject]@{status='STOPPED_BY_OPERATOR';cycle_status='ROUTINE_STOP_JOURNAL_ACK_DRAINED';operating_level=0}
+ Need (Test-V3RoutineCleanStopHeartbeat $hb) 'CONTROLLED_STOP_TERMINAL_REJECTED'
+ $hb.cycle_status='POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD'
+ Need (-not (Test-V3RoutineCleanStopHeartbeat $hb)) 'INCOMPLETE_STOP_ADMITTED'
+ $hb.cycle_status='ROUTINE_STOP_JOURNAL_ACK_DRAINED';$hb.status='HOLD'
+ Need (-not (Test-V3RoutineCleanStopHeartbeat $hb)) 'FAILED_STOP_ADMITTED'
+ $hb.status='STOPPED_BY_OPERATOR';$hb.operating_level=3
+ Need (-not (Test-V3RoutineCleanStopHeartbeat $hb)) 'ACTIVE_STOP_ADMITTED'
+ Write-Output 'V3_SHARED_TERMINAL_STOP_STATE_PASS'
+}
+
+# Controlled STOP accepts restricted operation but never a merely absent
+# process. Exercise the same native helper used by routine and update.
+& {
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ $dir=Join-Path ([IO.Path]::GetTempPath()) ('r7-stop-'+[guid]::NewGuid().ToString('N'))
+ [void][IO.Directory]::CreateDirectory($dir)
+ try{
+  $now=[datetimeoffset]::UtcNow
+  $plan=[pscustomobject]@{series_id='PAPER-V3-20261124T140152Z';repo_sha=('a'*40);bundle_sha256=('b'*64);strategy_sha256=('c'*64)}
+  $approval='d'*64;$action=[pscustomobject]@{Execute='fixture-python';Arguments='fixture args';WorkingDirectory=$dir}
+  $task=[pscustomobject]@{TaskName='CryptoMiniPC-V3PaperSingleWriter';State='Running';Actions=@($action)}
+  $info=[pscustomobject]@{LastRunTime=$now.AddMinutes(-2);LastTaskResult=0}
+  $hb=[pscustomobject]@{kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1';status='DEGRADED_SCANNER_INPUT';operating_level=3;
+   cycle_status='POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD';checked_at_utc=$now.ToString('o');pid=123;
+   series_id=$plan.series_id;release_repo_sha=$plan.repo_sha;runtime_bundle_sha256=$plan.bundle_sha256;
+   strategy_sha256=$plan.strategy_sha256;runtime_approval_sha256=$approval;runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';
+   expires_at_utc=$null;paper_only=$true;orders=$false;real_money_actions=$false}
+  $fixture=@{terminal=$true;workerAbsent=$true;requestSeen=$false}
+  function Get-V3PaperNativeWriterIdentity {return [pscustomobject]@{worker_pid=123;launcher_pid=122;worker_started_at_utc=$now.AddMinutes(-2).ToString('o')}}
+  function Get-V3PaperNativeWriterProcesses {if(-not $fixture.workerAbsent){return @{ProcessId=123}}}
+  function Stop-ScheduledTask {throw 'FORCED_STOP_FORBIDDEN'}
+  function Disable-ScheduledTask {throw 'DISABLE_BEFORE_DRAIN_FORBIDDEN'}
+  function Get-ScheduledTaskInfo {return $info}
+  function Read-V3ReleaseLocalBytes {param($Path,$MaxBytes);return ,([IO.File]::ReadAllBytes($Path))}
+  function Get-ScheduledTask {
+   $req=Join-Path $dir 'v3-paper-routine-stop-123.json'
+   $request=[IO.File]::ReadAllText($req)|ConvertFrom-Json
+   Need ($request.kind -ceq 'V3_PAPER_ROUTINE_STOP_REQUEST_V1' -and $request.pid -eq 123 -and
+    $request.series_id -ceq $plan.series_id -and $request.release_commit -ceq $plan.repo_sha -and
+    $request.runtime_approval_sha256 -ceq $approval) 'UNBOUND_STOP_REQUEST'
+   $fixture.requestSeen=$true
+   $final=$hb.PSObject.Copy();$final.status='STOPPED_BY_OPERATOR';$final.operating_level=0
+   $final.cycle_status=if($fixture.terminal){'ROUTINE_STOP_JOURNAL_ACK_DRAINED'}else{'PENDING_TRADE_ACK'}
+   $final.checked_at_utc=[datetimeoffset]::UtcNow.ToString('o')
+   [IO.File]::WriteAllText((Join-Path $dir 'v3-paper-single-writer-heartbeat.json'),($final|ConvertTo-Json -Compress))
+   Remove-Item -LiteralPath $req
+   return [pscustomobject]@{TaskName=$task.TaskName;State='Ready';Actions=@($action)}
+  }
+  $r=Invoke-V3PaperControlledStop $task $info $hb $plan $approval $dir
+  Need ($fixture.requestSeen -and $r.journal_ack_drained -and $r.status -ceq 'STOPPED_BY_OPERATOR' -and -not $r.cloud_rebind_performed) 'SHARED_CONTROLLED_STOP_REJECTED'
+  $fixture.terminal=$false
+  Reject {Invoke-V3PaperControlledStop $task $info $hb $plan $approval $dir} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
+  $fixture.terminal=$true;$fixture.workerAbsent=$false
+  Reject {Invoke-V3PaperControlledStop $task $info $hb $plan $approval $dir} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
+  Write-Output 'V3_SHARED_CONTROLLED_STOP_DRAIN_AND_PROCESS_ABSENCE_PASS'
+ }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
 }
 
 # Derive future plans only from exact original stop/CAS/prepare receipts.
@@ -1745,7 +1804,7 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
   $nativeResult=[pscustomobject]@{kind='V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1';series_id=$series;
    release_commit=$ctx.commit;writer_pid=123;heartbeat_at_utc=$now.AddSeconds(-4).ToString('o');
    runtime_approval_sha256=('9'*64);task_action_sha256=(Get-V3PaperTaskActionSha256 $nativeAction)}
-  $nativeHb=[pscustomobject]@{kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1';status='HEALTHY';series_id=$series;
+  $nativeHb=[pscustomobject]@{kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1';status='HEALTHY';operating_level=2;runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';expires_at_utc=$null;series_id=$series;
    release_repo_sha=$ctx.commit;runtime_bundle_sha256=$identity.bundle_sha256;strategy_sha256=$identity.strategy_sha256;
    runtime_approval_sha256=$nativeResult.runtime_approval_sha256;pid=123;checked_at_utc=$now.ToString('o');
    paper_only=$true;orders=$false;real_money_actions=$false;work_progress=[pscustomobject]@{
@@ -1798,7 +1857,7 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
   failure_site=@{file='v3_paper_minipc_native_launcher_v1.py';function='authenticated_originalhost_release_provider';line=2177};
   pid=19316;series_id=$ctx.plan.series_id;release_repo_sha=$ctx.commit;runtime_bundle_sha256=$ctx.plan.bundle_sha256;
   strategy_sha256=$ctx.plan.strategy_sha256;runtime_approval_sha256=$ctx.authorization.approval_sha256;
-  expires_at_utc=$null;paper_only=$true;orders=$false;real_money_actions=$false}
+  runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';expires_at_utc=$null;paper_only=$true;orders=$false;real_money_actions=$false}
  $utf8=[Text.UTF8Encoding]::new($false)
  function Verify-R7Recovered($failure,$native,[string]$expected,[string]$bad=''){
   $h.failure_detail=$failure

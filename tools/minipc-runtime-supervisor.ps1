@@ -266,20 +266,15 @@ function Get-V3PaperSuccessorReadOnlyObservation(
          $Heartbeat.paper_only -ne $true -or $Heartbeat.orders -ne $false -or
          $Heartbeat.real_money_actions -ne $false -or $age -lt -30 -or $age -gt 180){
         $status='HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN'
-      }elseif($Heartbeat.status -ceq 'DEGRADED_AUTHORITY_READ' -and
+      }elseif($null -ne $Heartbeat.PSObject.Properties['operating_level'] -and
           ($Heartbeat.operating_level -is [int] -or $Heartbeat.operating_level -is [long]) -and
-          $Heartbeat.operating_level -eq 3){
-        $status='LOCAL_TASK_AND_DEGRADED_AUTHORITY_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'
-      }elseif($Heartbeat.status -ceq 'DEGRADED_SCANNER_INPUT' -and
-          $null -ne $Heartbeat.PSObject.Properties['cycle_status'] -and
-          [string]$Heartbeat.cycle_status -ceq 'FOLLOWUP_DEFERRED_MODEL_NOT_FINAL' -and
-          $null -ne $Heartbeat.PSObject.Properties['operating_level'] -and
-          ($Heartbeat.operating_level -is [int] -or $Heartbeat.operating_level -is [long]) -and
-          $Heartbeat.operating_level -eq 3){
-        # Exact identity and timestamp checks above still apply. This is
-        # restricted operation, not a fully healthy or independently released writer.
-        $status='LOCAL_TASK_AND_DEGRADED_SCANNER_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'
-      }elseif($Heartbeat.status -ceq 'HEALTHY'){
+          $Heartbeat.operating_level -eq 3 -and [string]$Heartbeat.status -cin @(
+            'DEGRADED_SCANNER_INPUT','DEGRADED_FOLLOWUP_SOURCE','DEGRADED_CLOUD_READ','DEGRADED_CLOUD_ACK','DEGRADED_AUTHORITY_READ')){
+        # Diagnostic only: a current restricted writer is not healthy and
+        # does not receive release or automatic restart authority here.
+        $status='LOCAL_TASK_AND_DEGRADED_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'
+      }elseif($Heartbeat.status -ceq 'HEALTHY' -and
+          $null -ne $Heartbeat.PSObject.Properties['operating_level'] -and $Heartbeat.operating_level -in @(1,2)){
         $status='LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'
       }else{$status='HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN'}
     }
