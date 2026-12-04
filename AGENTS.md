@@ -15,7 +15,7 @@
 5. **Ausführung:** Nach belegten Teilschritten selbstständig bis zum autorisierten Ziel fortfahren. Echtgeld, aktives Paper/CAS/STOP/Restore, neue Credentials/Rechte, Ausgaben und irreversible Aktionen nur nach ihrem bestehenden spezifischen Gate. Keine aktive Strategie implizit umstellen.
 6. **Übergabe:** Entscheidend sind aktueller `main`, neueste fachliche Originalnachweise und genau ein nächster Owner/Gate. Datiertes Material ist Historie, kein neuer Auftrag. Keine automatische Chat-Kontextübernahme behaupten.
 
-7. **Mistral als Betriebsvoraussetzung:** KRYPTO verwendet die dauerhaft eingerichtete Windows-Verbindung zur Freigabe `\\192.168.178.179\Mistral_450`. Auf dem Mini-PC liegt die Freigabe auf `D:\`, auf dem Notebook wird sie über `M:\` verwendet. Alle bestehenden und künftigen Betriebsoperatoren prüfen bei Bedarf die Erreichbarkeit und melden eine fehlende Verbindung. Sie richten keine Netzwerkverbindung ein und trennen, löschen oder ändern sie auch bei Fehlern, Abbrüchen, Wiederherstellungen und regulären Programmabschlüssen niemals.
+7. **Mistral:** KRYPTO nutzt dauerhaft vorhandenes `D:\` (Mini-PC) bzw. `M:\` (Notebook, `\\192.168.178.179\Mistral_450`). Alle Betriebsoperatoren prüfen bei Bedarf die Erreichbarkeit. Sie dürfen die Windows-Verbindung weder einrichten noch ändern, löschen oder trennen, auch bei Fehler, Abbruch, Wiederherstellung und regulärem Ende.
 
 ---
 

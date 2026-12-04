@@ -14,7 +14,89 @@ trap {
  break
 }
 $repo=Split-Path $PSScriptRoot -Parent
+function Test-V3NotebookDispatch {
+ $tokens=$null; $errors=$null
+ $entryAst=[System.Management.Automation.Language.Parser]::ParseFile(
+  (Join-Path $repo 'tools/v3-paper-operation.ps1'),[ref]$tokens,[ref]$errors)
+ if($errors.Count){throw ($errors|Out-String)}
+# Execute the actual direct Notebook dispatch against an inert local operator.
+& {
+ $f=@($entryAst.EndBlock.Statements | Where-Object {
+   $_ -is [System.Management.Automation.Language.IfStatementAst] -and
+   $_.Clauses[0].Item1.Extent.Text -ceq '$Mode -ceq ''Notebook'''})
+ if($f.Count -ne 1){throw 'V3_ENTRY_NOTEBOOK_DISPATCH_MISSING'}
+ $need=@($entryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Need'},$true))
+ if($need.Count -ne 1){throw 'V3_ENTRY_NOTEBOOK_NEED_MISSING'}
+ . ([scriptblock]::Create($need[0].Extent.Text))
+ $source=Join-Path ([IO.Path]::GetTempPath()) ('V3 arguments '+[guid]::NewGuid().ToString('N'))
+ $fixture=Join-Path $source 'tools/v3-one-time-release.ps1'
+ $previousComputer=$env:COMPUTERNAME
+ [void](New-Item -ItemType Directory -Path (Split-Path $fixture -Parent) -Force)
+ try{
+  $body=@'
+param([string]$Mode,[string]$PackageRoot,[string]$ExpectedReleaseCommit,[string]$RoutineReleaseId,
+      [switch]$RoutineNotebookStageFromHandoff,[int]$ChainWaitSeconds,
+      [string]$ExpectedPrecommitPlanSha256,[string]$ExpectedAuthorityAdmissionSha256,[string]$CaFile)
+if($dispatchOutcome -ceq 'error'){throw 'V3_FIXTURE_NOTEBOOK_ERROR'}
+if($dispatchOutcome -ceq 'abort'){throw [System.Management.Automation.PipelineStoppedException]::new()}
+[ordered]@{Mode=$Mode;PackageRoot=$PackageRoot;ExpectedReleaseCommit=$ExpectedReleaseCommit;
+ RoutineReleaseId=$RoutineReleaseId;RoutineNotebookStageFromHandoff=[bool]$RoutineNotebookStageFromHandoff;
+ ChainWaitSeconds=$ChainWaitSeconds;ExpectedPrecommitPlanSha256=$ExpectedPrecommitPlanSha256;
+ ExpectedAuthorityAdmissionSha256=$ExpectedAuthorityAdmissionSha256;CaFile=$CaFile}|ConvertTo-Json -Compress
+'@
+  [IO.File]::WriteAllText($fixture,$body,[Text.UTF8Encoding]::new($false))
+  $mistralAvailable=$true
+  $dispatchOutcome='success'
+  $connectionCalls=[Collections.Generic.List[string]]::new()
+  function Test-Path {
+   param([string]$LiteralPath,[string]$PathType)
+   if($LiteralPath -cne 'M:\' -or $PathType -cne 'Container'){throw 'Unexpected Notebook path'}
+   return $mistralAvailable
+  }
+  function net.exe { $connectionCalls.Add('net.exe');throw 'V3_FIXTURE_CONNECTION_MUTATION' }
+  function New-PSDrive { $connectionCalls.Add('New-PSDrive');throw 'V3_FIXTURE_CONNECTION_MUTATION' }
+  function Remove-PSDrive { $connectionCalls.Add('Remove-PSDrive');throw 'V3_FIXTURE_CONNECTION_MUTATION' }
+  $env:COMPUTERNAME='V3-INERT-NOTEBOOK-FIXTURE'
+  $Mode='Notebook';$ReleaseCommit='d'*40;$WaitSeconds=123
+  $dispatch=[scriptblock]::Create($f[0].Extent.Text)
+  foreach($withOptional in @($true,$false)){
+   $CaFile=if($withOptional){Join-Path $source 'ca with space.crt'}else{''}
+   $out=@(& $dispatch)
+   if($out.Count -ne 1){throw 'V3_ENTRY_NOTEBOOK_ARGUMENT_TRANSPORT_FAILED'}
+   $got=$out[0]|ConvertFrom-Json
+   if($got.Mode -cne 'PaperRoutineUpdateNotebook' -or $got.PackageRoot -cne $source -or
+      $got.ExpectedReleaseCommit -cne $ReleaseCommit -or $got.RoutineReleaseId -or
+      $got.ChainWaitSeconds -ne $WaitSeconds -or $got.RoutineNotebookStageFromHandoff -ne $true -or
+      $got.ExpectedPrecommitPlanSha256 -or
+      $got.ExpectedAuthorityAdmissionSha256 -or $got.CaFile -cne $CaFile){
+    throw 'V3_ENTRY_NOTEBOOK_ARGUMENT_BINDING_DRIFT'
+   }
+  }
+  foreach($dispatchOutcome in @('error','abort')){
+   $caught=$null
+   try{& $dispatch | Out-Null}catch{$caught=$_}
+   if($null -eq $caught -or ($dispatchOutcome -ceq 'error' -and
+      $caught.Exception.Message -cne 'V3_FIXTURE_NOTEBOOK_ERROR') -or
+      ($dispatchOutcome -ceq 'abort' -and
+       $caught.Exception -isnot [System.Management.Automation.PipelineStoppedException])){
+    throw 'V3_ENTRY_NOTEBOOK_FAILURE_NOT_PROPAGATED'
+   }
+  }
+  $mistralAvailable=$false
+  $dispatchOutcome='error'
+  $caught=$null
+  try{& $dispatch | Out-Null}catch{$caught=$_.Exception.Message}
+  if($caught -cne 'V3_ENTRY_EXISTING_MISTRAL_SHARE_UNREACHABLE' -or $connectionCalls.Count){
+   throw 'V3_ENTRY_NOTEBOOK_CONNECTION_CHANGED'
+  }
+ }finally{
+  $env:COMPUTERNAME=$previousComputer
+  Remove-Item -LiteralPath $source -Recurse -Force
+ }
+}
+}
 if($HandoffTimeoutOnly){
+ Test-V3NotebookDispatch
  $ErrorActionPreference='Stop'
  $tokens=$null; $errors=$null
  $ast=[System.Management.Automation.Language.Parser]::ParseFile(
@@ -334,52 +416,7 @@ if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-Stri
 }
 Test-V3EntryResumeSelection $entryAst
 Test-V3RebindResumeDispatch $entryAst
-# Execute the actual direct Notebook dispatch against an inert local operator.
-& {
- $f=@($entryAst.EndBlock.Statements | Where-Object {
-   $_ -is [System.Management.Automation.Language.IfStatementAst] -and
-   $_.Clauses[0].Item1.Extent.Text -ceq '$Mode -ceq ''Notebook'''})
- if($f.Count -ne 1){throw 'V3_ENTRY_NOTEBOOK_DISPATCH_MISSING'}
- $need=@($entryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Need'},$true))
- if($need.Count -ne 1){throw 'V3_ENTRY_NOTEBOOK_NEED_MISSING'}
- . ([scriptblock]::Create($need[0].Extent.Text))
- $source=Join-Path ([IO.Path]::GetTempPath()) ('V3 arguments '+[guid]::NewGuid().ToString('N'))
- $fixture=Join-Path $source 'tools/v3-one-time-release.ps1'
- $previousComputer=$env:COMPUTERNAME
- [void](New-Item -ItemType Directory -Path (Split-Path $fixture -Parent) -Force)
- try{
-  $body=@'
-param([string]$Mode,[string]$PackageRoot,[string]$ExpectedReleaseCommit,[string]$RoutineReleaseId,
-      [switch]$RoutineNotebookStageFromHandoff,[int]$ChainWaitSeconds,
-      [string]$ExpectedPrecommitPlanSha256,[string]$ExpectedAuthorityAdmissionSha256,[string]$CaFile)
-[ordered]@{Mode=$Mode;PackageRoot=$PackageRoot;ExpectedReleaseCommit=$ExpectedReleaseCommit;
- RoutineReleaseId=$RoutineReleaseId;RoutineNotebookStageFromHandoff=[bool]$RoutineNotebookStageFromHandoff;
- ChainWaitSeconds=$ChainWaitSeconds;ExpectedPrecommitPlanSha256=$ExpectedPrecommitPlanSha256;
- ExpectedAuthorityAdmissionSha256=$ExpectedAuthorityAdmissionSha256;CaFile=$CaFile}|ConvertTo-Json -Compress
-'@
-  [IO.File]::WriteAllText($fixture,$body,[Text.UTF8Encoding]::new($false))
-  function Get-PSDrive { [pscustomobject]@{Name='M'} }
-  $env:COMPUTERNAME='V3-INERT-NOTEBOOK-FIXTURE'
-  $Mode='Notebook';$ReleaseCommit='d'*40;$WaitSeconds=123
-  $dispatch=[scriptblock]::Create($f[0].Extent.Text)
-  foreach($withOptional in @($true,$false)){
-   $CaFile=if($withOptional){Join-Path $source 'ca with space.crt'}else{''}
-   $out=@(& $dispatch)
-   if($out.Count -ne 1){throw 'V3_ENTRY_NOTEBOOK_ARGUMENT_TRANSPORT_FAILED'}
-   $got=$out[0]|ConvertFrom-Json
-   if($got.Mode -cne 'PaperRoutineUpdateNotebook' -or $got.PackageRoot -cne $source -or
-      $got.ExpectedReleaseCommit -cne $ReleaseCommit -or $got.RoutineReleaseId -or
-      $got.ChainWaitSeconds -ne $WaitSeconds -or $got.RoutineNotebookStageFromHandoff -ne $true -or
-      $got.ExpectedPrecommitPlanSha256 -or
-      $got.ExpectedAuthorityAdmissionSha256 -or $got.CaFile -cne $CaFile){
-    throw 'V3_ENTRY_NOTEBOOK_ARGUMENT_BINDING_DRIFT'
-   }
-  }
- }finally{
-  $env:COMPUTERNAME=$previousComputer
-  Remove-Item -LiteralPath $source -Recurse -Force
- }
-}
+Test-V3NotebookDispatch
 # Actual native read-only observation identity checks. No host calls.
 $recoveryAst=[System.Management.Automation.Language.Parser]::ParseFile(
  (Join-Path $repo 'tools/v3-one-time-paper-same-series.ps1'),[ref]$entryTokens,[ref]$entryErrors)
