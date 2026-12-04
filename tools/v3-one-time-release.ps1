@@ -526,7 +526,11 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
   if($info.LastTaskResult -eq 1){$errorRaw=Read-V3ReleaseLocalBytes $errorPath}
   $recovery=Assert-V3PaperRoutinePriorHealth $heartbeat $info $ctx ([datetimeoffset]::UtcNow) $heartbeatRaw $errorRaw
   $observed=(@(& (Join-Path $Root 'tools/check-minipc-v3-physical-writer-readiness.ps1') -TradingRoot 'C:\Users\ADMIN\Trading') -join "`n")|ConvertFrom-Json -ErrorAction Stop
-  $aftercare=Get-V3PaperAftercareRestartDiagnosticOnHost $observed ([string]$plan.series_id)
+  $aftercareNotBefore=[datetimeoffset]::MinValue
+  if($recovery -ceq 'AFTERCARE_HEARTBEAT_RECOVERED'){
+   $aftercareNotBefore=[datetimeoffset]::Parse([string](Read-V3ReleaseJson -ObjectScopedKeys $errorRaw).checked_at_utc)
+  }
+  $aftercare=Get-V3PaperAftercareRestartDiagnosticOnHost $observed ([string]$plan.series_id) $aftercareNotBefore
   if($aftercare.lifecycle -cne 'READY' -or $aftercare.cloudsync -cne 'READY'){throw 'V3_ROUTINE_AFTERCARE_HOLD'}
   # Reconfirm the exact enabled idle task and absence of native workers.
   $task=Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop

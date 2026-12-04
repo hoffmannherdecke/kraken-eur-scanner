@@ -1215,6 +1215,10 @@ try{
  $c.heartbeat_fresh_for_role=$true
  $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 10) (R7Sync 20) $series $now
  Need ($d.lifecycle -ceq 'READY' -and $d.cloudsync -ceq 'READY') 'R7_FRESH_AFTERCARE_NOT_RECOGNIZED'
+ $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 10) (R7Sync 20) $series $now ($now.AddSeconds(-5))
+ Need ($d.lifecycle -ceq 'TIME_HOLD' -and $d.cloudsync -ceq 'TIME_HOLD') 'R7_PRE_FAILURE_HEARTBEAT_NOT_RECOVERY_PROOF'
+ $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 10) (R7Sync 20) $series $now ($now.AddSeconds(-25))
+ Need ($d.lifecycle -ceq 'READY' -and $d.cloudsync -ceq 'READY') 'R7_POST_FAILURE_FRESH_HEARTBEATS_NOT_RECOGNIZED'
  # Previous execution heartbeat is not current, even if its age is below 180 seconds.
  $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 125) (R7Sync 20) $series $now
  Need ($d.lifecycle -ceq 'RESTART_WAIT') 'R7_PRE_RESTART_HEARTBEAT_TREATED_AS_CURRENT'

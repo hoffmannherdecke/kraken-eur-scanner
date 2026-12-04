@@ -458,7 +458,7 @@ function Test-V3PaperHistoricalAftercareDelayOnHost($Observed,[string]$Successor
 # Read-only classification: never grants phase authority or changes a task.
 # A recent scheduler start after a valid prior healthy heartbeat establishes a
 # restart attempt. Only the full subsequent readback may establish recovery.
-function Get-V3PaperAftercareRestartDiagnostic($Observed,$Lifecycle,$CloudSync,[string]$Successor,[datetimeoffset]$Now) {
+function Get-V3PaperAftercareRestartDiagnostic($Observed,$Lifecycle,$CloudSync,[string]$Successor,[datetimeoffset]$Now,[datetimeoffset]$NotBefore=[datetimeoffset]::MinValue) {
  $out=[ordered]@{lifecycle='UNKNOWN';cloudsync='UNKNOWN'}
  $roles=[ordered]@{lifecycle='CryptoMiniPC-V2R4PaperLifecycle';cloudsync='CryptoMiniPC-V2R4PaperCloudSync'}
  $rows=@($Observed.physical_v2r4_paper_task_readback|Where-Object {$_.task_name -cin @($roles.Values)})
@@ -510,7 +510,7 @@ function Get-V3PaperAftercareRestartDiagnostic($Observed,$Lifecycle,$CloudSync,[
    $started=[datetimeoffset]::Parse([string]$row.last_run_utc)
    $age=($Now-$checked).TotalSeconds
    $restartAge=($Now-$started).TotalSeconds
-   if($age -lt -30 -or $restartAge -lt 0){continue}
+   if($age -lt -30 -or $restartAge -lt 0 -or $checked -le $NotBefore){continue}
    if($checked -lt $started){
     if($degraded){$out[$role]='HEARTBEAT_HOLD';continue}
     # Do not accept the previous process's heartbeat as current health.
@@ -537,11 +537,11 @@ function Get-V3PaperAftercareRestartDiagnostic($Observed,$Lifecycle,$CloudSync,[
  }
  return [pscustomobject]$out
 }
-function Get-V3PaperAftercareRestartDiagnosticOnHost($Observed,[string]$Successor) {
+function Get-V3PaperAftercareRestartDiagnosticOnHost($Observed,[string]$Successor,[datetimeoffset]$NotBefore=[datetimeoffset]::MinValue) {
  $life=$null;$sync=$null
  try{$life=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v2r4-paper-lifecycle-heartbeat.json' 131072)}catch{}
  try{$sync=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v2r4-paper-cloud-sync-heartbeat.json' 131072)}catch{}
- Get-V3PaperAftercareRestartDiagnostic $Observed $life $sync $Successor ([datetimeoffset]::UtcNow)
+ Get-V3PaperAftercareRestartDiagnostic $Observed $life $sync $Successor ([datetimeoffset]::UtcNow) $NotBefore
 }
 
 function Assert-V3PaperProcesses([object]$Plan,[switch]$Absent) {
