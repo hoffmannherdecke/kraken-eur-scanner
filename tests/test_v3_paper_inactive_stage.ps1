@@ -554,8 +554,20 @@ function Test-V3EntryResumeSelection($entryAst) {
   $records[$base+'.cas.attempted.json']=$before+@{state='DISPATCH_UNKNOWN'}
   $records[$base+'.cas.not-executed.json']=$before+@{kind='V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1';series_id='paper'}
  }
+ # Fixture represents the separately authenticated successor STOP reader.
+ $signed=@{}
+ for($i=1;$i -lt $ids.Count;$i++){
+  $link=$records[(Join-Path (Join-Path $repo ('Staging/V3Routine-'+$ids[$i])) 'precommit.json')].previous_stop_reuse
+  $signed[$ids[$i]]=$link.Clone()
+ }
+ $proof={param($successor,$link)
+  if(-not $signed.ContainsKey($successor)){throw 'V3_LEGACY_STOP_READER_MISSING_HOLD'}
+  foreach($field in @('release_id','transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+   if($signed[$successor][$field] -cne $link[$field]){throw 'V3_LEGACY_STOP_READER_BINDING_HOLD'}
+  }
+ }
  $order=@($ids[2],$ids[0],$ids[3],$ids[1])
- if((Get-V3RoutineStopChainTip $order $state) -cne $ids[3]){throw 'Wrong Resume chain tip'}
+ if((Get-V3RoutineLegacyStopTip $order $state $proof) -cne $ids[3]){throw 'Wrong Resume chain tip'}
  # Reproduce the actual S1 evidence shape: the earlier consumed attempt
  # lacks a local terminal receipt, the next has one, and the tip is unknown.
  # This is selection only; independent signed Cloud resolution remains required.
@@ -563,10 +575,13 @@ function Test-V3EntryResumeSelection($entryAst) {
  $tipTerminal=(Join-Path $state $ids[3])+'.cas.not-executed.json'
  $records.Remove($oldTerminal)
  $records.Remove($tipTerminal)
- if((Get-V3RoutineStopChainTip $order $state) -cne $ids[3]){throw 'Wrong interrupted chain tip'}
+ if((Get-V3RoutineLegacyStopTip $order $state $proof) -cne $ids[3]){throw 'Wrong interrupted chain tip'}
+ $saved=$signed[$ids[1]];$signed.Remove($ids[1])
+ try{$null=Get-V3RoutineLegacyStopTip $order $state $proof;throw 'Accepted missing signed successor proof'}catch{if($_.Exception.Message -cne 'V3_LEGACY_STOP_READER_MISSING_HOLD'){throw}}
+ $signed[$ids[1]]=$saved
  # Exclusion of an older linked original from the candidate list must
  # not invalidate its exact STOP lineage, nor hide a conflicting receipt.
- if((Get-V3RoutineStopChainTip @($ids[3],$ids[1]) $state) -cne $ids[3]){throw 'Filtered ancestor lost exact lineage'}
+ if((Get-V3RoutineLegacyStopTip @($ids[3],$ids[1]) $state $proof) -cne $ids[3]){throw 'Filtered ancestor lost exact lineage'}
  $runningTask=[pscustomobject]@{State='Running';Settings=[pscustomobject]@{Enabled=$true}}
  $readyTask=[pscustomobject]@{State='Ready';Settings=[pscustomobject]@{Enabled=$true}}
  $disabledTask=[pscustomobject]@{State='Disabled';Settings=[pscustomobject]@{Enabled=$false}}
@@ -592,20 +607,35 @@ function Test-V3EntryResumeSelection($entryAst) {
  $terminal=$records[(Join-Path $state $ids[2])+'.cas.not-executed.json']
  $savedTerminalPin=$terminal.approval_sha256
  $terminal.approval_sha256='0'*64
- try{$null=Get-V3RoutineStopChainTip $order $state;throw 'Accepted mismatched terminal receipt'}catch{if($_.Exception.Message -cne 'V3_STOP_CHAIN_BINDING_HOLD'){throw}}
+ try{$null=Get-V3RoutineLegacyStopTip $order $state $proof;throw 'Accepted mismatched terminal receipt'}catch{if($_.Exception.Message -cne 'V3_STOP_CHAIN_BINDING_HOLD'){throw}}
  $terminal.approval_sha256=$savedTerminalPin
  $commitPath=(Join-Path $state $ids[0])+'.cas.returned.json'
  $records[$commitPath]=@{}
- try{$null=Get-V3RoutineStopChainTip $order $state;throw 'Accepted conflicting CAS'}catch{if($_.Exception.Message -cne 'V3_STOP_CHAIN_OUTCOME_HOLD'){throw}}
+ try{$null=Get-V3RoutineLegacyStopTip $order $state $proof;throw 'Accepted conflicting CAS'}catch{if($_.Exception.Message -cne 'V3_STOP_CHAIN_OUTCOME_HOLD'){throw}}
  $records.Remove($commitPath)
  $plan.previous_stop_reuse.approval_sha256='0'*64
- try{$null=Get-V3RoutineStopChainTip $order $state;throw 'Accepted changed STOP binding'}catch{if($_.Exception.Message -cne 'V3_STOP_CHAIN_BINDING_HOLD'){throw}}
+ try{$null=Get-V3RoutineLegacyStopTip $order $state $proof;throw 'Accepted changed STOP binding'}catch{if($_.Exception.Message -cne 'V3_STOP_CHAIN_BINDING_HOLD'){throw}}
  $runtimeA=[pscustomobject]@{repo_sha='a'*40;bundle_sha256='a'*64;strategy_sha256='b'*64;manifest_sha256='c'*64}
  $runtimeB=[pscustomobject]@{repo_sha='d'*40;bundle_sha256='d'*64;strategy_sha256='e'*64;manifest_sha256='f'*64}
  $transition=[pscustomobject]@{kind='V3_SAME_SERIES_RUNTIME_TRANSITION_V1';series_id='PAPER-V3-20261124T140152Z';previous=$runtimeA;next=$runtimeB}
  $epoch='V3CAS-AUDIT-'+('a'*32)
  $binding=@{transition_sha256='a'*64;approval_sha256='b'*64;stop_receipt_sha256='c'*64;release_packet_sha256='d'*64}
  if((Get-V3SameSeriesCasOutcome $binding $null $transition $epoch) -cne 'DISPATCH_UNKNOWN'){throw 'Missing audit guessed terminal'}
+ $casBase=Join-Path $state 'exact-cas-fixture'
+ if((Get-V3SameSeriesRecordedCas $casBase $binding $transition $epoch).outcome -cne 'NO_ATTEMPT'){throw 'Absent CAS drift'}
+ $records[$casBase+'.cas.attempted.json']=$binding+@{state='DISPATCH_UNKNOWN'}
+ if((Get-V3SameSeriesRecordedCas $casBase $binding $transition $epoch).outcome -cne 'DISPATCH_UNKNOWN'){throw 'Missing local CAS guessed terminal'}
+ $returned=$casBase+'.cas.returned.json';$negative=$casBase+'.cas.not-executed.json'
+ $records[$returned]=[pscustomobject]($binding+@{kind='V3_SAME_SERIES_RUNTIME_REBIND_V1';epoch_id=$epoch;series_id=$transition.series_id;previous=$runtimeA;next=$runtimeB})
+ if((Get-V3SameSeriesRecordedCas $casBase $binding $transition $epoch).outcome -cne 'COMMITTED'){throw 'Recorded CAS drift'}
+ $records[$negative]=[pscustomobject]($binding+@{kind='V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1';epoch_id=$epoch;series_id=$transition.series_id;previous=$runtimeA;next=$runtimeB})
+ try{$null=Get-V3SameSeriesRecordedCas $casBase $binding $transition $epoch;throw 'Accepted conflicting terminal files'}catch{if($_.Exception.Message -cne 'V3_REBIND_RECORDED_CAS_CONFLICT_HOLD'){throw}}
+ $records.Remove($returned)
+ if((Get-V3SameSeriesRecordedCas $casBase $binding $transition $epoch).outcome -cne 'NOT_EXECUTED'){throw 'Recorded negative CAS drift'}
+ $records[$negative].approval_sha256='0'*64
+ try{$null=Get-V3SameSeriesRecordedCas $casBase $binding $transition $epoch;throw 'Accepted foreign terminal'}catch{if($_.Exception.Message -cne 'V3_REBIND_OUTCOME_BINDING_HOLD'){throw}}
+ $records.Remove($negative)
+
  foreach($sample in @(
   @{kind='V3_SAME_SERIES_RUNTIME_REBIND_V1';outcome='COMMITTED'},
   @{kind='V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1';outcome='NOT_EXECUTED'}

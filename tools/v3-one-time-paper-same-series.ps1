@@ -768,6 +768,32 @@ function Get-V3SameSeriesCasOutcome($Binding,$Result,$Transition,[string]$Epoch)
  return $outcome
 }
 
+# Read the exact local attempt and at most one terminal receipt. The locked
+# resolver is the only writer of a NOT_EXECUTED terminal after dispatch.
+function Get-V3SameSeriesRecordedCas([string]$Base,$Binding,$Transition,[string]$Epoch) {
+ $attemptPath=$Base+'.cas.attempted.json'
+ $returned=$Base+'.cas.returned.json'
+ $negative=$Base+'.cas.not-executed.json'
+ $hasAttempt=Test-Path -LiteralPath $attemptPath -PathType Leaf
+ $hasReturned=Test-Path -LiteralPath $returned -PathType Leaf
+ $hasNegative=Test-Path -LiteralPath $negative -PathType Leaf
+ foreach($file in @($attemptPath,$returned,$negative)){
+  if((Test-Path -LiteralPath $file) -and -not (Test-Path -LiteralPath $file -PathType Leaf)){throw 'V3_REBIND_RECORDED_CAS_PATH_HOLD'}
+ }
+ if(($hasReturned -and $hasNegative) -or (-not $hasAttempt -and ($hasReturned -or $hasNegative))){throw 'V3_REBIND_RECORDED_CAS_CONFLICT_HOLD'}
+ if(-not $hasAttempt){return [pscustomobject]@{outcome='NO_ATTEMPT';result=$null;path=''}}
+ $attempt=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $attemptPath)
+ if([string]$attempt.state -cne 'DISPATCH_UNKNOWN'){throw 'V3_REBIND_RECORDED_CAS_ATTEMPT_HOLD'}
+ foreach($field in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+  if([string]$attempt.$field -cne [string]$Binding.$field){throw 'V3_REBIND_RECORDED_CAS_BINDING_HOLD'}
+ }
+ $path=if($hasReturned){$returned}elseif($hasNegative){$negative}else{''}
+ $result=if($path){Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $path)}
+ $outcome=Get-V3SameSeriesCasOutcome $Binding $result $Transition $Epoch
+ if(($hasReturned -and $outcome -cne 'COMMITTED') -or ($hasNegative -and $outcome -cne 'NOT_EXECUTED')){throw 'V3_REBIND_RECORDED_CAS_PATH_HOLD'}
+ return [pscustomobject]@{outcome=$outcome;result=$result;path=$path}
+}
+
 function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[string]$PlanJson,
  [string]$HostReceiptJson,[string]$HostReceiptCms,[hashtable]$Inventory,
  [Security.SecureString]$PostgresPassword,[string]$CaFile) {
@@ -1187,11 +1213,7 @@ function Get-V3SameSeriesAuditContext($Context,$Reader) {
  foreach($key in @('transition_sha256','release_packet_sha256','previous_fence_sha256','previous_writer_action_sha256')){
   if([string]$stop.$key -cne [string]$pre.$key){throw 'V3_REBIND_POSTCOMMIT_STOP_BINDING_HOLD'}
  }
- $cas=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ($base+'.cas.attempted.json'))
- if([string]$cas.state -cne 'DISPATCH_UNKNOWN'){throw 'V3_REBIND_POSTCOMMIT_CAS_LATCH_HOLD'}
- foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
-  if([string]$cas.$key -cne [string]$rb.$key){throw 'V3_REBIND_POSTCOMMIT_CAS_LATCH_DRIFT'}
- }
+ if((Get-V3SameSeriesRecordedCas $base $rb $t ([string]$old.cas_epoch.epoch_id)).outcome -cne 'COMMITTED'){throw 'V3_REBIND_POSTCOMMIT_CAS_LATCH_HOLD'}
  return [pscustomobject]@{pre=$pre;transition=$t;previous_plan=$old;base=$base;stop=$stop;binding=$rb}
 }
 function Assert-V3SameSeriesWriterDisabled {
@@ -1367,8 +1389,10 @@ function Invoke-V3SameSeriesPrecommitRestore($Context,$Plan,$Transition,$Reader,
    if([string]$attempt.$field -cnotmatch '^[a-f0-9]{64}$' -or
       [string]$resolved.Value.$field -cne [string]$attempt.$field){throw 'V3_RESTORE_REBIND_RESOLUTION_HOLD'}
   }
+  $recorded=Get-V3SameSeriesRecordedCas $Base $attempt $Transition ([string]$Context.plan.cas_epoch.epoch_id)
+  if($recorded.outcome -cne 'NOT_EXECUTED'){throw 'V3_RESTORE_REBIND_RESOLUTION_HOLD'}
   $resolvedAttempt=Get-V3ReleaseSha256 $attemptBytes
- }elseif($Reader.PSObject.Properties['rebind_resolution']){
+ }elseif($Reader.PSObject.Properties['rebind_resolution'] -or [IO.File]::Exists($Base+'.cas.not-executed.json')){
   throw 'V3_RESTORE_REBIND_RESOLUTION_HOLD'
  }
  foreach($key in @('previous_runtime_spec_sha256','previous_admission_sha256')){
@@ -1420,7 +1444,8 @@ function Invoke-V3SameSeriesPrecommitRestore($Context,$Plan,$Transition,$Reader,
      [IO.File]::Exists($Base+'.cas.returned.json') -or
      [IO.File]::Exists($Base+'.same-series.prepare.attempted.json') -or
      [IO.File]::Exists($Base+'.activate.attempted.json') -or
-     ($resolvedAttempt -and (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $casAttemptPath)) -cne $resolvedAttempt) -or
+     ($resolvedAttempt -and ((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $casAttemptPath)) -cne $resolvedAttempt -or
+      (Get-V3SameSeriesRecordedCas $Base $attempt $Transition ([string]$Context.plan.cas_epoch.epoch_id)).outcome -cne 'NOT_EXECUTED')) -or
      (-not $resolvedAttempt -and [IO.File]::Exists($casAttemptPath))){
    throw 'V3_RESTORE_CURRENT_PRECOMMIT_READER_HOLD'
   }
@@ -1485,21 +1510,22 @@ function Get-V3RoutineHandoffDirectory([string]$Role,[string]$Id) {
 function Get-V3RoutineRestoreRequestStem([string]$Share,
  [ValidateSet('PaperSameSeriesRestore','PaperSameSeriesReadOnly','PaperSameSeriesRebind')][string]$Phase='PaperSameSeriesRestore',[string]$ExpectedCommit='') {
  if(-not (Test-Path -LiteralPath $Share -ErrorAction Stop)){return}
+ $base=Split-Path $Share -Parent
+ $id=Split-Path $Share -Leaf
+ # Local authority selects a mutating recovery; the peer reads the exact
+ # published locator. Read-only auxiliary requests never replace local authority.
+ $current=if($env:COMPUTERNAME -ceq 'MINI-PC' -and $Phase -cne 'PaperSameSeriesReadOnly'){
+  Get-V3RoutineCurrentSelection 'C:\Users\ADMIN\Trading\State'
+ }elseif(Test-Path -LiteralPath (Join-Path $base 'current-operation.json') -PathType Leaf){
+  Read-V3RoutineCurrentSelectionBytes (Read-V3RoutineSharedBytes $base 'current-operation.json' 16384)
+ }
+ if($null -eq $current -or [string]$current.release_id -cne $id -or [string]$current.directory_leaf -cne $id){return}
  $suffix=if($Phase -ceq 'PaperSameSeriesRebind'){'-[a-f0-9]{32}'}else{'(?:-[a-f0-9]{32})?'}
- $pattern='^('+[regex]::Escape($Phase)+$suffix+')\.request\.json$'
- $pending=@(foreach($request in Get-ChildItem -LiteralPath $Share -File -Filter ($Phase+'*.request.json')){
-  if($request.Name -cnotmatch $pattern -or
-     [bool]($request.Attributes -band [IO.FileAttributes]::ReparsePoint)){continue}
-  $stem=$Matches[1]
-  if(Test-Path -LiteralPath (Join-Path $Share ($stem+'.ready.json'))){continue}
-  if($ExpectedCommit){
-   $record=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $Share $request.Name 16384)
-   if([string]$record.release_commit -cne $ExpectedCommit){continue}
-  }
-  $stem
- })
- if($pending.Count -gt 1){throw 'V3_ROUTINE_RESTORE_REQUEST_AMBIGUOUS'}
- if($pending.Count -eq 1){return $pending[0]}
+ if([string]$current.request_leaf -cnotmatch ('^('+[regex]::Escape($Phase)+$suffix+')[.]request[.]json$')){return}
+ $stem=$Matches[1]
+ $null=Read-V3RoutineSelectedRequest $current $base
+ if($ExpectedCommit -and [string]$current.release_commit -cne $ExpectedCommit){return}
+ if(-not (Test-Path -LiteralPath (Join-Path $Share ($stem+'.ready.json')))){return $stem}
 }
 function Test-V3RoutineRebindRequestRepair($Request,[string]$Leaf,[string]$RepairCommit,[string]$ExpectedId,[string]$ExpectedReleaseCommit) {
  # repair_commit is provenance of the published request, not operating
@@ -2749,7 +2775,9 @@ function Read-V3RoutinePreparationOnNotebook([string]$Root,[string]$Commit,[stri
 }
 # Retain the original STOP and unknown-dispatch markers. A fresh signed
 # Notebook read is required before their bindings can authorize reuse.
-function Get-V3RoutineStopChainTip([string[]]$Ids,[string]$State) {
+function Get-V3RoutineLegacyStopTip([string[]]$Ids,[string]$State,[scriptblock]$VerifyConsumed) {
+ # Migration only. A selected current record must never enter this path.
+ if($null -eq $VerifyConsumed){throw 'V3_LEGACY_STOP_PROOF_REQUIRED_HOLD'}
  $nodes=@{}
  $parent=@{}
  $used=@{}
@@ -2769,7 +2797,7 @@ function Get-V3RoutineStopChainTip([string[]]$Ids,[string]$State) {
   $raw=Read-V3ReleaseLocalBytes ($base+'.same-series.stop.completed.json')
   $stop=Read-V3ReleaseJson -ObjectScopedKeys $raw
   if($stop.release_id -cne $id -or $stop.kind -cne 'V3_SAME_SERIES_STOP_ORIGINALHOST_V1' -or
-     $stop.state -cne 'DISABLED_NO_WRITER_PROCESS' -or -not (Test-V3RoutineNoRestartStop $stop) -or
+     $stop.state -cne 'DISABLED_NO_WRITER_PROCESS' -or
      $stop.transition_sha256 -cne $pre.transition_sha256 -or $stop.release_packet_sha256 -cne $pre.release_packet_sha256 -or
      $latch.approval_sha256 -cne $stop.stop_approval_sha256 -or $latch.operation_commit -cne $pre.repo_sha -or
      $latch.operation_precommit_sha256 -cne (Get-V3ReleaseSha256 $preBytes)){throw 'V3_STOP_CHAIN_ORIGINAL_HOLD'}
@@ -2789,6 +2817,7 @@ function Get-V3RoutineStopChainTip([string[]]$Ids,[string]$State) {
   $previous=[string]$link.release_id
   if($previous -ceq $id -or $used.ContainsKey($previous) -or -not $nodes.ContainsKey($previous)){throw 'V3_STOP_CHAIN_LINK_HOLD'}
   $source=$nodes[$previous]
+  if(-not (Test-V3RoutineNoRestartStop $source.stop) -or -not (Test-V3RoutineNoRestartStop $node.stop)){throw 'V3_STOP_CHAIN_RUNTIME_HOLD'}
   foreach($field in @('series_id','previous_fence_sha256','previous_writer_action_sha256','disabled_writer_xml_sha256')){
    if($source.stop.$field -cne $node.stop.$field){throw 'V3_STOP_CHAIN_RUNTIME_HOLD'}
   }
@@ -2812,6 +2841,9 @@ function Get-V3RoutineStopChainTip([string[]]$Ids,[string]$State) {
    if($link.$field -cnotmatch '^[a-f0-9]{64}$' -or $link.$field -cne $attempt.$field -or
       ($null -ne $terminal -and $link.$field -cne $terminal.$field)){throw 'V3_STOP_CHAIN_BINDING_HOLD'}
   }
+  # The exact successor STOP reader must prove the old attempt terminal.
+  # A missing local audit receipt is not itself proof of NOT_EXECUTED.
+  $null=& $VerifyConsumed $id $link
   $parent[$id]=$previous
   $used[$previous]=$true
  }
@@ -2828,6 +2860,80 @@ function Get-V3RoutineStopChainTip([string[]]$Ids,[string]$State) {
  return $tips[0]
 }
 
+
+# Read the exact current operation's original signed context. No historical
+# selection here; caller supplies the one persisted or migration-bound ID.
+function Read-V3RoutineBoundStopContext([string]$State,[string]$Id,[int]$Wait=1800) {
+ if($Id -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$'){throw 'V3_CURRENT_OPERATION_IDENTITY_HOLD'}
+ $local=Join-Path (Split-Path $State -Parent) ('Staging/V3Routine-'+$Id)
+ $share=Get-V3RoutineHandoffDirectory 'MiniPC' $Id
+ $ready=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share 'handoff.ready.json' 16384)
+ $prePin=Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Join-Path $local 'precommit.json'))
+ $admissionPin=Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Join-Path $local 'authority-admission.json'))
+ $commit=[string]$ready.release_commit
+ if([string]$ready.release_id -cne $Id -or $commit -cnotmatch '^[a-f0-9]{40}$' -or
+    [string]$ready.precommit_sha256 -cne $prePin -or [string]$ready.admission_sha256 -cne $admissionPin){
+  throw 'V3_CURRENT_OPERATION_ORIGINAL_BINDING_HOLD'
+ }
+ $raw=@{}
+ foreach($key in @('pre','transition','oldplan','oldspec','oldapproval','oldcms','admission')){
+  $raw[$key]=Read-V3RoutineSharedBytes $share ($key+'.bin')
+ }
+ $root=Join-Path (Split-Path $local -Parent) ('V3Paper-INACTIVE-'+$commit.Substring(0,12))
+ $c=New-V3RoutineReleaseContext $raw $prePin $commit $Id $root $admissionPin $share $Wait
+ $base=Join-Path $State $Id
+ $stop=Get-V3RoutineStop $c
+ $latch=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ($base+'.same-series.stop.attempted.json'))
+ if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes ($base+'.same-series.stop.completed.json'))) -cne $stop.sha -or
+    [string]$latch.operation_commit -cne $commit -or [string]$latch.operation_precommit_sha256 -cne $prePin -or
+    [string]$latch.operation_package_sha256 -cne $admissionPin -or [string]$latch.approval_sha256 -cne [string]$stop.value.stop_approval_sha256 -or
+    [string]$latch.transition_sha256 -cne [string]$c.pre.transition_sha256 -or
+    [string]$latch.release_packet_sha256 -cne [string]$c.pre.release_packet_sha256){throw 'V3_CURRENT_OPERATION_ORIGINAL_STOP_HOLD'}
+ return [pscustomobject]@{context=$c;stop=$stop;latch=$latch;root=$root;base=$base;local=$local}
+}
+function Assert-V3RoutineLegacyConsumedStop([string]$State,[string]$SuccessorId,$Link) {
+ $bound=Read-V3RoutineBoundStopContext $State $SuccessorId
+ $c=$bound.context
+ $approval=Assert-V3RoutinePriorPhaseSignature $c 'PaperSameSeriesStop' ([string]$bound.stop.value.stop_approval_sha256) 'V3_PAPER_SAME_SERIES_STOP'
+ $rr=Read-V3RoutineSharedBytes $c.share 'PaperSameSeriesStop.reader.json' 65536 ([string]$approval.bindings.host_receipt_sha256)
+ $rc=Read-V3RoutineSharedBytes $c.share 'PaperSameSeriesStop.reader.cms' 32768
+ if([string]$approval.bindings.reader_certificate_sha256 -cne $c.readerpin){throw 'V3_LEGACY_STOP_READER_PIN_HOLD'}
+ $reader=Assert-V3RoutineObservationReader $c $rr $rc $c.raw.oldplan $c.transition.previous
+ Assert-V3PaperEpochReceipt $reader $c.old.cas_epoch
+ Assert-V3RoutineStoppedPredecessorAudit $reader $Link
+}
+# One-time migration of a disabled predecessor. The live task, fence and
+# series select the relevant original STOPs; the explicit signed successor
+# relations disambiguate only those records. No CAS is dispatched here.
+function Initialize-V3RoutineLegacyStoppedSelection([string]$State,$Writer) {
+ $current=Get-V3RoutineCurrentSelection $State
+ if($null -ne $current){return $current}
+ if([string]$Writer.State -cne 'Disabled' -or $Writer.Settings.Enabled -ne $false -or
+    @($Writer.Actions).Count -ne 1 -or @(Get-V3SameSeriesWriterProcesses).Count){throw 'V3_LEGACY_STOP_NATIVE_STATE_HOLD'}
+ $actionPin=Get-V3PaperTaskActionSha256 $Writer.Actions[0]
+ $fencePin=Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Get-V3PaperFencePath))
+ $hb=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes (Join-Path $State 'v3-paper-single-writer-heartbeat.json'))
+ $series=[string]$hb.series_id
+ if($series -cnotmatch '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$'){throw 'V3_LEGACY_STOP_SERIES_HOLD'}
+ $xmlPin=Get-V3ReleaseSha256 ([Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter')))
+ $ids=@(foreach($file in Get-ChildItem -LiteralPath $State -File -Filter 'V3-ONETIME-*.same-series.stop.completed.json'){
+  if($file.Name -cnotmatch '^(V3-ONETIME-[a-f0-9]{32})\.same-series\.stop\.completed\.json$'){continue}
+  $id=$Matches[1];$r=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $file.FullName)
+  if([string]$r.series_id -ceq $series -and [string]$r.previous_fence_sha256 -ceq $fencePin -and
+     [string]$r.previous_writer_action_sha256 -ceq $actionPin -and [string]$r.disabled_writer_xml_sha256 -ceq $xmlPin){$id}
+ })
+ if($ids.Count -eq 0){throw 'V3_LEGACY_STOP_NO_BOUND_ORIGINAL_HOLD'}
+ $tip=Get-V3RoutineLegacyStopTip $ids $State {param($successor,$link) Assert-V3RoutineLegacyConsumedStop $State $successor $link}
+ $bound=Read-V3RoutineBoundStopContext $State $tip
+ $c=$bound.context
+ $old=[pscustomobject]@{plan=$c.old;commit=$c.old.repo_sha;fence=(Get-V3PaperFencePath);authorization=$c.oldauth}
+ $null=Assert-V3SameSeriesHost $old $c.pre -Stopped
+ if([string]$bound.stop.value.disabled_writer_xml_sha256 -cne $xmlPin){throw 'V3_LEGACY_STOP_NATIVE_STATE_HOLD'}
+ # Persist before any possible resolver, password prompt or phase dispatch.
+ Publish-V3RoutineCurrentSelection $State (Split-Path $c.share -Parent) $c.share 'handoff.ready.json'
+ return Get-V3RoutineCurrentSelection $State
+}
+
 function Get-V3RoutineStoppedPredecessorBinding($Context,$Plan,$Transition,[string]$Id='') {
  $null=Assert-V3SameSeriesHost $Context $Plan -Stopped
  $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'))
@@ -2839,8 +2945,8 @@ function Get-V3RoutineStoppedPredecessorBinding($Context,$Plan,$Transition,[stri
    $Id=if($null -ne $current.stop_reuse){[string]$current.stop_reuse.release_id}else{[string]$current.release_id}
   }
  }
- $stopFiles=if($Id){Get-Item -LiteralPath (Join-Path $state ($Id+'.same-series.stop.completed.json')) -ErrorAction Stop}
-  else{Get-ChildItem -LiteralPath $state -File -Filter 'V3-ONETIME-*.same-series.stop.completed.json'}
+ if(-not $Id){throw 'V3_CURRENT_OPERATION_MIGRATION_REQUIRED_HOLD'}
+ $stopFiles=Get-Item -LiteralPath (Join-Path $state ($Id+'.same-series.stop.completed.json')) -ErrorAction Stop
  $candidates=@(foreach($item in $stopFiles){
   if($item.Name -cnotmatch '^(V3-ONETIME-[a-f0-9]{32})\.same-series\.stop\.completed\.json$'){continue}
   $oldId=$Matches[1]
@@ -2881,10 +2987,6 @@ function Get-V3RoutineStoppedPredecessorBinding($Context,$Plan,$Transition,[stri
   }
   [pscustomobject]$binding
  })
- if(-not $Id -and $candidates.Count -gt 1){
-  $tip=Get-V3RoutineStopChainTip @($candidates.release_id) $state
-  $candidates=@($candidates | Where-Object {$_.release_id -ceq $tip})
- }
  if($candidates.Count -ne 1){throw 'V3_ROUTINE_STOP_REUSE_ORIGINAL_HOLD'}
  return $candidates[0]
 }
@@ -2902,14 +3004,9 @@ function Assert-V3RoutineStoppedPredecessorAudit($Reader,$Binding) {
 function Get-V3RoutinePretransitionCloudReader($Original,[byte[]]$OldPlan,[byte[]]$OldSpec,[byte[]]$OldApproval,$Transition,[string]$Commit,[string]$Id,[int]$Wait,$StopReuse) {
  if($null -ne $StopReuse){
   $base=Get-V3PaperStateBase ([string]$StopReuse.release_id)
-  if((Test-Path -LiteralPath ($base+'.cas.returned.json')) -or
-     -not (Test-Path -LiteralPath ($base+'.cas.not-executed.json') -PathType Leaf)){
-   throw 'V3_CURRENT_OPERATION_REQUIRES_LOCKED_CAS_RESOLUTION'
-  }
   $priorShare=Get-V3RoutineHandoffDirectory 'MiniPC' ([string]$StopReuse.release_id)
   $prior=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $priorShare 'transition.bin' 16384 ([string]$StopReuse.transition_sha256))
-  $terminal=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ($base+'.cas.not-executed.json'))
-  if((Get-V3SameSeriesCasOutcome $StopReuse $terminal $prior ([string]$Original.plan.cas_epoch.epoch_id)) -cne 'NOT_EXECUTED'){
+  if((Get-V3SameSeriesRecordedCas $base $StopReuse $prior ([string]$Original.plan.cas_epoch.epoch_id)).outcome -cne 'NOT_EXECUTED'){
    throw 'V3_CURRENT_OPERATION_REQUIRES_LOCKED_CAS_RESOLUTION'
   }
  }
