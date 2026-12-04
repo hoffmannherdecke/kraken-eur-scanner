@@ -2082,6 +2082,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         sweep = {"positions":[{"remaining_qty":1,"last_valid_quote_at_utc":base.isoformat()}]}
         clock[0] = base + timedelta(seconds=60)
         self.assertTrue(fresh(sweep))
+        self.assertFalse(fresh(sweep, 10.5))
         clock[0] += timedelta(seconds=1)
         self.assertFalse(fresh(sweep))
         sweep["positions"][0]["remaining_qty"] = 0
@@ -2225,6 +2226,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
 
             candidate = {"candidate_id": "fixture-pending"}
             cycle_rows = []
+            phase_calls = []
             if cycle_case:
                 launcher._scanner_candidate_capture(capture, spec["series_id"], candidate["candidate_id"]).write_text(json.dumps(candidate))
                 (root / "State/v2r4-ws-shadow-heartbeat.json").write_text(json.dumps({
@@ -2242,17 +2244,38 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                     return None
                 if cycle_case == "scanner_failure":
                     raise OSError("fixture scanner input unavailable")
+                if cycle_case in ("position_priority_after_prepare", "position_priority_followup"):
+                    clock[0] += 52
+                    if cycle_case == "position_priority_followup":
+                        return None
+                    kwargs["attempted"].add("fixture-expired")
                 return {"candidate_id": "fixture-expired"}, {}
 
             def dispatch(**kwargs):
                 kwargs["originalhost_release_readback"]()
                 trace.append(("phase_effect", clock[0]))
                 if cycle_case:
+                    phase_calls.append(kwargs["phase"])
                     if kwargs.get("position_sweep"):
-                        return dict(position_checks_complete=True, new_intake_allowed_before_recheck=True, positions=[])
+                        positions = ([{"remaining_qty": 1, "last_valid_quote_at_utc": (now+timedelta(seconds=clock[0])).isoformat()}]
+                                     if cycle_case in ("position_quote_stale", "position_quote_stale_after_scan", "position_priority_before_prepare", "position_priority_after_prepare", "position_priority_followup") else [])
+                        return dict(position_checks_complete=True, new_intake_allowed_before_recheck=True, positions=positions)
                     if kwargs["phase"] == "CLOUD_RECEIPT_ACK":
+                        if cycle_case in ("position_quote_stale", "position_quote_stale_after_scan", "position_priority_before_prepare", "position_priority_after_prepare", "position_priority_followup"):
+                            if cycle_case == "position_quote_stale" and not cycle_rows:
+                                clock[0] += 65
+                            elif cycle_case == "position_priority_before_prepare" and not cycle_rows:
+                                clock[0] += 52
+                            scanner_path = root / "State/v2r4-ws-shadow-heartbeat.json"
+                            scanner = json.loads(scanner_path.read_text())
+                            scanner["checked_at_utc"] = (now+timedelta(seconds=clock[0])).isoformat()
+                            scanner_path.write_text(json.dumps(scanner))
                         return dict(status="NO_UNSYNCED_V3_RECEIPTS", count=0)
                     if kwargs["phase"] == "FIRST_SCANNER_MODEL_P4":
+                        if cycle_case == "position_quote_stale_after_scan":
+                            clock[0] += 65
+                            return dict(status="FIRST_SCANNER_FREE_RULE_P4_DURABLE_WAIT_FOR_FOLLOWUP",
+                                        paper_entry_receipt_verified_local=False)
                         return dict(status="FIRST_SCANNER_RULE_OR_SOURCE_INCOMPLETE_HOLD")
                     return dict(status="NONCANARY_FOLLOWUP_HOLD_MODEL_NOT_FINAL_NO_AUTOMATIC_SPEND_OR_FOLLOWUP")
                 raise StopAfterProof()
@@ -2261,7 +2284,9 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 if payload.get("kind") == "V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1":
                     statuses.append((payload["status"], payload.get("cycle_status")))
                     path.write_text(json.dumps(payload), encoding="utf-8")
-                    if cycle_case and payload.get("cycle_status") == "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL":
+                    if cycle_case and payload.get("cycle_status") in (
+                            "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL", "POSITION_QUOTES_STALE_RECHECK_REQUIRED",
+                            "POSITION_PRIORITY_CANDIDATE_DEFERRED", "POSITION_PRIORITY_FOLLOWUP_DEFERRED"):
                         cycle_rows.append(payload)
                         if len(cycle_rows) == 2:
                             raise StopAfterProof()
@@ -2301,11 +2326,24 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             if cycle_case:
                 self.assertEqual(len(cycle_rows), 2)
                 first, recovered = cycle_rows
-                self.assertEqual(first["status"], "DEGRADED_SCANNER_INPUT" if cycle_case == "scanner_failure" else "HEALTHY")
-                if cycle_case == "scanner_failure":
+                self.assertEqual(first["status"], "DEGRADED_SCANNER_INPUT" if cycle_case in ("scanner_failure", "position_quote_stale", "position_quote_stale_after_scan") else "HEALTHY")
+                if cycle_case == "position_quote_stale":
+                    self.assertEqual(first["failure_detail"]["reported_code"], "POSITION_QUOTES_STALE_RECHECK_REQUIRED")
+                    self.assertEqual(phase_calls, ["FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK", "FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK", "FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK"])
+                elif cycle_case == "position_quote_stale_after_scan":
+                    self.assertEqual(first["failure_detail"]["reported_code"], "POSITION_QUOTES_STALE_RECHECK_REQUIRED")
+                    self.assertEqual(phase_calls, ["FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK", "FIRST_SCANNER_MODEL_P4", "CLOUD_RECEIPT_ACK", "FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK", "FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK"])
+                elif cycle_case.startswith("position_priority_"):
+                    self.assertEqual(first["cycle_status"], "POSITION_PRIORITY_FOLLOWUP_DEFERRED" if cycle_case == "position_priority_followup" else "POSITION_PRIORITY_CANDIDATE_DEFERRED")
+                    self.assertNotIn("failure_detail", first)
+                    self.assertEqual(phase_calls, ["FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK", "FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK", "FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK"])
+                    self.assertEqual(clock[0], 52)
+                elif cycle_case == "scanner_failure":
                     self.assertEqual(first["failure_detail"]["reported_code"], "HOLD_ORIGINAL_SCANNER_INPUT")
                 else:
                     self.assertNotIn("failure_detail", first)
+                if cycle_case in ("position_quote_stale", "position_quote_stale_after_scan"):
+                    self.assertEqual(clock[0], 65)  # no avoidable idle before the next protected sweep
                 self.assertEqual(recovered["status"], "HEALTHY")
                 self.assertNotIn("failure_detail", recovered)
                 self.assertIn("position_sweep_completed_at_utc", recovered["work_progress"])
@@ -2313,7 +2351,8 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         return trace, statuses, calls, clock[0]
 
     def test_cycle_restriction_retained_and_recovered_without_restart(self):
-        for case in ("scanner_failure", "expired"):
+        for case in ("scanner_failure", "expired", "position_quote_stale", "position_quote_stale_after_scan",
+                     "position_priority_before_prepare", "position_priority_after_prepare", "position_priority_followup"):
             with self.subTest(case=case):
                 self.exercise_loop(["ok"] * 12, expect_effect=True, cycle_case=case)
 
