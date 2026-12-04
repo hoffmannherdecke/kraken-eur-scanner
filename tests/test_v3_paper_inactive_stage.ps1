@@ -395,6 +395,23 @@ function Test-V3EntryResumeSelection($entryAst) {
   $n.Name -ceq 'Get-V3EntryCommittedResumePhase'},$true))
  if($resume.Count -ne 1){throw 'V3_ENTRY_RESUME_SELECTOR_MISSING'}
  . ([scriptblock]::Create($resume[0].Extent.Text))
+ $relation=$entryAst.Find({param($n)
+  $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+  $n.Name -ceq 'Select-V3EntryResumeCandidates'
+ },$true)
+ . ([scriptblock]::Create($relation.Extent.Text))
+ $old=[pscustomobject]@{id='V3-ONETIME-'+('a'*32);prior_stop='';precas=$false}
+ $successor=[pscustomobject]@{id='V3-ONETIME-'+('b'*32);prior_stop=$old.id;precas=$false}
+ $other=[pscustomobject]@{id='V3-ONETIME-'+('c'*32);prior_stop='';precas=$false}
+ foreach($preCas in @($true,$false)){
+  $successor.precas=$preCas
+  $selected=@(Select-V3EntryResumeCandidates @($old,$successor))
+  if($selected.Count -ne 1 -or $selected[0].id -cne $successor.id){throw 'Linked Resume successor not selected'}
+ }
+ if(@(Select-V3EntryResumeCandidates @($old,$other)).Count -ne 2 -or
+    @(Select-V3EntryResumeCandidates @($old,$successor,$other)).Count -ne 3){
+  throw 'Ambiguous Resume unexpectedly selected'
+ }
  $same=@('same-series.stop.attempted','same-series.stop.completed','cas.attempted')
  $initial=@('stop.attempted','stop.completed','cas.attempted')
  foreach($case in @(

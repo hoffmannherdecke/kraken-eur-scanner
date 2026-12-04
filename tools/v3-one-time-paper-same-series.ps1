@@ -2590,6 +2590,30 @@ function Get-V3RoutineStoppedPredecessorBinding($Context,$Plan,$Transition,[stri
   }
   [pscustomobject]$binding
  })
+ if(-not $Id -and $candidates.Count -eq 2){
+  # Two verified STOP receipts can represent the same physical stop. A
+  # successor can supersede its source only by naming all four original pins.
+  $superseded=@(foreach($candidate in $candidates){
+   $local=Join-Path (Split-Path $state -Parent) ('Staging/V3Routine-'+[string]$candidate.release_id)
+   $path=Join-Path $local 'precommit.json'
+   if(-not (Test-Path -LiteralPath $path -PathType Leaf)){continue}
+   $preBytes=Read-V3ReleaseLocalBytes $path
+   $latch=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ((Get-V3PaperStateBase $candidate.release_id)+'.same-series.stop.attempted.json'))
+   if(-not $latch.PSObject.Properties['operation_precommit_sha256'] -or
+      [string]$latch.operation_precommit_sha256 -cne (Get-V3ReleaseSha256 $preBytes)){continue}
+   $pre=Read-V3ReleaseJson -ObjectScopedKeys $preBytes
+   if(-not $pre.PSObject.Properties['previous_stop_reuse']){continue}
+   $prior=$pre.previous_stop_reuse
+   foreach($source in $candidates){
+    if($source.release_id -cne $candidate.release_id -and $source.release_id -ceq $prior.release_id -and
+       $source.transition_sha256 -ceq $prior.transition_sha256 -and
+       $source.approval_sha256 -ceq $prior.approval_sha256 -and
+       $source.stop_receipt_sha256 -ceq $prior.stop_receipt_sha256 -and
+       $source.release_packet_sha256 -ceq $prior.release_packet_sha256){$source.release_id}
+   }
+  })
+  if($superseded.Count -eq 1){$candidates=@($candidates | Where-Object {$_.release_id -cne $superseded[0]})}
+ }
  if($candidates.Count -ne 1){throw 'V3_ROUTINE_STOP_REUSE_ORIGINAL_HOLD'}
  return $candidates[0]
 }
