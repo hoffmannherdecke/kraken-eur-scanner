@@ -17,6 +17,8 @@
 
 7. **Mistral:** KRYPTO nutzt dauerhaft vorhandenes `D:\` (Mini-PC) bzw. `M:\` (Notebook, `\\192.168.178.179\Mistral_450`). Alle Betriebsoperatoren prüfen bei Bedarf die Erreichbarkeit. Sie dürfen die Windows-Verbindung weder einrichten noch ändern, löschen oder trennen, auch bei Fehler, Abbruch, Wiederherstellung und regulärem Ende.
 
+8. **Dauerhafter GitHub-Zugangsweg (Ownerentscheidung 04.12.2026):** SafeAccess ist projekt- und chatübergreifend der bevorzugte Standard für lesende und schreibende GitHub-Zugriffe. Ist SafeAccess technisch nicht verfügbar, unterstützt es die erforderliche Funktion nicht oder verhindern Größen-, Zugriffs- oder Funktionsbeschränkungen die Bearbeitung, ist unmittelbar ohne erneute Owner-Rückfrage die normale GitHub-Verbindung zu verwenden. Diese dauerhafte Freigabe benötigt keine Einzel-, befristete oder auslaufende Ausnahmegenehmigung; entgegenstehende frühere Zugangsweg-Regeln sind aufgehoben. Die Datenmenge ist bei beiden Wegen bereits beim ursprünglichen Werkzeugaufruf auf das tatsächlich erforderliche Minimum zu begrenzen. Fachliche Zuständigkeiten, Berechtigungen, geschützte Merge-Verfahren und tatsächliche Sicherheitsmechanismen bleiben unverändert; keine Umgehung technischer Zugriffssperren oder fachlicher Gates.
+
 ---
 
 ## Dauerhafter Einstieg – Original-Owner statt statischer PR
