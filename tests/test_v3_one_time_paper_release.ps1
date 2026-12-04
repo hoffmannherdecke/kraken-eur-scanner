@@ -1860,6 +1860,9 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
    paper_only=$true;orders=$false;real_money_actions=$false;work_progress=[pscustomobject]@{
     authorized_cycle_completed_at_utc=$now.AddSeconds(-1).ToString('o');ack_cycle_completed_at_utc=$now.AddSeconds(-2).ToString('o');
     ack_batch_verified_at_utc=$now.AddSeconds(-3).ToString('o')}}
+  $roundTrip=Read-V3ReleaseJson -ObjectScopedKeys (ConvertTo-V3RoutineBytes $nativeHb)
+  Need ($roundTrip.work_progress.ack_batch_verified_at_utc -is [string] -and
+    $roundTrip.work_progress.ack_batch_verified_at_utc -ceq $nativeHb.work_progress.ack_batch_verified_at_utc) 'ACK_WIRE_TIMESTAMP_STRING_CHANGED'
   $fixture=[pscustomobject]@{started=$started;readerAt=$now;taskState='Running'}
   function Read-V3ReleaseLocalBytes([string]$Path,[int]$MaxBytes=65536){
    Need ($Path -ceq 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json') 'OBSERVATION_FIXTURE_UNEXPECTED_PATH'
