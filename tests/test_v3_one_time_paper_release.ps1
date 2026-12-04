@@ -1553,7 +1553,8 @@ try{
   $spec=[ordered]@{kind='V3_NATIVE_UNBOUNDED_PAPER_RUNTIME_SPEC_V1';phase='REPEATED_PAPER';candidate=$null;preflight=$null;
    series_id=$series;repo_sha=$old.repo_sha;bundle_sha256=$old.bundle_sha256;strategy_sha256=$old.strategy_sha256;
    release_root='old';release_packet='old';paper_plan='old';journal='original-journal';ack_file='original-ack'}
-  $transition=[pscustomobject]@{previous=[pscustomobject]@{repo_sha=$old.repo_sha;bundle_sha256=$old.bundle_sha256;strategy_sha256=$old.strategy_sha256;manifest_sha256=('1'*64)};
+  $transition=[pscustomobject]@{kind='V3_SAME_SERIES_RUNTIME_TRANSITION_V1';series_id=$series;
+   previous=[pscustomobject]@{repo_sha=$old.repo_sha;bundle_sha256=$old.bundle_sha256;strategy_sha256=$old.strategy_sha256;manifest_sha256=('1'*64)};
    next=[pscustomobject]@{repo_sha=$commit;bundle_sha256=('f'*64);strategy_sha256=('2'*64);manifest_sha256=('3'*64)}}
   $pre=[pscustomobject]@{transition_sha256=('4'*64);release_packet_sha256=('5'*64);release_packet_file_sha256=('6'*64);
    previous_fence_sha256=('7'*64);previous_writer_action_sha256=('8'*64);historical_cas_commit=('c'*40);

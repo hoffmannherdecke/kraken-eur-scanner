@@ -726,36 +726,43 @@ function Read-V3RoutineRepairSql([string]$Commit,[hashtable]$InstalledPins) {
 # Missing audit/receipt is deliberately not a negative result.
 function Get-V3SameSeriesCasOutcome($Binding,$Result,$Transition,[string]$Epoch) {
  $fields=@('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')
- if($null -eq $Binding -or $null -eq $Transition -or
+ if($null -eq $Binding -or $Transition -isnot [pscustomobject] -or
     $Epoch -cnotmatch '^V3CAS-AUDIT-[a-f0-9]{32}$' -or
+    $null -eq $Transition.PSObject.Properties['kind'] -or
+    $null -eq $Transition.PSObject.Properties['series_id'] -or
     [string]$Transition.kind -cne 'V3_SAME_SERIES_RUNTIME_TRANSITION_V1' -or
     [string]$Transition.series_id -cnotmatch '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$'){
   throw 'V3_REBIND_OUTCOME_CONTEXT_HOLD'
  }
  foreach($field in $fields){
-  if([string]$Binding.$field -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_REBIND_OUTCOME_BINDING_HOLD'}
+  if(($Binding -isnot [Collections.IDictionary] -and $null -eq $Binding.PSObject.Properties[$field]) -or
+     [string]$Binding.$field -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_REBIND_OUTCOME_BINDING_HOLD'}
  }
  foreach($side in @('previous','next')){
+  if($null -eq $Transition.PSObject.Properties[$side] -or $Transition.$side -isnot [pscustomobject]){throw 'V3_REBIND_OUTCOME_RUNTIME_HOLD'}
   foreach($field in @('repo_sha','bundle_sha256','strategy_sha256','manifest_sha256')){
    $pattern=if($field -ceq 'repo_sha'){'^[a-f0-9]{40}$'}else{'^[a-f0-9]{64}$'}
-   if([string]$Transition.$side.$field -cnotmatch $pattern){throw 'V3_REBIND_OUTCOME_RUNTIME_HOLD'}
+   if($null -eq $Transition.$side.PSObject.Properties[$field] -or [string]$Transition.$side.$field -cnotmatch $pattern){throw 'V3_REBIND_OUTCOME_RUNTIME_HOLD'}
   }
  }
  if($null -eq $Result){return 'DISPATCH_UNKNOWN'}
+ if($Result -isnot [pscustomobject] -or $null -eq $Result.PSObject.Properties['kind']){throw 'V3_REBIND_OUTCOME_KIND_HOLD'}
  $outcome=switch -CaseSensitive ([string]$Result.kind){
   'V3_SAME_SERIES_RUNTIME_REBIND_V1' {'COMMITTED'}
   'V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1' {'NOT_EXECUTED'}
   default {throw 'V3_REBIND_OUTCOME_KIND_HOLD'}
  }
- if([string]$Result.epoch_id -cne $Epoch -or [string]$Result.series_id -cne [string]$Transition.series_id){
+ if($null -eq $Result.PSObject.Properties['epoch_id'] -or $null -eq $Result.PSObject.Properties['series_id'] -or
+    [string]$Result.epoch_id -cne $Epoch -or [string]$Result.series_id -cne [string]$Transition.series_id){
   throw 'V3_REBIND_OUTCOME_CONTEXT_HOLD'
  }
  foreach($field in $fields){
-  if([string]$Result.$field -cne [string]$Binding.$field){throw 'V3_REBIND_OUTCOME_BINDING_HOLD'}
+  if($null -eq $Result.PSObject.Properties[$field] -or [string]$Result.$field -cne [string]$Binding.$field){throw 'V3_REBIND_OUTCOME_BINDING_HOLD'}
  }
  foreach($side in @('previous','next')){
+  if($null -eq $Result.PSObject.Properties[$side] -or $Result.$side -isnot [pscustomobject]){throw 'V3_REBIND_OUTCOME_RUNTIME_HOLD'}
   foreach($field in @('repo_sha','bundle_sha256','strategy_sha256','manifest_sha256')){
-   if([string]$Result.$side.$field -cne [string]$Transition.$side.$field){throw 'V3_REBIND_OUTCOME_RUNTIME_HOLD'}
+   if($null -eq $Result.$side.PSObject.Properties[$field] -or [string]$Result.$side.$field -cne [string]$Transition.$side.$field){throw 'V3_REBIND_OUTCOME_RUNTIME_HOLD'}
   }
  }
  return $outcome
