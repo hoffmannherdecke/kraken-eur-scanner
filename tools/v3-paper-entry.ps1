@@ -88,7 +88,7 @@ function Set-V3FixedBinding([string]$Path,[string]$Old,[string]$New) {
  $tmp=$Path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
  try{
   [IO.File]::WriteAllText($tmp,$next,[Text.UTF8Encoding]::new($true))
-  [IO.File]::Replace($tmp,$Path,$null)
+  [IO.File]::Replace($tmp,$Path,[NullString]::Value)
  }finally{if([IO.File]::Exists($tmp)){[IO.File]::Delete($tmp)}}
 }
 function Get-V3FixedNewSource([string]$Downloads) {
@@ -107,16 +107,25 @@ function Get-V3FixedNewSource([string]$Downloads) {
  if($commit -ceq $active){return $null}
  $bound=Get-V3FixedBinding ('git:'+$commit) $Downloads $true
  $root=$bound.root
+ # A partial source download never becomes the selected checkout.
  if(-not (Test-Path -LiteralPath $root)){
-  $null=& git.exe init --quiet $root
-  if($LASTEXITCODE -ne 0){throw 'V3_FIXED_ENTRY_SOURCE_INIT_HOLD'}
-  $null=Invoke-V3FixedGit $root @('fetch','--quiet','--no-tags','--depth=1',("https://github.com/$repo.git"),$commit)
-  $null=Invoke-V3FixedGit $root @('-c','core.autocrlf=false','checkout','--quiet','--detach',$commit)
+  $tmp=$root+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+  try{
+   $null=& git.exe init --quiet $tmp
+   if($LASTEXITCODE -ne 0){throw 'V3_FIXED_ENTRY_SOURCE_INIT_HOLD'}
+   $null=Invoke-V3FixedGit $tmp @('fetch','--quiet','--no-tags','--depth=1',("https://github.com/$repo.git"),$commit)
+   $null=Invoke-V3FixedGit $tmp @('-c','core.autocrlf=false','checkout','--quiet','--detach',$commit)
+   if((Invoke-V3FixedGit $tmp @('rev-parse','HEAD^{tree}')) -cne [string]$head.tree){throw 'V3_FIXED_ENTRY_PROTECTED_TREE_HOLD'}
+   [IO.Directory]::Move($tmp,$root)
+  }finally{if([IO.Directory]::Exists($tmp)){Remove-Item -LiteralPath $tmp -Recurse -Force}}
  }
  $null=Get-V3FixedPath $root
  if((Invoke-V3FixedGit $root @('rev-parse','HEAD^{tree}')) -cne [string]$head.tree){throw 'V3_FIXED_ENTRY_PROTECTED_TREE_HOLD'}
  # Preserve the actual predecessor object for checkout-mode recovery.
- $null=Invoke-V3FixedGit $root @('fetch','--quiet','--no-tags','--depth=1',("https://github.com/$repo.git"),$active)
+ $present=@(& git.exe -C $root rev-parse --verify --quiet ($active+'^{commit}'))
+ if($LASTEXITCODE -ne 0 -or $present.Count -ne 1 -or $present[0] -cne $active){
+  $null=Invoke-V3FixedGit $root @('fetch','--quiet','--no-tags','--depth=1',("https://github.com/$repo.git"),$active)
+ }
  $null=Invoke-V3FixedGit $root @('update-ref','refs/r7/original-active',$active)
  return $bound
 }
@@ -157,6 +166,17 @@ function Update-V3FixedBindingFromReadback($Bound,$Wire,[string]$Entry,[string]$
     [string]$a.series_id -cne [string]$readback.series_id){throw 'V3_FIXED_ENTRY_ACTIVATION_IDENTITY_HOLD'}
  $next=Get-V3FixedBinding ('package:'+$commit+':'+[string]$a.manifest_sha256) $Downloads $Mini
  $manifest=Read-V3SameSeriesStage $next.root ([pscustomobject]@{repo_sha=$commit;manifest_sha256=$a.manifest_sha256})
+ if($Mini){
+  $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
+  if(@($task.Actions).Count -ne 1 -or [string]$task.Actions[0].WorkingDirectory -cne $next.root){throw 'V3_FIXED_ENTRY_ACTUAL_TASK_BINDING_HOLD'}
+  $m=[regex]::Match([string]$task.Actions[0].Arguments,' --expected-source-sha "([a-f0-9]{40})"(?= |$)')
+  if(-not $m.Success -or $m.Groups[1].Value -cne $commit){throw 'V3_FIXED_ENTRY_ACTUAL_TASK_BINDING_HOLD'}
+  # Do not replace a working control source with an older entry that cannot
+  # acquire an approved new Update. This does not affect the native rollback.
+  $tokens=$null;$errors=$null
+  $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $next.root 'tools/v3-paper-operation.ps1'),[ref]$tokens,[ref]$errors)
+  if(@($errors).Count -or 'StableRefresh' -cnotin @($ast.ParamBlock.Parameters|ForEach-Object {$_.Name.VariablePath.UserPath})){return}
+ }
  $inventory=@{}
  foreach($field in $claims.artifacts.PSObject.Properties){
   if(-not $manifest.ContainsKey($field.Name) -or $manifest[$field.Name] -cne [string]$field.Value){throw 'V3_FIXED_ENTRY_SIGNED_ARTIFACT_HOLD'}

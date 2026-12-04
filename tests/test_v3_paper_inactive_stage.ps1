@@ -774,7 +774,7 @@ if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-Stri
  $tokens=$null;$errors=$null
  $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $repo 'tools/v3-paper-entry.ps1'),[ref]$tokens,[ref]$errors)
  if(@($errors).Count){throw ('V3_FIXED_ENTRY_PARSE_FAILED '+($errors|Out-String))}
- foreach($name in @('Get-V3FixedBinding','Get-V3FixedPath','Set-V3FixedBinding')){
+ foreach($name in @('Get-V3FixedBinding','Get-V3FixedPath','Set-V3FixedBinding','Open-V3FixedSource')){
   $fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true)
   if($null -eq $fn){throw 'V3_FIXED_ENTRY_FUNCTION_MISSING'}
   . ([scriptblock]::Create($fn.Extent.Text))
@@ -794,6 +794,22 @@ if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-Stri
    try{$null=Get-V3FixedBinding $bad $dir $false}catch{$rejected=$true}
    if(-not $rejected){throw 'V3_FIXED_ENTRY_UNTRUSTED_PATH_ACCEPTED'}
   }
+  # Verify the actual bootstrap reader with a bounded local fixture.
+  [void](New-Item -ItemType Directory -Path (Join-Path $p.root 'tools') -Force)
+  $manifestRows=@(foreach($name in @('v3-paper-operation.ps1','v3-one-time-release-authorization.psm1','v3-one-time-paper-same-series.ps1','v3-one-time-release.ps1','v3-one-time-paper-release.ps1')){
+   $file=Join-Path $p.root ('tools/'+$name)
+   [IO.File]::WriteAllText($file,'# fixture')
+   @{relative_path=('tools/'+$name);sha256=(Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()}
+  })
+  $manifestPath=Join-Path $p.root 'v3-paper-inactive-source-manifest.json'
+  [IO.File]::WriteAllText($manifestPath,(@{source_git_sha=$commit;source_manifest=$manifestRows}|ConvertTo-Json -Depth 4))
+  $p.manifest=(Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+  $opened=Open-V3FixedSource $p
+  foreach($lease in $opened.leases){$lease.Dispose()}
+  [IO.File]::WriteAllText((Join-Path $p.root 'tools/v3-paper-operation.ps1'),'# drift')
+  $rejected=$false
+  try{$opened=Open-V3FixedSource $p;foreach($lease in $opened.leases){$lease.Dispose()}}catch{if($_.Exception.Message -cne 'V3_FIXED_ENTRY_SOURCE_PIN_HOLD'){throw};$rejected=$true}
+  if(-not $rejected){throw 'V3_FIXED_ENTRY_TAMPER_ACCEPTED'}
   $path=Join-Path $dir 'R7.ps1'
   $original='# R7 fixture'+[Environment]::NewLine+'$binding = '''+$old+''''+[Environment]::NewLine+'# rest unchanged'
   [IO.File]::WriteAllText($path,$original)
