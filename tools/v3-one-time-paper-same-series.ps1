@@ -1680,9 +1680,13 @@ function Publish-V3RoutineCurrentSelection([string]$State,[string]$Base,[string]
  if([IO.Path]::GetFullPath($Dir) -cne [IO.Path]::GetFullPath((Join-Path $Base $dirLeaf))){throw 'V3_CURRENT_OPERATION_DIRECTORY_HOLD'}
  $raw=Read-V3RoutineSharedBytes $Dir $Leaf 16384
  $request=Read-V3ReleaseJson -ObjectScopedKeys $raw
+ # Windows PowerShell 5.1 must serialize an absent link as JSON null,
+ # not the empty pipeline result of a subexpression inside a hashtable.
+ $stopReuse=$null
+ if($request.PSObject.Properties['stop_reuse']){$stopReuse=$request.stop_reuse}
  $current=[ordered]@{kind='V3_ROUTINE_CURRENT_OPERATION_V1';release_id=[string]$request.release_id;
   release_commit=[string]$request.release_commit;directory_leaf=$dirLeaf;request_leaf=$Leaf;
-  request_sha256=(Get-V3ReleaseSha256 $raw);stop_reuse=$(if($request.PSObject.Properties['stop_reuse']){$request.stop_reuse})}
+  request_sha256=(Get-V3ReleaseSha256 $raw);stop_reuse=$stopReuse}
  $bytes=ConvertTo-V3RoutineBytes $current
  $next=Read-V3RoutineCurrentSelectionBytes $bytes
  $null=Read-V3RoutineSelectedRequest $next $Base
