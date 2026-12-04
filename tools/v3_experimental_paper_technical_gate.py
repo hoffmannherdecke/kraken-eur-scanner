@@ -1463,6 +1463,7 @@ def _r7_routine_delta_allowed(delta):
             and (relay not in delta or delta[relay] == _R7_ROUTINE_RELAY_DIAGNOSTIC))
 
 _R7_ORIGINAL_BOUND_FAILURE_KIND = "V3_ORIGINAL_BOUND_FAILED_PREDECESSOR_V1"
+_R7_ORIGINAL_BOUND_STOPPED_KIND = "V3_ORIGINAL_BOUND_STOPPED_PREDECESSOR_V1"
 
 
 def _r7_original_bound_recovery_delta_allowed(delta):
@@ -1512,15 +1513,18 @@ def _r7_original_bound_failure_error(native, failure, transition):
         if (not isinstance(failure, dict)
                 or set(failure) != {"kind", "heartbeat_sha256", "readback_error_sha256",
                                     "last_run_utc", "last_task_result", "observation_sha256"}
-                or failure["kind"] != _R7_ORIGINAL_BOUND_FAILURE_KIND
+                or failure["kind"] not in {_R7_ORIGINAL_BOUND_FAILURE_KIND, _R7_ORIGINAL_BOUND_STOPPED_KIND}
                 or type(failure["last_task_result"]) is not int
-                or not 1 <= failure["last_task_result"] <= 4294967295
+                or not 0 <= failure["last_task_result"] <= 4294967295
+                or (failure["last_task_result"] == 0) != (failure["kind"] == _R7_ORIGINAL_BOUND_STOPPED_KIND)
                 or any(not isinstance(failure[k], str) or not SHA.fullmatch(failure[k])
                        for k in ("heartbeat_sha256", "observation_sha256"))
                 or (failure["readback_error_sha256"] is not None
                     and (not isinstance(failure["readback_error_sha256"], str)
                          or not SHA.fullmatch(failure["readback_error_sha256"])))):
             return "invalid signed failed predecessor binding"
+        clean = failure["kind"] == _R7_ORIGINAL_BOUND_STOPPED_KIND
+        expected_status = "STOPPED_BY_OPERATOR" if clean else "HOLD"
         obs = decode("failed_observation_original_b64", failure["observation_sha256"], 16384)
         hb = decode("failed_heartbeat_original_b64", failure["heartbeat_sha256"], 16384)
         errpin = failure["readback_error_sha256"]
@@ -1542,13 +1546,14 @@ def _r7_original_bound_failure_error(native, failure, transition):
                 or native.get("failed_predecessor_recovery") != failure
                 or native.get("heartbeat_sha256") != failure["heartbeat_sha256"]
                 or obs.get("kind") != "V3_ROUTINE_FAILED_PREDECESSOR_ORIGINAL_OBSERVATION_V1"
-                or obs.get("status") != "FAILED_PREDECESSOR_ORIGINALS_READY_NOT_AUTHORIZED"
+                or obs.get("status") != ("STOPPED_PREDECESSOR_ORIGINALS_READY_NOT_AUTHORIZED"
+                                        if clean else "FAILED_PREDECESSOR_ORIGINALS_READY_NOT_AUTHORIZED")
                 or obs.get("proposed_release_commit") != transition["next"]["repo_sha"]
                 or obs.get("series_id") != transition["series_id"] or obs.get("previous") != prev
                 or obs.get("previous_release_packet_sha256") != transition["previous_release_packet_sha256"]
                 or obs.get("task_state") != state or obs.get("task_enabled") is not (state == "Ready")
                 or obs.get("native_writer_absent") is not True
-                or obs.get("last_heartbeat_status") != "HOLD"
+                or obs.get("last_heartbeat_status") != expected_status
                 or obs.get("recovery_authorized") is not False
                 or obs.get("production_mutated") is not False or obs.get("real_money_actions") is not False
                 or any(obs.get(k) != failure[k] for k in ("last_run_utc", "last_task_result", "heartbeat_sha256"))
@@ -1556,9 +1561,11 @@ def _r7_original_bound_failure_error(native, failure, transition):
                 or any(obs.get(k) != native.get(k) for k in ("previous_plan_sha256",
                     "previous_runtime_approval_sha256", "previous_fence_sha256", "previous_writer_action_sha256"))):
             return "failed predecessor original observation mismatch"
-        if (hb.get("kind") != "V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1" or hb.get("status") != "HOLD"
-                or hb.get("operating_level") != 4
-                or not isinstance(hb.get("cycle_status"), str) or not hb["cycle_status"].startswith("HOLD_")
+        if (hb.get("kind") != "V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1" or hb.get("status") != expected_status
+                or (clean and (hb.get("cycle_status") != "ROUTINE_STOP_JOURNAL_ACK_DRAINED"
+                              or type(hb.get("operating_level")) is not int or hb["operating_level"] != 0))
+                or (not clean and (hb.get("operating_level") != 4
+                    or not isinstance(hb.get("cycle_status"), str) or not hb["cycle_status"].startswith("HOLD_")))
                 or hb.get("series_id") != transition["series_id"]
                 or hb.get("release_repo_sha") != prev["repo_sha"]
                 or hb.get("runtime_bundle_sha256") != prev["bundle_sha256"]
@@ -1583,6 +1590,8 @@ def _r7_original_bound_failure_error(native, failure, transition):
             return "failed original observation chronology mismatch"
         # Stale/absent diagnostics are labelled as such; they never become
         # evidence of the current cause.
+        if clean and obs.get("current_error_correlated") is not False:
+            return "clean STOP cannot claim a current failed error"
         if obs.get("current_error_correlated") is True:
             if (not isinstance(err, dict) or err.get("kind") != "V3_ORIGINALHOST_LOCAL_ERROR_V2"
                     or err.get("series_id") != hb["series_id"] or err.get("pid") != hb["pid"]

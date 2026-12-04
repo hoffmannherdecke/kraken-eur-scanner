@@ -316,7 +316,8 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
   return @{Hash='85b71d8c6ec1905935f74be0c9869aae198d00e98f39df699ec66f9c5a84cecd'}
  }
  $id=Get-V3PaperNativeWriterIdentity $action 16204 $now ($now.AddSeconds(-61))
- Need ($null -ne $id -and $id.launcher_pid -eq 8008 -and $id.worker_pid -eq 16204) 'PINNED_VENV_WRITER_PAIR_NOT_ACCEPTED'
+ Need ($null -ne $id -and $id.launcher_pid -eq 8008 -and $id.worker_pid -eq 16204 -and
+  [datetimeoffset]$id.worker_started_at_utc -eq [datetimeoffset]$child.CreationDate) 'PINNED_VENV_WRITER_PAIR_NOT_ACCEPTED'
  Need ($null -eq (Get-V3PaperNativeWriterIdentity $action 8008 $now)) 'PROXY_AS_HEARTBEAT_ACCEPTED'
  Need ($null -eq (Get-V3PaperNativeWriterIdentity $action 16204 $now ($now.AddSeconds(-30)))) 'OLD_PAIR_AS_NEW_START_ACCEPTED'
  $child.ParentProcessId=9999
@@ -1552,7 +1553,8 @@ try{
   $spec=[ordered]@{kind='V3_NATIVE_UNBOUNDED_PAPER_RUNTIME_SPEC_V1';phase='REPEATED_PAPER';candidate=$null;preflight=$null;
    series_id=$series;repo_sha=$old.repo_sha;bundle_sha256=$old.bundle_sha256;strategy_sha256=$old.strategy_sha256;
    release_root='old';release_packet='old';paper_plan='old';journal='original-journal';ack_file='original-ack'}
-  $transition=[pscustomobject]@{previous=[pscustomobject]@{repo_sha=$old.repo_sha;bundle_sha256=$old.bundle_sha256;strategy_sha256=$old.strategy_sha256;manifest_sha256=('1'*64)};
+  $transition=[pscustomobject]@{kind='V3_SAME_SERIES_RUNTIME_TRANSITION_V1';series_id=$series;
+   previous=[pscustomobject]@{repo_sha=$old.repo_sha;bundle_sha256=$old.bundle_sha256;strategy_sha256=$old.strategy_sha256;manifest_sha256=('1'*64)};
    next=[pscustomobject]@{repo_sha=$commit;bundle_sha256=('f'*64);strategy_sha256=('2'*64);manifest_sha256=('3'*64)}}
   $pre=[pscustomobject]@{transition_sha256=('4'*64);release_packet_sha256=('5'*64);release_packet_file_sha256=('6'*64);
    previous_fence_sha256=('7'*64);previous_writer_action_sha256=('8'*64);historical_cas_commit=('c'*40);
@@ -1806,33 +1808,26 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
  [void][IO.Directory]::CreateDirectory($dir)
  try{
   $series='PAPER-V3-20261124T140152Z';$revision='V3-EXPERIMENTAL-PAPER-20261011-ALL-LESSONS-001'
-  $event=[ordered]@{kind='V3_EXPERIMENTAL_PAPER_CANDIDATE_EVENT_V1';series_id=$series;revision=$revision;
-   candidate_id='fixture';phase='FOLLOWUP_6H';event_key='CENSORED';orders=$false;real_money_actions=$false}
-  $id=Get-V3ReleaseSha256 ([Text.Encoding]::UTF8.GetBytes($series+'|fixture|FOLLOWUP_6H|CENSORED'))
-  $spec=[pscustomobject]@{ack_file=(Join-Path $dir 'ack.json');journal=$dir}
-  $file=Join-Path $dir ($id+'.json')
-  [IO.File]::WriteAllBytes($file,(ConvertTo-V3RoutineBytes $event))
-  function Read-V3SameSeriesTradingBytes([string]$Path,[int]$Limit=65536){
-   Need ((Split-Path $Path -Parent) -ceq $dir) 'FIXTURE_NO_REAL_HOST_IO'
-   $b=[IO.File]::ReadAllBytes($Path);Need ($b.Length -le $Limit) 'FIXTURE_SIZE_HOLD';return ,$b
-  }
-  function Write-FixtureAck($Ids){
-   [IO.File]::WriteAllBytes($spec.ack_file,(ConvertTo-V3RoutineBytes @{schema=1;series_id=$series;revision=$revision;acked=@($Ids)}))
-  }
-  Write-FixtureAck @()
-  $before=Get-V3RoutineAckSnapshot $spec $series
-  $empty=Get-V3RoutineAckDelta $before $before $spec $series
-  Need ($empty.new_ack_count -eq 0 -and -not $empty.relay_acceptance_observed) 'NO_NEW_RECEIPT_FALSE_CLOUD_PASS'
-  Write-FixtureAck @($id)
-  $after=Get-V3RoutineAckSnapshot $spec $series
-  $delta=Get-V3RoutineAckDelta $before $after $spec $series
-  Need ($delta.new_ack_count -eq 1 -and $delta.relay_acceptance_observed -and $delta.sample_originals[0].event_id -ceq $id) 'EXACT_ACK_DELTA_MISSING'
-  Reject {Get-V3RoutineAckDelta $after $before $spec $series} 'V3_ROUTINE_ACK_LEDGER_REGRESSION_HOLD'
-  $event.orders=$true
-  [IO.File]::WriteAllBytes($file,(ConvertTo-V3RoutineBytes $event))
-  Reject {Get-V3RoutineAckDelta $before $after $spec $series} 'V3_ROUTINE_ACK_ORIGINAL_SCOPE_HOLD'
-  Write-FixtureAck @($id,$id)
-  Reject {Get-V3RoutineAckSnapshot $spec $series} 'V3_ROUTINE_ACK_LEDGER_EVENT_HOLD'
+  $now=[datetimeoffset]::UtcNow
+  $started=$now.AddMinutes(-2)
+  $heartbeat=[pscustomobject]@{pid=123;work_progress=[pscustomobject]@{}}
+  $empty=Get-V3RoutineNativeWorkProgress $heartbeat $started $now
+  Need (-not $empty.relay_ack_batch_verified -and -not $empty.authorized_cycle_completed) 'NO_WORK_FALSE_CLOUD_PASS'
+  $heartbeat.work_progress=[pscustomobject]@{authorized_cycle_completed_at_utc=$now.AddSeconds(-1).ToString('o');
+   ack_cycle_completed_at_utc=$now.AddSeconds(-2).ToString('o')}
+  $empty=Get-V3RoutineNativeWorkProgress $heartbeat $started $now
+  Need ($empty.authorized_cycle_completed -and -not $empty.relay_ack_batch_verified) 'EMPTY_ACK_CYCLE_FALSE_BATCH_PASS'
+  $heartbeat.work_progress | Add-Member NoteProperty ack_batch_verified_at_utc ($now.AddSeconds(-3).ToString('o'))
+  $proof=Get-V3RoutineNativeWorkProgress $heartbeat $started $now
+  Need ($proof.relay_ack_batch_verified -and $proof.writer_pid -eq 123) 'CURRENT_NATIVE_ACK_BATCH_MISSING'
+  $heartbeat.work_progress.ack_batch_verified_at_utc=$started.AddSeconds(-1).ToString('o')
+  Reject {Get-V3RoutineNativeWorkProgress $heartbeat $started $now} 'V3_ROUTINE_WORK_PROGRESS_CLOCK_HOLD'
+  $heartbeat.work_progress.ack_batch_verified_at_utc=$now.AddSeconds(1).ToString('o')
+  Reject {Get-V3RoutineNativeWorkProgress $heartbeat $started $now} 'V3_ROUTINE_WORK_PROGRESS_CLOCK_HOLD'
+  $heartbeat.work_progress.ack_batch_verified_at_utc=$now.AddSeconds(-0.5).ToString('o')
+  $heartbeat.work_progress.ack_cycle_completed_at_utc=$now.AddSeconds(-0.5).ToString('o')
+  $unfinished=Get-V3RoutineNativeWorkProgress $heartbeat $started $now
+  Need (-not $unfinished.relay_ack_batch_verified) 'UNFINISHED_CYCLE_FALSE_PASS'
   $identity=[pscustomobject]@{repo_sha=('a'*40);bundle_sha256=('b'*64);strategy_sha256=('c'*64)}
   $ctx=[pscustomobject]@{id=('V3-ONETIME-'+('d'*32));series=$series;readerpin=('e'*64)}
   $plan=[byte[]](123,125);$fakeCms=[byte[]](1)
@@ -1849,6 +1844,45 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
  $null=Assert-V3RoutineObservationReader $ctx (ConvertTo-V3RoutineBytes $reader) $fakeCms $plan $identity
  $reader.observed_at_utc=[datetimeoffset]::UtcNow.AddMinutes(3).ToString('o')
   Reject {Assert-V3RoutineObservationReader $ctx (ConvertTo-V3RoutineBytes $reader) $fakeCms $plan $identity} 'V3_ROUTINE_OBSERVATION_READER_IDENTITY_HOLD'
+  # Execute the real observation composition. Only the external host and
+  # authenticated reader boundaries are replaced by disposable fixtures.
+  $ctx | Add-Member NoteProperty commit $identity.repo_sha
+  $ctx | Add-Member NoteProperty transition ([pscustomobject]@{next=$identity})
+  $ctx | Add-Member NoteProperty local $dir
+  $ctx | Add-Member NoteProperty share $dir
+  $nativeAction=[pscustomobject]@{Execute='fixture-python';Arguments='fixture args';WorkingDirectory=$dir}
+  $nativeResult=[pscustomobject]@{kind='V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1';series_id=$series;
+   release_commit=$ctx.commit;writer_pid=123;heartbeat_at_utc=$now.AddSeconds(-4).ToString('o');
+   runtime_approval_sha256=('9'*64);task_action_sha256=(Get-V3PaperTaskActionSha256 $nativeAction)}
+  $nativeHb=[pscustomobject]@{kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1';status='HEALTHY';series_id=$series;
+   release_repo_sha=$ctx.commit;runtime_bundle_sha256=$identity.bundle_sha256;strategy_sha256=$identity.strategy_sha256;
+   runtime_approval_sha256=$nativeResult.runtime_approval_sha256;pid=123;checked_at_utc=$now.ToString('o');
+   paper_only=$true;orders=$false;real_money_actions=$false;work_progress=[pscustomobject]@{
+    authorized_cycle_completed_at_utc=$now.AddSeconds(-1).ToString('o');ack_cycle_completed_at_utc=$now.AddSeconds(-2).ToString('o');
+    ack_batch_verified_at_utc=$now.AddSeconds(-3).ToString('o')}}
+  $roundTrip=Read-V3ReleaseJson -ObjectScopedKeys (ConvertTo-V3RoutineBytes $nativeHb)
+  Need ($roundTrip.work_progress.ack_batch_verified_at_utc -is [string] -and
+    $roundTrip.work_progress.ack_batch_verified_at_utc -ceq $nativeHb.work_progress.ack_batch_verified_at_utc) 'ACK_WIRE_TIMESTAMP_STRING_CHANGED'
+  $fixture=[pscustomobject]@{started=$started;readerAt=$now;taskState='Running'}
+  function Read-V3ReleaseLocalBytes([string]$Path,[int]$MaxBytes=65536){
+   Need ($Path -ceq 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json') 'OBSERVATION_FIXTURE_UNEXPECTED_PATH'
+   return ,(ConvertTo-V3RoutineBytes $nativeHb)
+  }
+  function Receive-V3RoutinePostActivationReader($C){return [pscustomobject]@{receipt=[pscustomobject]@{observed_at_utc=$fixture.readerAt.ToString('o')};reader_sha256=('1'*64);cms_sha256=('2'*64)}}
+  function Get-ScheduledTask {return [pscustomobject]@{State=$fixture.taskState;Actions=@($nativeAction)}}
+  function Get-V3PaperNativeWriterIdentity {return [pscustomobject]@{worker_pid=123;launcher_pid=122;worker_started_at_utc=$fixture.started.ToString('o')}}
+  function Write-V3RoutineNewBytes([string]$Path,[byte[]]$Bytes){Need ((Split-Path $Path -Parent) -ceq $dir) 'OBSERVATION_FIXTURE_WRITE_BOUNDARY'}
+  $proof=Publish-V3RoutineOperationObservation $ctx $nativeResult @()
+  Need ($proof.cloud_ack_cycle_verified -and -not $proof.cloud_operation_proof_pending -and -not $proof.paper_operational_claimed) 'CORRELATED_NATIVE_ACK_NOT_VERIFIED'
+  $fixture.readerAt=$started
+  $proof=Publish-V3RoutineOperationObservation $ctx $nativeResult @()
+  Need (-not $proof.cloud_ack_cycle_verified -and $proof.cloud_operation_proof_pending) 'PREACTIVATION_READER_FALSE_ACK_PASS'
+  $fixture.readerAt=$now;$fixture.started=$now.AddSeconds(-2)
+  $proof=Publish-V3RoutineOperationObservation $ctx $nativeResult @()
+  Need (-not $proof.cloud_ack_cycle_verified -and $proof.native_observation_reason -ceq 'V3_ROUTINE_OBSERVATION_PROCESS_REPLACED_HOLD') 'REUSED_PID_FALSE_ACK_PASS'
+  $fixture.started=$started;$fixture.taskState='Ready'
+  $proof=Publish-V3RoutineOperationObservation $ctx $nativeResult @()
+  Need (-not $proof.cloud_ack_cycle_verified -and $proof.native_observation_reason -ceq 'V3_ROUTINE_OBSERVATION_TASK_IDENTITY_HOLD') 'STOPPED_WRITER_FALSE_ACK_PASS'
   Write-Output 'V3_ROUTINE_OBSERVATION_ACK_AND_READER_OFFLINE_PASS'
  }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
 }

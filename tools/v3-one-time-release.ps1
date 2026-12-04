@@ -720,7 +720,12 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook')){
    }
   }
   if(-not $PaperPlanJson){
-   if(Test-Path -LiteralPath $prep){throw 'V3_ROUTINE_PREPARATION_HANDOFF_REPLAY_HOLD'}
+   if(Test-Path -LiteralPath $prep){
+    $current=Get-V3RoutineCurrentSelection (Split-Path (Get-V3PaperStateBase $RoutineReleaseId) -Parent)
+    if(-not $central -or $null -eq $current -or [string]$current.release_id -cne $RoutineReleaseId -or
+       [string]$current.release_commit -cne $ExpectedReleaseCommit -or [string]$current.request_leaf -cne 'preparation.request.json' -or
+       (Test-Path -LiteralPath (Join-Path $prep 'preparation.completed.json'))){throw 'V3_ROUTINE_PREPARATION_HANDOFF_REPLAY_HOLD'}
+   }
    try{
     $prepared=Initialize-V3RoutineReleasePreparation $PackageRoot $ExpectedReleaseCommit $RoutineReleaseId $ChainWaitSeconds
     Write-V3RoutineNewBytes (Join-Path $prep 'preparation.completed.json') (ConvertTo-V3RoutineBytes @{
@@ -785,7 +790,7 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook')){
      $stem=Get-V3RoutineRestoreRequestStem $share 'PaperSameSeriesRebind' $ExpectedReleaseCommit
      if(-not $stem){throw 'V3_ROUTINE_NOTEBOOK_RECOVERY_SOURCE_HOLD'}
      $request=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share ($stem+'.request.json') 16384)
-     if(-not (Test-V3RoutineRebindRequestRepair $request ($stem+'.request.json') $repairCommit) -or
+     if(-not (Test-V3RoutineRebindRequestRepair $request ($stem+'.request.json') $repairCommit $RoutineReleaseId $ExpectedReleaseCommit) -or
         [string]$request.release_id -cne $RoutineReleaseId -or
         [string]$request.release_commit -cne $ExpectedReleaseCommit){
       throw 'V3_ROUTINE_NOTEBOOK_RECOVERY_SOURCE_HOLD'

@@ -75,7 +75,13 @@ function Read-V3ReleaseJson([byte[]]$Bytes,[switch]$ObjectScopedKeys) {
  }
  if(@($keys|Group-Object {$_.Groups['key'].Value}|Where-Object Count -gt 1).Count){throw 'V3_RELEASE_DUPLICATE_KEY_HOLD'}
  }
- $value=$wire|ConvertFrom-Json -ErrorAction Stop
+ # The wire contract uses strings for timestamps, including explicit offsets.
+ # PowerShell versions offering DateKind must preserve those JSON strings,
+ # just as the original Windows PowerShell 5.1 parser does. In particular,
+ # do not silently normalize native ACK/heartbeat chronology before validation.
+ if((Get-Command ConvertFrom-Json -CommandType Cmdlet).Parameters.ContainsKey('DateKind')){
+  $value=$wire|ConvertFrom-Json -DateKind String -ErrorAction Stop
+ }else{$value=$wire|ConvertFrom-Json -ErrorAction Stop}
  if($value -isnot [pscustomobject]){throw 'V3_RELEASE_JSON_OBJECT_HOLD'}
  return $value
 }

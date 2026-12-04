@@ -289,7 +289,8 @@ function Get-V3PaperNativeWriterIdentity([object]$Action,[int]$HeartbeatPid,
  }
  if((Get-FileHash -LiteralPath $venv -Algorithm SHA256 -ErrorAction Stop).Hash -ine $venvPin -or
     (Get-FileHash -LiteralPath $python -Algorithm SHA256 -ErrorAction Stop).Hash -ine $pythonPin){return}
- return [pscustomobject]@{launcher_pid=[int]$parent.ProcessId;worker_pid=[int]$child.ProcessId}
+ return [pscustomobject]@{launcher_pid=[int]$parent.ProcessId;worker_pid=[int]$child.ProcessId;
+  worker_started_at_utc=([datetimeoffset]$child.CreationDate).ToUniversalTime().ToString('o')}
 }
 # This exact cycle is emitted only after the native signed position sweep,
 # fresh-quote protection check, eligible pending research and receipt ACK.

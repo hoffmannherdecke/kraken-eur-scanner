@@ -27,26 +27,28 @@ $predicate=$ast.Find({param($node)
  $node.Name -ceq 'Test-V3RoutineRebindRequestRepair'
 },$false)
 . ([scriptblock]::Create($predicate.Extent.Text))
+$id='V3-ONETIME-'+('a'*32)
+$writerCommit='b'*40
+$priorApproval='c'*64
 $request=[pscustomobject]@{
- repair_commit='dc8d2e80d543f042dccfc9af790ba1e7688cba82'
- release_id='V3-ONETIME-90754fa988384b44bd731e6c3f2a052c'
- release_commit='b59c1bc5a07e867e4a25eb2323b3738936621d5e'
- mode='PaperSameSeriesRebind'
+ repair_commit='d'*40; release_id=$id; release_commit=$writerCommit
+ mode='PaperSameSeriesRebind'; plan_sha256='e'*64; action_sha256=$null
+ stop_receipt_sha256='f'*64; prior_approval_sha256=$priorApproval
 }
-$leaf='PaperSameSeriesRebind-96251439b7ff071d17af7eed1ce3b5a8.request.json'
+$leaf='PaperSameSeriesRebind-'+$priorApproval.Substring(0,32)+'.request.json'
 $nextRepair='f'*40
-Must (Test-V3RoutineRebindRequestRepair $request $leaf $nextRepair) 'PENDING_REQUEST_REUSED'
-Must (-not (Test-V3RoutineRebindRequestRepair $request 'other.request.json' $nextRepair)) 'OTHER_REQUEST_REJECTED'
-$writerCommit=$request.release_commit
+Must (Test-V3RoutineRebindRequestRepair $request $leaf $nextRepair $id $writerCommit) 'PENDING_REQUEST_REUSED'
+Must (-not (Test-V3RoutineRebindRequestRepair $request 'other.request.json' $nextRepair $id $writerCommit)) 'OTHER_REQUEST_REJECTED'
 $request.release_commit='1'*40
-Must (-not (Test-V3RoutineRebindRequestRepair $request $leaf $nextRepair)) 'OTHER_WRITER_REJECTED'
+Must (-not (Test-V3RoutineRebindRequestRepair $request $leaf $nextRepair $id $writerCommit)) 'OTHER_WRITER_REJECTED'
 $request.release_commit=$writerCommit
-$repairCommit=$request.repair_commit
 $request.repair_commit='2'*40
-Must (-not (Test-V3RoutineRebindRequestRepair $request $leaf $nextRepair)) 'OTHER_REPAIR_REJECTED'
-$request.repair_commit=$repairCommit
-$request.release_id='V3-ONETIME-'+('0'*32)
-Must (-not (Test-V3RoutineRebindRequestRepair $request $leaf $nextRepair)) 'OTHER_RELEASE_REJECTED'
+Must (Test-V3RoutineRebindRequestRepair $request $leaf $nextRepair $id $writerCommit) 'OTHER_VALID_REPAIR_PROVENANCE'
+$request.repair_commit='invalid'
+Must (-not (Test-V3RoutineRebindRequestRepair $request $leaf $nextRepair $id $writerCommit)) 'INVALID_REPAIR_REJECTED'
 $request.repair_commit=$nextRepair
-Must (Test-V3RoutineRebindRequestRepair $request $leaf $nextRepair) 'CURRENT_REPAIR_MATCH'
+$request.release_id='V3-ONETIME-'+('0'*32)
+Must (-not (Test-V3RoutineRebindRequestRepair $request $leaf $nextRepair $id $writerCommit)) 'OTHER_RELEASE_REJECTED'
+$request.release_id=$id
+Must (Test-V3RoutineRebindRequestRepair $request $leaf $nextRepair $id $writerCommit) 'CURRENT_REPAIR_MATCH'
 Write-Host 'MISTRAL_OFFLINE_CONTRACT_PASS'

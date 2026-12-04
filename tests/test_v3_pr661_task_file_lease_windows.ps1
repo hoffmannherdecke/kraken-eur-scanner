@@ -150,12 +150,12 @@ $temp=Join-Path $env:RUNNER_TEMP $probeName
 $null=[IO.Directory]::CreateDirectory($temp)
 $service=New-Object -ComObject 'Schedule.Service';$service.Connect()
 $folder=$service.GetFolder('\')
-function Register-Fixture([string]$TaskName,[string]$Executable,[string]$Arguments){
+function Register-Fixture([string]$TaskName,[string]$Executable,[string]$Arguments,[ValidateSet('PT1M','PT10M')][string]$ExecutionTimeLimit='PT1M'){
  if($TaskName -cnotmatch '^PR661-CI-FileLease(Probe)?-[a-f0-9]{32}$'){throw 'CI_TASK_NAME_SCOPE'}
  $d=$service.NewTask(0);$d.Principal.UserId='SYSTEM';$d.Principal.LogonType=5;$d.Principal.RunLevel=1
  $d.Settings.Enabled=$true;$d.Settings.AllowDemandStart=$true
  $d.Settings.DisallowStartIfOnBatteries=$false;$d.Settings.StopIfGoingOnBatteries=$false
- $d.Settings.ExecutionTimeLimit='PT1M'
+ $d.Settings.ExecutionTimeLimit=$ExecutionTimeLimit
  $a=$d.Actions.Create(0);$a.Path=$Executable;$a.Arguments=$Arguments
  return $folder.RegisterTaskDefinition($TaskName,$d,2,'SYSTEM',$null,5,$null)
 }
@@ -372,14 +372,17 @@ try{$null=$f.GetTask('__TASK__').RunEx($null,2,0,$null)}catch{$runEx='DENIED'}
   $scriptFile=Join-Path $operatorRoot ($role+'.ps1');$pidFile=Join-Path $operatorRoot ($role+'.pid')
   $beat=Join-Path $state ('v2r4-paper-'+$role+'-runtime-heartbeat.json')
   $worker=@'
+$ErrorActionPreference='Stop'
 [IO.File]::WriteAllText('__PID__.tmp',[string]$PID)
-[IO.File]::Move('__PID__.tmp','__PID__')
+if([IO.File]::Exists('__PID__')){[IO.File]::Replace('__PID__.tmp','__PID__',[NullString]::Value)}
+else{[IO.File]::Move('__PID__.tmp','__PID__')}
 [IO.File]::WriteAllText('__BEAT__',(@{status='HEALTHY';checked_at_utc=[datetimeoffset]::UtcNow.ToString('o')}|ConvertTo-Json -Compress))
-Start-Sleep -Seconds 120
+# Disposable worker must outlive both bounded restore/aftercare windows.
+Start-Sleep -Seconds 600
 '@
   [IO.File]::WriteAllText($scriptFile,$worker.Replace('__PID__',$pidFile.Replace("'","''")).Replace('__BEAT__',$beat.Replace("'","''")))
   $argsLine='-NoProfile -File "'+$scriptFile+'"'
-  $task=Register-Fixture $n (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') $argsLine
+  $task=Register-Fixture $n (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') $argsLine 'PT10M'
   $null=$task.Run($null)
   for($i=0;$i -lt 40 -and -not [IO.File]::Exists($pidFile);$i++){Start-Sleep -Milliseconds 100}
   if(-not [IO.File]::Exists($pidFile)){throw 'FAIL_FULL_OPERATOR_WORKER_NOT_RUNNING'}
@@ -431,7 +434,7 @@ Start-Sleep -Seconds 120
  }
  $aftercareJob=Start-Job -ArgumentList $state -ScriptBlock {
   param($State)
-  $limit=[datetimeoffset]::UtcNow.AddSeconds(100)
+  $limit=[datetimeoffset]::UtcNow.AddSeconds(420)
   while([datetimeoffset]::UtcNow -lt $limit){
    $present=[IO.File]::Exists((Join-Path $State 'v3-experimental-paper-old-intake-fence.json'))
    $at=[datetimeoffset]::UtcNow.ToString('o')
@@ -538,8 +541,21 @@ Start-Sleep -Seconds 120
  $disposed=$false
  try{$null=$completeSession.mutex.WaitOne(0)}catch [ObjectDisposedException]{$disposed=$true}
  if(-not $disposed){throw 'FAIL_FULL_OPERATOR_MUTEX_NOT_RELEASED'}
- foreach($n in $fullTaskNames){
-  if([string](Get-ScheduledTask -TaskName $n -TaskPath '\').State -cne 'Running'){throw 'FAIL_FULL_OPERATOR_INTAKE_NOT_RESTORED'}
+ foreach($index in @(0,1)){
+  $n=$fullTaskNames[$index]
+  $role=if($index -eq 0){'candidate'}else{'wait'}
+  $task=Get-ScheduledTask -TaskName $n -TaskPath '\' -ErrorAction Stop
+  $info=Get-ScheduledTaskInfo -TaskName $n -TaskPath '\' -ErrorAction Stop
+  $pidFile=Join-Path $operatorRoot ($role+'.pid')
+  $newPid=[int][IO.File]::ReadAllText($pidFile)
+  $workerProcess=Get-CimInstance Win32_Process -Filter ('ProcessId='+$newPid) -ErrorAction Stop
+  Write-Output ('PR661_RESTORED_TASK role='+$role+' state='+$task.State+' enabled='+$task.Settings.Enabled+
+   ' last_result='+$info.LastTaskResult+' old_pid='+$fullDescendants[$index]+' new_pid='+$newPid)
+  if([string]$task.State -cne 'Running' -or -not $task.Settings.Enabled -or
+     $newPid -in $fullDescendants -or $null -eq $workerProcess -or
+     ([string]$workerProcess.CommandLine).IndexOf((Join-Path $operatorRoot ($role+'.ps1')),[StringComparison]::OrdinalIgnoreCase) -lt 0){
+   throw 'FAIL_FULL_OPERATOR_INTAKE_NOT_RESTORED'
+  }
  }
 
  if($ReleaseVariant){

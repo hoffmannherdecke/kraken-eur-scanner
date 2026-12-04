@@ -94,20 +94,22 @@ if($dispatchOutcome -ceq 'abort'){exit 73}
 }
 }
 function Test-V3TerminalForwardContinuation {
+ . (Join-Path $repo 'tools/v3-one-time-paper-same-series.ps1')
  $tokens=$null; $errors=$null
  $entryAst=[System.Management.Automation.Language.Parser]::ParseFile(
   (Join-Path $repo 'tools/v3-paper-operation.ps1'),[ref]$tokens,[ref]$errors)
  if($errors.Count){throw ($errors|Out-String)}
  $branch=$entryAst.Find({param($n)
   $n -is [Management.Automation.Language.IfStatementAst] -and
-  $n.Clauses[0].Item1.Extent.Text.StartsWith('-not $committed -and $stop.value.PSObject.Properties')
+  $n.Clauses[0].Item1.Extent.Text.StartsWith('-not $committed -and (Test-V3RoutineNoRestartStop')
  },$true)
  if($null -eq $branch){throw 'Missing terminal forward continuation'}
  $dispatch=[scriptblock]::Create($branch.Extent.Text)
  $resolutionPassword=[Security.SecureString]::new()
  try{
   $calls=[Collections.Generic.List[string]]::new()
-  function Invoke-V3EntryOperation([string]$Mode,[Security.SecureString]$ContinuationPassword){
+  function Invoke-V3EntryOperation([string]$Mode,[Security.SecureString]$ContinuationPassword,[switch]$ResolvedContinuation){
+   if(-not $ResolvedContinuation){throw 'Forward continuation missing terminal decision'}
    if(-not [object]::ReferenceEquals($resolutionPassword,$ContinuationPassword)){
     throw 'Forward continuation lost the existing credential'
    }
@@ -201,7 +203,10 @@ if($HandoffTimeoutOnly){
  $ast=[System.Management.Automation.Language.Parser]::ParseFile(
   (Join-Path $repo 'tools/v3-one-time-paper-same-series.ps1'),[ref]$tokens,[ref]$errors)
  if($errors.Count){throw ($errors|Out-String)}
- foreach($name in @('Find-V3RoutineNotebookReleaseId','Wait-V3RoutineMarker','Read-V3RoutineSharedBytes')){
+ foreach($name in @('Find-V3RoutineNotebookReleaseId','Wait-V3RoutineMarker','Read-V3RoutineSharedBytes',
+  'Read-V3RoutineCurrentSelectionBytes','Get-V3RoutineCurrentSelection','Read-V3RoutineSelectedRequest',
+  'Write-V3RoutineCurrentSelectionBytes','Assert-V3RoutineCurrentSelectionSuccessor','Publish-V3RoutineCurrentSelection',
+  'Get-V3RoutineSelectedNotebookRelease','ConvertTo-V3RoutineBytes','Write-V3RoutineNewBytes','Test-V3RoutineRebindRequestRepair')){
   $def=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$false)
   if($null -eq $def){throw "Missing function $name"}
   . ([scriptblock]::Create($def.Extent.Text))
@@ -214,6 +219,7 @@ if($HandoffTimeoutOnly){
  function Read-V3ReleaseJson([byte[]]$Bytes,[switch]$ObjectScopedKeys){
   [Text.Encoding]::UTF8.GetString($Bytes) | ConvertFrom-Json
  }
+ function Read-V3ReleaseLocalBytes([string]$Path,[int]$MaxBytes=65536){return ,([IO.File]::ReadAllBytes($Path))}
  function Get-V3RoutineHandoffDirectory([string]$Role,[string]$Id){Join-Path $fixture $Id}
  function Get-V3RoutineRestoreRequestStem {return ''}
  $fixture=Join-Path (Split-Path $repo -Parent) ('R7-HandoffFixture-'+[guid]::NewGuid().ToString('N'))
@@ -257,6 +263,63 @@ if($HandoffTimeoutOnly){
   $record=@{release_id=$id;release_commit=$commit;mode='PaperSameSeriesStop'}|ConvertTo-Json -Compress
   [IO.File]::WriteAllText($request,$record,[Text.UTF8Encoding]::new($false))
   [IO.File]::SetLastWriteTimeUtc($request,[datetime]::UtcNow.AddHours(-2))
+  $current=[ordered]@{kind='V3_ROUTINE_CURRENT_OPERATION_V1';release_id=$id;release_commit=$commit;
+   directory_leaf=$id;request_leaf='PaperSameSeriesStop.request.json';
+   request_sha256=(Get-V3ReleaseSha256 ([IO.File]::ReadAllBytes($request)));stop_reuse=$null}
+  $mirror=Join-Path $fixture 'current-operation.json'
+  # Historical requests without a published selection never choose a peer.
+  try{$null=Find-V3RoutineNotebookReleaseId $commit 1;throw 'Unpublished history selected'}catch{
+   if($_.Exception.Message -cne 'V3_CURRENT_OPERATION_NOT_PUBLISHED_HOLD'){throw}
+  }
+  $foreign='V3-ONETIME-'+('f'*32)
+  $foreignDir=Join-Path $fixture $foreign
+  [void](New-Item -ItemType Directory -Path $foreignDir)
+  [IO.File]::WriteAllText((Join-Path $foreignDir 'PaperSameSeriesStop.request.json'),
+   (@{release_id=$foreign;release_commit=$commit;mode='PaperSameSeriesStop'}|ConvertTo-Json -Compress))
+  $currentBytes=ConvertTo-V3RoutineBytes $current
+  Write-V3RoutineCurrentSelectionBytes $mirror $currentBytes
+  if((Find-V3RoutineNotebookReleaseId $commit 1) -cne $id){throw 'Historical request displaced current selection'}
+  $changed=[ordered]@{};foreach($k in $current.Keys){$changed[$k]=$current[$k]}
+  $changed.request_sha256='0'*64
+  Write-V3RoutineCurrentSelectionBytes $mirror (ConvertTo-V3RoutineBytes $changed)
+  try{$null=Find-V3RoutineNotebookReleaseId $commit 1;throw 'Changed request pin accepted'}catch{
+   if($_.Exception.Message -cne 'V3_ROUTINE_HANDOFF_DIGEST_HOLD'){throw}
+  }
+  Write-V3RoutineCurrentSelectionBytes $mirror $currentBytes
+  if((Find-V3RoutineNotebookReleaseId $commit 1) -cne $id){throw 'Atomic replacement lost operation'}
+  $state=Join-Path $fixture 'State';[void](New-Item -ItemType Directory -Path $state)
+  $localSelection=Join-Path $state 'v3-paper-current-operation.json'
+  Publish-V3RoutineCurrentSelection $state $fixture $share 'PaperSameSeriesStop.request.json' -MigrationOnly
+  $old=Get-V3RoutineCurrentSelection $state
+  if([string]$old.release_id -cne $id){throw 'Local selection did not persist'}
+  # Simulate another operation binding the authority after legacy proof was read.
+  # The final locked publication must refuse even an otherwise valid migration.
+  foreach($migrationDir in @($share,$foreignDir)){
+   try{Publish-V3RoutineCurrentSelection $state $fixture $migrationDir 'PaperSameSeriesStop.request.json' -MigrationOnly;throw 'Migration replaced current operation'}catch{
+    if($_.Exception.Message -cne 'V3_LEGACY_MIGRATION_ALREADY_BOUND_HOLD'){throw}
+   }
+  }
+  if((Get-V3ReleaseSha256 ([IO.File]::ReadAllBytes($localSelection))) -cne (Get-V3ReleaseSha256 $currentBytes) -or
+     (Get-V3ReleaseSha256 ([IO.File]::ReadAllBytes($mirror))) -cne (Get-V3ReleaseSha256 $currentBytes)){throw 'Rejected migration changed authority'}
+  $next=[pscustomobject]@{release_id=$foreign;release_commit=$commit;stop_reuse=$null}
+  try{Assert-V3RoutineCurrentSelectionSuccessor $old $next $state $fixture;throw 'Unresolved operation displaced'}catch{
+   if($_.Exception.Message -cne 'V3_CURRENT_OPERATION_UNRESOLVED_HOLD'){throw}
+  }
+  $link=[pscustomobject]@{release_id=$id;transition_sha256='a'*64;approval_sha256='b'*64;
+   stop_receipt_sha256='c'*64;release_packet_sha256='d'*64}
+  $next.stop_reuse=$link
+  try{Assert-V3RoutineCurrentSelectionSuccessor $old $next $state $fixture;throw 'Missing audit guessed NOT_EXECUTED'}catch{
+   if($_.Exception.Message -cne 'V3_CURRENT_OPERATION_UNRESOLVED_HOLD'){throw}
+  }
+  $terminal=Join-Path $state ($id+'.cas.not-executed.json')
+  [IO.File]::WriteAllText($terminal,(@{kind='V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1';transition_sha256=$link.transition_sha256;
+   approval_sha256=$link.approval_sha256;stop_receipt_sha256=$link.stop_receipt_sha256;release_packet_sha256=$link.release_packet_sha256}|ConvertTo-Json -Compress))
+  Assert-V3RoutineCurrentSelectionSuccessor $old $next $state $fixture
+  $link.approval_sha256='0'*64
+  try{Assert-V3RoutineCurrentSelectionSuccessor $old $next $state $fixture;throw 'Foreign successor STOP accepted'}catch{
+   if($_.Exception.Message -cne 'V3_CURRENT_OPERATION_STOP_LINK_HOLD'){throw}
+  }
+
   $timeout=''
   try{$null=Wait-V3RoutineMarker $share 'PaperSameSeriesStop.ready.json' 1}catch{$timeout=$_.Exception.Message}
   if($timeout -cne 'V3_ROUTINE_HANDOFF_TIMEOUT_NO_REPLAY'){throw "Unexpected wait result $timeout"}
@@ -363,10 +426,11 @@ if($HandoffTimeoutOnly){
 # Execute the actual Resume dispatch after its database transaction, with
 # inert stand-ins for the independently authenticated response and native host.
 function Test-V3RebindResumeDispatch($EntryAst) {
+ . (Join-Path $repo 'tools/v3-one-time-paper-same-series.ps1')
  $authorizationModulePath=Join-Path $repo 'tools/v3-one-time-release-authorization.psm1'
  $branch=$EntryAst.Find({param($n)
   $n -is [Management.Automation.Language.IfStatementAst] -and
-  $n.Clauses[0].Item1.Extent.Text -ceq '$pending.commit -cne $ReleaseCommit'
+  $n.Clauses[0].Item1.Extent.Text -ceq '$pending.resolve_rebind'
  },$true)
  if(-not $branch){throw 'Resume recovery branch missing'}
  $resolutionBlock=$branch.Clauses[0].Item2.Statements | Where-Object {
@@ -374,7 +438,7 @@ function Test-V3RebindResumeDispatch($EntryAst) {
   $_.Extent.Text.Contains('$resolutionPassword.Dispose()')
  }
  $tail=@($resolutionBlock.Body.Statements | Where-Object {
-  $_.Extent.Text.StartsWith('$committed=[string]$result.kind')
+  $_.Extent.Text.StartsWith('Write-Host (''MINIPC: Rebind-Ergebnis geprueft: ''+$outcome)')
  })
  if($tail.Count -ne 1){throw 'Resume recovery dispatch missing'}
  $statements=@($resolutionBlock.Body.Statements | Where-Object {$_.Extent.StartOffset -ge $tail[0].Extent.StartOffset})
@@ -415,10 +479,12 @@ function Test-V3RebindResumeDispatch($EntryAst) {
  }
  $resolutionPassword=$null
  function Invoke-V3EntryOperation([string]$Mode,[Security.SecureString]$ContinuationPassword){$fixture.invoked.Add($Mode)}
- foreach($case in @('NOT_EXECUTED','FAILED_PREDECESSOR','COMMITTED','UNVERIFIED','INTERRUPTED_AFTER_PREPARE')){
-  $stop=[pscustomobject]@{value=[pscustomobject]@{failed_writer_no_restart=($case -ceq 'FAILED_PREDECESSOR')}}
+ foreach($case in @('NOT_EXECUTED','FAILED_PREDECESSOR','CLEAN_STOP','COMMITTED','UNVERIFIED','INTERRUPTED_AFTER_PREPARE')){
+  $stop=[pscustomobject]@{value=[pscustomobject]@{failed_writer_no_restart=($case -ceq 'FAILED_PREDECESSOR');stopped_writer_no_restart=($case -ceq 'CLEAN_STOP')}}
   $prepared=$case -ceq 'INTERRUPTED_AFTER_PREPARE'
   $successor=$case -cin @('COMMITTED','INTERRUPTED_AFTER_PREPARE')
+  $outcome=if($successor){'COMMITTED'}else{'NOT_EXECUTED'}
+  $committed=$outcome -ceq 'COMMITTED'
   $context=[pscustomobject]@{local=$PSScriptRoot;readerpin=('f'*64);chain=@{phases=$rows}}
   $result=[pscustomobject]@{kind=$(if($successor){'V3_SAME_SERIES_RUNTIME_REBIND_V1'}else{'V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1'});
    transition_sha256=('1'*64);approval_sha256=('2'*64);stop_receipt_sha256=('3'*64);release_packet_sha256=('4'*64)}
@@ -433,6 +499,7 @@ function Test-V3RebindResumeDispatch($EntryAst) {
   $expected=switch($case){
    'NOT_EXECUTED' {'PaperSameSeriesRestore'}
    'FAILED_PREDECESSOR' {'Update'}
+   'CLEAN_STOP' {'Update'}
    'COMMITTED' {'PaperSameSeriesPrepareStart|PaperActivate'}
    'INTERRUPTED_AFTER_PREPARE' {'PaperActivate'}
    'UNVERIFIED' {''}
@@ -440,6 +507,7 @@ function Test-V3RebindResumeDispatch($EntryAst) {
   $expectedRequests=switch($case){
    'UNVERIFIED' {'PaperSameSeriesRestore'}
    'FAILED_PREDECESSOR' {''}
+   'CLEAN_STOP' {''}
    default {$expected}
   }
   if(($fixture.invoked -join '|') -cne $expected -or
@@ -455,6 +523,21 @@ function Test-V3RebindResumeDispatch($EntryAst) {
 # Feed recorded and interrupted transitions through the same continuation
 # selector used by local markers and by the signed Cloud readback.
 function Test-V3EntryResumeSelection($entryAst) {
+ $resolve=@($entryAst.FindAll({param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and
+  $n.Left.Extent.Text -ceq '$resolveRebind'},$true))
+ if($resolve.Count -ne 1){throw 'V3_ENTRY_RESOLUTION_SELECTOR_MISSING'}
+ $decision=[scriptblock]::Create($resolve[0].Extent.Text+'; $resolveRebind')
+ foreach($sameCommit in @($true,$false)){
+  $ReleaseCommit='a'*40
+  $originalCommit=if($sameCommit){$ReleaseCommit}else{'b'*40}
+  foreach($stopped in @($true,$false)){
+   foreach($casAttempted in @($true,$false)){
+    if((& $decision) -ne ($stopped -and $casAttempted)){
+     throw ('V3_ENTRY_RESOLUTION_SELECTION_DRIFT: sameCommit='+$sameCommit)
+    }
+   }
+  }
+ }
  $resume=@($entryAst.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
   $n.Name -ceq 'Get-V3EntryCommittedResumePhase'},$true))
  if($resume.Count -ne 1){throw 'V3_ENTRY_RESUME_SELECTOR_MISSING'}
@@ -475,29 +558,120 @@ function Test-V3EntryResumeSelection($entryAst) {
   if($before){$plan | Add-Member NoteProperty previous_stop_reuse $before}
   $records[(Join-Path (Join-Path $repo ('Staging/V3Routine-'+$id)) 'precommit.json')]=$plan
   $records[$base+'.same-series.stop.attempted.json']=@{approval_sha256=$pin;operation_commit=$plan.repo_sha;operation_precommit_sha256=$pin}
-  $records[$base+'.same-series.stop.completed.json']=@{fixture_pin=$pin;release_id=$id;kind='V3_SAME_SERIES_STOP_ORIGINALHOST_V1';
+  $records[$base+'.same-series.stop.completed.json']=[pscustomobject]@{fixture_pin=$pin;release_id=$id;kind='V3_SAME_SERIES_STOP_ORIGINALHOST_V1';
    state='DISABLED_NO_WRITER_PROCESS';failed_writer_no_restart=$true;series_id='paper';previous_fence_sha256='f'*64;
    previous_writer_action_sha256='e'*64;disabled_writer_xml_sha256='a'*64;transition_sha256=$pin;release_packet_sha256=$pin;stop_approval_sha256=$pin}
   $before=@{release_id=$id;transition_sha256=$pin;release_packet_sha256=$pin;stop_receipt_sha256=$pin;approval_sha256=$pin}
   $records[$base+'.cas.attempted.json']=$before+@{state='DISPATCH_UNKNOWN'}
   $records[$base+'.cas.not-executed.json']=$before+@{kind='V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1';series_id='paper'}
  }
+ # Fixture represents the separately authenticated successor STOP reader.
+ $signed=@{}
+ for($i=1;$i -lt $ids.Count;$i++){
+  $link=$records[(Join-Path (Join-Path $repo ('Staging/V3Routine-'+$ids[$i])) 'precommit.json')].previous_stop_reuse
+  $signed[$ids[$i]]=$link.Clone()
+ }
+ $proof={param($successor,$link)
+  if(-not $signed.ContainsKey($successor)){throw 'V3_LEGACY_STOP_READER_MISSING_HOLD'}
+  foreach($field in @('release_id','transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+   if($signed[$successor][$field] -cne $link[$field]){throw 'V3_LEGACY_STOP_READER_BINDING_HOLD'}
+  }
+ }
  $order=@($ids[2],$ids[0],$ids[3],$ids[1])
- if((Get-V3RoutineStopChainTip $order $state) -cne $ids[3]){throw 'Wrong Resume chain tip'}
+ if((Get-V3RoutineLegacyStopTip $order $state $proof) -cne $ids[3]){throw 'Wrong Resume chain tip'}
+ # Reproduce the actual S1 evidence shape: the earlier consumed attempt
+ # lacks a local terminal receipt, the next has one, and the tip is unknown.
+ # This is selection only; independent signed Cloud resolution remains required.
+ $oldTerminal=(Join-Path $state $ids[0])+'.cas.not-executed.json'
+ $tipTerminal=(Join-Path $state $ids[3])+'.cas.not-executed.json'
+ $records.Remove($oldTerminal)
+ $records.Remove($tipTerminal)
+ if((Get-V3RoutineLegacyStopTip $order $state $proof) -cne $ids[3]){throw 'Wrong interrupted chain tip'}
+ $saved=$signed[$ids[1]];$signed.Remove($ids[1])
+ try{$null=Get-V3RoutineLegacyStopTip $order $state $proof;throw 'Accepted missing signed successor proof'}catch{if($_.Exception.Message -cne 'V3_LEGACY_STOP_READER_MISSING_HOLD'){throw}}
+ $signed[$ids[1]]=$saved
+ # Exclusion of an older linked original from the candidate list must
+ # not invalidate its exact STOP lineage, nor hide a conflicting receipt.
+ if((Get-V3RoutineLegacyStopTip @($ids[3],$ids[1]) $state $proof) -cne $ids[3]){throw 'Filtered ancestor lost exact lineage'}
+ $runningTask=[pscustomobject]@{State='Running';Settings=[pscustomobject]@{Enabled=$true}}
+ $readyTask=[pscustomobject]@{State='Ready';Settings=[pscustomobject]@{Enabled=$true}}
+ $disabledTask=[pscustomobject]@{State='Disabled';Settings=[pscustomobject]@{Enabled=$false}}
+ $cleanHb=[pscustomobject]@{status='STOPPED_BY_OPERATOR';cycle_status='ROUTINE_STOP_JOURNAL_ACK_DRAINED';operating_level=0}
+ $failedHb=[pscustomobject]@{status='HOLD';cycle_status='HOLD_FIXTURE';operating_level=4}
+ $ok=[pscustomobject]@{LastTaskResult=0};$err=[pscustomobject]@{LastTaskResult=1}
+ foreach($sample in @(
+  @{task=$runningTask;info=$ok;hb=$cleanHb;count=1;expected='RUNNING'},
+  @{task=$readyTask;info=$ok;hb=$cleanHb;count=0;expected='STOPPED'},
+  @{task=$readyTask;info=$err;hb=$failedHb;count=0;expected='FAILED'},
+  @{task=$disabledTask;info=$err;hb=$failedHb;count=0;expected='TRANSITION_STOPPED'}
+ )){if((Get-V3RoutineObservedWriterState $sample.task $sample.info $sample.hb $sample.count) -cne $sample.expected){throw 'Writer state classifier drift'}}
+ try{$null=Get-V3RoutineObservedWriterState $readyTask $ok $failedHb 0;throw 'Accepted unproven STOP'}catch{if($_.Exception.Message -cne 'V3_ROUTINE_WRITER_TERMINAL_STATE_UNPROVEN_HOLD'){throw}}
+ $priorApproval='b'*64
+ $request=[pscustomobject]@{release_id=$ids[3];release_commit='a'*40;repair_commit='c'*40;
+  mode='PaperSameSeriesRebind';plan_sha256='d'*64;action_sha256=$null;stop_receipt_sha256='e'*64;
+  prior_approval_sha256=$priorApproval}
+ $leaf='PaperSameSeriesRebind-'+$priorApproval.Substring(0,32)+'.request.json'
+ if(-not (Test-V3RoutineRebindRequestRepair $request $leaf ('f'*40) $ids[3] ('a'*40))){throw 'Bound request rejected after repair version change'}
+ if(Test-V3RoutineRebindRequestRepair $request ('PaperSameSeriesRebind-'+('a'*32)+'.request.json') ('f'*40) $ids[3] ('a'*40)){throw 'Unbound request name accepted'}
+ $request.stop_receipt_sha256='invalid'
+ if(Test-V3RoutineRebindRequestRepair $request $leaf ('f'*40) $ids[3] ('a'*40)){throw 'Invalid STOP pin accepted'}
+ $terminal=$records[(Join-Path $state $ids[2])+'.cas.not-executed.json']
+ $savedTerminalPin=$terminal.approval_sha256
+ $terminal.approval_sha256='0'*64
+ try{$null=Get-V3RoutineLegacyStopTip $order $state $proof;throw 'Accepted mismatched terminal receipt'}catch{if($_.Exception.Message -cne 'V3_STOP_CHAIN_BINDING_HOLD'){throw}}
+ $terminal.approval_sha256=$savedTerminalPin
  $commitPath=(Join-Path $state $ids[0])+'.cas.returned.json'
  $records[$commitPath]=@{}
- try{$null=Get-V3RoutineStopChainTip $order $state;throw 'Accepted conflicting CAS'}catch{if($_.Exception.Message -cne 'V3_STOP_CHAIN_OUTCOME_HOLD'){throw}}
+ try{$null=Get-V3RoutineLegacyStopTip $order $state $proof;throw 'Accepted conflicting CAS'}catch{if($_.Exception.Message -cne 'V3_STOP_CHAIN_OUTCOME_HOLD'){throw}}
  $records.Remove($commitPath)
  $plan.previous_stop_reuse.approval_sha256='0'*64
- try{$null=Get-V3RoutineStopChainTip $order $state;throw 'Accepted changed STOP binding'}catch{if($_.Exception.Message -cne 'V3_STOP_CHAIN_BINDING_HOLD'){throw}}
+ try{$null=Get-V3RoutineLegacyStopTip $order $state $proof;throw 'Accepted changed STOP binding'}catch{if($_.Exception.Message -cne 'V3_STOP_CHAIN_BINDING_HOLD'){throw}}
+ $runtimeA=[pscustomobject]@{repo_sha='a'*40;bundle_sha256='a'*64;strategy_sha256='b'*64;manifest_sha256='c'*64}
+ $runtimeB=[pscustomobject]@{repo_sha='d'*40;bundle_sha256='d'*64;strategy_sha256='e'*64;manifest_sha256='f'*64}
+ $transition=[pscustomobject]@{kind='V3_SAME_SERIES_RUNTIME_TRANSITION_V1';series_id='PAPER-V3-20261124T140152Z';previous=$runtimeA;next=$runtimeB}
+ $epoch='V3CAS-AUDIT-'+('a'*32)
+ $binding=@{transition_sha256='a'*64;approval_sha256='b'*64;stop_receipt_sha256='c'*64;release_packet_sha256='d'*64}
+ if((Get-V3SameSeriesCasOutcome $binding $null $transition $epoch) -cne 'DISPATCH_UNKNOWN'){throw 'Missing audit guessed terminal'}
+ $casBase=Join-Path $state 'exact-cas-fixture'
+ if((Get-V3SameSeriesRecordedCas $casBase $binding $transition $epoch).outcome -cne 'NO_ATTEMPT'){throw 'Absent CAS drift'}
+ $records[$casBase+'.cas.attempted.json']=$binding+@{state='DISPATCH_UNKNOWN'}
+ if((Get-V3SameSeriesRecordedCas $casBase $binding $transition $epoch).outcome -cne 'DISPATCH_UNKNOWN'){throw 'Missing local CAS guessed terminal'}
+ $returned=$casBase+'.cas.returned.json';$negative=$casBase+'.cas.not-executed.json'
+ $records[$returned]=[pscustomobject]($binding+@{kind='V3_SAME_SERIES_RUNTIME_REBIND_V1';epoch_id=$epoch;series_id=$transition.series_id;previous=$runtimeA;next=$runtimeB})
+ if((Get-V3SameSeriesRecordedCas $casBase $binding $transition $epoch).outcome -cne 'COMMITTED'){throw 'Recorded CAS drift'}
+ $records[$negative]=[pscustomobject]($binding+@{kind='V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1';epoch_id=$epoch;series_id=$transition.series_id;previous=$runtimeA;next=$runtimeB})
+ try{$null=Get-V3SameSeriesRecordedCas $casBase $binding $transition $epoch;throw 'Accepted conflicting terminal files'}catch{if($_.Exception.Message -cne 'V3_REBIND_RECORDED_CAS_CONFLICT_HOLD'){throw}}
+ $records.Remove($returned)
+ if((Get-V3SameSeriesRecordedCas $casBase $binding $transition $epoch).outcome -cne 'NOT_EXECUTED'){throw 'Recorded negative CAS drift'}
+ $records[$negative].approval_sha256='0'*64
+ try{$null=Get-V3SameSeriesRecordedCas $casBase $binding $transition $epoch;throw 'Accepted foreign terminal'}catch{if($_.Exception.Message -cne 'V3_REBIND_OUTCOME_BINDING_HOLD'){throw}}
+ $records.Remove($negative)
+
+ foreach($sample in @(
+  @{kind='V3_SAME_SERIES_RUNTIME_REBIND_V1';outcome='COMMITTED'},
+  @{kind='V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1';outcome='NOT_EXECUTED'}
+ )){
+  $receipt=[pscustomobject]($binding+@{kind=$sample.kind;epoch_id=$epoch;series_id=$transition.series_id;previous=$runtimeA;next=$runtimeB})
+  if((Get-V3SameSeriesCasOutcome $binding $receipt $transition $epoch) -cne $sample.outcome){throw 'CAS outcome drift'}
+  foreach($field in $binding.Keys){
+   $saved=$receipt.$field;$receipt.$field='0'*64
+   try{$null=Get-V3SameSeriesCasOutcome $binding $receipt $transition $epoch;throw 'Accepted foreign CAS receipt'}catch{if($_.Exception.Message -cne 'V3_REBIND_OUTCOME_BINDING_HOLD'){throw}}
+   $receipt.$field=$saved
+  }
+  $receipt.epoch_id='V3CAS-AUDIT-'+('b'*32)
+  try{$null=Get-V3SameSeriesCasOutcome $binding $receipt $transition $epoch;throw 'Accepted foreign CAS epoch'}catch{if($_.Exception.Message -cne 'V3_REBIND_OUTCOME_CONTEXT_HOLD'){throw}}
+ }
  $same=@('same-series.stop.attempted','same-series.stop.completed','cas.attempted')
  $initial=@('stop.attempted','stop.completed','cas.attempted')
  foreach($case in @(
-  @{markers=$same;expected='PaperSameSeriesPrepareStart'},
+  @{markers=$same;expected=''},
+  @{markers=$same+@('cas.returned');expected='PaperSameSeriesPrepareStart'},
   @{markers=$same+@('cas.returned','same-series.prepare.attempted','same-series.prepare.completed');expected='PaperActivate'},
   @{markers=$same+@('same-series.prepare.attempted');expected=''},
   @{markers=$same+@('activate.attempted');expected=''},
-  @{markers=$initial;expected='PaperActivate'},
+  @{markers=$initial;expected=''},
+  @{markers=$initial+@('cas.returned');expected='PaperActivate'},
+  @{markers=$same+@('cas.returned','cas.not-executed');expected=''},
   @{markers=$initial+@('same-series.stop.completed');expected=''},
   @{markers=$initial+@('rollback.attempted');expected=''},
   @{markers=@('stop.attempted','stop.completed','cas.returned');expected=''}
@@ -506,12 +680,70 @@ function Test-V3EntryResumeSelection($entryAst) {
   if([string]$selected -cne $case.expected){throw ('V3_ENTRY_RESUME_SELECTOR_DRIFT '+($case.markers -join ','))}
  }
 }
+# Native PowerShell exercise of the one-time prepared-state selection, with
+# original-byte/CMS and host-access boundaries replaced by inert fixtures.
+function Test-V3LegacyPreparedMigration {
+ . (Join-Path $repo 'tools/v3-one-time-paper-same-series.ps1')
+ $state=Join-Path $repo 'State'
+ $id='V3-ONETIME-'+('a'*32);$base=Join-Path $state $id
+ $series='PAPER-V3-20261124T140152Z';$epoch='V3CAS-AUDIT-'+('a'*32)
+ $fixture=@{current=$null;scans=0;published=0}
+ $records=@{}
+ $runtimeA=[pscustomobject]@{repo_sha='a'*40;bundle_sha256='a'*64;strategy_sha256='b'*64;manifest_sha256='c'*64}
+ $runtimeB=[pscustomobject]@{repo_sha='d'*40;bundle_sha256='d'*64;strategy_sha256='e'*64;manifest_sha256='f'*64}
+ $transition=[pscustomobject]@{kind='V3_SAME_SERIES_RUNTIME_TRANSITION_V1';series_id=$series;previous=$runtimeA;next=$runtimeB}
+ $binding=@{transition_sha256='a'*64;approval_sha256='b'*64;stop_receipt_sha256='c'*64;release_packet_sha256='d'*64}
+ $records[$base+'.cas.attempted.json']=$binding+@{state='DISPATCH_UNKNOWN'}
+ $records[(Join-Path $state 'v3-paper-single-writer-heartbeat.json')]=@{series_id=$series}
+ $records[(Join-Path $state 'fence.json')]=@{fixture_pin='f'*64}
+ $post=[pscustomobject]@{binding=$binding;plan=[pscustomobject]@{series_id=$series}}
+ $share=Join-Path (Join-Path $repo 'handoff') $id
+ $context=[pscustomobject]@{commit=$runtimeB.repo_sha;share=$share;transition=$transition;old=[pscustomobject]@{cas_epoch=[pscustomobject]@{epoch_id=$epoch}}}
+ $receipt=[pscustomobject]($binding+@{series_id=$series;fixture_pin='b'*64;preparation_approval_sha256='c'*64;
+  native_task_action_sha256='a'*64;disabled_writer_xml_sha256='e'*64;fence_sha256='f'*64})
+ $records[$base+'.same-series.prepare.attempted.json']=@{approval_sha256=$receipt.preparation_approval_sha256;transition_sha256=$receipt.transition_sha256}
+ $records[$base+'.same-series.prepare.completed.json']=$receipt
+ $writer=[pscustomobject]@{State='Disabled';Settings=[pscustomobject]@{Enabled=$false};Actions=@([pscustomobject]@{Arguments=(' -I -B fixture --runtime-spec "C:\Users\ADMIN\Trading\Staging\V3Routine-'+$id+'\runtime-spec.json"')})}
+ function Get-V3RoutineCurrentSelection($State){return $fixture.current}
+ function Get-V3SameSeriesWriterProcesses {}
+ function Get-V3PaperTaskActionSha256($Action){return 'a'*64}
+ function Get-V3PaperFencePath {return Join-Path $state 'fence.json'}
+ function Read-V3ReleaseLocalBytes($Path){if(-not $records.ContainsKey($Path)){throw 'FIXTURE_MISSING'};return $records[$Path]}
+ function Read-V3ReleaseJson([switch]$ObjectScopedKeys,$Value){return $Value}
+ function Get-V3ReleaseSha256($Value){if($Value -is [byte[]]){return 'e'*64};return $Value.fixture_pin}
+ function Export-ScheduledTask($TaskPath,$TaskName){return 'fixture-xml'}
+ function Get-ChildItem($LiteralPath,[switch]$File,$Filter){$fixture.scans++}
+ function Read-V3RoutineBoundStopContext($State,$SelectedId){
+  if($SelectedId -cne $id){throw 'FIXTURE_WRONG_TASK_ID'}
+  return [pscustomobject]@{context=$context;base=$base}
+ }
+ function Get-V3RoutinePostcommit($C){return $post}
+ function Get-V3RoutinePrepared($C,$Post){return [pscustomobject]@{receipt=$receipt;sha='b'*64}}
+ function Read-V3RoutineSharedBytes($Dir,$Leaf){if($Leaf -cne 'cas.returned.json'){throw 'FIXTURE_WRONG_SHARED_LEAF'};return $records[$base+'.cas.returned.json']}
+ function Test-Path($LiteralPath,$PathType){return $records.ContainsKey($LiteralPath)}
+ function Assert-V3SameSeriesWriterDisabled {}
+ function Assert-V3PaperFence($Context,$Phases) {}
+ function Publish-V3RoutineCurrentSelection($State,$Parent,$Dir,$Leaf,[switch]$MigrationOnly){
+  if(-not $MigrationOnly -or $Dir -cne $share -or $Leaf -cne 'handoff.ready.json'){throw 'FIXTURE_WRONG_SELECTION'}
+  $fixture.published++;$fixture.current=[pscustomobject]@{release_id=$id;release_commit=$runtimeB.repo_sha}
+ }
+ try{$null=Initialize-V3RoutineLegacyStoppedSelection $state $writer;throw 'Accepted unknown prepared CAS'}catch{if($_.Exception.Message -cne 'V3_LEGACY_PREPARED_CAS_HOLD'){throw}}
+ $records[$base+'.cas.returned.json']=[pscustomobject]($binding+@{kind='V3_SAME_SERIES_RUNTIME_REBIND_V1';epoch_id=$epoch;series_id=$series;previous=$runtimeA;next=$runtimeB;fixture_pin='c'*64})
+ $receipt.native_task_action_sha256='0'*64
+ try{$null=Initialize-V3RoutineLegacyStoppedSelection $state $writer;throw 'Accepted wrong task action'}catch{if($_.Exception.Message -cne 'V3_LEGACY_PREPARED_ORIGINAL_HOLD'){throw}}
+ $receipt.native_task_action_sha256='a'*64
+ if($fixture.published){throw 'Published unresolved legacy operation'}
+ if((Initialize-V3RoutineLegacyStoppedSelection $state $writer).release_id -cne $id -or $fixture.published -ne 1){throw 'Prepared migration did not bind original'}
+ $scans=$fixture.scans
+ if((Initialize-V3RoutineLegacyStoppedSelection $state $writer).release_id -cne $id -or $fixture.scans -ne $scans -or $fixture.published -ne 1){throw 'Persisted migration enumerated history again'}
+}
 if($ResumeSelectionOnly){
  $tokens=$null;$errors=$null
  $entryAst=[Management.Automation.Language.Parser]::ParseFile(
   (Join-Path $repo 'tools/v3-paper-operation.ps1'),[ref]$tokens,[ref]$errors)
  if(@($errors).Count){throw 'V3_ENTRY_RESUME_PARSE_FAILED'}
  Test-V3EntryResumeSelection $entryAst
+ Test-V3LegacyPreparedMigration
  Test-V3RebindResumeDispatch $entryAst
  Write-Output 'V3_ENTRY_RESUME_SELECTION_OFFLINE_PASS'
  return
@@ -557,6 +789,7 @@ if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-Stri
 
 }
 Test-V3EntryResumeSelection $entryAst
+Test-V3LegacyPreparedMigration
 Test-V3RebindResumeDispatch $entryAst
 Test-V3NotebookDispatch
 # Actual native read-only observation identity checks. No host calls.
