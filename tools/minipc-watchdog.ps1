@@ -472,6 +472,12 @@ try {
       }
       $writerDetail="local task/process/heartbeat match="+$ok+" age_sec="+[math]::Round($age,1)
       if($null -ne $level){$writerDetail+=" operating_level="+$level}
+      if($level -eq 3 -and $h.PSObject.Properties["failure_detail"] -and
+          $null -ne $h.failure_detail -and $h.failure_detail.PSObject.Properties["kind"] -and
+          $h.failure_detail.PSObject.Properties["reported_code"] -and $h.failure_detail.kind -ceq "V3_CYCLE_RESTRICTION_V1" -and
+          [string]$h.failure_detail.reported_code -cmatch '^[A-Z0-9_]{1,100}$'){
+        $writerDetail+=" cycle_failure="+[string]$h.failure_detail.reported_code
+      }
       if($ok){$localV3WriterFault=$false}
       elseif($writerBound -and $level -eq 3){
         if($h.status -ceq "DEGRADED_AUTHORITY_READ"){
@@ -1062,7 +1068,8 @@ try {
         -not [bool]$s.guardrails.real_money_actions
       )
       $detail = ("status=" + $s.status + " age_sec=" + $ageSec + " restarted=" + (($s.restarted | ForEach-Object { $_ }) -join ","))
-      # Display evidence only: never change existing health severity, task actions or fence.
+      # The expected committed fence is not a fault. Only the exact existing
+      # classifier plus the independent current writer check can clear this check.
       # Exact complete original report required; partial/foreign/old reports cannot clear a warning.
       $regular = @("CryptoMiniPC-KrakenCanary","CryptoMiniPC-KrakenUniverse","CryptoMiniPC-AltradyTrigger","CryptoMiniPC-V2R4WSShadow","CryptoMiniPC-V2R4ShadowOutcomes","CryptoMiniPC-V2R4ShadowCloudSync","CryptoMiniPC-V2R4PaperLifecycle","CryptoMiniPC-V2R4PaperCloudSync","CryptoMiniPC-StatusSync")
       $protected = @("CryptoMiniPC-V2R4PaperCandidates","CryptoMiniPC-V2R4PaperWait")
@@ -1110,7 +1117,10 @@ try {
         $archived = @($s.tasks | Where-Object { $_.task -ceq "CryptoMiniPC-V3H3Shadow001" })
         if ($archived.Count -ne 1 -or $archived[0].action -cne "ARCHIVED_BASELINE_NOT_RESTARTED") { $fenceOnly = $false; $fenceEvidence = $false }
       }
-      if ($fenceOnly) { $detail += " classification=EXPECTED_V3_FENCE_ONLY_V1" }
+      if ($fenceOnly) {
+        $detail += " classification=EXPECTED_V3_FENCE_ONLY_V1"
+        $ok = ($checks.Contains("v3_paper_single_writer") -and $checks["v3_paper_single_writer"].ok -eq $true)
+      }
       elseif ($fenceEvidence -and $otherRegularHealthy -and $fenceResearchDelay) { $detail += " classification=EXPECTED_V3_FENCE_WITH_RESEARCH_DELAY_V1" }
       $currentFenceViolation = (
         $s.kind -ceq "MINIPC_RUNTIME_SUPERVISOR_V1" -and $s.schema_version -eq 1 -and

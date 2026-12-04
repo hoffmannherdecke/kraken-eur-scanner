@@ -3108,10 +3108,14 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # WAIT candidates. The captured original survives task restart.
                     # A slow scanner or ACK must not start more optional work
                     # after the existing position quote-freshness ceiling.
+                    # Preserve the first actual intake restriction before optional
+                    # follow-up progress replaces the cycle's display status.
+                    first_cycle_failure = cycle_status if not scanner_ready else None
                     if pending and protection_ok and not sweep_quotes_fresh(sweep):
                         protection_ok = False
                         scanner_ready = False
                         cycle_status = "POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD"
+                        first_cycle_failure = first_cycle_failure or cycle_status
                     if pending and protection_ok:
                         cid = min(pending, key=lambda item: (checked.get(item, 0), item))
                         path = _scanner_candidate_capture(capture_dir, series_id, cid)
@@ -3130,6 +3134,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         # model or changing its immutable journal.
                         checked[cid] = time.monotonic()
                         if status == "FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE":
+                            first_cycle_failure = first_cycle_failure or status
                             cycle_status = status
                         elif deferred:
                             cycle_status = "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL"
@@ -3164,7 +3169,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                                     publish("STOPPED_BY_OPERATOR", "ROUTINE_STOP_JOURNAL_ACK_DRAINED")
                                     return
                     publish("DEGRADED_FOLLOWUP_SOURCE" if cycle_status == "FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE" else
-                            "HEALTHY" if scanner_ready else "DEGRADED_SCANNER_INPUT", cycle_status)
+                            "HEALTHY" if scanner_ready else "DEGRADED_SCANNER_INPUT", cycle_status,
+                            failure_detail={"kind": "V3_CYCLE_RESTRICTION_V1",
+                                            "reported_code": first_cycle_failure or cycle_status}
+                            if first_cycle_failure is not None or not scanner_ready else None)
                     # Only a successfully completed, freshly authorized cycle
                     # resets the consecutive temporary-failure backoff.
                     owner_retry_attempt = 0

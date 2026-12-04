@@ -2177,7 +2177,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         env["publish"]("HOLD")
         self.assertEqual(rows[-1]["operating_level"], 4)
 
-    def exercise_loop(self, outcomes, expect_effect=False):
+    def exercise_loop(self, outcomes, expect_effect=False, cycle_case=None):
         from datetime import timedelta
         class StopAfterProof(BaseException):
             pass
@@ -2223,21 +2223,48 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 return dict(kind="V3_NATIVE_ONE_OWNER_POST_CAS_ORIGINALHOST_READBACK_V1",
                             runtime_lease=lease)
 
+            candidate = {"candidate_id": "fixture-pending"}
+            cycle_rows = []
+            if cycle_case:
+                launcher._scanner_candidate_capture(capture, spec["series_id"], candidate["candidate_id"]).write_text(json.dumps(candidate))
+                (root / "State/v2r4-ws-shadow-heartbeat.json").write_text(json.dumps({
+                    "kind": "V2R4_WS_SHADOW_HEARTBEAT_V1", "status": "HEALTHY",
+                    "paper_only": True, "real_money_actions": False, "checked_at_utc": now.isoformat()}))
+
             def inventory(*unused):
                 trace.append(("inventory", clock[0]))
-                return dict(seen=set(), research_pending=set(), positions=[],
+                return dict(seen=set(), research_pending={candidate["candidate_id"]} if cycle_case else set(), positions=[],
                             conflicts=[], pending_trade_event_ids=[],
                             acked_without_local=[])
+
+            def scanner_input(**kwargs):
+                if cycle_rows:
+                    return None
+                if cycle_case == "scanner_failure":
+                    raise OSError("fixture scanner input unavailable")
+                return {"candidate_id": "fixture-expired"}, {}
 
             def dispatch(**kwargs):
                 kwargs["originalhost_release_readback"]()
                 trace.append(("phase_effect", clock[0]))
+                if cycle_case:
+                    if kwargs.get("position_sweep"):
+                        return dict(position_checks_complete=True, new_intake_allowed_before_recheck=True, positions=[])
+                    if kwargs["phase"] == "CLOUD_RECEIPT_ACK":
+                        return dict(status="NO_UNSYNCED_V3_RECEIPTS", count=0)
+                    if kwargs["phase"] == "FIRST_SCANNER_MODEL_P4":
+                        return dict(status="FIRST_SCANNER_RULE_OR_SOURCE_INCOMPLETE_HOLD")
+                    return dict(status="NONCANARY_FOLLOWUP_HOLD_MODEL_NOT_FINAL_NO_AUTOMATIC_SPEND_OR_FOLLOWUP")
                 raise StopAfterProof()
 
             def publish(path, payload):
                 if payload.get("kind") == "V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1":
                     statuses.append((payload["status"], payload.get("cycle_status")))
                     path.write_text(json.dumps(payload), encoding="utf-8")
+                    if cycle_case and payload.get("cycle_status") == "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL":
+                        cycle_rows.append(payload)
+                        if len(cycle_rows) == 2:
+                            raise StopAfterProof()
                 elif payload.get("kind") == "V3_ORIGINALHOST_LOCAL_ERROR_V2":
                     path.write_text(json.dumps(payload), encoding="utf-8")
 
@@ -2253,6 +2280,10 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             stack.enter_context(patch.object(launcher.time, "monotonic", lambda: clock[0]))
             stack.enter_context(patch.object(launcher.time, "sleep",
                                             lambda seconds: clock.__setitem__(0, clock[0]+seconds)))
+            if cycle_case:
+                stack.enter_context(patch.object(launcher, "prepare_next_scanner_input", scanner_input))
+                stack.enter_context(patch.object(launcher, "_scanner_expiry_is_durable", return_value=cycle_case == "expired"))
+                stack.enter_context(patch.object(launcher, "_PAPER_ECONOMICS_SOURCES", {}, create=True))
             expected = StopAfterProof if expect_effect else launcher._OriginalhostReadbackHold
             with self.assertRaises(expected) as caught:
                 launcher._run_repeated_paper(args=object(), spec=spec,
@@ -2267,7 +2298,24 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 self.assertIsNone(error["retry_at_utc"])
                 if "late" in outcomes:
                     self.assertEqual(error["native"], outcomes[0].native_diagnostics)
+            if cycle_case:
+                self.assertEqual(len(cycle_rows), 2)
+                first, recovered = cycle_rows
+                self.assertEqual(first["status"], "DEGRADED_SCANNER_INPUT" if cycle_case == "scanner_failure" else "HEALTHY")
+                if cycle_case == "scanner_failure":
+                    self.assertEqual(first["failure_detail"]["reported_code"], "HOLD_ORIGINAL_SCANNER_INPUT")
+                else:
+                    self.assertNotIn("failure_detail", first)
+                self.assertEqual(recovered["status"], "HEALTHY")
+                self.assertNotIn("failure_detail", recovered)
+                self.assertIn("position_sweep_completed_at_utc", recovered["work_progress"])
+                self.assertIn("ack_cycle_completed_at_utc", recovered["work_progress"])
         return trace, statuses, calls, clock[0]
+
+    def test_cycle_restriction_retained_and_recovered_without_restart(self):
+        for case in ("scanner_failure", "expired"):
+            with self.subTest(case=case):
+                self.exercise_loop(["ok"] * 12, expect_effect=True, cycle_case=case)
 
     def test_staggered_restarts_require_full_fresh_readback_before_effect(self):
         trace, statuses, calls, elapsed = self.exercise_loop(
