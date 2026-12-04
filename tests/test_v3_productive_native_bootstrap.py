@@ -383,8 +383,14 @@ class OriginalScannerTests(unittest.TestCase):
             args = dict(source=source, series_id="PAPER-V3-20261108T153400Z",
                         series_started=observed - timedelta(minutes=8), seen=set(),
                         attempted=attempted, clock=lambda: observed, read_json=native._bounded_release_json)
+            def evidence_with_reads(*unused, loader, **kw):
+                for interval in (1, 5, 15):
+                    loader("SCOREUR", interval)
+                return {"pit": "fixture"}
+            budgets = []
+            args["before_public_read"] = budgets.append
             with patch.object(scanner, "http_json", return_value=pairs) as fetch, \
-                 patch.object(scanner, "fetch_public_entry_evidence", return_value={"pit": "fixture"}), \
+                 patch.object(scanner, "fetch_public_entry_evidence", side_effect=evidence_with_reads), \
                  patch.object(scanner, "kraken_ticker", return_value={"ask": 1.0}), \
                  patch.object(scanner, "verified_spot_metadata", return_value={"status": "online"}), \
                  patch.object(scanner, "plan_writer_preflight") as plan:
@@ -403,7 +409,23 @@ class OriginalScannerTests(unittest.TestCase):
                 self.assertEqual(plan.call_args.kwargs["market_observations"]["SCOR/EUR"]["entry_evidence"],
                                  {"pit": "fixture"})
                 self.assertIsNone(scanner.prepare_next_scanner_input(**args))
-                fetch.assert_called_once()
+                self.assertEqual(fetch.call_count, 4)
+                self.assertEqual(budgets, [10.5, 10.5, 10.5, 10.5, 31.5])
+                # A deferred read must never run the ticker or create a review.
+                attempted.clear(); budgets.clear(); plan.reset_mock()
+                class PriorityDeferred(Exception):
+                    pass
+                def protect(seconds):
+                    budgets.append(seconds)
+                    if seconds == 31.5:
+                        raise PriorityDeferred()
+                args["before_public_read"] = protect
+                with patch.object(scanner, "kraken_ticker") as ticker:
+                    with self.assertRaises(PriorityDeferred):
+                        scanner.prepare_next_scanner_input(**args)
+                    ticker.assert_not_called()
+                    plan.assert_not_called()
+                self.assertEqual(budgets, [10.5, 10.5, 10.5, 10.5, 31.5])
 
 
 class SignedPositionParameterChannelTests(unittest.TestCase):

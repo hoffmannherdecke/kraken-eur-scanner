@@ -271,7 +271,8 @@ from tools.v3_experimental_paper_technical_gate import (
 )
 from paper_evaluator.v3_paper_minipc_one_candidate_v1 import REVISION
 from paper_evaluator.v3_paper_position_protection_v1 import position_inventory
-from paper_evaluator.v3_paper_native_scanner_input_v1 import prepare_next_scanner_input
+from paper_evaluator.v3_paper_native_scanner_input_v1 import (prepare_next_scanner_input,
+                                                             PUBLIC_READ_RESERVE_SECONDS)
 from paper_evaluator.v3_paper_positive_source_entry_v1 import utc
 from paper_evaluator.v3_paper_cloud_receipt_sync_v1 import (
     TransientCloudReadUnavailable, TransientCloudReceiptAckUnavailable,
@@ -2727,6 +2728,10 @@ def _routine_stop_request_matches(request, *, pid, series_id, commit, approval_s
         return False
 
 
+class _PositionPriorityDeferred(Exception):
+    """Optional read not started because existing position freshness takes priority."""
+
+
 def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     """One existing Windows Task process, repeatedly using its locked phases."""
     if packet.get("primary_decision_route") != FREE_RULE_ROUTE:
@@ -3036,10 +3041,12 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
 
                     prepared = None
                     optional_deferred = False
-                    # Reserve only the existing 9s public read plus 1.5s shared
-                    # request-slot wait; this is scheduling, not a new freshness limit.
-                    # Never start another optional phase when even that time is absent.
-                    optional_reserve = 9 + 1.5
+                    # Admission reserve for a single public read, not a phase deadline.
+                    # Preparation also checks each actual request (including the longer ticker).
+                    optional_reserve = PUBLIC_READ_RESERVE_SECONDS
+                    def before_public_read(seconds):
+                        if not sweep_quotes_fresh(sweep, seconds):
+                            raise _PositionPriorityDeferred()
                     if not intake_ok:
                         cycle_status = ("POSITION_QUOTES_STALE_RECHECK_REQUIRED" if quotes_expired
                                         else "POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD" if not protection_ok
@@ -3062,7 +3069,11 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             prepared = prepare_next_scanner_input(
                                 source=state / "v2r4-ws-shadow-events", series_id=series_id,
                                 series_started=series_started, seen=seen, attempted=attempted,
-                                clock=scanner_clock, read_json=_bounded_release_json)
+                                clock=scanner_clock, read_json=_bounded_release_json,
+                                before_public_read=before_public_read)
+                        except _PositionPriorityDeferred:
+                            optional_deferred = True
+                            cycle_status = "POSITION_PRIORITY_CANDIDATE_DEFERRED"
                         except PaperRuntimeLeaseExpired:
                             raise
                         except (OSError, RuntimeError, ValueError):
@@ -3075,12 +3086,6 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         prepared = None
                         optional_deferred = True
                         cycle_status = "POSITION_PRIORITY_CANDIDATE_DEFERRED"
-                    if optional_deferred and not sweep_quotes_fresh(sweep):
-                        quotes_expired = True
-                        protection_ok = False
-                        scanner_ready = False
-                        cycle_status = "POSITION_QUOTES_STALE_RECHECK_REQUIRED"
-
                     if prepared is not None:
                         candidate, preflight = prepared
                         cid = candidate["candidate_id"]
@@ -3137,13 +3142,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     first_cycle_failure = cycle_status if not scanner_ready else None
                     if pending and protection_ok and not optional_deferred and not sweep_quotes_fresh(sweep, optional_reserve):
                         optional_deferred = True
-                        if not sweep_quotes_fresh(sweep):
-                            quotes_expired = True
-                            protection_ok = False
-                            scanner_ready = False
-                            cycle_status = "POSITION_QUOTES_STALE_RECHECK_REQUIRED"
-                            first_cycle_failure = first_cycle_failure or cycle_status
-                        elif scanner_ready:
+                        if scanner_ready:
                             cycle_status = "POSITION_PRIORITY_FOLLOWUP_DEFERRED"
                     followup_dispatched = bool(pending and protection_ok and not optional_deferred)
                     if followup_dispatched:
@@ -3175,6 +3174,15 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     if prepared is not None or (pending and (followup_dispatched or not ack_drained)):
                         run_phase("CLOUD_RECEIPT_ACK")
                     _check_runtime_deadline(deadline)
+                    # Classify freshness once after the last possible work/ACK,
+                    # including cycles without a pending follow-up. Admission checks
+                    # above never authorize work with expired quotes.
+                    if protection_ok and not sweep_quotes_fresh(sweep):
+                        quotes_expired = True
+                        protection_ok = False
+                        scanner_ready = False
+                        cycle_status = "POSITION_QUOTES_STALE_RECHECK_REQUIRED"
+                        first_cycle_failure = first_cycle_failure or cycle_status
                     if not position_report_ok:
                         scanner_ready = False
                         if protection_ok:
