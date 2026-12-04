@@ -264,10 +264,10 @@ function Invoke-V3PaperSignedPhaseChain {
 # exact signed runtime. This is not initial activation or failed cutover
 # recovery. The existing native launcher revalidates current authorization,
 # host and Cloud before permitting any Paper work.
-function Get-V3PaperRoutineTaskInputs($Task,[string]$Root,[ValidateSet('Ready','Running')][string]$RequiredState='Ready') {
+function Get-V3PaperRoutineTaskInputs($Task,[string]$Root,[ValidateSet('Ready','Running','Disabled')][string]$RequiredState='Ready') {
  if([string]$Task.TaskName -cne 'CryptoMiniPC-V3PaperSingleWriter' -or
     [string]$Task.TaskPath -cne '\' -or [string]$Task.State -cne $RequiredState -or
-    $Task.Settings.Enabled -ne $true -or @($Task.Actions).Count -ne 1 -or
+    $Task.Settings.Enabled -ne ($RequiredState -cne 'Disabled') -or @($Task.Actions).Count -ne 1 -or
     [string]$Task.Principal.UserId -notin @('SYSTEM','NT AUTHORITY\SYSTEM','S-1-5-18') -or
     [string]$Task.Settings.MultipleInstances -cne 'IgnoreNew' -or
     $Task.Settings.RestartCount -ne 0 -or [string]$Task.Settings.ExecutionTimeLimit -cne 'PT0S'){

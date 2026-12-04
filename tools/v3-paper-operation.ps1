@@ -940,7 +940,7 @@ Need (@($task.Actions).Count -eq 1) 'V3_ENTRY_SINGLE_ACTION_REQUIRED'
 $hb=Get-Content -LiteralPath (Join-Path $trading 'State\v3-paper-single-writer-heartbeat.json') -Raw | ConvertFrom-Json
 $series=[string]$hb.series_id
 Need ($series -cmatch '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$') 'V3_ENTRY_ORIGINAL_SERIES_REQUIRED'
-Need ([string]$task.State -cin @('Running','Ready')) 'V3_ENTRY_NATIVE_PREDECESSOR_STATE_HOLD'
+Need ([string]$task.State -cin @('Running','Ready','Disabled')) 'V3_ENTRY_NATIVE_PREDECESSOR_STATE_HOLD'
 if(-not (Test-Path -LiteralPath $stage)){
  Need (-not $installed) 'V3_ENTRY_INSTALLED_PACKAGE_MISSING'
  & (Join-Path $source 'tools/stage-minipc-v3-paper-inactive.ps1') -SourceRoot $source -ExpectedSourceSha $ReleaseCommit -TradingRoot $trading -Stage -CanonicalGitBytes -RoutineSeriesId $series

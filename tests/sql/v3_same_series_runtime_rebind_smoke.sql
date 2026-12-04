@@ -201,3 +201,61 @@ end $resolved_reader$;
 reset role;
 set session authorization postgres;
 \echo V3_SAME_SERIES_PG17_RESOLUTION_AND_LATE_DISPATCH_PASS
+
+-- A fresh successor may advance the same predecessor after a terminal
+-- non-execution. Both the old approval and the old STOP receipt are consumed.
+savepoint forward_after_resolution;
+do $forward$
+declare closed v3_cas_audit.runtime_rebind_v1%rowtype;
+        active_before jsonb; candidate jsonb; raw text; digest text; r jsonb;
+        new_approval text:=repeat('2',64); new_stop text:=repeat('3',64);
+        new_packet text:=repeat('4',64);
+begin
+ select * into strict closed from v3_cas_audit.runtime_rebind_v1 where outcome='NOT_EXECUTED';
+ select config into strict active_before from public.paper_series where status='active';
+ candidate:=jsonb_set(closed.transition,'{next,repo_sha}',to_jsonb(repeat('5',40)));
+ raw:=candidate::text;
+ digest:=encode(sha256(convert_to(raw,'UTF8')),'hex');
+ perform set_config('v3_same_series.scope','V3_PAPER_SAME_SERIES_REBIND',true);
+ begin
+  perform v3_cas_audit.rebind_paper_runtime_v1(closed.epoch_id,raw,digest,
+    closed.approval_sha256,new_stop,new_packet);
+  raise exception 'old approval accepted for new successor';
+ exception when others then
+  if sqlerrm<>'V3_SAME_SERIES_ATTEMPT_BINDING_HOLD' then raise; end if;
+ end;
+ begin
+  perform v3_cas_audit.rebind_paper_runtime_v1(closed.epoch_id,raw,digest,
+    new_approval,closed.stop_receipt_sha256,new_packet);
+  raise exception 'old STOP receipt accepted for new successor';
+ exception when others then
+  if sqlerrm<>'V3_SAME_SERIES_ATTEMPT_BINDING_HOLD' then raise; end if;
+ end;
+ if (select config from public.paper_series where status='active') is distinct from active_before
+    or exists(select from v3_cas_audit.runtime_rebind_v1 where transition_sha256=digest) then
+  raise exception 'rejected bindings changed runtime or appended an audit row';
+ end if;
+ r:=v3_cas_audit.rebind_paper_runtime_v1(closed.epoch_id,raw,digest,new_approval,new_stop,new_packet);
+ if r->>'kind' is distinct from 'V3_SAME_SERIES_RUNTIME_REBIND_V1'
+    or r->>'transition_sha256' is distinct from digest
+    or r->>'approval_sha256' is distinct from new_approval
+    or r->>'stop_receipt_sha256' is distinct from new_stop
+    or r->>'release_packet_sha256' is distinct from new_packet
+    or (select config->>'release_repo_sha' from public.paper_series where status='active')
+      is distinct from repeat('5',40) then
+  raise exception 'fresh successor did not commit with its own bindings';
+ end if;
+ begin
+  perform v3_cas_audit.rebind_paper_runtime_v1(closed.epoch_id,closed.transition::text,
+    closed.transition_sha256,closed.approval_sha256,closed.stop_receipt_sha256,closed.release_packet_sha256);
+  raise exception 'closed Rebind was accepted after forward recovery';
+ exception when others then
+  if sqlerrm<>'V3_SAME_SERIES_ATTEMPT_CLOSED_HOLD' then raise; end if;
+ end;
+ if (select to_jsonb(x) from v3_cas_audit.runtime_rebind_v1 x where x.transition_sha256=closed.transition_sha256)
+    is distinct from to_jsonb(closed) then
+  raise exception 'forward recovery altered the closed attempt';
+ end if;
+end $forward$;
+rollback to forward_after_resolution;
+\echo V3_SAME_SERIES_PG17_FORWARD_AFTER_TERMINAL_RESOLUTION_PASS
