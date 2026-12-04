@@ -31,22 +31,6 @@ function Get-V3EntryCommittedResumePhase([string[]]$Markers) {
  return ''
 }
 
-function Select-V3EntryResumeCandidates([object[]]$Candidates) {
- # STOP reuse selects the operation to verify, including after CAS dispatch.
- # The selected operation still has to pass the signed native guards.
- if($Candidates.Count -eq 2){
-  $successors=@($Candidates | Where-Object {
-   $_.prior_stop -cmatch '^V3-ONETIME-[a-f0-9]{32}$' -and $_.prior_stop -cne $_.id
-  })
-  if($successors.Count -eq 1){
-   $sourceId=$successors[0].prior_stop
-   $source=@($Candidates | Where-Object {$_.id -ceq $sourceId -and -not $_.precas})
-   if($source.Count -eq 1){return $successors[0]}
-  }
- }
- return $Candidates
-}
-
 $source=Split-Path $PSScriptRoot -Parent
 Need ($env:OS -ceq 'Windows_NT' -and [Environment]::UserInteractive -and $env:GITHUB_ACTIONS -ne 'true') 'V3_ENTRY_INTERACTIVE_WINDOWS_REQUIRED'
 $manifestPath=Join-Path $source 'v3-paper-inactive-source-manifest.json'
@@ -151,11 +135,14 @@ if($Mode -ceq 'Resume' -and (-not $ReleaseId -or
    -not (Test-Path -LiteralPath ($prefix+'.cas.returned.json')) -and
    -not (Test-Path -LiteralPath ($prefix+'.same-series.prepare.attempted.json'))
   if($originalCommit -ceq $ReleaseCommit -or ($originalCommit -cmatch '^[a-f0-9]{40}$' -and ($unconfirmedRebind -or $preCas))){
-   $priorStop=if(($preCas -or $unconfirmedRebind) -and $pre.PSObject.Properties['previous_stop_reuse']){[string]$pre.previous_stop_reuse.release_id}
-   [pscustomobject]@{id=$id;commit=$originalCommit;local=$dir.FullName;prefix=$prefix;precas=$preCas;prior_stop=$priorStop}
+   [pscustomobject]@{id=$id;commit=$originalCommit;local=$dir.FullName;prefix=$prefix;precas=$preCas}
   }
  })
- $interrupted=@(Select-V3EntryResumeCandidates $interrupted)
+ if($interrupted.Count -gt 1){
+  . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
+  $tip=Get-V3RoutineStopChainTip @($interrupted.id) (Join-Path $trading 'State')
+  $interrupted=@($interrupted | Where-Object {$_.id -ceq $tip})
+ }
  Need ($interrupted.Count -le 1) 'V3_ENTRY_RESUME_REQUIRES_ONE_MATCHING_OPERATION'
  if($interrupted.Count -eq 1){
   $pending=$interrupted[0]
