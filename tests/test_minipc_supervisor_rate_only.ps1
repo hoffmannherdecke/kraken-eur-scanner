@@ -1879,7 +1879,7 @@ $markerV3=[pscustomobject]@{
 $nativeV3=[pscustomobject]@{TaskName='CryptoMiniPC-V3PaperSingleWriter';State='Running'}
 $heartV3=[pscustomobject]@{
  kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1'
- status='HEALTHY';series_id=$markerV3.proposed_successor_series_id
+ status='HEALTHY';operating_level=2;series_id=$markerV3.proposed_successor_series_id
  release_repo_sha=$markerV3.proposed_v3_repo_sha
  runtime_bundle_sha256=$markerV3.proposed_v3_bundle_sha256
  strategy_sha256=$markerV3.proposed_v3_strategy_sha256

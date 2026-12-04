@@ -119,6 +119,16 @@ if($Mode -cin @('Resume','Restore','Rollback','Update','Start','Restart') -and $
   $current=Initialize-V3RoutineLegacyStoppedSelection $state $writer
  }
 }
+# An interrupted cooperative STOP remains the selected operation. Never
+# replace its latch with a new update or start the predecessor on a guess.
+if($null -ne $current -and $Mode -cin @('Update','Start','Restart','Restore','Rollback','Stop')){
+ $currentBase=Join-Path $state ([string]$current.release_id)
+ if((Test-Path -LiteralPath ($currentBase+'.same-series.stop.attempted.json')) -and
+    -not (Test-Path -LiteralPath ($currentBase+'.same-series.stop.completed.json'))){
+  if($Mode -ceq 'Update'){Invoke-V3EntryOperation Resume ([string]$current.release_id);return}
+  throw 'V3_CURRENT_OPERATION_STOP_RESUME_REQUIRED'
+ }
+}
 if($Mode -ceq 'Update' -and -not $ResolvedContinuation -and -not $ReleaseId){
  $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
  $prepPending=$null -ne $current -and [string]$current.request_leaf -ceq 'preparation.request.json'
@@ -178,7 +188,7 @@ if($Mode -ceq 'Resume'){
   if($ReleaseId -and $id -cne $ReleaseId){continue}
   $prefix=Join-Path (Join-Path $trading 'State') $id
   $stopped=Test-Path -LiteralPath ($prefix+'.same-series.stop.completed.json') -PathType Leaf
-  if(-not $stopped -and (Test-Path -LiteralPath ($prefix+'.same-series.stop.attempted.json'))){continue}
+  $pendingStop=(-not $stopped -and (Test-Path -LiteralPath ($prefix+'.same-series.stop.attempted.json')))
   if(-not (Test-Path -LiteralPath (Join-Path $dir.FullName 'authority-admission.json') -PathType Leaf)){continue}
   if(@('activate.attempted','rollback.attempted','same-series.restore.attempted') |
      Where-Object {Test-Path -LiteralPath ($prefix+'.'+$_+'.json')}){continue}
@@ -194,8 +204,8 @@ if($Mode -ceq 'Resume'){
    -not (Test-Path -LiteralPath ($prefix+'.cas.attempted.json')) -and
    -not (Test-Path -LiteralPath ($prefix+'.cas.returned.json')) -and
    -not (Test-Path -LiteralPath ($prefix+'.same-series.prepare.attempted.json'))
-  if($originalCommit -ceq $ReleaseCommit -or ($originalCommit -cmatch '^[a-f0-9]{40}$' -and ($unconfirmedRebind -or $preCas))){
-   [pscustomobject]@{id=$id;commit=$originalCommit;local=$dir.FullName;prefix=$prefix;precas=$preCas;resolve_rebind=$resolveRebind}
+  if($originalCommit -ceq $ReleaseCommit -or ($originalCommit -cmatch '^[a-f0-9]{40}$' -and ($unconfirmedRebind -or $preCas -or $pendingStop))){
+   [pscustomobject]@{id=$id;commit=$originalCommit;local=$dir.FullName;prefix=$prefix;precas=$preCas;resolve_rebind=$resolveRebind;pending_stop=$pendingStop}
   }
  })
  if($interrupted.Count -eq 1){
@@ -206,6 +216,37 @@ if($Mode -ceq 'Resume'){
   if($pending.precas -and $pending.commit -cne $ReleaseCommit){
    $ReleaseCommit=[string]$pending.commit
    $stage=Join-Path $staging ('V3Paper-INACTIVE-'+$ReleaseCommit.Substring(0,12))
+  }
+  if($pending.pending_stop){
+   Need ($pending.commit -ceq $repairCommit) 'V3_ENTRY_RESUME_ORIGINAL_STOP_OPERATOR_REQUIRED'
+   Need (-not $RecoveryIntent) 'V3_CURRENT_OPERATION_STOP_RESUME_REQUIRED'
+   Need (-not @(@('cas.attempted','cas.returned','cas.not-executed','same-series.prepare.attempted','same-series.prepare.completed','activate.attempted','same-series.restore.attempted','rollback.attempted') | Where-Object {Test-Path -LiteralPath ($pending.prefix+'.'+$_+'.json')}).Count) 'V3_ENTRY_RESUME_STOP_STATE_CONFLICT_HOLD'
+   $ReleaseCommit=$pending.commit
+   $stage=Join-Path $staging ('V3Paper-INACTIVE-'+$ReleaseCommit.Substring(0,12))
+   $share=Get-V3RoutineHandoffDirectory 'MiniPC' $ReleaseId
+   $handoff=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share 'handoff.ready.json' 16384)
+   $prePin=Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Join-Path $pending.local 'precommit.json'))
+   $admissionPath=Join-Path $pending.local 'authority-admission.json'
+   $admissionPin=Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $admissionPath)
+   Need ([string]$handoff.release_id -ceq $ReleaseId -and [string]$handoff.release_commit -ceq $ReleaseCommit -and
+    [string]$handoff.precommit_sha256 -ceq $prePin -and [string]$handoff.admission_sha256 -ceq $admissionPin) 'V3_ENTRY_RESUME_HANDOFF_IDENTITY_HOLD'
+   $original=@{}
+   foreach($key in @('pre','transition','oldplan','oldspec','oldapproval','oldcms','admission')){$original[$key]=Read-V3RoutineSharedBytes $share ($key+'.bin')}
+   $context=New-V3RoutineReleaseContext $original $prePin $ReleaseCommit $ReleaseId $stage $admissionPin $share $WaitSeconds
+   $row=$context.chain.phases[0]
+   $marker=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share 'PaperSameSeriesStop.ready.json' 16384)
+   Copy-V3RoutineSignedPhase $share $context.local $ReleaseId $row $marker
+   # The native phase validates the exact existing attempted latch, signed
+   # original STOP, scheduler/process identity and journal-drained heartbeat.
+   # It can only complete that same STOP; no CAS is reachable here.
+   $result=Invoke-V3OneTimePaperRelease -Mode PaperSameSeriesStop -PackageRoot $stage -ExpectedReleaseCommit $ReleaseCommit `
+    -AuthorityAdmissionJson $admissionPath -ExpectedAuthorityAdmissionSha256 $admissionPin -PaperPlanJson $row.plan_json `
+    -ApprovalJson $row.approval_json -ApprovalCms $row.approval_cms -HostReceiptJson $row.reader_json -HostReceiptCms $row.reader_cms
+   Need ([string]$result.kind -ceq 'V3_SAME_SERIES_STOP_RETURNED' -and -not $result.writer_started -and -not $result.cloud_cas_performed) 'V3_CHAIN_STOP_RESULT_HOLD'
+   Microsoft.PowerShell.Core\Import-Module -Name $authorizationModulePath -Scope Local -ErrorAction Stop
+   Publish-V3RoutineOriginalReceipt $context 'PaperSameSeriesStop' $result
+   Invoke-V3EntryOperation Resume $ReleaseId
+   return
   }
   if($pending.resolve_rebind){
    . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
@@ -259,6 +300,7 @@ if($Mode -ceq 'Resume'){
      $null=Assert-V3SameSeriesHost $oldContext $context.pre -Stopped
      $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'))
      Need ((Get-V3ReleaseSha256 $xml) -ceq [string]$stop.value.disabled_writer_xml_sha256) 'V3_ENTRY_RESUME_STOPPED_TASK_DRIFT_HOLD'
+    if($relayMissing){Publish-V3RoutineOriginalReceipt $context 'PaperSameSeriesStop' @{stop_receipt_sha256=$stop.sha}}
     }
     Need ([string](Get-V3RoutineCurrentSelection $state).release_id -ceq $ReleaseId) 'V3_CURRENT_OPERATION_RESUME_ID_HOLD'
     $holdPins=[ordered]@{}
@@ -532,8 +574,10 @@ if($Mode -ceq 'Resume'){
      $original[$key]=Read-V3RoutineSharedBytes $share ($key+'.bin')
     }
     $context=New-V3RoutineReleaseContext $original $prePin $ReleaseCommit $ReleaseId $stage $admissionPin $share $WaitSeconds
-    $stop=Get-V3RoutineStop $context
-    Need ((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes ($prefix+'.same-series.stop.completed.json'))) -ceq $stop.sha) 'V3_ENTRY_RESUME_ORIGINAL_STOP_HOLD'
+    $localStopRaw=Read-V3ReleaseLocalBytes ($prefix+'.same-series.stop.completed.json')
+    $relayMissing=-not (Test-Path -LiteralPath (Join-Path $share 'stop.completed.json') -PathType Leaf)
+    $stop=if($relayMissing){Get-V3RoutineStop $context $localStopRaw}else{Get-V3RoutineStop $context}
+    Need ((Get-V3ReleaseSha256 $localStopRaw) -ceq $stop.sha) 'V3_ENTRY_RESUME_ORIGINAL_STOP_HOLD'
     Need ([string]$latch.approval_sha256 -ceq [string]$stop.value.stop_approval_sha256 -and
      [string]$latch.transition_sha256 -ceq [string]$context.pre.transition_sha256 -and
      [string]$latch.release_packet_sha256 -ceq [string]$context.pre.release_packet_sha256) 'V3_ENTRY_RESUME_ORIGINAL_STOP_BINDING_HOLD'
@@ -1111,7 +1155,7 @@ if($routes.ContainsKey($Mode)){
   # Use installed operator code. The native routine authenticates the
   # registered writer's package even when its version differs.
   $operator=Join-Path $source 'tools/v3-one-time-release.ps1'
-  Need ((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $operator)) -ceq
+  Need ((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $operator 1048576)) -ceq
    $pins['tools/v3-one-time-release.ps1']) 'V3_ENTRY_NATIVE_SOURCE_PIN_HOLD'
  }elseif($confirmedResume){
   # The clean repair checkout runs the native phase. The original signed

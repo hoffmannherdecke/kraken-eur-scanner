@@ -247,7 +247,7 @@ function Invoke-V3PaperSignedPhaseChain {
   }catch{
    # A dispatched operation may already have effects. Do not retry,
    # delete a latch, restore or infer that the writer is absent.
-   if($_.Exception.Message -ceq 'V3_ROUTINE_HANDOFF_TIMEOUT_NO_REPLAY'){throw}
+   if($_.Exception.Message -cin @('V3_ROUTINE_HANDOFF_TIMEOUT_NO_REPLAY','V3_ROUTINE_STOP_TIMEOUT_NO_FORCED_TERMINATION')){throw}
    throw ('V3_CHAIN_HOLD_NO_RETRY '+$phase+': '+$_.Exception.Message)
   }finally{foreach($lease in $leases){$lease.Dispose()}}
  }
@@ -385,20 +385,9 @@ function Assert-V3PaperRoutinePriorHealth($Heartbeat,$TaskInfo,$Context,[datetim
  $last=[datetimeoffset]$TaskInfo.LastRunTime
  $at=[datetimeoffset]::Parse([string]$Heartbeat.checked_at_utc,[Globalization.CultureInfo]::InvariantCulture)
  if($last -lt $auth.not_before -or $at -lt $last -or $at -gt $Now -or
-    [string]$Heartbeat.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
-    (-not $recovery -and [string]$Heartbeat.status -cne 'HEALTHY' -and
-     -not ($TaskInfo.LastTaskResult -eq 0 -and [string]$Heartbeat.status -ceq 'STOPPED_BY_OPERATOR' -and
-      [string]$Heartbeat.cycle_status -ceq 'ROUTINE_STOP_JOURNAL_ACK_DRAINED') -and
-     -not (Test-V3PaperDeferredFollowupStartHeartbeat $Heartbeat)) -or
-    [string]$Heartbeat.series_id -cne [string]$plan.series_id -or
-    [string]$Heartbeat.release_repo_sha -cne $Context.commit -or
-    [string]$Heartbeat.runtime_bundle_sha256 -cne [string]$plan.bundle_sha256 -or
-    [string]$Heartbeat.strategy_sha256 -cne [string]$plan.strategy_sha256 -or
-    [string]$Heartbeat.runtime_approval_sha256 -cne $auth.approval_sha256 -or
-    $null -ne $Heartbeat.expires_at_utc -or [int]$Heartbeat.pid -le 0 -or
-    $Heartbeat.paper_only -isnot [bool] -or -not $Heartbeat.paper_only -or
-    $Heartbeat.orders -isnot [bool] -or $Heartbeat.orders -or
-    $Heartbeat.real_money_actions -isnot [bool] -or $Heartbeat.real_money_actions){
+    (-not $recovery -and -not (Test-V3PaperActiveHeartbeatState $Heartbeat) -and
+     -not ($TaskInfo.LastTaskResult -eq 0 -and (Test-V3RoutineCleanStopHeartbeat $Heartbeat))) -or
+    -not (Test-V3PaperHeartbeatBinding $Heartbeat $plan $Context.commit $auth.approval_sha256 $null)){
   throw 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
  }
  return $recovery
@@ -411,7 +400,7 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
   try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{throw 'V3_ROUTINE_ABANDONED_OPERATOR_HOLD'}
   if(-not $held){throw 'V3_ROUTINE_CONCURRENT_OPERATOR_HOLD'}
   $task=Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop
-  $requiredState=if($Stop){'Running'}else{'Ready'}
+  $requiredState=if($Stop -and $task.State -ceq 'Running'){'Running'}else{'Ready'}
   $inputs=Get-V3PaperRoutineTaskInputs $task $Root $requiredState
   $commit=$inputs['expected-source-sha']
   if($ExpectedCommit -and $ExpectedCommit -cne $commit){throw 'V3_ROUTINE_EXPECTED_SOURCE_HOLD'}
@@ -473,54 +462,7 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
   $info=Get-ScheduledTaskInfo -TaskName $task.TaskName -TaskPath '\' -ErrorAction Stop
   if($Stop){
    Assert-V3PaperDeadline $ctx
-   $stamp=[datetimeoffset]::Parse([string]$heartbeat.checked_at_utc,[Globalization.CultureInfo]::InvariantCulture)
-   $now=[datetimeoffset]::UtcNow
-   if(($now-$stamp).TotalSeconds -gt 180 -or
-      [string]$heartbeat.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
-      [string]$heartbeat.runtime_scope -cne 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -or
-      [string]$heartbeat.series_id -cne [string]$plan.series_id -or
-      [string]$heartbeat.release_repo_sha -cne $commit -or
-      [string]$heartbeat.runtime_bundle_sha256 -cne [string]$plan.bundle_sha256 -or
-      [string]$heartbeat.strategy_sha256 -cne [string]$plan.strategy_sha256 -or
-      [string]$heartbeat.runtime_approval_sha256 -cne $auth.approval_sha256 -or
-      $heartbeat.paper_only -ne $true -or $heartbeat.orders -ne $false -or
-      $heartbeat.real_money_actions -ne $false){throw 'V3_ROUTINE_STOP_ACTIVE_HEARTBEAT_HOLD'}
-   $worker=Get-V3PaperNativeWriterIdentity $action ([int]$heartbeat.pid) $stamp (([datetimeoffset]$info.LastRunTime).AddSeconds(-2))
-   if($null -eq $worker){throw 'V3_ROUTINE_STOP_WRITER_IDENTITY_HOLD'}
-   $pidValue=[int]$worker.worker_pid
-   $requestPath=Join-Path $state ('v3-paper-routine-stop-'+$pidValue+'.json')
-   $requested=[datetimeoffset]::UtcNow
-   $temporary=$requestPath+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
-   try{
-    Write-V3PaperReceipt $temporary @{kind='V3_PAPER_ROUTINE_STOP_REQUEST_V1';pid=$pidValue;
-     series_id=$plan.series_id;release_commit=$commit;runtime_approval_sha256=$auth.approval_sha256;
-     requested_at_utc=$requested.ToString('o')}
-    [IO.File]::Move($temporary,$requestPath)
-   }finally{
-    if(Test-Path -LiteralPath $temporary -PathType Leaf){Remove-Item -LiteralPath $temporary -ErrorAction SilentlyContinue}
-   }
-   $clock=[Diagnostics.Stopwatch]::StartNew()
-   do{
-    $current=Get-ScheduledTask -TaskName $task.TaskName -TaskPath '\' -ErrorAction Stop
-    if($current.State -ceq 'Ready'){
-     $finalInfo=Get-ScheduledTaskInfo -TaskName $task.TaskName -TaskPath '\' -ErrorAction Stop
-     $final=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes $heartbeatPath)
-     if($finalInfo.LastRunTime -ne $info.LastRunTime -or $finalInfo.LastTaskResult -ne 0 -or
-        [string]$final.status -cne 'STOPPED_BY_OPERATOR' -or
-        [string]$final.cycle_status -cne 'ROUTINE_STOP_JOURNAL_ACK_DRAINED' -or
-        [int]$final.pid -ne $pidValue -or [string]$final.series_id -cne [string]$plan.series_id -or
-        [string]$final.release_repo_sha -cne $commit -or
-        [string]$final.runtime_approval_sha256 -cne $auth.approval_sha256 -or
-        [datetimeoffset]$final.checked_at_utc -lt $requested -or
-        (Test-Path -LiteralPath $requestPath) -or @(Get-V3PaperNativeWriterProcesses).Count){
-      throw 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
-     }
-     return @{kind='V3_PAPER_ROUTINE_STOP_READBACK_V1';release_commit=$commit;series_id=$plan.series_id;
-      status='STOPPED_BY_OPERATOR';journal_ack_drained=$true;new_personal_signature=$false;cloud_rebind_performed=$false}
-    }
-    Start-Sleep -Seconds 1
-   }while($clock.Elapsed.TotalSeconds -lt 125)
-   throw 'V3_ROUTINE_STOP_TIMEOUT_NO_FORCED_TERMINATION'
+   return Invoke-V3PaperControlledStop $task $info $heartbeat $plan $auth.approval_sha256 $state
   }
   $errorRaw=$null
   if($info.LastTaskResult -eq 1){$errorRaw=Read-V3ReleaseLocalBytes $errorPath}
@@ -560,16 +502,14 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
   $startObservation=[Diagnostics.Stopwatch]::StartNew()
   $observationSeconds=Get-V3PaperStartObservationSeconds
   do{
-   # Same narrow protected-deferred classification as same-series activation.
-   # All live identity, fence, time and process checks remain in the shared
-   # readback. A restricted cycle is not a full Cloud operation proof.
-   $health=Get-V3PaperRepeatedHealth $ctx $auth $action $started -AllowDeferredFollowupStart
+   # Identity is independent of functional health; the readback claims no full operation.
+   $health=Get-V3PaperRepeatedHealth $ctx $auth $action $started
    if($null -ne $health){break}
    Start-Sleep -Seconds 2
   }while($startObservation.Elapsed.TotalSeconds -lt $observationSeconds)
   if($null -eq $health){
-   # Same final exact observation before destructive cleanup as PR816.
-   $health=Get-V3PaperRepeatedHealth $ctx $auth $action $started -AllowDeferredFollowupStart
+   # Final exact live identity before fail-closed cleanup.
+   $health=Get-V3PaperRepeatedHealth $ctx $auth $action $started
   }
   if($null -eq $health){throw 'V3_ROUTINE_POST_START_HEALTH_HOLD'}
   return @{kind='V3_PAPER_ROUTINE_RESTART_READBACK_V1';release_commit=$commit;series_id=$plan.series_id;

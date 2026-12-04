@@ -606,6 +606,10 @@ function Test-V3EntryResumeSelection($entryAst) {
   @{task=$disabledTask;info=$err;hb=$failedHb;count=0;expected='TRANSITION_STOPPED'}
  )){if((Get-V3RoutineObservedWriterState $sample.task $sample.info $sample.hb $sample.count) -cne $sample.expected){throw 'Writer state classifier drift'}}
  try{$null=Get-V3RoutineObservedWriterState $readyTask $ok $failedHb 0;throw 'Accepted unproven STOP'}catch{if($_.Exception.Message -cne 'V3_ROUTINE_WRITER_TERMINAL_STATE_UNPROVEN_HOLD'){throw}}
+ foreach($task in @($readyTask,$disabledTask)){
+  try{$null=Get-V3RoutineObservedWriterState $task $ok $cleanHb 1;throw 'Accepted live process as stopped'}catch{if($_.Exception.Message -cne 'V3_ROUTINE_WRITER_PROCESS_STATE_HOLD'){throw}}
+ }
+ try{$null=Get-V3RoutineObservedWriterState $runningTask $ok $cleanHb 0;throw 'Accepted running task without process'}catch{if($_.Exception.Message -cne 'V3_ROUTINE_WRITER_TASK_STATE_HOLD'){throw}}
  $priorApproval='b'*64
  $request=[pscustomobject]@{release_id=$ids[3];release_commit='a'*40;repair_commit='c'*40;
   mode='PaperSameSeriesRebind';plan_sha256='d'*64;action_sha256=$null;stop_receipt_sha256='e'*64;
@@ -765,6 +769,46 @@ $entryPath=Join-Path $repo 'tools/v3-paper-operation.ps1'
 $entryTokens=$null;$entryErrors=$null
 $entryAst=[System.Management.Automation.Language.Parser]::ParseFile($entryPath,[ref]$entryTokens,[ref]$entryErrors)
 if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-String))}
+# The installed operator's source is an artifact, not a 64 KiB approval.
+# Exercise its actual pin check with the real bounded local reader.
+& {
+ $checks=@($entryAst.FindAll({param($n)
+  $n -is [Management.Automation.Language.CommandAst] -and
+  $n.GetCommandName() -ceq 'Need' -and
+  $n.Extent.Text.Contains('Read-V3ReleaseLocalBytes $operator') -and
+  $n.Extent.Text.Contains('V3_ENTRY_NATIVE_SOURCE_PIN_HOLD')
+ },$true))
+ if($checks.Count -ne 1){throw 'V3_ENTRY_INSTALLED_SOURCE_CHECK_MISSING'}
+ $check=[scriptblock]::Create($checks[0].Extent.Text)
+ $need=$entryAst.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Need'},$true)
+ . ([scriptblock]::Create($need.Extent.Text))
+ $moduleAst=[Management.Automation.Language.Parser]::ParseFile(
+  (Join-Path $repo 'tools/v3-one-time-release-authorization.psm1'),[ref]$entryTokens,[ref]$entryErrors)
+ if(@($entryErrors).Count){throw 'V3_ENTRY_SOURCE_READER_PARSE_HOLD'}
+ foreach($name in @('Read-V3ReleaseLocalBytes','Get-V3ReleaseSha256')){
+  $fn=$moduleAst.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true)
+  if($null -eq $fn){throw 'V3_ENTRY_SOURCE_READER_MISSING'}
+  . ([scriptblock]::Create($fn.Extent.Text))
+ }
+ $operator=Join-Path ([IO.Path]::GetTempPath()) ('V3-source-'+[guid]::NewGuid().ToString('N')+'.ps1')
+ try{
+  [IO.File]::WriteAllBytes($operator,[byte[]]::new(65537))
+  $pins=@{'tools/v3-one-time-release.ps1'=(Get-V3ReleaseSha256 ([IO.File]::ReadAllBytes($operator)))}
+  & $check
+  $pins['tools/v3-one-time-release.ps1']='0'*64
+  $denied=$false
+  try{& $check}catch{if($_.Exception.Message -cne 'V3_ENTRY_NATIVE_SOURCE_PIN_HOLD'){throw};$denied=$true}
+  if(-not $denied){throw 'V3_ENTRY_SOURCE_HASH_DRIFT_ACCEPTED'}
+  [IO.File]::WriteAllBytes($operator,[byte[]]::new(1048577))
+  $pins['tools/v3-one-time-release.ps1']=Get-V3ReleaseSha256 ([IO.File]::ReadAllBytes($operator))
+  $denied=$false
+  try{& $check}catch{if($_.Exception.Message -cne 'V3_RELEASE_FILE_SIZE_HOLD'){throw};$denied=$true}
+  if(-not $denied){throw 'V3_ENTRY_OVERSIZED_SOURCE_ACCEPTED'}
+ }finally{
+  Remove-Item -LiteralPath $operator -Force -ErrorAction SilentlyContinue
+ }
+}
+
 & {
  $codeModule=Join-Path $repo 'tools/v3-one-time-release-authorization.psm1'
  $codeAst=[Management.Automation.Language.Parser]::ParseFile($codeModule,[ref]$entryTokens,[ref]$entryErrors)
@@ -798,6 +842,12 @@ $recoveryAst=[System.Management.Automation.Language.Parser]::ParseFile(
 if(@($entryErrors).Count){throw ('V3_RECOVERY_OBSERVATION_PARSE_FAILED '+($entryErrors|Out-String))}
 
 & {
+ $bindingAst=[System.Management.Automation.Language.Parser]::ParseFile(
+  (Join-Path $repo 'tools/v3-one-time-paper-release.ps1'),[ref]$entryTokens,[ref]$entryErrors)
+ if(@($entryErrors).Count){throw ('V3_RECOVERY_BINDING_PARSE_FAILED '+($entryErrors|Out-String))}
+ $binding=@($bindingAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Test-V3PaperHeartbeatBinding'},$true))
+ if($binding.Count -ne 1){throw 'V3_RECOVERY_BINDING_FUNCTION_MISSING'}
+ . ([scriptblock]::Create($binding[0].Extent.Text))
  foreach($name in @('Convert-V3SameSeriesFailureUtc','Assert-V3RoutineFailedObservationIdentity','Assert-V3OriginalBoundFailurePlan','Assert-V3OriginalBoundFailurePacket','Get-V3RoutinePredecessorTaskState')){
   $functions=@($recoveryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true))
   if($functions.Count -ne 1){throw ('V3_RECOVERY_OBSERVATION_FUNCTION_MISSING '+$name)}
