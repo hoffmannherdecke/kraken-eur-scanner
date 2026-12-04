@@ -32,7 +32,7 @@ param([switch]$PrecommitCloudInventory,[switch]$PostcommitDurableIntent,[string]
  [switch]$PrecommitRestoreCustody,[string]$ReviewedOriginalFenceSha256='',
  [switch]$ForwardT0SignedCurrent,[switch]$PreparedAbortSignedCurrent,
  [switch]$IssuerPrestopSignedCurrent,[switch]$PaperReleaseSignedCurrent,
- [string]$PaperPlanJson='', [string]$PaperReleaseId='', [hashtable]$RebindResolution)
+ [string]$PaperPlanJson='', [string]$PaperReleaseId='', [hashtable]$RebindResolution, [switch]$RebindAttemptState)
 if(([int]$PrecommitCloudInventory.IsPresent+[int]$PostcommitDurableIntent.IsPresent+[int]$PrecommitRestoreCustody.IsPresent+[int]$ForwardT0SignedCurrent.IsPresent+[int]$PreparedAbortSignedCurrent.IsPresent+[int]$IssuerPrestopSignedCurrent.IsPresent+[int]$PaperReleaseSignedCurrent.IsPresent) -gt 1){throw 'V3_READER_MODE_CONFLICT'}
 if($PrecommitRestoreCustody -and
    ($ExportSignedPrecommitCloudInventory -or
@@ -56,7 +56,7 @@ if($PaperReleaseSignedCurrent -and
     $PaperReleaseId -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$' -or -not $PaperPlanJson)){
  throw 'V3_PAPER_RELEASE_READER_PINS_REQUIRED'
 }
-if(-not $PaperReleaseSignedCurrent -and ($PaperPlanJson -or $PaperReleaseId -or $PSBoundParameters.ContainsKey('RebindResolution'))){
+if(-not $PaperReleaseSignedCurrent -and ($RebindAttemptState -or $PaperPlanJson -or $PaperReleaseId -or $PSBoundParameters.ContainsKey('RebindResolution'))){
  throw 'V3_PAPER_RELEASE_READER_INPUT_OUTSIDE_MODE'
 }
 if($IssuerPrestopSignedCurrent -and $ReviewedNotebookCertificateSha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_ISSUER_PRESTOP_SIGNER_PIN_REQUIRED'}
@@ -166,6 +166,20 @@ if($PaperReleaseSignedCurrent){
    if($pin -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_PAPER_RELEASE_READER_RESOLUTION_BINDING_HOLD'}
    "SET LOCAL v3_same_series.read_${field}='$pin';"
   }) -join [Environment]::NewLine
+ }
+ if($RebindAttemptState){
+  if(-not $PSBoundParameters.ContainsKey('RebindResolution') -or
+     [string]$paperPlan.bundle_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+     [string]$paperPlan.strategy_sha256 -cnotmatch '^[a-f0-9]{64}$'){
+   throw 'V3_PAPER_RELEASE_READER_ATTEMPT_INPUT_HOLD'
+  }
+  $resolutionSettings += @"
+
+SET LOCAL v3_same_series.read_attempt_state='on';
+SET LOCAL v3_same_series.read_expected_repo_sha='$($paperPlan.repo_sha)';
+SET LOCAL v3_same_series.read_expected_bundle_sha256='$($paperPlan.bundle_sha256)';
+SET LOCAL v3_same_series.read_expected_strategy_sha256='$($paperPlan.strategy_sha256)';
+"@
  }
  $checks[0].Sql=@"
 SET ROLE v3_cas_audit_reader;
@@ -508,7 +522,14 @@ foreach ($check in $checks) {
             if($wire.Length -lt 100 -or $wire.Length -gt 4096){throw 'V3_PAPER_RELEASE_READER_WIRE_HOLD'}
             $row=$wire|ConvertFrom-Json -ErrorAction Stop
             $resolution=$row.PSObject.Properties['rebind_resolution']
-            if($PSBoundParameters.ContainsKey('RebindResolution')){
+            if($RebindAttemptState){
+                $attemptState=$row.PSObject.Properties['rebind_attempt_state']
+                if($null -eq $attemptState -or [string]$attemptState.Value -cnotin
+                   @('NO_ATTEMPT','EXACT_MATCH','BINDING_MISMATCH','UNRESOLVED')){
+                    throw 'V3_PAPER_RELEASE_READER_ATTEMPT_STATE_HOLD'
+                }
+            }
+            if($PSBoundParameters.ContainsKey('RebindResolution') -and (-not $RebindAttemptState -or $null -ne $resolution)){
                 if($null -eq $resolution -or $resolution.Value -isnot [pscustomobject] -or
                    [string]$resolution.Value.outcome -cnotin @('COMMITTED','NOT_EXECUTED')){
                     throw 'V3_PAPER_RELEASE_READER_RESOLUTION_UNKNOWN_HOLD'

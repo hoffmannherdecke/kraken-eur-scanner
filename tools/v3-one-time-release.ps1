@@ -767,17 +767,32 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook')){
    }
    $repairCommit=$ExpectedReleaseCommit
    $recovery=$null
+   $preCasRefresh=$false
    if(-not $RoutineReleaseId){
     $handoff=Find-V3RoutineNotebookReleaseId $ExpectedReleaseCommit $ChainWaitSeconds -InstalledOperator:$installedOperator -IncludeRebindRecovery:$central
     if($central -or $installedOperator){
      $RoutineReleaseId=$handoff.id
      $ExpectedReleaseCommit=$handoff.commit
      if($handoff.PSObject.Properties['resolution']){$recovery=$handoff.resolution}
+     if($handoff.PSObject.Properties['precas_refresh']){$preCasRefresh=$handoff.precas_refresh -eq $true}
     }else{$RoutineReleaseId=$handoff}
    }
    $share=Get-V3RoutineHandoffDirectory 'Notebook' $RoutineReleaseId
-   if($null -ne $recovery){
-    if(-not $central -or [string]$recovery.repair_commit -cne $repairCommit){throw 'V3_ROUTINE_NOTEBOOK_RECOVERY_SOURCE_HOLD'}
+   if($null -ne $recovery -or $preCasRefresh){
+    if(-not $central -or
+       ($null -ne $recovery -and [string]$recovery.repair_commit -cne $repairCommit)){
+     throw 'V3_ROUTINE_NOTEBOOK_RECOVERY_SOURCE_HOLD'
+    }
+    if($preCasRefresh){
+     $stem=Get-V3RoutineRestoreRequestStem $share 'PaperSameSeriesRebind' $ExpectedReleaseCommit
+     if(-not $stem){throw 'V3_ROUTINE_NOTEBOOK_RECOVERY_SOURCE_HOLD'}
+     $request=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share ($stem+'.request.json') 16384)
+     if([string]$request.repair_commit -cne $repairCommit -or
+        [string]$request.release_id -cne $RoutineReleaseId -or
+        [string]$request.release_commit -cne $ExpectedReleaseCommit){
+      throw 'V3_ROUTINE_NOTEBOOK_RECOVERY_SOURCE_HOLD'
+     }
+    }
     $ready=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share 'handoff.ready.json' 16384)
     if([string]$ready.release_id -cne $RoutineReleaseId -or [string]$ready.release_commit -cne $ExpectedReleaseCommit){
      throw 'V3_ROUTINE_HANDOFF_IDENTITY_HOLD'
@@ -788,7 +803,7 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook')){
     }
     $originalRoot=Join-Path $share 'package'
     $context=New-V3RoutineReleaseContext $original ([string]$ready.precommit_sha256) $ExpectedReleaseCommit $RoutineReleaseId $originalRoot ([string]$ready.admission_sha256) $share $ChainWaitSeconds
-    Set-V3RoutineField $context 'rebind_resolution' $recovery
+    if($null -ne $recovery){Set-V3RoutineField $context 'rebind_resolution' $recovery}
     $leases=Open-V3ReleasePackageReadLease $originalRoot $context.inventory
     try{Invoke-V3RoutineNotebook $context $CaFile | ConvertTo-Json -Depth 24 -Compress}
     finally{foreach($lease in $leases){$lease.Dispose()}}

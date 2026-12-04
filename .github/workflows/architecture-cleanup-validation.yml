@@ -423,7 +423,23 @@ jobs:
           stop = stage4.index("END $reader$;", start) + len("END $reader$;")
           (root / "v3_arch_ci_postcas_reader.sql").write_text(stage4[start:stop] + "\n", "utf-8")
           PY
-          docker exec "$name" psql -X -v ON_ERROR_STOP=1 -v v3_postcas_reader_sql=/v3_ci/v3_arch_ci_postcas_reader.sql -U postgres -d postgres -f /v3_ci/v3_arch_ci_smoke.sql
+          if ! docker exec "$name" psql -X -v ON_ERROR_STOP=1 -v v3_postcas_reader_sql=/v3_ci/v3_arch_ci_postcas_reader.sql -U postgres -d postgres -f /v3_ci/v3_arch_ci_smoke.sql 2>"$RUNNER_TEMP/v3_arch_ci_smoke.err"; then
+            python3 - <<'PY'
+          import os
+          from pathlib import Path
+          error = Path(os.environ["RUNNER_TEMP"]) / "v3_arch_ci_smoke.err"
+          with error.open("rb") as stream:
+              for line in stream:
+                  if b"ERROR:" in line or b"FATAL:" in line:
+                      message = line[:720].decode("utf-8", errors="replace")
+                      break
+              else:
+                  stream.seek(0)
+                  message = stream.read(720).decode("utf-8", errors="replace")
+          print("::error title=PostgreSQL 17 smoke::" + message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+          PY
+            exit 3
+          fi
           # Exercise the ACTUAL admitted install builder separately. Its
           # BEGIN/COMMIT and restricted actor grant run unchanged, in this
           # disposable container only. Original CAS body already ran its full
@@ -728,6 +744,9 @@ jobs:
       - name: Productive Paper operator on Windows PowerShell 5.1 (offline)
         shell: powershell
         run: ./tests/test_v3_one_time_paper_release.ps1
+      - name: Native Windows file sharing during Paper handoff (offline)
+        shell: powershell
+        run: ./tests/test_v3_paper_inactive_stage.ps1 -HandoffTimeoutOnly
       - name: AP04 PR701 Fixed Inputs handoff on Windows PowerShell 5.1
         shell: powershell
         run: ./tests/test_v3_ap04_pr701_fixed_inputs_native.ps1

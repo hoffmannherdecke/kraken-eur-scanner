@@ -43,6 +43,36 @@ if($HandoffTimeoutOnly){
  try{
   $request=Join-Path $share 'PaperSameSeriesStop.request.json'
   $ready=Join-Path $share 'PaperSameSeriesStop.ready.json'
+  if($env:OS -ceq 'Windows_NT'){
+   $locked=Join-Path $share 'lock-fixture.json'
+   $signal=Join-Path $share 'lock-fixture.held'
+   $bytes=[Text.Encoding]::UTF8.GetBytes('{"kind":"SHARING_VIOLATION_FIXTURE"}')
+   [IO.File]::WriteAllBytes($locked,$bytes)
+   $job=Start-Job -ArgumentList $locked,$signal -ScriptBlock {
+    param($path,$ready)
+    $handle=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    try{
+     [IO.File]::WriteAllText($ready,'held')
+     Start-Sleep -Milliseconds 1000
+    }finally{$handle.Dispose()}
+   }
+   try{
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    while(-not [IO.File]::Exists($signal)){
+     if($watch.Elapsed.TotalSeconds -ge 15 -or $job.State -cin @('Failed','Completed')){
+      throw 'Native sharing-lock fixture did not acquire the file'
+     }
+     Start-Sleep -Milliseconds 20
+    }
+    $pin=Get-V3ReleaseSha256 $bytes
+    $actual=Read-V3RoutineSharedBytes $share 'lock-fixture.json' 16384 $pin
+    if((Get-V3ReleaseSha256 $actual) -cne $pin){throw 'Locked handoff bytes changed'}
+    $failure=''
+    try{$null=Read-V3RoutineSharedBytes $share 'lock-fixture.json' 16384 ('0'*64)}
+    catch{$failure=$_.Exception.Message}
+    if($failure -cne 'V3_ROUTINE_HANDOFF_DIGEST_HOLD'){throw 'Digest guard changed after sharing retry'}
+   }finally{Remove-Job -Job $job -Force}
+  }
   $record=@{release_id=$id;release_commit=$commit;mode='PaperSameSeriesStop'}|ConvertTo-Json -Compress
   [IO.File]::WriteAllText($request,$record,[Text.UTF8Encoding]::new($false))
   [IO.File]::SetLastWriteTimeUtc($request,[datetime]::UtcNow.AddHours(-2))
@@ -80,6 +110,49 @@ if($HandoffTimeoutOnly){
    throw 'Old package generic HOLD was bypassed or changed without a phase binding'
   }
   $legacyPin=Get-V3ReleaseSha256 ([IO.File]::ReadAllBytes($holdPath))
+  $resumeReady='PaperSameSeriesRebind-'+('a'*32)+'.ready.json'
+  [IO.File]::WriteAllText((Join-Path $share $resumeReady),$record)
+  $verifiedResume=[pscustomobject]@{share=$share;ready_leaf=$resumeReady;release_id=$id;
+   predecessor_verified=$true;hold_pins=[pscustomobject]@{'notebook.hold.json'=$legacyPin}}
+  if((Wait-V3RoutineMarker $share $resumeReady 1 $null $verifiedResume).release_id -cne $id){
+   throw 'Bound pre-CAS wait failed'
+  }
+  $requestLeaf=$resumeReady -creplace '[.]ready[.]json$','.request.json'
+  $requestBytes=[Text.Encoding]::UTF8.GetBytes('{"kind":"PRECAS_NOTEBOOK_REQUEST_FIXTURE"}')
+  [IO.File]::WriteAllBytes((Join-Path $share $requestLeaf),$requestBytes)
+  $requestPin=Get-V3ReleaseSha256 $requestBytes
+  $readOnlyWait=[pscustomobject]@{share=$share;ready_leaf=$resumeReady;release_id=$id;
+   request_sha256=$requestPin;hold_pins=$verifiedResume.hold_pins}
+  $reply=[ordered]@{release_id=$id;mode='PaperSameSeriesRebind';request_sha256=$requestPin;status='READY'}
+  [IO.File]::WriteAllText((Join-Path $share $resumeReady),($reply|ConvertTo-Json -Compress))
+  if((Wait-V3RoutineMarker $share $resumeReady 1 $null $null $readOnlyWait).status -cne 'READY'){
+   throw 'Bound Notebook response was blocked by the old HOLD'
+  }
+  $reply.status='HOLD_NO_REPLAY'
+  [IO.File]::WriteAllText((Join-Path $share $resumeReady),($reply|ConvertTo-Json -Compress))
+  $hold=''
+  try{$null=Wait-V3RoutineMarker $share $resumeReady 1 $null $null $readOnlyWait}catch{$hold=$_.Exception.Message}
+  if($hold -cne 'V3_ENTRY_RESUME_NOTEBOOK_REFRESH_HOLD_NO_REPLAY'){
+   throw 'Current Notebook failure was hidden by the historical HOLD'
+  }
+  $reply.status='READY'
+  $reply.request_sha256='0'*64
+  [IO.File]::WriteAllText((Join-Path $share $resumeReady),($reply|ConvertTo-Json -Compress))
+  $hold=''
+  try{$null=Wait-V3RoutineMarker $share $resumeReady 1 $null $null $readOnlyWait}catch{$hold=$_.Exception.Message}
+  if($hold -cne 'V3_ENTRY_RESUME_REBIND_RESPONSE_BINDING_HOLD'){throw 'Unrelated Notebook response accepted'}
+  [IO.File]::WriteAllText((Join-Path $share $resumeReady),$record)
+  $newHold=Join-Path $share 'minipc.hold.json'
+  [IO.File]::WriteAllText($newHold,$legacyBytes)
+  $hold=''
+  try{$null=Wait-V3RoutineMarker $share $resumeReady 1 $null $verifiedResume}catch{$hold=$_.Exception.Message}
+  if($hold -cne 'V3_ROUTINE_PEER_HOLD_NO_REPLAY'){throw 'New hold was ignored by pre-CAS wait'}
+  Remove-Item -LiteralPath $newHold
+  [IO.File]::WriteAllText($holdPath,($legacyBytes+' '))
+  $hold=''
+  try{$null=Wait-V3RoutineMarker $share $resumeReady 1 $null $verifiedResume}catch{$hold=$_.Exception.Message}
+  if($hold -cne 'V3_ROUTINE_PEER_HOLD_NO_REPLAY'){throw 'Changed hold was ignored by pre-CAS wait'}
+  [IO.File]::WriteAllText($holdPath,$legacyBytes)
   $resolution | Add-Member NoteProperty hold_pins ([pscustomobject]@{'notebook.hold.json'=$legacyPin})
   if((Wait-V3RoutineMarker $share $prepareReady 1 $resolution).release_id -cne $id -or
      [IO.File]::ReadAllText($holdPath) -cne $legacyBytes){
