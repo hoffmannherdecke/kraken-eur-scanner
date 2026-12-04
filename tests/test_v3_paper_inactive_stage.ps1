@@ -104,17 +104,30 @@ function Test-V3TerminalForwardContinuation {
  },$true)
  if($null -eq $branch){throw 'Missing terminal forward continuation'}
  $dispatch=[scriptblock]::Create($branch.Extent.Text)
- $resolutionPassword=$null
- function Invoke-V3EntryOperation([string]$Mode,[Security.SecureString]$ContinuationPassword){$Mode}
- foreach($sample in @(
-  @{Committed=$false;Failed=$true;Expected='Update'},
-  @{Committed=$true;Failed=$true;Expected=''},
-  @{Committed=$false;Failed=$false;Expected=''}
- )){
-  $committed=$sample.Committed
-  $stop=[pscustomobject]@{value=[pscustomobject]@{failed_writer_no_restart=$sample.Failed}}
-  if([string](& $dispatch) -cne $sample.Expected){throw 'Wrong continuation after CAS resolution'}
- }
+ $resolutionPassword=[Security.SecureString]::new()
+ try{
+  $calls=[Collections.Generic.List[string]]::new()
+  function Invoke-V3EntryOperation([string]$Mode,[Security.SecureString]$ContinuationPassword){
+   if(-not [object]::ReferenceEquals($resolutionPassword,$ContinuationPassword)){
+    throw 'Forward continuation lost the existing credential'
+   }
+   $calls.Add($Mode)
+  }
+  foreach($sample in @(
+   @{Committed=$false;Failed=$true;Expected='Update'},
+   @{Committed=$true;Failed=$true;Expected=''},
+   @{Committed=$false;Failed=$false;Expected=''}
+  )){
+   $calls.Clear()
+   $committed=$sample.Committed
+   $stop=[pscustomobject]@{value=[pscustomobject]@{failed_writer_no_restart=$sample.Failed}}
+   & $dispatch
+   $actual=$calls -join '|'
+   if($actual -cne $sample.Expected){
+    throw ('Wrong continuation for committed='+$committed+' and failed='+$sample.Failed+': '+$actual)
+   }
+  }
+ }finally{$resolutionPassword.Dispose()}
 }
 if($HandoffTimeoutOnly){
  Test-V3NotebookDispatch
