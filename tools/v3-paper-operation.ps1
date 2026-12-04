@@ -22,7 +22,8 @@ function Get-V3EntryCommittedResumePhase([string[]]$Markers) {
  $prepareAttempted='same-series.prepare.attempted' -cin $Markers
  $prepared='same-series.prepare.completed' -cin $Markers
  if($initialStop -and $sameSeriesStop){return ''}
- if($sameSeriesStop -and 'same-series.stop.attempted' -cin $Markers -and 'same-series.stop.completed' -cin $Markers){
+ if($sameSeriesStop -and 'same-series.stop.attempted' -cin $Markers -and 'same-series.stop.completed' -cin $Markers -and
+    'cas.returned' -cin $Markers){
   if(-not $prepareAttempted -and -not $prepared){return 'PaperSameSeriesPrepareStart'}
   if($prepareAttempted -and $prepared){return 'PaperActivate'}
  }
@@ -126,8 +127,10 @@ if($Mode -ceq 'Resume' -and (-not $ReleaseId -or
      Where-Object {Test-Path -LiteralPath ($prefix+'.'+$_+'.json')}){continue}
   $pre=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes (Join-Path $dir.FullName 'precommit.json'))
   $originalCommit=[string]$pre.repo_sha
-  $unconfirmedRebind=$stopped -and
-   (Test-Path -LiteralPath ($prefix+'.cas.attempted.json') -PathType Leaf) -and
+  $casAttempted=Test-Path -LiteralPath ($prefix+'.cas.attempted.json') -PathType Leaf
+  # The observed STOP and CAS attempt, not the repair commit, select resolution.
+  $resolveRebind=$stopped -and $casAttempted
+  $unconfirmedRebind=$resolveRebind -and
    (-not (Test-Path -LiteralPath ($prefix+'.same-series.prepare.attempted.json')) -or
     (Test-Path -LiteralPath ($prefix+'.same-series.prepare.completed.json') -PathType Leaf))
   $preCas=$stopped -and (Test-Path -LiteralPath ($prefix+'.same-series.stop.attempted.json') -PathType Leaf) -and
@@ -135,7 +138,7 @@ if($Mode -ceq 'Resume' -and (-not $ReleaseId -or
    -not (Test-Path -LiteralPath ($prefix+'.cas.returned.json')) -and
    -not (Test-Path -LiteralPath ($prefix+'.same-series.prepare.attempted.json'))
   if($originalCommit -ceq $ReleaseCommit -or ($originalCommit -cmatch '^[a-f0-9]{40}$' -and ($unconfirmedRebind -or $preCas))){
-   [pscustomobject]@{id=$id;commit=$originalCommit;local=$dir.FullName;prefix=$prefix;precas=$preCas}
+   [pscustomobject]@{id=$id;commit=$originalCommit;local=$dir.FullName;prefix=$prefix;precas=$preCas;resolve_rebind=$resolveRebind}
   }
  })
  if($interrupted.Count -gt 1){
@@ -152,7 +155,7 @@ if($Mode -ceq 'Resume' -and (-not $ReleaseId -or
    $ReleaseCommit=[string]$pending.commit
    $stage=Join-Path $staging ('V3Paper-INACTIVE-'+$ReleaseCommit.Substring(0,12))
   }
-  if($pending.commit -cne $ReleaseCommit){
+  if($pending.resolve_rebind){
    . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
    . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
    $stopLatch=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ($pending.prefix+'.same-series.stop.attempted.json'))
@@ -293,8 +296,7 @@ COMMIT;
    $committed=[string]$result.kind -ceq 'V3_SAME_SERIES_RUNTIME_REBIND_V1'
    $outcome=if($committed){'COMMITTED'}else{'NOT_EXECUTED'}
    Write-Host ('MINIPC: Rebind-Ergebnis geprueft: '+$outcome)
-   if(-not $committed -and $stop.value.PSObject.Properties['failed_writer_no_restart'] -and
-      $stop.value.failed_writer_no_restart){
+   if(-not $committed -and (Test-V3RoutineNoRestartStop $stop.value)){
     # The bound STOP forbids restarting the failed predecessor. Update
     # verifies the same STOP and obtains independent terminal audit evidence.
     Write-Host 'MINIPC: Alter Versuch geschlossen. Bereite den neuen Uebergang mit dem vorhandenen STOP vor.'
@@ -436,9 +438,9 @@ if($Mode -ceq 'Resume'){
     'same-series.restore.attempted' -cnotin $markers -and 'same-series.restore.completed' -cnotin $markers -and
     'rollback.attempted' -cnotin $markers){
   if('cas.attempted' -cin $markers -and
-     ('cas.returned' -cin $markers -or 'same-series.stop.completed' -cin $markers)){
-   # A signed successor phase can prove a committed CAS even if its local
-   # return marker was lost. The native phase checks the reader and latch.
+     'cas.returned' -cin $markers){
+   # Missing terminal CAS evidence never selects a successor phase. The
+   # existing locked resolver must establish and persist the outcome first.
    $nextPhase=Get-V3EntryCommittedResumePhase $markers
   }elseif('same-series.stop.attempted' -cin $markers -and 'same-series.stop.completed' -cin $markers -and
           'cas.attempted' -cnotin $markers -and 'cas.returned' -cnotin $markers -and
@@ -567,7 +569,7 @@ COMMIT;
      if(Test-Path -LiteralPath $requestPath -PathType Leaf){
       $requestBytes=Read-V3RoutineSharedBytes $context.share $requestLeaf 16384
       $published=Read-V3ReleaseJson -ObjectScopedKeys $requestBytes
-      Need (Test-V3RoutineRebindRequestRepair $published $requestLeaf $repairCommit) 'V3_ENTRY_RESUME_REBIND_REQUEST_BINDING_HOLD'
+      Need (Test-V3RoutineRebindRequestRepair $published $requestLeaf $repairCommit $ReleaseId $ReleaseCommit) 'V3_ENTRY_RESUME_REBIND_REQUEST_BINDING_HOLD'
       $requestRecord.repair_commit=[string]$published.repair_commit
       Need ((Get-V3ReleaseSha256 $requestBytes) -ceq (Get-V3ReleaseSha256 (ConvertTo-V3RoutineBytes $requestRecord))) 'V3_ENTRY_RESUME_REBIND_REQUEST_BINDING_HOLD'
       Write-Host ('MINIPC: Verwende vorhandene Notebook-Anforderung fuer '+$ReleaseId+'.')

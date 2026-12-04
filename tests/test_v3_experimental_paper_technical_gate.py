@@ -2034,6 +2034,42 @@ class R7OriginalBoundRecoveryTests(unittest.TestCase):
             bad = dict(f, last_task_result=result)
             self.assertIsNotNone(check(n, bad, t))
 
+    def test_clean_stop_is_distinct_from_failed_writer(self):
+        import base64
+        g = technical_gate
+        check = g._r7_original_bound_failure_error
+        for mutation in (None, "wrong_cycle", "current_error", "wrong_identity", "failed_result"):
+            with self.subTest(mutation=mutation):
+                n, f, t, _ = self.fixture()
+                hb = json.loads(base64.b64decode(n["failed_heartbeat_original_b64"]))
+                obs = json.loads(base64.b64decode(n["failed_observation_original_b64"]))
+                hb.update(status="STOPPED_BY_OPERATOR", operating_level=0,
+                          cycle_status="ROUTINE_STOP_JOURNAL_ACK_DRAINED")
+                obs.update(status="STOPPED_PREDECESSOR_ORIGINALS_READY_NOT_AUTHORIZED",
+                           last_heartbeat_status=hb["status"], last_task_result=0)
+                f.update(kind=g._R7_ORIGINAL_BOUND_STOPPED_KIND, last_task_result=0)
+                if mutation == "wrong_cycle":
+                    hb["cycle_status"] = "HOLD_UNCONFIRMED"
+                elif mutation == "current_error":
+                    obs["current_error_correlated"] = True
+                elif mutation == "wrong_identity":
+                    hb["runtime_bundle_sha256"] = "0" * 64
+                elif mutation == "failed_result":
+                    f["last_task_result"] = obs["last_task_result"] = 1
+                for obj, name, key in ((hb, "heartbeat", "failed_heartbeat_original_b64"),
+                                       (obs, "observation", "failed_observation_original_b64")):
+                    raw = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
+                    pin = hashlib.sha256(raw).hexdigest()
+                    n[key] = base64.b64encode(raw).decode("ascii")
+                    f[name + "_sha256"] = pin
+                    if name == "heartbeat":
+                        obs["heartbeat_sha256"] = n["heartbeat_sha256"] = pin
+                n["failed_predecessor_recovery"] = f
+                if mutation is None:
+                    self.assertIsNone(check(n, f, t))
+                else:
+                    self.assertIsNotNone(check(n, f, t))
+
     def test_only_reviewed_operational_delta_is_reusable(self):
         g = technical_gate
         path = "paper_evaluator/v3_paper_minipc_native_launcher_v1.py"

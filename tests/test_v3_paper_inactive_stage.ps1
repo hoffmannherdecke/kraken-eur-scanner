@@ -94,13 +94,14 @@ if($dispatchOutcome -ceq 'abort'){exit 73}
 }
 }
 function Test-V3TerminalForwardContinuation {
+ . (Join-Path $repo 'tools/v3-one-time-paper-same-series.ps1')
  $tokens=$null; $errors=$null
  $entryAst=[System.Management.Automation.Language.Parser]::ParseFile(
   (Join-Path $repo 'tools/v3-paper-operation.ps1'),[ref]$tokens,[ref]$errors)
  if($errors.Count){throw ($errors|Out-String)}
  $branch=$entryAst.Find({param($n)
   $n -is [Management.Automation.Language.IfStatementAst] -and
-  $n.Clauses[0].Item1.Extent.Text.StartsWith('-not $committed -and $stop.value.PSObject.Properties')
+  $n.Clauses[0].Item1.Extent.Text.StartsWith('-not $committed -and (Test-V3RoutineNoRestartStop')
  },$true)
  if($null -eq $branch){throw 'Missing terminal forward continuation'}
  $dispatch=[scriptblock]::Create($branch.Extent.Text)
@@ -363,10 +364,11 @@ if($HandoffTimeoutOnly){
 # Execute the actual Resume dispatch after its database transaction, with
 # inert stand-ins for the independently authenticated response and native host.
 function Test-V3RebindResumeDispatch($EntryAst) {
+ . (Join-Path $repo 'tools/v3-one-time-paper-same-series.ps1')
  $authorizationModulePath=Join-Path $repo 'tools/v3-one-time-release-authorization.psm1'
  $branch=$EntryAst.Find({param($n)
   $n -is [Management.Automation.Language.IfStatementAst] -and
-  $n.Clauses[0].Item1.Extent.Text -ceq '$pending.commit -cne $ReleaseCommit'
+  $n.Clauses[0].Item1.Extent.Text -ceq '$pending.resolve_rebind'
  },$true)
  if(-not $branch){throw 'Resume recovery branch missing'}
  $resolutionBlock=$branch.Clauses[0].Item2.Statements | Where-Object {
@@ -415,8 +417,8 @@ function Test-V3RebindResumeDispatch($EntryAst) {
  }
  $resolutionPassword=$null
  function Invoke-V3EntryOperation([string]$Mode,[Security.SecureString]$ContinuationPassword){$fixture.invoked.Add($Mode)}
- foreach($case in @('NOT_EXECUTED','FAILED_PREDECESSOR','COMMITTED','UNVERIFIED','INTERRUPTED_AFTER_PREPARE')){
-  $stop=[pscustomobject]@{value=[pscustomobject]@{failed_writer_no_restart=($case -ceq 'FAILED_PREDECESSOR')}}
+ foreach($case in @('NOT_EXECUTED','FAILED_PREDECESSOR','CLEAN_STOP','COMMITTED','UNVERIFIED','INTERRUPTED_AFTER_PREPARE')){
+  $stop=[pscustomobject]@{value=[pscustomobject]@{failed_writer_no_restart=($case -ceq 'FAILED_PREDECESSOR');stopped_writer_no_restart=($case -ceq 'CLEAN_STOP')}}
   $prepared=$case -ceq 'INTERRUPTED_AFTER_PREPARE'
   $successor=$case -cin @('COMMITTED','INTERRUPTED_AFTER_PREPARE')
   $context=[pscustomobject]@{local=$PSScriptRoot;readerpin=('f'*64);chain=@{phases=$rows}}
@@ -433,6 +435,7 @@ function Test-V3RebindResumeDispatch($EntryAst) {
   $expected=switch($case){
    'NOT_EXECUTED' {'PaperSameSeriesRestore'}
    'FAILED_PREDECESSOR' {'Update'}
+   'CLEAN_STOP' {'Update'}
    'COMMITTED' {'PaperSameSeriesPrepareStart|PaperActivate'}
    'INTERRUPTED_AFTER_PREPARE' {'PaperActivate'}
    'UNVERIFIED' {''}
@@ -440,6 +443,7 @@ function Test-V3RebindResumeDispatch($EntryAst) {
   $expectedRequests=switch($case){
    'UNVERIFIED' {'PaperSameSeriesRestore'}
    'FAILED_PREDECESSOR' {''}
+   'CLEAN_STOP' {''}
    default {$expected}
   }
   if(($fixture.invoked -join '|') -cne $expected -or
@@ -455,6 +459,21 @@ function Test-V3RebindResumeDispatch($EntryAst) {
 # Feed recorded and interrupted transitions through the same continuation
 # selector used by local markers and by the signed Cloud readback.
 function Test-V3EntryResumeSelection($entryAst) {
+ $resolve=@($entryAst.FindAll({param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and
+  $n.Left.Extent.Text -ceq '$resolveRebind'},$true))
+ if($resolve.Count -ne 1){throw 'V3_ENTRY_RESOLUTION_SELECTOR_MISSING'}
+ $decision=[scriptblock]::Create($resolve[0].Extent.Text+'; $resolveRebind')
+ foreach($sameCommit in @($true,$false)){
+  $ReleaseCommit='a'*40
+  $originalCommit=if($sameCommit){$ReleaseCommit}else{'b'*40}
+  foreach($stopped in @($true,$false)){
+   foreach($casAttempted in @($true,$false)){
+    if((& $decision) -ne ($stopped -and $casAttempted)){
+     throw ('V3_ENTRY_RESOLUTION_SELECTION_DRIFT: sameCommit='+$sameCommit)
+    }
+   }
+  }
+ }
  $resume=@($entryAst.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
   $n.Name -ceq 'Get-V3EntryCommittedResumePhase'},$true))
  if($resume.Count -ne 1){throw 'V3_ENTRY_RESUME_SELECTOR_MISSING'}
@@ -475,7 +494,7 @@ function Test-V3EntryResumeSelection($entryAst) {
   if($before){$plan | Add-Member NoteProperty previous_stop_reuse $before}
   $records[(Join-Path (Join-Path $repo ('Staging/V3Routine-'+$id)) 'precommit.json')]=$plan
   $records[$base+'.same-series.stop.attempted.json']=@{approval_sha256=$pin;operation_commit=$plan.repo_sha;operation_precommit_sha256=$pin}
-  $records[$base+'.same-series.stop.completed.json']=@{fixture_pin=$pin;release_id=$id;kind='V3_SAME_SERIES_STOP_ORIGINALHOST_V1';
+  $records[$base+'.same-series.stop.completed.json']=[pscustomobject]@{fixture_pin=$pin;release_id=$id;kind='V3_SAME_SERIES_STOP_ORIGINALHOST_V1';
    state='DISABLED_NO_WRITER_PROCESS';failed_writer_no_restart=$true;series_id='paper';previous_fence_sha256='f'*64;
    previous_writer_action_sha256='e'*64;disabled_writer_xml_sha256='a'*64;transition_sha256=$pin;release_packet_sha256=$pin;stop_approval_sha256=$pin}
   $before=@{release_id=$id;transition_sha256=$pin;release_packet_sha256=$pin;stop_receipt_sha256=$pin;approval_sha256=$pin}
@@ -484,6 +503,44 @@ function Test-V3EntryResumeSelection($entryAst) {
  }
  $order=@($ids[2],$ids[0],$ids[3],$ids[1])
  if((Get-V3RoutineStopChainTip $order $state) -cne $ids[3]){throw 'Wrong Resume chain tip'}
+ # Reproduce the actual S1 evidence shape: the earlier consumed attempt
+ # lacks a local terminal receipt, the next has one, and the tip is unknown.
+ # This is selection only; independent signed Cloud resolution remains required.
+ $oldTerminal=(Join-Path $state $ids[0])+'.cas.not-executed.json'
+ $tipTerminal=(Join-Path $state $ids[3])+'.cas.not-executed.json'
+ $records.Remove($oldTerminal)
+ $records.Remove($tipTerminal)
+ if((Get-V3RoutineStopChainTip $order $state) -cne $ids[3]){throw 'Wrong interrupted chain tip'}
+ # Exclusion of an older linked original from the candidate list must
+ # not invalidate its exact STOP lineage, nor hide a conflicting receipt.
+ if((Get-V3RoutineStopChainTip @($ids[3],$ids[1]) $state) -cne $ids[3]){throw 'Filtered ancestor lost exact lineage'}
+ $runningTask=[pscustomobject]@{State='Running';Settings=[pscustomobject]@{Enabled=$true}}
+ $readyTask=[pscustomobject]@{State='Ready';Settings=[pscustomobject]@{Enabled=$true}}
+ $disabledTask=[pscustomobject]@{State='Disabled';Settings=[pscustomobject]@{Enabled=$false}}
+ $cleanHb=[pscustomobject]@{status='STOPPED_BY_OPERATOR';cycle_status='ROUTINE_STOP_JOURNAL_ACK_DRAINED';operating_level=0}
+ $failedHb=[pscustomobject]@{status='HOLD';cycle_status='HOLD_FIXTURE';operating_level=4}
+ $ok=[pscustomobject]@{LastTaskResult=0};$err=[pscustomobject]@{LastTaskResult=1}
+ foreach($sample in @(
+  @{task=$runningTask;info=$ok;hb=$cleanHb;count=1;expected='RUNNING'},
+  @{task=$readyTask;info=$ok;hb=$cleanHb;count=0;expected='STOPPED'},
+  @{task=$readyTask;info=$err;hb=$failedHb;count=0;expected='FAILED'},
+  @{task=$disabledTask;info=$err;hb=$failedHb;count=0;expected='TRANSITION_STOPPED'}
+ )){if((Get-V3RoutineObservedWriterState $sample.task $sample.info $sample.hb $sample.count) -cne $sample.expected){throw 'Writer state classifier drift'}}
+ try{$null=Get-V3RoutineObservedWriterState $readyTask $ok $failedHb 0;throw 'Accepted unproven STOP'}catch{if($_.Exception.Message -cne 'V3_ROUTINE_WRITER_TERMINAL_STATE_UNPROVEN_HOLD'){throw}}
+ $priorApproval='b'*64
+ $request=[pscustomobject]@{release_id=$ids[3];release_commit='a'*40;repair_commit='c'*40;
+  mode='PaperSameSeriesRebind';plan_sha256='d'*64;action_sha256=$null;stop_receipt_sha256='e'*64;
+  prior_approval_sha256=$priorApproval}
+ $leaf='PaperSameSeriesRebind-'+$priorApproval.Substring(0,32)+'.request.json'
+ if(-not (Test-V3RoutineRebindRequestRepair $request $leaf ('f'*40) $ids[3] ('a'*40))){throw 'Bound request rejected after repair version change'}
+ if(Test-V3RoutineRebindRequestRepair $request ('PaperSameSeriesRebind-'+('a'*32)+'.request.json') ('f'*40) $ids[3] ('a'*40)){throw 'Unbound request name accepted'}
+ $request.stop_receipt_sha256='invalid'
+ if(Test-V3RoutineRebindRequestRepair $request $leaf ('f'*40) $ids[3] ('a'*40)){throw 'Invalid STOP pin accepted'}
+ $terminal=$records[(Join-Path $state $ids[2])+'.cas.not-executed.json']
+ $savedTerminalPin=$terminal.approval_sha256
+ $terminal.approval_sha256='0'*64
+ try{$null=Get-V3RoutineStopChainTip $order $state;throw 'Accepted mismatched terminal receipt'}catch{if($_.Exception.Message -cne 'V3_STOP_CHAIN_BINDING_HOLD'){throw}}
+ $terminal.approval_sha256=$savedTerminalPin
  $commitPath=(Join-Path $state $ids[0])+'.cas.returned.json'
  $records[$commitPath]=@{}
  try{$null=Get-V3RoutineStopChainTip $order $state;throw 'Accepted conflicting CAS'}catch{if($_.Exception.Message -cne 'V3_STOP_CHAIN_OUTCOME_HOLD'){throw}}
@@ -493,7 +550,8 @@ function Test-V3EntryResumeSelection($entryAst) {
  $same=@('same-series.stop.attempted','same-series.stop.completed','cas.attempted')
  $initial=@('stop.attempted','stop.completed','cas.attempted')
  foreach($case in @(
-  @{markers=$same;expected='PaperSameSeriesPrepareStart'},
+  @{markers=$same;expected=''},
+  @{markers=$same+@('cas.returned');expected='PaperSameSeriesPrepareStart'},
   @{markers=$same+@('cas.returned','same-series.prepare.attempted','same-series.prepare.completed');expected='PaperActivate'},
   @{markers=$same+@('same-series.prepare.attempted');expected=''},
   @{markers=$same+@('activate.attempted');expected=''},
