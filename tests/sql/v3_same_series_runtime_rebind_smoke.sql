@@ -197,6 +197,32 @@ begin
  perform set_config('v3_same_series.read_stop_receipt_sha256',repeat('0',64),true);
  r:=v3_cas_audit.read_paper_release_epoch_v1('V3CAS-AUDIT-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
  if r ? 'rebind_resolution' then raise exception 'Reader exposed mismatched resolution'; end if;
+ perform set_config('v3_same_series.read_attempt_state','on',true);
+ perform set_config('v3_same_series.read_expected_repo_sha',repeat('9',40),true);
+ perform set_config('v3_same_series.read_expected_bundle_sha256',repeat('8',64),true);
+ perform set_config('v3_same_series.read_expected_strategy_sha256',repeat('7',64),true);
+ r:=v3_cas_audit.read_paper_release_epoch_v1('V3CAS-AUDIT-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+ if r->>'rebind_attempt_state' is distinct from 'BINDING_MISMATCH' then
+  raise exception 'Reader did not classify mismatched STOP';
+ end if;
+ perform set_config('v3_same_series.read_stop_receipt_sha256',repeat('c',64),true);
+ r:=v3_cas_audit.read_paper_release_epoch_v1('V3CAS-AUDIT-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+ if r->>'rebind_attempt_state' is distinct from 'EXACT_MATCH' then
+  raise exception 'Reader did not classify the terminal exact attempt';
+ end if;
+ perform set_config('v3_same_series.read_transition_sha256',repeat('f',64),true);
+ perform set_config('v3_same_series.read_approval_sha256',repeat('f',64),true);
+ perform set_config('v3_same_series.read_stop_receipt_sha256',repeat('f',64),true);
+ perform set_config('v3_same_series.read_release_packet_sha256',repeat('f',64),true);
+ r:=v3_cas_audit.read_paper_release_epoch_v1('V3CAS-AUDIT-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+ if r->>'rebind_attempt_state' is distinct from 'NO_ATTEMPT' then
+  raise exception 'Reader did not classify the fresh attempt';
+ end if;
+ perform set_config('v3_same_series.read_expected_repo_sha',repeat('0',40),true);
+ r:=v3_cas_audit.read_paper_release_epoch_v1('V3CAS-AUDIT-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+ if r->>'rebind_attempt_state' is distinct from 'UNRESOLVED' then
+  raise exception 'Reader accepted absent attempt with incorrect active predecessor';
+ end if;
 end $resolved_reader$;
 reset role;
 set session authorization postgres;

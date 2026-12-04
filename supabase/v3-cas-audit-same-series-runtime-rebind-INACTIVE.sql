@@ -255,14 +255,70 @@ DECLARE d text; prior text; migrated_anchor text; anchor text:=$a$     AND confi
         WHERE later.epoch_id=r.epoch_id AND later.outcome='COMMITTED' AND later.ordinal>r.ordinal
        ))
    ),'{}'::jsonb) ELSE '{}'::jsonb END;$a$;
+ attempt_state_extra text:=$a$
+  || CASE WHEN current_setting('v3_same_series.read_attempt_state',true)='on' THEN (
+   WITH inputs AS (
+    SELECT current_setting('v3_same_series.read_transition_sha256',true) AS transition_pin,
+           current_setting('v3_same_series.read_approval_sha256',true) AS approval_pin,
+           current_setting('v3_same_series.read_stop_receipt_sha256',true) AS stop_pin,
+           current_setting('v3_same_series.read_release_packet_sha256',true) AS packet_pin
+   ), candidates AS (
+    SELECT r.* FROM v3_cas_audit.runtime_rebind_v1 r CROSS JOIN inputs i
+     WHERE r.transition_sha256=i.transition_pin OR r.approval_sha256=i.approval_pin
+        OR r.stop_receipt_sha256=i.stop_pin
+   ), audit AS (
+    SELECT count(*) AS relevant,
+           count(*) FILTER (WHERE c.epoch_id=p_epoch_id AND c.historical_cas_commit=e.paper_release_commit
+            AND c.transition_sha256=i.transition_pin AND c.approval_sha256=i.approval_pin
+            AND c.stop_receipt_sha256=i.stop_pin AND c.release_packet_sha256=i.packet_pin) AS exact
+    FROM candidates c CROSS JOIN inputs i
+   )
+   SELECT jsonb_build_object('rebind_attempt_state',CASE
+    WHEN NOT coalesce(i.transition_pin~'^[a-f0-9]{64}$' AND i.approval_pin~'^[a-f0-9]{64}$'
+                   AND i.stop_pin~'^[a-f0-9]{64}$' AND i.packet_pin~'^[a-f0-9]{64}$',false)
+      THEN 'UNRESOLVED'
+    WHEN NOT pg_try_advisory_xact_lock_shared(82314,4) OR a.relevant>1 THEN 'UNRESOLVED'
+    WHEN a.exact=1 THEN 'EXACT_MATCH'
+    WHEN a.relevant=1 THEN 'BINDING_MISMATCH'
+    WHEN witness_state='CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' AND EXISTS (
+     SELECT 1 FROM public.paper_series ps WHERE ps.status='active'
+       AND ps.config->>'preinvoke_epoch_id'=p_epoch_id
+       AND ps.config->>'release_repo_sha'=current_setting('v3_same_series.read_expected_repo_sha',true)
+       AND ps.config->>'runtime_bundle_fingerprint_sha256'=current_setting('v3_same_series.read_expected_bundle_sha256',true)
+       AND ps.config->>'strategy_fingerprint_sha256'=current_setting('v3_same_series.read_expected_strategy_sha256',true)
+    ) THEN 'NO_ATTEMPT'
+    ELSE 'UNRESOLVED' END)
+   FROM inputs i CROSS JOIN audit a
+  ) ELSE '{}'::jsonb END$a$;
+ resolved_definition text;
+ installed_definition text;
+ expected_definition text;
+ expected_reader_sha256 text;
+ verify_only boolean:=current_setting('v3_same_series.reader_verify_only',true) IS NOT DISTINCT FROM 'on';
+ migration_state text:=current_setting('v3_same_series.migrating_rebind',true);
 BEGIN
+ IF NOT pg_try_advisory_xact_lock(82314,4) THEN
+  RAISE EXCEPTION 'V3_SAME_SERIES_READER_MIGRATION_LOCK_HOLD';
+ END IF;
  d:=pg_get_functiondef(to_regprocedure('v3_cas_audit.read_paper_release_epoch_v1(text)'));
- IF current_setting('v3_same_series.migrating_rebind',true) IN ('on','already') THEN
+ installed_definition:=d;
+ IF verify_only THEN
+  IF encode(sha256(convert_to(installed_definition,'UTF8')),'hex') IS NOT DISTINCT FROM
+     current_setting('v3_same_series.predecessor_reader_sha256',true) THEN
+   expected_definition:=installed_definition;
+  ELSE
+   migration_state:='already';
+  END IF;
+ END IF;
+ IF expected_definition IS NOT NULL THEN
+  NULL;
+ ELSIF migration_state IN ('on','already') THEN
   prior:=d;
-  IF current_setting('v3_same_series.migrating_rebind',true)='already' THEN
-   IF (length(d)-length(replace(d,resolution_extra,'')))/length(resolution_extra)<>1
+  IF migration_state='already' THEN
+   resolved_definition:=replace(d,attempt_state_extra,'');
+   IF (length(resolved_definition)-length(replace(resolved_definition,resolution_extra,'')))/length(resolution_extra)<>1
    THEN RAISE EXCEPTION 'V3_SAME_SERIES_READER_RESOLUTION_ANCHOR_HOLD'; END IF;
-   prior:=replace(d,resolution_extra,resolution_anchor);
+   prior:=replace(resolved_definition,resolution_extra,resolution_anchor);
   END IF;
   FOREACH anchor IN ARRAY ARRAY[
    'x WHERE x.epoch_id=p_epoch_id)',
@@ -271,7 +327,7 @@ BEGIN
   ] LOOP
    migrated_anchor:=replace(anchor,'=p_epoch_id',
     '=p_epoch_id AND '||CASE WHEN left(anchor,2)='rb' THEN 'rb' ELSE 'x' END||'.outcome=''COMMITTED''');
-   IF current_setting('v3_same_series.migrating_rebind',true)='already' THEN
+   IF migration_state='already' THEN
     IF (length(prior)-length(replace(prior,migrated_anchor,'')))/length(migrated_anchor)<>1
     THEN RAISE EXCEPTION 'V3_SAME_SERIES_READER_MIGRATION_ANCHOR_HOLD'; END IF;
     prior:=replace(prior,migrated_anchor,anchor);
@@ -281,11 +337,19 @@ BEGIN
     d:=replace(d,anchor,migrated_anchor);
    END IF;
   END LOOP;
-  IF current_setting('v3_same_series.migrating_rebind',true)='already' THEN
-   IF encode(sha256(convert_to(prior,'UTF8')),'hex') IS DISTINCT FROM
+  IF migration_state='already' THEN
+   -- An operation prepared after the earlier resolution migration
+   -- pins that exact definition, while older plans pin its ancestor.
+   IF encode(sha256(convert_to(resolved_definition,'UTF8')),'hex') IS DISTINCT FROM
+      current_setting('v3_same_series.predecessor_reader_sha256',true)
+      AND encode(sha256(convert_to(prior,'UTF8')),'hex') IS DISTINCT FROM
       current_setting('v3_same_series.predecessor_reader_sha256',true)
    THEN RAISE EXCEPTION 'V3_SAME_SERIES_READER_MIGRATION_BINDING_HOLD'; END IF;
-   RETURN;
+   expected_definition:=replace(resolved_definition,resolution_extra,left(resolution_extra,-1)||attempt_state_extra||';');
+   IF installed_definition IS DISTINCT FROM resolved_definition AND
+      installed_definition IS DISTINCT FROM expected_definition THEN
+    RAISE EXCEPTION 'V3_SAME_SERIES_READER_MIGRATION_SUCCESSOR_DRIFT_HOLD';
+   END IF;
   END IF;
  ELSE
   IF (length(d)-length(replace(d,anchor,'')))/length(anchor)<>1
@@ -293,9 +357,23 @@ BEGIN
   THEN RAISE EXCEPTION 'V3_SAME_SERIES_READER_ANCHOR_HOLD'; END IF;
   d:=replace(replace(d,anchor,replacement),tail,extra);
  END IF;
- IF (length(d)-length(replace(d,resolution_anchor,'')))/length(resolution_anchor)<>1
- THEN RAISE EXCEPTION 'V3_SAME_SERIES_READER_RESOLUTION_ANCHOR_HOLD'; END IF;
- EXECUTE replace(d,resolution_anchor,resolution_extra);
+ IF expected_definition IS NULL THEN
+  IF (length(d)-length(replace(d,resolution_anchor,'')))/length(resolution_anchor)<>1
+  THEN RAISE EXCEPTION 'V3_SAME_SERIES_READER_RESOLUTION_ANCHOR_HOLD'; END IF;
+  expected_definition:=replace(d,resolution_anchor,left(resolution_extra,-1)||attempt_state_extra||';');
+ END IF;
+ expected_reader_sha256:=encode(sha256(convert_to(expected_definition,'UTF8')),'hex');
+ IF installed_definition IS DISTINCT FROM expected_definition THEN
+  IF verify_only THEN
+   RAISE EXCEPTION 'V3_SAME_SERIES_READER_MIGRATION_HASH_HOLD';
+  END IF;
+  EXECUTE expected_definition;
+ END IF;
+ IF encode(sha256(convert_to(pg_get_functiondef(
+       to_regprocedure('v3_cas_audit.read_paper_release_epoch_v1(text)')),'UTF8')),'hex')
+    IS DISTINCT FROM expected_reader_sha256 THEN
+  RAISE EXCEPTION 'V3_SAME_SERIES_READER_MIGRATION_HASH_HOLD';
+ END IF;
  IF NOT EXISTS (SELECT 1 FROM pg_proc p
    WHERE p.oid=to_regprocedure('v3_cas_audit.read_paper_release_epoch_v1(text)')
      AND pg_get_userbyid(p.proowner)='postgres' AND p.prosecdef AND p.provolatile='s'
