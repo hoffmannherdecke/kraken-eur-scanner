@@ -262,7 +262,7 @@ COMMIT;
      $password=Read-Host 'Bestehendes Postgres-Passwort (wird nicht gespeichert)' -AsSecureString
      try{$wire=Invoke-V3ReleasePg -Sql $sql -Password $password -Ca $CaFile}
      finally{$password.Dispose()}
-     $result=Read-V3ReleaseJson ([Text.Encoding]::UTF8.GetBytes($wire))
+     $result=Read-V3ReleaseJson -ObjectScopedKeys ([Text.Encoding]::UTF8.GetBytes($wire))
     }
     Need ([string]$result.kind -cin @('V3_SAME_SERIES_RUNTIME_REBIND_V1','V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1') -and
      [string]$result.epoch_id -ceq $epoch -and [string]$result.series_id -ceq $context.series -and
@@ -940,7 +940,7 @@ Need (@($task.Actions).Count -eq 1) 'V3_ENTRY_SINGLE_ACTION_REQUIRED'
 $hb=Get-Content -LiteralPath (Join-Path $trading 'State\v3-paper-single-writer-heartbeat.json') -Raw | ConvertFrom-Json
 $series=[string]$hb.series_id
 Need ($series -cmatch '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$') 'V3_ENTRY_ORIGINAL_SERIES_REQUIRED'
-Need ([string]$task.State -cin @('Running','Ready')) 'V3_ENTRY_NATIVE_PREDECESSOR_STATE_HOLD'
+Need ([string]$task.State -cin @('Running','Ready','Disabled')) 'V3_ENTRY_NATIVE_PREDECESSOR_STATE_HOLD'
 if(-not (Test-Path -LiteralPath $stage)){
  Need (-not $installed) 'V3_ENTRY_INSTALLED_PACKAGE_MISSING'
  & (Join-Path $source 'tools/stage-minipc-v3-paper-inactive.ps1') -SourceRoot $source -ExpectedSourceSha $ReleaseCommit -TradingRoot $trading -Stage -CanonicalGitBytes -RoutineSeriesId $series

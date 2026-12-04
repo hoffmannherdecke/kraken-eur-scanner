@@ -1386,7 +1386,7 @@ def _same_series_runtime_transition_error(
                 host.get("current_native_observation"), packet["failed_predecessor_recovery"], binding)
             if error:
                 return prefix + error
-        elif host.get("current_native_observation", {}).get("writer_state") == "Ready":
+        elif host.get("current_native_observation", {}).get("writer_state") in {"Ready", "Disabled"}:
             return prefix + "failed predecessor cannot use normal transition evidence"
     except (AttributeError, KeyError, OSError, TypeError, ValueError, OverflowError):
         return prefix + "invalid or incomplete original transition evidence"
@@ -1528,7 +1528,17 @@ def _r7_original_bound_failure_error(native, failure, transition):
         if errpin is None and native.get("failed_error_original_b64") is not None:
             return "unexpected original error bytes"
         prev = transition["previous"]
-        if (native.get("writer_state") != "Ready" or native.get("writer_pid") != 0
+        state = native.get("writer_state")
+        stop_reuse = native.get("previous_stop_reuse")
+        if state == "Disabled":
+            pins = {"transition_sha256", "approval_sha256", "stop_receipt_sha256", "release_packet_sha256"}
+            if (not isinstance(stop_reuse, dict) or set(stop_reuse) != pins | {"release_id"}
+                    or not re.fullmatch(r"V3-ONETIME-[a-f0-9]{32}", str(stop_reuse.get("release_id", "")))
+                    or any(not SHA.fullmatch(str(stop_reuse[key])) for key in pins)):
+                return "disabled predecessor requires bound original STOP"
+        elif stop_reuse is not None:
+            return "unexpected original STOP reuse"
+        if (state not in {"Ready", "Disabled"} or native.get("writer_pid") != 0
                 or native.get("failed_predecessor_recovery") != failure
                 or native.get("heartbeat_sha256") != failure["heartbeat_sha256"]
                 or obs.get("kind") != "V3_ROUTINE_FAILED_PREDECESSOR_ORIGINAL_OBSERVATION_V1"
@@ -1536,7 +1546,7 @@ def _r7_original_bound_failure_error(native, failure, transition):
                 or obs.get("proposed_release_commit") != transition["next"]["repo_sha"]
                 or obs.get("series_id") != transition["series_id"] or obs.get("previous") != prev
                 or obs.get("previous_release_packet_sha256") != transition["previous_release_packet_sha256"]
-                or obs.get("task_state") != "Ready" or obs.get("task_enabled") is not True
+                or obs.get("task_state") != state or obs.get("task_enabled") is not (state == "Ready")
                 or obs.get("native_writer_absent") is not True
                 or obs.get("last_heartbeat_status") != "HOLD"
                 or obs.get("recovery_authorized") is not False
@@ -1902,7 +1912,7 @@ def _r7_component_scope_error(root, packet, series, by_id):
                 or native.get("physical_stop_or_restore_reperformed") is not False
                 or (not failed and (native.get("writer_state") != "Running"
                                     or type(native.get("writer_pid")) is not int or native["writer_pid"] <= 0))
-                or (failed and (native.get("writer_state") != "Ready" or native.get("writer_pid") != 0))
+                or (failed and (native.get("writer_state") not in {"Ready", "Disabled"} or native.get("writer_pid") != 0))
                 or reader.get("kind") != "V3_PAPER_RELEASE_EPOCH_READER_V1"
                 or reader.get("state") != "CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE"
                 or reader.get("release_id") != combined.get("release_id")
@@ -2742,7 +2752,7 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
         candidate_native = json.loads(read(stage.parent / ("V3R7-NACHWEISE-" + commit[:12])
             / ("native-pretransition-" + candidate_native_pin + ".json"), 49152, candidate_native_pin))
         failure = candidate_native.get("failed_predecessor_recovery")
-        if candidate_native.get("writer_state") == "Ready":
+        if candidate_native.get("writer_state") in {"Ready", "Disabled"}:
             need(failure is not None, "failed predecessor requires exact originals")
             error = _r7_original_bound_failure_error(candidate_native, failure, transition)
             need(error is None, error or "failed original")
@@ -2797,6 +2807,11 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
         native = json.loads(read(root / ("native-pretransition-" + npin + ".json"), 49152, npin))
         reader = json.loads(read(root / ("cloud-pretransition-" + cpin + ".json"), 4096, cpin))
         read(root / ("cloud-pretransition-" + cspin + ".cms"), 32768, cspin)
+        if native["writer_state"] == "Disabled":
+            resolution = reader["rebind_resolution"]
+            need(resolution["outcome"] == "NOT_EXECUTED" and all(
+                resolution[key] == value for key, value in native["previous_stop_reuse"].items()
+                if key != "release_id"), "bound terminal STOP reuse audit")
         need(native["kind"] == "V3_ROUTINE_CURRENT_NATIVE_PRETRANSITION_READBACK_V1"
              and native["computer_name"] == "MINI-PC"
              and native["proposed_release_commit"] == commit
@@ -2805,7 +2820,7 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
              and native["prior_signed_packet_sha256"] == prior_sha
              and ((failure is None and native["writer_state"] == "Running"
                    and type(native["writer_pid"]) is int and native["writer_pid"] > 0)
-                  or (failure is not None and native["writer_state"] == "Ready"
+                  or (failure is not None and native["writer_state"] in {"Ready", "Disabled"}
                       and native["writer_pid"] == 0))
              and native["production_mutated"] is False and native["real_money_actions"] is False
              and native["physical_stop_or_restore_reperformed"] is False
@@ -2950,6 +2965,12 @@ def validate_experimental_paper_packet(root: Path, revision: str,
                     or reader["plan_sha256"] != native["previous_plan_sha256"]
                     or any(reader[k] != t["previous"][k] for k in ("repo_sha", "bundle_sha256", "strategy_sha256"))):
                 raise ValueError("routine native or independent Cloud original")
+            if native["writer_state"] == "Disabled":
+                resolution = reader["rebind_resolution"]
+                if resolution["outcome"] != "NOT_EXECUTED" or any(
+                        resolution[key] != value for key, value in native["previous_stop_reuse"].items()
+                        if key != "release_id"):
+                    raise ValueError("bound terminal STOP reuse audit")
             failure = packet.get("failed_predecessor_recovery")
             if failure is not None:
                 issue = _r7_original_bound_failure_error(native, failure, t)
