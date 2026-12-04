@@ -133,7 +133,7 @@ function Get-V3EntryReviewedCheckout([string]$Commit,[string]$Tree) {
  # Retain exact objects in the EXISTING host repository; do not move its HEAD.
  $repo=Join-Path $trading 'Repos/kraken-eur-scanner'
  $ref='refs/r7-reviewed/'+$Commit
- & git.exe -C $repo fetch --quiet --no-tags --depth=1 'https://github.com/hoffmannherdecke/kraken-eur-scanner.git' ($Commit+':'+$ref)
+ & git.exe -C $repo fetch --quiet --no-tags 'https://github.com/hoffmannherdecke/kraken-eur-scanner.git' ($Commit+':'+$ref)
  Need ($LASTEXITCODE -eq 0) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
  $actual=@(& git.exe -C $repo rev-parse ($ref+'^{tree}'))
  Need ($LASTEXITCODE -eq 0 -and $actual.Count -eq 1 -and $actual[0] -ceq $Tree) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
@@ -162,7 +162,7 @@ function Get-V3EntryBoundStage($Current,[string]$TradingRoot) {
  $share=Get-V3RoutineHandoffDirectory 'MiniPC' ([string]$Current.release_id)
  $null=Read-V3RoutineSelectedRequest $Current (Split-Path $share -Parent)
  $root=Join-Path $TradingRoot ('Staging/V3Paper-INACTIVE-'+$commit.Substring(0,12))
- $identity=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes (Join-Path $TradingRoot ('Staging/V3R7-NACHWEISE-'+$commit.Substring(0,12)+'/runtime-identity.json')) 131072)
+ $identity=([Text.UTF8Encoding]::new($false,$true).GetString((Read-V3ReleaseLocalBytes (Join-Path $TradingRoot ('Staging/V3R7-NACHWEISE-'+$commit.Substring(0,12)+'/runtime-identity.json')) 131072)))|ConvertFrom-Json -ErrorAction Stop
  $manifest=Join-Path $root 'v3-paper-inactive-source-manifest.json'
  Need ([string]$identity.repo_sha -ceq $commit -and [string]$identity.code_identity.source_manifest_sha256 -ceq (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $manifest 131072))) 'V3_ENTRY_EXISTING_STAGE_EVIDENCE_HOLD'
  # Only bootstrap code is checked here. The selected installed operator
