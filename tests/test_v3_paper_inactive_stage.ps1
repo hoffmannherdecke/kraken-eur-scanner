@@ -669,12 +669,70 @@ function Test-V3EntryResumeSelection($entryAst) {
   if([string]$selected -cne $case.expected){throw ('V3_ENTRY_RESUME_SELECTOR_DRIFT '+($case.markers -join ','))}
  }
 }
+# Native PowerShell exercise of the one-time prepared-state selection, with
+# original-byte/CMS and host-access boundaries replaced by inert fixtures.
+function Test-V3LegacyPreparedMigration {
+ . (Join-Path $repo 'tools/v3-one-time-paper-same-series.ps1')
+ $state=Join-Path $repo 'State'
+ $id='V3-ONETIME-'+('a'*32);$base=Join-Path $state $id
+ $series='PAPER-V3-20261124T140152Z';$epoch='V3CAS-AUDIT-'+('a'*32)
+ $fixture=@{current=$null;scans=0;published=0}
+ $records=@{}
+ $runtimeA=[pscustomobject]@{repo_sha='a'*40;bundle_sha256='a'*64;strategy_sha256='b'*64;manifest_sha256='c'*64}
+ $runtimeB=[pscustomobject]@{repo_sha='d'*40;bundle_sha256='d'*64;strategy_sha256='e'*64;manifest_sha256='f'*64}
+ $transition=[pscustomobject]@{kind='V3_SAME_SERIES_RUNTIME_TRANSITION_V1';series_id=$series;previous=$runtimeA;next=$runtimeB}
+ $binding=@{transition_sha256='a'*64;approval_sha256='b'*64;stop_receipt_sha256='c'*64;release_packet_sha256='d'*64}
+ $records[$base+'.cas.attempted.json']=$binding+@{state='DISPATCH_UNKNOWN'}
+ $records[(Join-Path $state 'v3-paper-single-writer-heartbeat.json')]=@{series_id=$series}
+ $records[(Join-Path $state 'fence.json')]=@{fixture_pin='f'*64}
+ $post=[pscustomobject]@{binding=$binding;plan=[pscustomobject]@{series_id=$series}}
+ $share=Join-Path (Join-Path $repo 'handoff') $id
+ $context=[pscustomobject]@{commit=$runtimeB.repo_sha;share=$share;transition=$transition;old=[pscustomobject]@{cas_epoch=[pscustomobject]@{epoch_id=$epoch}}}
+ $receipt=[pscustomobject]($binding+@{series_id=$series;fixture_pin='b'*64;preparation_approval_sha256='c'*64;
+  native_task_action_sha256='a'*64;disabled_writer_xml_sha256='e'*64;fence_sha256='f'*64})
+ $records[$base+'.same-series.prepare.attempted.json']=@{approval_sha256=$receipt.preparation_approval_sha256;transition_sha256=$receipt.transition_sha256}
+ $records[$base+'.same-series.prepare.completed.json']=$receipt
+ $writer=[pscustomobject]@{State='Disabled';Settings=[pscustomobject]@{Enabled=$false};Actions=@([pscustomobject]@{Arguments=(' -I -B fixture --runtime-spec "C:\Users\ADMIN\Trading\Staging\V3Routine-'+$id+'\runtime-spec.json"')})}
+ function Get-V3RoutineCurrentSelection($State){return $fixture.current}
+ function Get-V3SameSeriesWriterProcesses {}
+ function Get-V3PaperTaskActionSha256($Action){return 'a'*64}
+ function Get-V3PaperFencePath {return Join-Path $state 'fence.json'}
+ function Read-V3ReleaseLocalBytes($Path){if(-not $records.ContainsKey($Path)){throw 'FIXTURE_MISSING'};return $records[$Path]}
+ function Read-V3ReleaseJson([switch]$ObjectScopedKeys,$Value){return $Value}
+ function Get-V3ReleaseSha256($Value){if($Value -is [byte[]]){return 'e'*64};return $Value.fixture_pin}
+ function Export-ScheduledTask($TaskPath,$TaskName){return 'fixture-xml'}
+ function Get-ChildItem($LiteralPath,[switch]$File,$Filter){$fixture.scans++}
+ function Read-V3RoutineBoundStopContext($State,$SelectedId){
+  if($SelectedId -cne $id){throw 'FIXTURE_WRONG_TASK_ID'}
+  return [pscustomobject]@{context=$context;base=$base}
+ }
+ function Get-V3RoutinePostcommit($C){return $post}
+ function Get-V3RoutinePrepared($C,$Post){return [pscustomobject]@{receipt=$receipt;sha='b'*64}}
+ function Read-V3RoutineSharedBytes($Dir,$Leaf){if($Leaf -cne 'cas.returned.json'){throw 'FIXTURE_WRONG_SHARED_LEAF'};return $records[$base+'.cas.returned.json']}
+ function Test-Path($LiteralPath,$PathType){return $records.ContainsKey($LiteralPath)}
+ function Assert-V3SameSeriesWriterDisabled {}
+ function Assert-V3PaperFence($Context,$Phases) {}
+ function Publish-V3RoutineCurrentSelection($State,$Parent,$Dir,$Leaf){
+  if($Dir -cne $share -or $Leaf -cne 'handoff.ready.json'){throw 'FIXTURE_WRONG_SELECTION'}
+  $fixture.published++;$fixture.current=[pscustomobject]@{release_id=$id;release_commit=$runtimeB.repo_sha}
+ }
+ try{$null=Initialize-V3RoutineLegacyStoppedSelection $state $writer;throw 'Accepted unknown prepared CAS'}catch{if($_.Exception.Message -cne 'V3_LEGACY_PREPARED_CAS_HOLD'){throw}}
+ $records[$base+'.cas.returned.json']=[pscustomobject]($binding+@{kind='V3_SAME_SERIES_RUNTIME_REBIND_V1';epoch_id=$epoch;series_id=$series;previous=$runtimeA;next=$runtimeB;fixture_pin='c'*64})
+ $receipt.native_task_action_sha256='0'*64
+ try{$null=Initialize-V3RoutineLegacyStoppedSelection $state $writer;throw 'Accepted wrong task action'}catch{if($_.Exception.Message -cne 'V3_LEGACY_PREPARED_ORIGINAL_HOLD'){throw}}
+ $receipt.native_task_action_sha256='a'*64
+ if($fixture.published){throw 'Published unresolved legacy operation'}
+ if((Initialize-V3RoutineLegacyStoppedSelection $state $writer).release_id -cne $id -or $fixture.published -ne 1){throw 'Prepared migration did not bind original'}
+ $scans=$fixture.scans
+ if((Initialize-V3RoutineLegacyStoppedSelection $state $writer).release_id -cne $id -or $fixture.scans -ne $scans -or $fixture.published -ne 1){throw 'Persisted migration enumerated history again'}
+}
 if($ResumeSelectionOnly){
  $tokens=$null;$errors=$null
  $entryAst=[Management.Automation.Language.Parser]::ParseFile(
   (Join-Path $repo 'tools/v3-paper-operation.ps1'),[ref]$tokens,[ref]$errors)
  if(@($errors).Count){throw 'V3_ENTRY_RESUME_PARSE_FAILED'}
  Test-V3EntryResumeSelection $entryAst
+ Test-V3LegacyPreparedMigration
  Test-V3RebindResumeDispatch $entryAst
  Write-Output 'V3_ENTRY_RESUME_SELECTION_OFFLINE_PASS'
  return
@@ -720,6 +778,7 @@ if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-Stri
 
 }
 Test-V3EntryResumeSelection $entryAst
+Test-V3LegacyPreparedMigration
 Test-V3RebindResumeDispatch $entryAst
 Test-V3NotebookDispatch
 # Actual native read-only observation identity checks. No host calls.

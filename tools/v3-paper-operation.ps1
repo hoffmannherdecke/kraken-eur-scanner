@@ -112,9 +112,12 @@ $state=Join-Path $trading 'State'
 . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
 . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
 $current=Get-V3RoutineCurrentSelection $state
-if($Mode -cin @('Resume','Restore','Rollback','Update') -and $null -eq $current){
+if($Mode -cin @('Resume','Restore','Rollback','Update','Start','Restart') -and $null -eq $current){
  $writer=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
- if([string]$writer.State -ceq 'Disabled'){$current=Initialize-V3RoutineLegacyStoppedSelection $state $writer}
+ if([string]$writer.State -ceq 'Disabled'){
+  . Import-V3RoutinePackageModules $source
+  $current=Initialize-V3RoutineLegacyStoppedSelection $state $writer
+ }
 }
 if($Mode -ceq 'Update' -and -not $ResolvedContinuation -and -not $ReleaseId){
  $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
@@ -136,11 +139,17 @@ if($Mode -ceq 'Update' -and -not $ResolvedContinuation -and -not $ReleaseId){
 }
 if($null -ne $current -and $Mode -cin @('Start','Restart')){
  $currentBase=Join-Path $state ([string]$current.release_id)
- $casAttemptedHere=Test-Path -LiteralPath ($currentBase+'.cas.attempted.json') -PathType Leaf
- $casReturnedHere=Test-Path -LiteralPath ($currentBase+'.cas.returned.json') -PathType Leaf
- $casNegativeHere=Test-Path -LiteralPath ($currentBase+'.cas.not-executed.json') -PathType Leaf
- Need (-not ($casReturnedHere -and $casNegativeHere) -and
-  (-not $casAttemptedHere -or $casReturnedHere -or $casNegativeHere)) 'V3_CURRENT_OPERATION_REQUIRES_LOCKED_CAS_RESOLUTION'
+ if(@('cas.attempted','cas.returned','cas.not-executed') | Where-Object {Test-Path -LiteralPath ($currentBase+'.'+$_+'.json')}){
+  $bound=Read-V3RoutineBoundStopContext $state ([string]$current.release_id) $WaitSeconds
+  $c=$bound.context
+  $attempt=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ($currentBase+'.cas.attempted.json'))
+  $binding=@{transition_sha256=[string]$c.pre.transition_sha256;approval_sha256=[string]$attempt.approval_sha256;
+   stop_receipt_sha256=$bound.stop.sha;release_packet_sha256=[string]$c.pre.release_packet_sha256}
+  $recorded=Get-V3SameSeriesRecordedCas $currentBase $binding $c.transition ([string]$c.old.cas_epoch.epoch_id)
+  Need ($recorded.outcome -cin @('COMMITTED','NOT_EXECUTED')) 'V3_CURRENT_OPERATION_REQUIRES_LOCKED_CAS_RESOLUTION'
+  $approval=Assert-V3RoutinePriorPhaseSignature $c 'PaperSameSeriesRebind' ([string]$attempt.approval_sha256) 'V3_PAPER_SAME_SERIES_REBIND'
+  Need ([string]$approval.bindings.plan_sha256 -ceq $c.prepin -and [string]$approval.bindings.stop_receipt_sha256 -ceq $bound.stop.sha) 'V3_CURRENT_OPERATION_CAS_SIGNATURE_HOLD'
+ }
 }
 if($Mode -cin @('Resume','Restore','Rollback')){
  Need ($null -ne $current) 'V3_CURRENT_OPERATION_MIGRATION_REQUIRED_HOLD'
@@ -955,9 +964,8 @@ if($routes.ContainsKey($Mode)){
     if([string]$current.request_leaf -cmatch '^(PaperSameSeriesRestore-[a-f0-9]{32})[.]request[.]json$'){
      $generation=Join-Path $local $Matches[1]
      $latest=Get-Item -LiteralPath ($generation+'.reader.json') -ErrorAction SilentlyContinue
-    }
-    if($latest){
-     $generation=$latest.FullName.Substring(0,$latest.FullName.Length-'.reader.json'.Length)
+     # The persisted generation is authoritative even when its copy has not
+     # arrived. Never fall back to an older, completed reader on disk.
      $paths.ApprovalJson=$generation+'.approval.json'
      $paths.ApprovalCms=$generation+'.approval.cms'
      $paths.HostReceiptJson=$generation+'.reader.json'

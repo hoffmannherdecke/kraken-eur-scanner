@@ -2922,7 +2922,34 @@ function Initialize-V3RoutineLegacyStoppedSelection([string]$State,$Writer) {
   if([string]$r.series_id -ceq $series -and [string]$r.previous_fence_sha256 -ceq $fencePin -and
      [string]$r.previous_writer_action_sha256 -ceq $actionPin -and [string]$r.disabled_writer_xml_sha256 -ceq $xmlPin){$id}
  })
- if($ids.Count -eq 0){throw 'V3_LEGACY_STOP_NO_BOUND_ORIGINAL_HOLD'}
+ if($ids.Count -eq 0){
+  # The task may already be prepared for the successor. Its exact native
+  # runtime-spec argument selects the original, not a second directory scan.
+  $m=[regex]::Match([string]$Writer.Actions[0].Arguments,' --runtime-spec "C:\\Users\\ADMIN\\Trading\\Staging\\V3Routine-(V3-ONETIME-[a-f0-9]{32})\\runtime-spec[.]json"(?= |$)')
+  if(-not $m.Success){throw 'V3_LEGACY_STOP_NO_BOUND_ORIGINAL_HOLD'}
+  $bound=Read-V3RoutineBoundStopContext $State $m.Groups[1].Value
+  $c=$bound.context
+  foreach($phase in @('same-series.restore.attempted','activate.attempted','rollback.attempted')){
+   if(Test-Path -LiteralPath ($bound.base+'.'+$phase+'.json')){throw 'V3_LEGACY_PREPARED_EFFECT_UNRESOLVED_HOLD'}
+  }
+  $post=Get-V3RoutinePostcommit $c
+  $recorded=Get-V3SameSeriesRecordedCas $bound.base $post.binding $c.transition ([string]$c.old.cas_epoch.epoch_id)
+  if($recorded.outcome -cne 'COMMITTED' -or
+     (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $recorded.path)) -cne
+     (Get-V3ReleaseSha256 (Read-V3RoutineSharedBytes $c.share 'cas.returned.json'))){throw 'V3_LEGACY_PREPARED_CAS_HOLD'}
+  $prepared=Get-V3RoutinePrepared $c $post
+  $r=$prepared.receipt
+  $latch=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ($bound.base+'.same-series.prepare.attempted.json'))
+  if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes ($bound.base+'.same-series.prepare.completed.json'))) -cne $prepared.sha -or
+     [string]$latch.approval_sha256 -cne [string]$r.preparation_approval_sha256 -or
+     [string]$latch.transition_sha256 -cne [string]$r.transition_sha256 -or
+     [string]$r.series_id -cne $series -or [string]$r.native_task_action_sha256 -cne $actionPin -or
+     [string]$r.disabled_writer_xml_sha256 -cne $xmlPin -or [string]$r.fence_sha256 -cne $fencePin){throw 'V3_LEGACY_PREPARED_ORIGINAL_HOLD'}
+  $null=Assert-V3SameSeriesWriterDisabled
+  $null=Assert-V3PaperFence ([pscustomobject]@{plan=$post.plan;commit=$c.commit;fence=(Get-V3PaperFencePath)}) @('CLOUD_COMMITTED')
+  Publish-V3RoutineCurrentSelection $State (Split-Path $c.share -Parent) $c.share 'handoff.ready.json'
+  return Get-V3RoutineCurrentSelection $State
+ }
  $tip=Get-V3RoutineLegacyStopTip $ids $State {param($successor,$link) Assert-V3RoutineLegacyConsumedStop $State $successor $link}
  $bound=Read-V3RoutineBoundStopContext $State $tip
  $c=$bound.context
