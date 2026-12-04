@@ -6,7 +6,7 @@ param(
  [string]$ParameterContractJson,
  [string]$CaFile,
  [switch]$RollbackReadOnly,
- [switch]$StableRefresh
+ [switch]$FixedEntry
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -65,6 +65,7 @@ if($Mode -ceq 'Notebook'){
  $params=@{Mode='PaperRoutineUpdateNotebook';PackageRoot=$source;ExpectedReleaseCommit=$ReleaseCommit;
   RoutineNotebookStageFromHandoff=$true;ChainWaitSeconds=$WaitSeconds}
  if($CaFile){$params.CaFile=$CaFile}
+ if($FixedEntry -and -not $installed){$params.FixedNotebookEntry=$true}
  Need (Test-Path -LiteralPath 'M:\' -PathType Container -ErrorAction SilentlyContinue) 'V3_ENTRY_EXISTING_MISTRAL_SHARE_UNREACHABLE'
  & (Join-Path $source 'tools/v3-one-time-release.ps1') @params
  return
@@ -101,6 +102,37 @@ if($Mode -cin @('Install','Reinstall')){
  Need ($writer.Count -le 1) 'V3_ENTRY_SINGLE_WRITER_TASK_REQUIRED'
  if($writer.Count -eq 1){$Mode='Update'}
  else{throw 'V3_ENTRY_EXISTING_WRITER_REQUIRED'}
+}
+# Source acquisition only for a new Update; Resume reuses the already selected
+# original checkout. The installed entry is never changed here.
+function Get-V3EntryReviewedCheckout([string]$Commit,[switch]$LocalOnly) {
+ Need ($Commit -cmatch '^[a-f0-9]{40}$') 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+ $root=Join-Path (Join-Path $env:USERPROFILE 'Downloads') ('R7-Source-'+$Commit)
+ if(-not (Test-Path -LiteralPath $root)){
+  if($LocalOnly){return}
+  $tmp=$root+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+  try{
+   & git.exe init --quiet $tmp
+   Need ($LASTEXITCODE -eq 0) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+   & git.exe -C $tmp fetch --quiet --no-tags --depth=1 'https://github.com/hoffmannherdecke/kraken-eur-scanner.git' $Commit
+   Need ($LASTEXITCODE -eq 0) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+   & git.exe -C $tmp -c core.autocrlf=false checkout --quiet --detach $Commit
+   Need ($LASTEXITCODE -eq 0) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+   [IO.Directory]::Move($tmp,$root)
+  }finally{if([IO.Directory]::Exists($tmp)){Remove-Item -LiteralPath $tmp -Recurse -Force}}
+ }
+ $head=@(& git.exe -C $root rev-parse HEAD)
+ Need ($LASTEXITCODE -eq 0 -and $head.Count -eq 1 -and $head[0] -ceq $Commit) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+ $dirty=@(& git.exe -C $root status --porcelain --untracked-files=normal)
+ Need ($LASTEXITCODE -eq 0 -and -not $dirty.Count) 'V3_ENTRY_CLEAN_CHECKOUT_REQUIRED'
+ foreach($path in @('tools/v3-paper-operation.ps1','tools/v3-one-time-release-authorization.psm1')){
+  $null=Read-V3ReleaseLocalBytes (Join-Path $root $path) 1048576
+  $expected=@(& git.exe -C $root rev-parse ($Commit+':'+$path))
+  Need ($LASTEXITCODE -eq 0 -and $expected.Count -eq 1) 'V3_ENTRY_NATIVE_SOURCE_PIN_HOLD'
+  $actual=@(& git.exe -C $root hash-object --no-filters -- (Join-Path $root $path))
+  Need ($LASTEXITCODE -eq 0 -and $actual.Count -eq 1 -and $actual[0] -ceq $expected[0]) 'V3_ENTRY_NATIVE_SOURCE_PIN_HOLD'
+ }
+ return (Join-Path $root 'tools/v3-paper-operation.ps1')
 }
 function Invoke-V3EntryOperation([string]$Mode,[string]$ReleaseId='', [Security.SecureString]$ContinuationPassword,[switch]$ResolvedContinuation,[string]$RecoveryIntent=''){
 $Phase=$PrecommitSha256=$AdmissionSha256=$AdmissionJson=$ApprovalJson=$ApprovalCms=$PaperPlanJson=$RuntimeSpecJson=$HostReceiptJson=$HostReceiptCms=''
@@ -175,6 +207,14 @@ if($Mode -cin @('Resume','Restore','Rollback')){
 }
 if($Mode -ceq 'Resume'){
  # The stored ID alone selects the local originals. No historical fallback.
+ if($FixedEntry -and [string]$current.release_commit -cne $repairCommit){
+  $originalOperator=Get-V3EntryReviewedCheckout ([string]$current.release_commit) -LocalOnly
+  if($originalOperator){
+   $originalMode=if($RecoveryIntent){$RecoveryIntent}else{'Resume'}
+   & $originalOperator -Mode $originalMode -CaFile $CaFile
+   return
+  }
+ }
  $staging=Join-Path $trading 'Staging'
  $selectedId=[string]$current.release_id
  if([string]$current.request_leaf -ceq 'preparation.request.json'){
@@ -1227,11 +1267,19 @@ $hb=Get-Content -LiteralPath (Join-Path $trading 'State\v3-paper-single-writer-h
 $series=[string]$hb.series_id
 Need ($series -cmatch '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$') 'V3_ENTRY_ORIGINAL_SERIES_REQUIRED'
 Need ([string]$task.State -cin @('Running','Ready','Disabled')) 'V3_ENTRY_NATIVE_PREDECESSOR_STATE_HOLD'
-# The fixed entry may acquire a new reviewed source only here, after the
-# existing native selection has handled any unfinished operation.
-if($StableRefresh -and $Mode -ceq 'Update' -and -not $ReleaseId -and
-   -not $PrecommitSha256 -and -not $ResolvedContinuation){
- throw 'V3_ENTRY_STABLE_NEW_SOURCE_REQUIRED'
+if($FixedEntry -and $Mode -ceq 'Update' -and -not $ReleaseId -and -not $PrecommitSha256 -and -not $ResolvedContinuation){
+ $raw=@(& gh.exe api repos/hoffmannherdecke/kraken-eur-scanner/branches/main --jq '{protected:.protected,sha:.commit.sha}')
+ Need ($LASTEXITCODE -eq 0 -and $raw.Count -eq 1) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+ $head=$raw[0]|ConvertFrom-Json
+ Need ($head.protected -eq $true -and [string]$head.sha -cmatch '^[a-f0-9]{40}$') 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+ $active=[regex]::Match([string]$task.Actions[0].Arguments,' --expected-source-sha "([a-f0-9]{40})"(?= |$)')
+ Need $active.Success 'V3_ENTRY_NATIVE_SOURCE_PIN_HOLD'
+ if([string]$head.sha -ceq $active.Groups[1].Value){Write-Host 'R7: keine neuere geschuetzte Programmversion; kein Neustart.';return}
+ if([string]$head.sha -cne $ReleaseCommit -or $installed){
+  $next=Get-V3EntryReviewedCheckout ([string]$head.sha)
+  & $next -Mode Update -CaFile $CaFile
+  return
+ }
 }
 if(-not (Test-Path -LiteralPath $stage)){
  Need (-not $installed) 'V3_ENTRY_INSTALLED_PACKAGE_MISSING'
