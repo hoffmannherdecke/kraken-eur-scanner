@@ -263,23 +263,23 @@ DECLARE d text; prior text; migrated_anchor text; anchor text:=$a$     AND confi
            current_setting('v3_same_series.read_stop_receipt_sha256',true) AS stop_pin,
            current_setting('v3_same_series.read_release_packet_sha256',true) AS packet_pin
    ), candidates AS (
-    SELECT r.* FROM v3_cas_audit.runtime_rebind_v1 r CROSS JOIN inputs i
-     WHERE r.transition_sha256=i.transition_pin OR r.approval_sha256=i.approval_pin
-        OR r.stop_receipt_sha256=i.stop_pin
+    SELECT r.* FROM v3_cas_audit.runtime_rebind_v1 r CROSS JOIN inputs probe
+     WHERE r.transition_sha256=probe.transition_pin OR r.approval_sha256=probe.approval_pin
+        OR r.stop_receipt_sha256=probe.stop_pin
    ), audit AS (
     SELECT count(*) AS relevant,
            count(*) FILTER (WHERE c.epoch_id=p_epoch_id AND c.historical_cas_commit=e.paper_release_commit
-            AND c.transition_sha256=i.transition_pin AND c.approval_sha256=i.approval_pin
-            AND c.stop_receipt_sha256=i.stop_pin AND c.release_packet_sha256=i.packet_pin) AS exact
-    FROM candidates c CROSS JOIN inputs i
+            AND c.transition_sha256=probe.transition_pin AND c.approval_sha256=probe.approval_pin
+            AND c.stop_receipt_sha256=probe.stop_pin AND c.release_packet_sha256=probe.packet_pin) AS exact
+    FROM candidates c CROSS JOIN inputs probe
    )
    SELECT jsonb_build_object('rebind_attempt_state',CASE
-    WHEN NOT coalesce(i.transition_pin~'^[a-f0-9]{64}$' AND i.approval_pin~'^[a-f0-9]{64}$'
-                   AND i.stop_pin~'^[a-f0-9]{64}$' AND i.packet_pin~'^[a-f0-9]{64}$',false)
+    WHEN NOT coalesce(probe.transition_pin~'^[a-f0-9]{64}$' AND probe.approval_pin~'^[a-f0-9]{64}$'
+                   AND probe.stop_pin~'^[a-f0-9]{64}$' AND probe.packet_pin~'^[a-f0-9]{64}$',false)
       THEN 'UNRESOLVED'
-    WHEN NOT pg_try_advisory_xact_lock_shared(82314,4) OR a.relevant>1 THEN 'UNRESOLVED'
-    WHEN a.exact=1 THEN 'EXACT_MATCH'
-    WHEN a.relevant=1 THEN 'BINDING_MISMATCH'
+    WHEN NOT pg_try_advisory_xact_lock_shared(82314,4) OR counts.relevant>1 THEN 'UNRESOLVED'
+    WHEN counts.exact=1 THEN 'EXACT_MATCH'
+    WHEN counts.relevant=1 THEN 'BINDING_MISMATCH'
     WHEN witness_state='CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' AND EXISTS (
      SELECT 1 FROM public.paper_series ps WHERE ps.status='active'
        AND ps.config->>'preinvoke_epoch_id'=p_epoch_id
@@ -288,7 +288,7 @@ DECLARE d text; prior text; migrated_anchor text; anchor text:=$a$     AND confi
        AND ps.config->>'strategy_fingerprint_sha256'=current_setting('v3_same_series.read_expected_strategy_sha256',true)
     ) THEN 'NO_ATTEMPT'
     ELSE 'UNRESOLVED' END)
-   FROM inputs i CROSS JOIN audit a
+   FROM inputs probe CROSS JOIN audit counts
   ) ELSE '{}'::jsonb END$a$;
  resolved_definition text;
  installed_definition text;

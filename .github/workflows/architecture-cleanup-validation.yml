@@ -429,7 +429,13 @@ jobs:
           from pathlib import Path
           error = Path(os.environ["RUNNER_TEMP"]) / "v3_arch_ci_smoke.err"
           with error.open("rb") as stream:
-              message = stream.read(720).decode("utf-8", errors="replace")
+              for line in stream:
+                  if b"ERROR:" in line or b"FATAL:" in line:
+                      message = line[:720].decode("utf-8", errors="replace")
+                      break
+              else:
+                  stream.seek(0)
+                  message = stream.read(720).decode("utf-8", errors="replace")
           print("::error title=PostgreSQL 17 smoke::" + message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
           PY
             exit 3
