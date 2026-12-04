@@ -32,10 +32,22 @@ export function appNativePositionAccounting(rows,series,at){
   positions[id]=row;
  }
  if(!same(buy,a.total_buy_cost_eur)||!same(open,a.open_cost_eur)||!same(released,a.cash_released_eur)||!same(realized,a.realized_net_pnl_eur)||!same(a.total_buy_cost_eur,a.open_cost_eur+a.cash_released_eur-a.realized_net_pnl_eur))return null;
- if(a.initial_budget_eur===null){
+ const has=k=>Object.prototype.hasOwnProperty.call(a,k),shared=has('paper_budget')||has('configured_paper_budget_eur');
+ let budget=a.initial_budget_eur;
+ if(shared){
+  if(budget!==null||!has('paper_budget')||!has('configured_paper_budget_eur'))return null;
+  const b=a.paper_budget;budget=a.configured_paper_budget_eur;
+  if(b===null){if(budget!==null)return null;}
+  else{
+   const stamp=typeof b?.read_at==='string'?Date.parse(b.read_at):NaN;
+   if(!object(b)||Object.keys(b).sort().join(',')!=='amount_eur,currency,kind,read_at,real_money,series_id,source'||b.kind!=='PAPER_APP_BUDGET_V1'||b.series_id!==sid||b.currency!=='EUR'||b.source!=='OWNER_CONFIGURED_PAPER'||b.real_money!==false||!Number.isFinite(stamp)||stamp>obs||obs-stamp>90000||!number(budget)||budget<=0||budget>1000000000||Math.abs(budget*100-Math.round(budget*100))>0.00001||b.amount_eur!==budget)return null;
+  }
+ }
+ if(budget===null){
   if(a.available_cash_eur!==null||a.spendable_cash_eur!==null)return null;
- }else if(!nonnegative(a.initial_budget_eur)||!number(a.available_cash_eur)||!nonnegative(a.spendable_cash_eur)||!same(a.available_cash_eur,a.initial_budget_eur-a.total_buy_cost_eur+a.cash_released_eur)||!same(a.spendable_cash_eur,Math.max(0,a.available_cash_eur)))return null;
+ }else if(!nonnegative(budget)||!number(a.available_cash_eur)||!nonnegative(a.spendable_cash_eur)||!same(a.available_cash_eur,budget-a.total_buy_cost_eur+a.cash_released_eur)||!same(a.spendable_cash_eur,Math.max(0,a.available_cash_eur)))return null;
  const accounting={kind:a.kind,complete:true,paper_only:true,real_money_actions:false,ledger_scope:a.ledger_scope,cloud_inventory_verified:false,cloud_trade_ack_complete:true,initial_budget_eur:a.initial_budget_eur,available_cash_eur:a.available_cash_eur,spendable_cash_eur:a.spendable_cash_eur,open_cost_eur:a.open_cost_eur,realized_net_pnl_eur:a.realized_net_pnl_eur,cash_released_eur:a.cash_released_eur,total_buy_cost_eur:a.total_buy_cost_eur,positions};
+ if(shared){accounting.paper_budget=a.paper_budget;accounting.configured_paper_budget_eur=a.configured_paper_budget_eur;}
  const c=e.execution_costs,rate=n=>nonnegative(n)&&n<1;
  const execution_costs=c?.verified===true&&rate(c.fee_rate)&&rate(c.slippage_rate)?{verified:true,fee_rate:c.fee_rate,slippage_rate:c.slippage_rate}:null;
  const h=e.history,started=date(series[0].started_at);let history=null;
