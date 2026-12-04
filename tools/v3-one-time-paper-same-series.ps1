@@ -1647,7 +1647,7 @@ function Get-V3RoutineStop($C) {
  foreach($key in @('transition_sha256','release_packet_sha256','previous_fence_sha256','previous_writer_action_sha256')){
   if([string]$s.$key -cne [string]$C.pre.$key){throw 'V3_ROUTINE_STOP_RECEIPT_BINDING_HOLD'}
  }
- $failed=(Get-V3RoutinePredecessorTaskState $C.pre) -ceq 'Ready'
+ $failed=(Get-V3RoutinePredecessorTaskState $C.pre) -cin @('Ready','Disabled')
  $forward=($null -ne $s.PSObject.Properties['failed_writer_no_restart'] -and
   $s.failed_writer_no_restart -is [bool] -and $s.failed_writer_no_restart)
  if($failed -ne $forward -or $null -ne $s.PSObject.Properties['failed_activation_no_restart']){
