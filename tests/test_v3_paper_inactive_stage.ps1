@@ -129,7 +129,41 @@ function Test-V3TerminalForwardContinuation {
   }
  }finally{$resolutionPassword.Dispose()}
 }
+function Test-V3RoutineModuleScope {
+ $tokens=$null; $errors=$null
+ $ast=[Management.Automation.Language.Parser]::ParseFile(
+  (Join-Path $repo 'tools/v3-one-time-paper-same-series.ps1'),[ref]$tokens,[ref]$errors)
+ if($errors.Count){throw ($errors|Out-String)}
+ $loader=$ast.Find({param($n)
+  $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+  $n.Name -ceq 'Import-V3RoutinePackageModules'
+ },$false)
+ . ([scriptblock]::Create($loader.Extent.Text))
+ $fixture=Join-Path ([IO.Path]::GetTempPath()) ('V3-module-scope-'+[guid]::NewGuid().ToString('N'))
+ try{
+  foreach($label in @('resume','staging')){
+   $tools=New-Item -ItemType Directory -Path (Join-Path $fixture "$label/tools") -Force
+   foreach($entry in @(
+    @{Name='v3-one-time-originalhost-release.psm1';Probe='Get-V3FixtureNative'},
+    @{Name='v3-one-time-release-authorization.psm1';Probe='Get-V3FixtureAuthorization'}
+   )){
+    Set-Content -LiteralPath (Join-Path $tools.FullName $entry.Name) -Value ("function "+$entry.Probe+" { '$label' }")
+   }
+  }
+  . Import-V3RoutinePackageModules (Join-Path $fixture 'resume')
+  & {
+   . Import-V3RoutinePackageModules (Join-Path $fixture 'staging')
+   if((Get-V3FixtureNative) -cne 'staging' -or (Get-V3FixtureAuthorization) -cne 'staging'){
+    throw 'Forward dispatch inherited commands from the Resume source package'
+   }
+  }
+ }finally{
+  Get-Module | Where-Object {$_.Path -like "$fixture*"} | Remove-Module
+  Remove-Item -LiteralPath $fixture -Recurse -Force
+ }
+}
 if($HandoffTimeoutOnly){
+ Test-V3RoutineModuleScope
  Test-V3NotebookDispatch
  Test-V3TerminalForwardContinuation
  $ErrorActionPreference='Stop'

@@ -671,13 +671,20 @@ function Get-V3RoutineRebindRepairBodySha256([string]$Sql) {
  $body=$definition[0].Groups['body'].Value.Replace([string][char]13,'')+'END '
  return Get-V3ReleaseSha256 ([Text.Encoding]::UTF8.GetBytes($body))
 }
-function Read-V3RoutineRepairSql([string]$Commit) {
+function Read-V3RoutineRepairSql([string]$Commit,[hashtable]$InstalledPins) {
  if($Commit -cnotmatch '^[a-f0-9]{40}$' -or
     -not $PSCommandPath){throw 'V3_REBIND_REPAIR_SOURCE_HOLD'}
  $root=Split-Path $PSScriptRoot -Parent
  $rel='supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql'
  $path=Join-Path $root $rel
  $bytes=Read-V3ReleaseLocalBytes $path 1048576
+ if($null -ne $InstalledPins){
+  if(-not $InstalledPins.ContainsKey($rel) -or
+     (Get-V3ReleaseSha256 $bytes) -cne $InstalledPins[$rel]){
+   throw 'V3_REBIND_REPAIR_SQL_PIN_HOLD'
+  }
+  return ,$bytes
+ }
  $head=@(& git -C $root rev-parse HEAD)
  if($LASTEXITCODE -ne 0 -or $head.Count -ne 1 -or [string]$head[0] -cne $Commit){
   throw 'V3_REBIND_REPAIR_SOURCE_HOLD'
@@ -960,7 +967,7 @@ END $installed$;
        [string]$repair.reader_sha256 -cne [string]$plan.reader_definition_sha256){
      throw 'V3_REBIND_REPAIR_CONTEXT_HOLD'
     }
-    $source=Read-V3RoutineRepairSql ([string]$repair.repair_commit)
+    $source=Read-V3RoutineRepairSql ([string]$repair.repair_commit) $repair.installed_pins
     if((Get-V3ReleaseSha256 $source) -cne [string]$repair.sql_sha256){
      throw 'V3_REBIND_REPAIR_SQL_PIN_HOLD'
     }
@@ -2643,7 +2650,7 @@ function Get-V3RoutinePretransitionCloudReader($Original,[byte[]]$OldPlan,[byte[
  $request=@{release_id=$Id;release_commit=$Commit;series_id=[string]$Transition.series_id;previous=$Transition.previous;files=$pins}
  if($StopReuse){$request.stop_reuse=$StopReuse}
  Write-V3RoutineNewBytes (Join-Path $prep 'preparation.request.json') (ConvertTo-V3RoutineBytes $request)
- Write-Host 'MINIPC: unabhaengige aktuelle Vorgaenger-Cloud-Lesung angefordert'
+ Write-Host 'MINIPC: Vorgaenger-Cloud-Lesung angefordert. Jetzt den Notebook-Operator starten.'
  $marker=Wait-V3RoutineMarker $prep 'reader.ready.json' $Wait
  if([string]$marker.release_id -cne $Id -or [string]$marker.status -cne 'CURRENT_SIGNED_CLOUD_IDENTITY'){throw 'V3_ROUTINE_PREPARATION_CURRENT_READER_PENDING'}
  $rr=Read-V3RoutineSharedBytes $prep 'reader.json' 4096 ([string]$marker.reader_sha256)
@@ -2765,15 +2772,16 @@ function Get-V3RoutineFailedPredecessorObservation($Original,$Plan,$Transition,[
   recovery_authorized=$false;production_mutated=$false;real_money_actions=$false}
 }
 
+# Dot-source this loader in the consumer's scope. The chosen package path
+# supplies the commands even when Resume imported another revision earlier.
+function Import-V3RoutinePackageModules([string]$Root) {
+ Microsoft.PowerShell.Core\Import-Module -Name (Join-Path $Root 'tools/v3-one-time-originalhost-release.psm1') -Force -Scope Local -ErrorAction Stop
+ Microsoft.PowerShell.Core\Import-Module -Name (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Force -Scope Local -ErrorAction Stop
+}
+
 function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit,[string]$Id='', [int]$Wait=1800) {
  Assert-V3PaperOriginalHost 'PaperSameSeriesRebind' $Root $Commit
- # Preparation now uses the same native XML/fence guards as the actual
- # operator; load the exact module once in this function's scope.
- $modulePath=Join-Path $Root 'tools/v3-one-time-originalhost-release.psm1'
- Import-Module $modulePath -Scope Local -ErrorAction Stop
- Import-Module (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Scope Local -ErrorAction Stop
- $native=@(Get-Module v3-one-time-originalhost-release)
- if($native.Count -ne 1 -or [string]$native[0].Path -cne $modulePath){throw 'V3_ROUTINE_PREPARATION_NATIVE_MODULE_IDENTITY_HOLD'}
+ . Import-V3RoutinePackageModules $Root
  $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
  if($task.State -cnotin @('Running','Ready','Disabled') -or @($task.Actions).Count -ne 1){throw 'V3_ROUTINE_PREPARATION_SUPPORTED_PREDECESSOR_REQUIRED'}
  $oldRoot=[string]$task.Actions[0].WorkingDirectory
@@ -3192,9 +3200,7 @@ function Invoke-V3RoutineCoordinatedRelease([string]$Role,[string]$Root,[string]
    $leases=Open-V3ReleasePackageReadLease $Root $c.inventory
    Assert-V3PaperRoutineAdmissionCmsBinding (Read-V3ReleaseJson $oldAdmissionBytes) $c.oldauth ([string]$inputs['admission-sha256'])
    if($oldPin -cne $c.pin -or $Root -cne $c.stage){throw 'V3_ROUTINE_RETAINED_AUTHORITY_OR_STAGE_HOLD'}
-   Import-Module (Join-Path $Root 'tools/v3-one-time-originalhost-release.psm1') -Scope Local -ErrorAction Stop
-   Import-Module (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Scope Local -ErrorAction Stop
-   if(@(Get-Module v3-one-time-originalhost-release).Count -ne 1){throw 'V3_ROUTINE_NATIVE_MODULE_IDENTITY_HOLD'}
+   . Import-V3RoutinePackageModules $Root
    $oldContext=[pscustomobject]@{plan=$old;commit=$old.repo_sha;fence=(Get-V3PaperFencePath);authorization=$c.oldauth}
    $oldSpec=Read-V3ReleaseJson -ObjectScopedKeys $raw.oldspec
    $oldReceipt=Read-V3PaperIndependentReceipt $oldContext $inputs['host-receipt'] $inputs['host-cms'] $c.oldauth.claims.bindings.host_receipt_sha256
