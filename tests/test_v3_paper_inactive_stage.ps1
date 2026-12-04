@@ -292,6 +292,15 @@ if($HandoffTimeoutOnly){
   Write-V3RoutineCurrentSelectionBytes $localSelection $currentBytes
   $old=Get-V3RoutineCurrentSelection $state
   if([string]$old.release_id -cne $id){throw 'Local selection did not persist'}
+  # Simulate another operation binding the authority after legacy proof was read.
+  # The final locked publication must refuse even an otherwise valid migration.
+  foreach($migrationDir in @($share,$foreignDir)){
+   try{Publish-V3RoutineCurrentSelection $state $fixture $migrationDir 'PaperSameSeriesStop.request.json' -MigrationOnly;throw 'Migration replaced current operation'}catch{
+    if($_.Exception.Message -cne 'V3_LEGACY_MIGRATION_ALREADY_BOUND_HOLD'){throw}
+   }
+  }
+  if((Get-V3ReleaseSha256 ([IO.File]::ReadAllBytes($localSelection))) -cne (Get-V3ReleaseSha256 $currentBytes) -or
+     (Get-V3ReleaseSha256 ([IO.File]::ReadAllBytes($mirror))) -cne (Get-V3ReleaseSha256 $currentBytes)){throw 'Rejected migration changed authority'}
   $next=[pscustomobject]@{release_id=$foreign;release_commit=$commit;stop_reuse=$null}
   try{Assert-V3RoutineCurrentSelectionSuccessor $old $next $state $fixture;throw 'Unresolved operation displaced'}catch{
    if($_.Exception.Message -cne 'V3_CURRENT_OPERATION_UNRESOLVED_HOLD'){throw}
@@ -429,7 +438,7 @@ function Test-V3RebindResumeDispatch($EntryAst) {
   $_.Extent.Text.Contains('$resolutionPassword.Dispose()')
  }
  $tail=@($resolutionBlock.Body.Statements | Where-Object {
-  $_.Extent.Text.StartsWith('$committed=[string]$result.kind')
+  $_.Extent.Text.StartsWith('Write-Host (''MINIPC: Rebind-Ergebnis geprueft: ''+$outcome)')
  })
  if($tail.Count -ne 1){throw 'Resume recovery dispatch missing'}
  $statements=@($resolutionBlock.Body.Statements | Where-Object {$_.Extent.StartOffset -ge $tail[0].Extent.StartOffset})
@@ -474,6 +483,8 @@ function Test-V3RebindResumeDispatch($EntryAst) {
   $stop=[pscustomobject]@{value=[pscustomobject]@{failed_writer_no_restart=($case -ceq 'FAILED_PREDECESSOR');stopped_writer_no_restart=($case -ceq 'CLEAN_STOP')}}
   $prepared=$case -ceq 'INTERRUPTED_AFTER_PREPARE'
   $successor=$case -cin @('COMMITTED','INTERRUPTED_AFTER_PREPARE')
+  $outcome=if($successor){'COMMITTED'}else{'NOT_EXECUTED'}
+  $committed=$outcome -ceq 'COMMITTED'
   $context=[pscustomobject]@{local=$PSScriptRoot;readerpin=('f'*64);chain=@{phases=$rows}}
   $result=[pscustomobject]@{kind=$(if($successor){'V3_SAME_SERIES_RUNTIME_REBIND_V1'}else{'V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1'});
    transition_sha256=('1'*64);approval_sha256=('2'*64);stop_receipt_sha256=('3'*64);release_packet_sha256=('4'*64)}
@@ -712,8 +723,8 @@ function Test-V3LegacyPreparedMigration {
  function Test-Path($LiteralPath,$PathType){return $records.ContainsKey($LiteralPath)}
  function Assert-V3SameSeriesWriterDisabled {}
  function Assert-V3PaperFence($Context,$Phases) {}
- function Publish-V3RoutineCurrentSelection($State,$Parent,$Dir,$Leaf){
-  if($Dir -cne $share -or $Leaf -cne 'handoff.ready.json'){throw 'FIXTURE_WRONG_SELECTION'}
+ function Publish-V3RoutineCurrentSelection($State,$Parent,$Dir,$Leaf,[switch]$MigrationOnly){
+  if(-not $MigrationOnly -or $Dir -cne $share -or $Leaf -cne 'handoff.ready.json'){throw 'FIXTURE_WRONG_SELECTION'}
   $fixture.published++;$fixture.current=[pscustomobject]@{release_id=$id;release_commit=$runtimeB.repo_sha}
  }
  try{$null=Initialize-V3RoutineLegacyStoppedSelection $state $writer;throw 'Accepted unknown prepared CAS'}catch{if($_.Exception.Message -cne 'V3_LEGACY_PREPARED_CAS_HOLD'){throw}}

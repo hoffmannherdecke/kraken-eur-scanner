@@ -1675,7 +1675,7 @@ function Assert-V3RoutineCurrentSelectionSuccessor($Previous,$Next,[string]$Stat
  }
  throw 'V3_CURRENT_OPERATION_UNRESOLVED_HOLD'
 }
-function Publish-V3RoutineCurrentSelection([string]$State,[string]$Base,[string]$Dir,[string]$Leaf) {
+function Publish-V3RoutineCurrentSelection([string]$State,[string]$Base,[string]$Dir,[string]$Leaf,[switch]$MigrationOnly) {
  $dirLeaf=Split-Path $Dir -Leaf
  if([IO.Path]::GetFullPath($Dir) -cne [IO.Path]::GetFullPath((Join-Path $Base $dirLeaf))){throw 'V3_CURRENT_OPERATION_DIRECTORY_HOLD'}
  $raw=Read-V3RoutineSharedBytes $Dir $Leaf 16384
@@ -1692,6 +1692,9 @@ function Publish-V3RoutineCurrentSelection([string]$State,[string]$Base,[string]
   try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true;throw 'V3_CURRENT_OPERATION_ABANDONED_HOLD'}
   if(-not $held){throw 'V3_CURRENT_OPERATION_CONCURRENT_HOLD'}
   $previous=Get-V3RoutineCurrentSelection $State
+  # An operation selected while legacy originals were verified wins.
+  # Never let a migration overwrite an existing current record or peer locator.
+  if($MigrationOnly -and $null -ne $previous){throw 'V3_LEGACY_MIGRATION_ALREADY_BOUND_HOLD'}
   # Auxiliary parameter/read-only requests route the independent Notebook,
   # but do not replace the identity of an unfinished runtime transition.
   if($Leaf -cnotmatch '^Paper(?:StagePositionParameters|SameSeriesReadOnly)(?:-[a-f0-9]{32})?[.]request[.]json$'){
@@ -2947,7 +2950,7 @@ function Initialize-V3RoutineLegacyStoppedSelection([string]$State,$Writer) {
      [string]$r.disabled_writer_xml_sha256 -cne $xmlPin -or [string]$r.fence_sha256 -cne $fencePin){throw 'V3_LEGACY_PREPARED_ORIGINAL_HOLD'}
   $null=Assert-V3SameSeriesWriterDisabled
   $null=Assert-V3PaperFence ([pscustomobject]@{plan=$post.plan;commit=$c.commit;fence=(Get-V3PaperFencePath)}) @('CLOUD_COMMITTED')
-  Publish-V3RoutineCurrentSelection $State (Split-Path $c.share -Parent) $c.share 'handoff.ready.json'
+  Publish-V3RoutineCurrentSelection $State (Split-Path $c.share -Parent) $c.share 'handoff.ready.json' -MigrationOnly
   return Get-V3RoutineCurrentSelection $State
  }
  $tip=Get-V3RoutineLegacyStopTip $ids $State {param($successor,$link) Assert-V3RoutineLegacyConsumedStop $State $successor $link}
@@ -2957,7 +2960,7 @@ function Initialize-V3RoutineLegacyStoppedSelection([string]$State,$Writer) {
  $null=Assert-V3SameSeriesHost $old $c.pre -Stopped
  if([string]$bound.stop.value.disabled_writer_xml_sha256 -cne $xmlPin){throw 'V3_LEGACY_STOP_NATIVE_STATE_HOLD'}
  # Persist before any possible resolver, password prompt or phase dispatch.
- Publish-V3RoutineCurrentSelection $State (Split-Path $c.share -Parent) $c.share 'handoff.ready.json'
+ Publish-V3RoutineCurrentSelection $State (Split-Path $c.share -Parent) $c.share 'handoff.ready.json' -MigrationOnly
  return Get-V3RoutineCurrentSelection $State
 }
 

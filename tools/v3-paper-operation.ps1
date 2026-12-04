@@ -229,35 +229,13 @@ if($Mode -ceq 'Resume'){
     Need ($null -ne $artifact -and [string]$artifact.Value -ceq $context.inventory[$path]) 'V3_ENTRY_RESUME_ORIGINAL_INVENTORY_HOLD'
    }
 
-   $migrationBytes=Read-V3RoutineRepairSql $repairCommit $pins
    $epoch=[string]$context.old.cas_epoch.epoch_id
    Need ($epoch -cmatch '^V3CAS-AUDIT-[a-f0-9]{32}$') 'V3_ENTRY_RESUME_ORIGINAL_EPOCH_HOLD'
    foreach($pin in @($attempt.approval_sha256,$attempt.transition_sha256,$stop.sha,
      $attempt.release_packet_sha256,$context.pre.rebind_definition_sha256,$context.pre.reader_definition_sha256)){
     Need ([string]$pin -cmatch '^[a-f0-9]{64}$') 'V3_ENTRY_RESUME_RESOLUTION_PIN_HOLD'
    }
-   $sql=[Text.UTF8Encoding]::new($false,$true).GetString($migrationBytes).TrimEnd()
-   $inactive="RAISE EXCEPTION 'V3_SAME_SERIES_SOURCE_INACTIVE_SIGNED_OPERATOR_REQUIRED';"
-   $outerBegin=[regex]::Match($sql,'\A(?:[ \t]*(?:--[^\r\n]*)?\r?\n)*BEGIN;(?=\r?\n)')
-   Need ($outerBegin.Success -and
-    ([regex]::Matches($sql,'(?m)^BEGIN;\r?$')).Count -eq 1 -and
-    $sql.EndsWith('COMMIT;',[StringComparison]::Ordinal) -and
-    ([regex]::Matches($sql,[regex]::Escape($inactive))).Count -eq 1) 'V3_ENTRY_RESUME_MIGRATION_SOURCE_HOLD'
-   $sql=$sql.Substring($outerBegin.Length,$sql.Length-$outerBegin.Length-7).Replace($inactive,'-- Existing operation and repair package verified by Resume.')
-   $transitionB64=[Convert]::ToBase64String($original.transition)
-   $rebindBodyPin=Get-V3RoutineRebindRepairBodySha256 $sql
-   $sql=@"
-BEGIN;
-SET LOCAL v3_same_series.scope='V3_PAPER_SAME_SERIES_INSTALL';
-SET LOCAL v3_same_series.repair_body_sha256='$rebindBodyPin';
-SET LOCAL v3_same_series.predecessor_rebind_sha256='$($context.pre.rebind_definition_sha256)';
-SET LOCAL v3_same_series.predecessor_reader_sha256='$($context.pre.reader_definition_sha256)';
-$sql
-SET LOCAL v3_same_series.scope='V3_PAPER_SAME_SERIES_REBIND_RESOLVE';
-SELECT v3_cas_audit.rebind_paper_runtime_v1('$epoch',convert_from(decode('$transitionB64','base64'),'UTF8'),
- '$($attempt.transition_sha256)','$($attempt.approval_sha256)','$($stop.sha)','$($attempt.release_packet_sha256)')::text;
-COMMIT;
-"@
+
    if(-not $CaFile){
     $projectCa=Join-Path $env:USERPROFILE 'Downloads\prod-ca-2021.crt'
     if(Test-Path -LiteralPath $projectCa -PathType Leaf -ErrorAction Stop){$CaFile=$projectCa}
@@ -292,6 +270,30 @@ COMMIT;
     $recorded=Get-V3SameSeriesRecordedCas $pending.prefix $attempt $context.transition $epoch
     Need ($recorded.outcome -cne 'NO_ATTEMPT' -and (-not $prepared -or $recorded.outcome -ceq 'COMMITTED')) 'V3_ENTRY_RESUME_RESOLUTION_AMBIGUOUS_HOLD'
     if($recorded.outcome -eq 'DISPATCH_UNKNOWN'){
+     # Only an unresolved original dispatch needs the locked SQL resolver.
+     $migrationBytes=Read-V3RoutineRepairSql $repairCommit $pins
+     $sql=[Text.UTF8Encoding]::new($false,$true).GetString($migrationBytes).TrimEnd()
+     $inactive="RAISE EXCEPTION 'V3_SAME_SERIES_SOURCE_INACTIVE_SIGNED_OPERATOR_REQUIRED';"
+     $outerBegin=[regex]::Match($sql,'\A(?:[ \t]*(?:--[^\r\n]*)?\r?\n)*BEGIN;(?=\r?\n)')
+     Need ($outerBegin.Success -and
+      ([regex]::Matches($sql,'(?m)^BEGIN;\r?$')).Count -eq 1 -and
+      $sql.EndsWith('COMMIT;',[StringComparison]::Ordinal) -and
+      ([regex]::Matches($sql,[regex]::Escape($inactive))).Count -eq 1) 'V3_ENTRY_RESUME_MIGRATION_SOURCE_HOLD'
+     $sql=$sql.Substring($outerBegin.Length,$sql.Length-$outerBegin.Length-7).Replace($inactive,'-- Existing operation and repair package verified by Resume.')
+     $transitionB64=[Convert]::ToBase64String($original.transition)
+     $rebindBodyPin=Get-V3RoutineRebindRepairBodySha256 $sql
+     $sql=@"
+BEGIN;
+SET LOCAL v3_same_series.scope='V3_PAPER_SAME_SERIES_INSTALL';
+SET LOCAL v3_same_series.repair_body_sha256='$rebindBodyPin';
+SET LOCAL v3_same_series.predecessor_rebind_sha256='$($context.pre.rebind_definition_sha256)';
+SET LOCAL v3_same_series.predecessor_reader_sha256='$($context.pre.reader_definition_sha256)';
+$sql
+SET LOCAL v3_same_series.scope='V3_PAPER_SAME_SERIES_REBIND_RESOLVE';
+SELECT v3_cas_audit.rebind_paper_runtime_v1('$epoch',convert_from(decode('$transitionB64','base64'),'UTF8'),
+ '$($attempt.transition_sha256)','$($attempt.approval_sha256)','$($stop.sha)','$($attempt.release_packet_sha256)')::text;
+COMMIT;
+"@
      $resolutionPassword=Read-Host 'Bestehendes Postgres-Passwort (wird nicht gespeichert)' -AsSecureString
      Write-Host 'MINIPC: Klaere den gespeicherten Rebind-Versuch in PostgreSQL. Bitte warten.'
      $wire=Invoke-V3ReleasePg -Sql $sql -Password $resolutionPassword -Ca $CaFile
@@ -318,8 +320,6 @@ COMMIT;
    if($RecoveryIntent -and ($outcome -ceq 'COMMITTED' -or (Test-V3RoutineNoRestartStop $stop.value))){
     throw 'V3_CURRENT_OPERATION_FORWARD_ONLY_HOLD'
    }
-   $committed=[string]$result.kind -ceq 'V3_SAME_SERIES_RUNTIME_REBIND_V1'
-   $outcome=if($committed){'COMMITTED'}else{'NOT_EXECUTED'}
    Write-Host ('MINIPC: Rebind-Ergebnis geprueft: '+$outcome)
    if(-not $committed -and (Test-V3RoutineNoRestartStop $stop.value)){
     # The bound STOP forbids restarting the failed predecessor. Update
