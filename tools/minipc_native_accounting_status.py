@@ -166,11 +166,26 @@ def project(report, heartbeat, *, series, repo_sha, bundle_sha, strategy_sha, pi
         require(same(a[total], math.fsum(p[field] for p in positions.values())))
     require(same(a[fields[0]], a[fields[1]] + a[fields[2]] - a[fields[3]]))
     require(all(k in a for k in ("initial_budget_eur", "available_cash_eur", "spendable_cash_eur")))
-    if a["initial_budget_eur"] is None:
+    budget = a["initial_budget_eur"]
+    shared = "paper_budget" in a or "configured_paper_budget_eur" in a
+    if shared:
+        require(budget is None and all(k in a for k in ("paper_budget", "configured_paper_budget_eur")))
+        b = a["paper_budget"]
+        budget = a["configured_paper_budget_eur"]
+        if b is None:
+            require(budget is None)
+        else:
+            require(isinstance(b, dict) and set(b) == {"kind", "series_id", "read_at", "currency", "amount_eur", "source", "real_money"})
+            require(b["kind"] == "PAPER_APP_BUDGET_V1" and b["series_id"] == series and b["currency"] == "EUR" and b["source"] == "OWNER_CONFIGURED_PAPER" and b["real_money"] is False)
+            require(0 <= (observed - clock(b["read_at"])).total_seconds() <= 90)
+            require(number(budget) and 0 < budget <= 1_000_000_000 and abs(budget*100-round(budget*100)) <= 0.00001 and number(b["amount_eur"]) and b["amount_eur"] == budget)
+    if budget is None:
         require(a["available_cash_eur"] is None and a["spendable_cash_eur"] is None)
     else:
-        require(nonnegative(a["initial_budget_eur"]) and same(a["available_cash_eur"], a["initial_budget_eur"] - a[fields[0]] + a[fields[2]]) and nonnegative(a["spendable_cash_eur"]) and same(a["spendable_cash_eur"], max(0, a["available_cash_eur"])))
+        require(nonnegative(budget) and same(a["available_cash_eur"], budget - a[fields[0]] + a[fields[2]]) and nonnegative(a["spendable_cash_eur"]) and same(a["spendable_cash_eur"], max(0, a["available_cash_eur"])))
     projected = {k:a[k] for k in ("kind", "complete", "paper_only", "real_money_actions", "ledger_scope", "cloud_inventory_verified", "cloud_trade_ack_complete", "initial_budget_eur", "available_cash_eur", "spendable_cash_eur", *fields)}
+    if shared:
+        projected.update(paper_budget=a["paper_budget"], configured_paper_budget_eur=a["configured_paper_budget_eur"])
     projected["positions"] = positions
     return {"verified":True, "source":"LOCAL_ORIGINAL_JOURNAL", "series_id":series, "observed_at":report["checked_at_utc"], "accounting":projected, "execution_costs":None, "history":None}
 
