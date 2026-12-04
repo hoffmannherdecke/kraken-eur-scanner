@@ -802,6 +802,12 @@ $recoveryAst=[System.Management.Automation.Language.Parser]::ParseFile(
 if(@($entryErrors).Count){throw ('V3_RECOVERY_OBSERVATION_PARSE_FAILED '+($entryErrors|Out-String))}
 
 & {
+ $bindingAst=[System.Management.Automation.Language.Parser]::ParseFile(
+  (Join-Path $repo 'tools/v3-one-time-paper-release.ps1'),[ref]$entryTokens,[ref]$entryErrors)
+ if(@($entryErrors).Count){throw ('V3_RECOVERY_BINDING_PARSE_FAILED '+($entryErrors|Out-String))}
+ $binding=@($bindingAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Test-V3PaperHeartbeatBinding'},$true))
+ if($binding.Count -ne 1){throw 'V3_RECOVERY_BINDING_FUNCTION_MISSING'}
+ . ([scriptblock]::Create($binding[0].Extent.Text))
  foreach($name in @('Convert-V3SameSeriesFailureUtc','Assert-V3RoutineFailedObservationIdentity','Assert-V3OriginalBoundFailurePlan','Assert-V3OriginalBoundFailurePacket','Get-V3RoutinePredecessorTaskState')){
   $functions=@($recoveryAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true))
   if($functions.Count -ne 1){throw ('V3_RECOVERY_OBSERVATION_FUNCTION_MISSING '+$name)}
