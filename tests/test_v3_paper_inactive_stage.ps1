@@ -129,7 +129,71 @@ function Test-V3TerminalForwardContinuation {
   }
  }finally{$resolutionPassword.Dispose()}
 }
+function Test-V3RoutineModuleScope {
+ $tokens=$null; $errors=$null
+ $ast=[Management.Automation.Language.Parser]::ParseFile(
+  (Join-Path $repo 'tools/v3-one-time-paper-same-series.ps1'),[ref]$tokens,[ref]$errors)
+ if($errors.Count){throw ($errors|Out-String)}
+ $loader=$ast.Find({param($n)
+  $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+  $n.Name -ceq 'Import-V3RoutinePackageModules'
+ },$false)
+ . ([scriptblock]::Create($loader.Extent.Text))
+ $fixture=Join-Path ([IO.Path]::GetTempPath()) ('V3-module-scope-'+[guid]::NewGuid().ToString('N'))
+ try{
+  foreach($label in @('resume','staging')){
+   $tools=New-Item -ItemType Directory -Path (Join-Path $fixture "$label/tools") -Force
+   foreach($entry in @(
+    @{Name='v3-one-time-originalhost-release.psm1';Probe='Get-V3FixtureNative'},
+    @{Name='v3-one-time-release-authorization.psm1';Probe='Get-V3FixtureAuthorization'}
+   )){
+    Set-Content -LiteralPath (Join-Path $tools.FullName $entry.Name) -Value ("function "+$entry.Probe+" { '$label' }")
+   }
+  }
+  . Import-V3RoutinePackageModules (Join-Path $fixture 'resume')
+  & {
+   . Import-V3RoutinePackageModules (Join-Path $fixture 'staging')
+   if((Get-V3FixtureNative) -cne 'staging' -or (Get-V3FixtureAuthorization) -cne 'staging'){
+    throw 'Forward dispatch inherited commands from the Resume source package'
+   }
+  }
+  $sqlReader=$ast.Find({param($n)
+   $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+   $n.Name -ceq 'Read-V3RoutineRepairSql'
+  },$false)
+  $root=Join-Path $fixture 'staging'
+  $sqlRel='supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql'
+  $sqlPath=Join-Path $root $sqlRel
+  [void](New-Item -ItemType Directory -Path (Split-Path $sqlPath -Parent))
+  Copy-Item -LiteralPath (Join-Path $repo $sqlRel) -Destination $sqlPath
+  $probe=Join-Path $root 'tools/test-sql-reader.ps1'
+  $test=@'
+function git {throw 'Installed repair attempted a Git lookup'}
+function Read-V3ReleaseLocalBytes([string]$Path,[int]$MaxBytes) {return ,([IO.File]::ReadAllBytes($Path))}
+function Get-V3ReleaseSha256([byte[]]$Bytes) {
+ $sha=[Security.Cryptography.SHA256]::Create()
+ try{return ([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-','').ToLowerInvariant()}
+ finally{$sha.Dispose()}
+}
+$path=Join-Path (Split-Path $PSScriptRoot -Parent) $sqlRel
+$pins=@{}
+$pins[$sqlRel]=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+$read=Read-V3RoutineRepairSql ('a'*40) $pins
+if((Get-V3ReleaseSha256 $read) -cne $pins[$sqlRel]){throw 'Wrong installed SQL bytes'}
+$pins[$sqlRel]='0'*64
+$failure=''
+try{$null=Read-V3RoutineRepairSql ('a'*40) $pins}catch{$failure=$_.Exception.Message}
+if($failure -cne 'V3_REBIND_REPAIR_SQL_PIN_HOLD'){throw 'Invalid SQL package pin was not rejected'}
+'@
+  [IO.File]::WriteAllText($probe,($sqlReader.Extent.Text+[Environment]::NewLine+$test))
+  & $probe
+ }finally{
+  Get-Module | Where-Object {$_.Path -like "$fixture*"} | Remove-Module
+  Remove-Item -LiteralPath $fixture -Recurse -Force
+ }
+}
 if($HandoffTimeoutOnly){
+ Test-V3RoutineModuleScope
  Test-V3NotebookDispatch
  Test-V3TerminalForwardContinuation
  $ErrorActionPreference='Stop'

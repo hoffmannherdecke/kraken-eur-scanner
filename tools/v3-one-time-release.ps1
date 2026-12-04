@@ -186,17 +186,6 @@ function Invoke-V3PaperSignedPhaseChain {
   Write-Host ('MINIPC '+$phase+': warte auf gepruefte Phaseneingaben')
   $leases=@()
   try{
-   if($null -ne $Coordinator){
-    Microsoft.PowerShell.Core\Import-Module -Name (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Force -Scope Local -ErrorAction Stop
-    Receive-V3RoutinePhase $Coordinator $row
-   }else{
-    # A standalone chain may still depend on a separate local producer.
-    $timer=[Diagnostics.Stopwatch]::StartNew()
-    while(-not [IO.File]::Exists([string]$row.ready_json)){
-     if($timer.Elapsed.TotalSeconds -ge $WaitSeconds){throw 'V3_CHAIN_INPUT_NOT_READY'}
-     Start-Sleep -Milliseconds 500
-    }
-   }
    # Native execution can force-reload the shared module into its own scope.
    # Restore the original reviewed exports locally before reading next input.
    $modulePath=Join-Path $Root 'tools/v3-one-time-release-authorization.psm1'
@@ -206,6 +195,16 @@ function Invoke-V3PaperSignedPhaseChain {
    $readBytes=$module[0].ExportedCommands['Read-V3ReleaseLocalBytes']
    $readJson=$module[0].ExportedCommands['Read-V3ReleaseJson']
    if($null -eq $readBytes -or $null -eq $readJson){throw 'V3_CHAIN_AUTHORIZATION_EXPORT_HOLD'}
+   if($null -ne $Coordinator){
+    Receive-V3RoutinePhase $Coordinator $row
+   }else{
+    # A standalone chain may still depend on a separate local producer.
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    while(-not [IO.File]::Exists([string]$row.ready_json)){
+     if($timer.Elapsed.TotalSeconds -ge $WaitSeconds){throw 'V3_CHAIN_INPUT_NOT_READY'}
+     Start-Sleep -Milliseconds 500
+    }
+   }
    $ready=& $readJson -ObjectScopedKeys (& $readBytes $row.ready_json 16384)
    if([string]$ready.release_id -cne [string]$Plan.release_id){throw 'V3_CHAIN_READY_RELEASE_HOLD'}
    # Retain exact input files through native dispatch. The existing
@@ -722,7 +721,6 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook')){
   }
   if(-not $PaperPlanJson){
    if(Test-Path -LiteralPath $prep){throw 'V3_ROUTINE_PREPARATION_HANDOFF_REPLAY_HOLD'}
-   Write-Host 'NOTEBOOK jetzt einmalig im Notebook-Modus starten; die vorhandene Uebergabe wird automatisch zugeordnet.'
    try{
     $prepared=Initialize-V3RoutineReleasePreparation $PackageRoot $ExpectedReleaseCommit $RoutineReleaseId $ChainWaitSeconds
     Write-V3RoutineNewBytes (Join-Path $prep 'preparation.completed.json') (ConvertTo-V3RoutineBytes @{

@@ -65,6 +65,7 @@ if($installed){
   repo_sha=$ReleaseCommit;manifest_sha256=(Get-V3ReleaseSha256 $manifestBytes)})
  Need ($pins.ContainsKey('tools/v3-paper-operation.ps1') -and $pins.ContainsKey('tools/v3-one-time-release.ps1')) 'V3_ENTRY_INSTALLED_OPERATOR_HOLD'
 }else{
+ $pins=$null
  $head=@(& git -C $source rev-parse HEAD)
  Need ($LASTEXITCODE -eq 0 -and $head.Count -eq 1) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
  $ReleaseCommit=([string]$head[0]).Trim()
@@ -202,18 +203,7 @@ if($Mode -ceq 'Resume' -and (-not $ReleaseId -or
     Need ($null -ne $artifact -and [string]$artifact.Value -ceq $context.inventory[$path]) 'V3_ENTRY_RESUME_ORIGINAL_INVENTORY_HOLD'
    }
 
-   $migration='supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql'
-   $migrationPath=Join-Path $source $migration
-   $migrationBytes=Read-V3ReleaseLocalBytes $migrationPath 1048576
-   if($installed){
-    Need ($pins.ContainsKey($migration) -and
-     $pins[$migration] -ceq (Get-V3ReleaseSha256 $migrationBytes)) 'V3_ENTRY_RESUME_MIGRATION_PACKAGE_HOLD'
-   }else{
-    $expectedBlob=@(& git -C $source rev-parse (${ReleaseCommit}+':'+$migration))
-    Need ($LASTEXITCODE -eq 0 -and $expectedBlob.Count -eq 1) 'V3_ENTRY_RESUME_MIGRATION_PACKAGE_HOLD'
-    $actualBlob=@(& git -C $source hash-object "--path=$migration" -- $migrationPath)
-    Need ($LASTEXITCODE -eq 0 -and $actualBlob.Count -eq 1 -and $actualBlob[0] -ceq $expectedBlob[0]) 'V3_ENTRY_RESUME_MIGRATION_PACKAGE_HOLD'
-   }
+   $migrationBytes=Read-V3RoutineRepairSql $ReleaseCommit $pins
    $epoch=[string]$context.old.cas_epoch.epoch_id
    Need ($epoch -cmatch '^V3CAS-AUDIT-[a-f0-9]{32}$') 'V3_ENTRY_RESUME_ORIGINAL_EPOCH_HOLD'
    foreach($pin in @($attempt.approval_sha256,$attempt.transition_sha256,$stop.sha,
@@ -525,7 +515,7 @@ if($Mode -ceq 'Resume'){
     $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'))
     Need ((Get-V3ReleaseSha256 $xml) -ceq [string]$stop.value.disabled_writer_xml_sha256) 'V3_ENTRY_RESUME_STOPPED_TASK_DRIFT_HOLD'
     if($repairCommit -cne $ReleaseCommit){
-     $repairSql=Read-V3RoutineRepairSql $repairCommit
+     $repairSql=Read-V3RoutineRepairSql $repairCommit $pins
      $repairText=[Text.UTF8Encoding]::new($false,$true).GetString($repairSql)
      $readerBlock=[regex]::Matches($repairText,'(?ms)^DO \$reader_patch\$\r?\n.*?^END \$reader_patch\$;')
      Need ($readerBlock.Count -eq 1 -and $repairText.Contains('v3_same_series.reader_verify_only') -and
@@ -637,11 +627,11 @@ COMMIT;
        response_sha256=(Get-V3ReleaseSha256 $responseBytes)}
       $null=Wait-V3RoutineMarker $context.share $responseLeaf $WaitSeconds $null $verifiedPreCasResume
      }
-     $repairSql=Read-V3RoutineRepairSql ([string]$repairCommit)
+     $repairSql=Read-V3RoutineRepairSql ([string]$repairCommit) $pins
      $V3NativeReaderRepair=[pscustomobject]@{
       release_id=$ReleaseId;writer_commit=$context.commit;repair_commit=$repairCommit;
       stop_receipt_sha256=$stop.sha;reader_sha256=[string]$context.pre.reader_definition_sha256;
-      sql_sha256=(Get-V3ReleaseSha256 $repairSql)}
+      sql_sha256=(Get-V3ReleaseSha256 $repairSql);installed_pins=$pins}
      $stem=Join-Path $local $address
      $paths.ApprovalJson=$stem+'.approval.json';$paths.ApprovalCms=$stem+'.approval.cms'
      $paths.HostReceiptJson=$stem+'.reader.json';$paths.HostReceiptCms=$stem+'.reader.cms'
