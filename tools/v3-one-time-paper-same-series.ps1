@@ -665,6 +665,12 @@ function Test-V3SameSeriesNormalStopHeartbeat($Heartbeat,[double]$AgeSeconds) {
 }
 # The repair source is the calling operator's exact checkout. No Writer
 # package file, local receipt, or phase input can select the SQL path.
+function Get-V3RoutineRebindRepairBodySha256([string]$Sql) {
+ $definition=[regex]::Matches($Sql,'(?s)AS [$]rebind[$](?<body>.*?)END [$]rebind[$];')
+ if($definition.Count -ne 1){throw 'V3_ENTRY_RESUME_REBIND_DEFINITION_HOLD'}
+ $body=$definition[0].Groups['body'].Value.Replace([string][char]13,'')+'END '
+ return Get-V3ReleaseSha256 ([Text.Encoding]::UTF8.GetBytes($body))
+}
 function Read-V3RoutineRepairSql([string]$Commit) {
  if($Commit -cnotmatch '^[a-f0-9]{40}$' -or
     -not $PSCommandPath){throw 'V3_REBIND_REPAIR_SOURCE_HOLD'}
@@ -926,7 +932,10 @@ BEGIN
  IF NOT pg_try_advisory_xact_lock(82314,4) OR NOT EXISTS (
    SELECT 1 FROM pg_proc p WHERE p.oid=to_regprocedure('v3_cas_audit.rebind_paper_runtime_v1(text,text,text,text,text,text)')
    AND pg_get_userbyid(p.proowner)='postgres' AND NOT p.prosecdef
-   AND encode(sha256(convert_to(pg_get_functiondef(p.oid),'UTF8')),'hex')='__REBIND_PIN__'
+   AND (
+    encode(sha256(convert_to(pg_get_functiondef(p.oid),'UTF8')),'hex')='__REBIND_PIN__'
+    OR (__REBIND_REPAIR_DEFINITION__)
+   )
    AND NOT EXISTS (SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee<>p.proowner)
  ) OR NOT EXISTS (
    SELECT 1 FROM pg_proc p WHERE p.oid=to_regprocedure('v3_cas_audit.read_paper_release_epoch_v1(text)')
@@ -959,6 +968,19 @@ END $installed$;
     $source=Read-V3ReleaseLocalBytes (Join-Path $PackageRoot $sqlRel) 1048576
     if((Get-V3ReleaseSha256 $source) -cne $Inventory[$sqlRel]){throw 'V3_REBIND_SQL_ARTIFACT_HOLD'}
    }
+   $repairDefinition='FALSE'
+   if($null -ne $repair){
+    # Reuse the exact repair-body pin used by the existing resolution path.
+    $repairBodyPin=Get-V3RoutineRebindRepairBodySha256 ([Text.UTF8Encoding]::new($false,$true).GetString($source))
+    $repairDefinition=@"
+p.provolatile='v'
+    AND p.prolang=(SELECT oid FROM pg_language WHERE lanname='plpgsql')
+    AND p.prorettype='jsonb'::regtype AND NOT p.proretset
+    AND p.proconfig=ARRAY['search_path=pg_catalog']
+    AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')='$repairBodyPin'
+"@
+   }
+   $sql=$sql.Replace('__REBIND_REPAIR_DEFINITION__',$repairDefinition)
    if($null -ne $source){
     $text=[Text.UTF8Encoding]::new($false,$true).GetString($source)
     if($text.Contains('v3_same_series.reader_verify_only')){
@@ -1581,6 +1603,16 @@ function Wait-V3RoutineMarker([string]$Dir,[string]$Name,[int]$Seconds,$RebindRe
   }
   $preCasWait=$true
  }
+ $waitingFor=if($Name -cmatch '^Paper.*[.]ready[.]json$'){
+  'Warte auf die Notebook-Antwort. Falls der Notebook-Operator noch nicht laeuft, dort im Notebook-Modus starten.'
+ }elseif($Name -cmatch '[.]request[.]json$'){
+  'Warte auf die Phasenanforderung vom Mini-PC. Bitte warten.'
+ }elseif($Name -ceq 'operation.reader.ready.json'){
+  'Warte auf die unabhaengige Cloud-Bestaetigung vom Notebook. Bitte warten.'
+ }else{
+  'Warte auf den Abschluss der laufenden Phase. Bitte warten.'
+ }
+ $nextStatusSecond=0
  $watch=[Diagnostics.Stopwatch]::StartNew()
  do{
   foreach($hold in @('minipc.hold.json','notebook.hold.json')){
@@ -1654,6 +1686,11 @@ function Wait-V3RoutineMarker([string]$Dir,[string]$Name,[int]$Seconds,$RebindRe
    }
    if($AsBytes){return ,$replyBytes}
    return $reply
+  }
+  $elapsed=[int][Math]::Floor($watch.Elapsed.TotalSeconds)
+  if($elapsed -ge $nextStatusSecond){
+   Write-Host ($waitingFor+' ['+$Name+'; '+$elapsed+' s]')
+   $nextStatusSecond=$elapsed+30
   }
   Start-Sleep -Milliseconds 500
  }while($watch.Elapsed.TotalSeconds -lt $Seconds)

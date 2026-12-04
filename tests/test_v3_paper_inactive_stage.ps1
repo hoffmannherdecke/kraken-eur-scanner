@@ -93,8 +93,31 @@ if($dispatchOutcome -ceq 'abort'){exit 73}
  }
 }
 }
+function Test-V3TerminalForwardContinuation {
+ $tokens=$null; $errors=$null
+ $entryAst=[System.Management.Automation.Language.Parser]::ParseFile(
+  (Join-Path $repo 'tools/v3-paper-operation.ps1'),[ref]$tokens,[ref]$errors)
+ if($errors.Count){throw ($errors|Out-String)}
+ $branch=$entryAst.Find({param($n)
+  $n -is [Management.Automation.Language.IfStatementAst] -and
+  $n.Clauses[0].Item1.Extent.Text.StartsWith('-not $committed -and $stop.value.PSObject.Properties')
+ },$true)
+ if($null -eq $branch){throw 'Missing terminal forward continuation'}
+ $dispatch=[scriptblock]::Create($branch.Extent.Text)
+ function Invoke-V3EntryOperation([string]$Mode){$Mode}
+ foreach($sample in @(
+  @{Committed=$false;Failed=$true;Expected='Update'},
+  @{Committed=$true;Failed=$true;Expected=''},
+  @{Committed=$false;Failed=$false;Expected=''}
+ )){
+  $committed=$sample.Committed
+  $stop=[pscustomobject]@{value=[pscustomobject]@{failed_writer_no_restart=$sample.Failed}}
+  if([string](& $dispatch) -cne $sample.Expected){throw 'Wrong continuation after CAS resolution'}
+ }
+}
 if($HandoffTimeoutOnly){
  Test-V3NotebookDispatch
+ Test-V3TerminalForwardContinuation
  $ErrorActionPreference='Stop'
  $tokens=$null; $errors=$null
  $ast=[System.Management.Automation.Language.Parser]::ParseFile(
