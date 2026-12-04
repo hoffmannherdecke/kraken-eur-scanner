@@ -348,6 +348,12 @@ function Get-V3PaperRoutineRecoveredReadFailure($Heartbeat,[byte[]]$HeartbeatRaw
     if(@($d.PSObject.Properties).Count -eq 2 -and
        @($states|Where-Object {$_ -cnotin @('READY','RESTART_WAIT','RESTART_EVIDENCE_EXPIRED')}).Count -eq 0 -and
        @($states|Where-Object {$_ -cin @('RESTART_WAIT','RESTART_EVIDENCE_EXPIRED')}).Count -gt 0){return 'AFTERCARE_RESTART'}
+    # A historical heartbeat failure is not evidence of present authority.
+    # Only the existing terminal-byte binding and the FULL current READY
+    # recheck below permit one recovery attempt, with the original signed runtime.
+    if(@($d.PSObject.Properties).Count -eq 2 -and
+       @($states|Where-Object {$_ -cnotin @('READY','HEARTBEAT_HOLD','HEARTBEAT_WAIT')}).Count -eq 0 -and
+       @($states|Where-Object {$_ -cin @('HEARTBEAT_HOLD','HEARTBEAT_WAIT')}).Count -gt 0){return 'AFTERCARE_HEARTBEAT_RECOVERED'}
    }
   }
  }
