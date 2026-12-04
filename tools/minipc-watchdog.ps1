@@ -470,8 +470,12 @@ try {
           }
         }
       }
-      $writerDetail="local task/process/heartbeat match="+$ok+" age_sec="+[math]::Round($age,1)
+      $writerDetail="local task/process/heartbeat match="+$writerBound+" age_sec="+[math]::Round($age,1)
       if($null -ne $level){$writerDetail+=" operating_level="+$level}
+      if($level -eq 3){
+        $writerDetail+=" writer_status="+[string]$h.status
+        if([string]$h.cycle_status -cmatch '^[A-Z0-9_]{1,100}$'){$writerDetail+=" cycle_status="+[string]$h.cycle_status}
+      }
       if($level -eq 3 -and $h.PSObject.Properties["failure_detail"] -and
           $null -ne $h.failure_detail -and $h.failure_detail.PSObject.Properties["kind"] -and
           $h.failure_detail.PSObject.Properties["reported_code"] -and $h.failure_detail.kind -ceq "V3_CYCLE_RESTRICTION_V1" -and
@@ -481,7 +485,6 @@ try {
       if($ok){$localV3WriterFault=$false}
       elseif($writerBound -and $level -eq 3){
         if($h.status -ceq "DEGRADED_AUTHORITY_READ"){
-          $writerDetail+=" writer_status=DEGRADED_AUTHORITY_READ"
           $localV3WriterFault=$true
         }elseif($h.status -ceq "DEGRADED_SCANNER_INPUT"){
           # The authorized cycle completed; scanner availability is separate.
@@ -1118,10 +1121,27 @@ try {
         if ($archived.Count -ne 1 -or $archived[0].action -cne "ARCHIVED_BASELINE_NOT_RESTARTED") { $fenceOnly = $false; $fenceEvidence = $false }
       }
       if ($fenceOnly) {
-        $detail += " classification=EXPECTED_V3_FENCE_ONLY_V1"
         $ok = ($checks.Contains("v3_paper_single_writer") -and $checks["v3_paper_single_writer"].ok -eq $true)
+        if($ok){$detail = $detail -creplace '^status=WARNING ', 'status=HEALTHY supervisor_observed=WARNING '}
+        $detail += " classification=EXPECTED_V3_FENCE_ONLY_V1"
       }
       elseif ($fenceEvidence -and $otherRegularHealthy -and $fenceResearchDelay) { $detail += " classification=EXPECTED_V3_FENCE_WITH_RESEARCH_DELAY_V1" }
+      elseif (-not $ok) {
+        # Preserve the first bounded original reason instead of an opaque WARNING.
+        $successorStatus = [string]$s.v3_paper_successor_readonly.status
+        if($successorStatus -cmatch '^[A-Z0-9_]{1,100}$'){$detail += " successor_status=$successorStatus"}
+        $fault = $s.tasks | Where-Object {
+          ($_.task -cin ($regular + $protected)) -and
+          ($_.installed -ne $true -or $_.healthy_after -eq $false -or $_.action -ceq "V3_FENCE_VIOLATION_WINDOWS_TASK_NOT_DISABLED")
+        } | Select-Object -First 1
+        if($null -ne $fault){
+          $detail += " affected_task="+[string]$fault.task
+          foreach($field in @('action','heartbeat_status')){
+            $value = if($field -ceq 'action'){[string]$fault.action}else{[string]$fault.after.heartbeat_status}
+            if($value -cmatch '^[A-Z0-9_]{1,100}$'){$detail += " $field=$value"}
+          }
+        }
+      }
       $currentFenceViolation = (
         $s.kind -ceq "MINIPC_RUNTIME_SUPERVISOR_V1" -and $s.schema_version -eq 1 -and
         $s.status -ceq "CRITICAL" -and $exactAge -ge 0 -and $exactAge -le 180 -and

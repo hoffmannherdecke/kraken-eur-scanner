@@ -701,6 +701,9 @@ jobs:
             . $classifier
             $marked=$detail.EndsWith(' classification=EXPECTED_V3_FENCE_ONLY_V1')
             if($marked -ne $expected -or $ok -ne ($expected -and $writerHealthy)){throw "FENCE_CLASSIFICATION_FAIL:$name"}
+            if($ok -ne $detail.StartsWith('status=HEALTHY supervisor_observed=WARNING ')){throw "FENCE_EFFECTIVE_STATUS_FAIL:$name"}
+            if($name -eq 'successor_hold' -and $detail -notmatch 'successor_status=HOLD_SUCCESSOR_HEARTBEAT_MISSING'){throw 'SUPERVISOR_ORIGINAL_CAUSE_MISSING'}
+            if($name -eq 'unhealthy_regular_task' -and $detail -notmatch 'affected_task=CryptoMiniPC-KrakenCanary action=NONE'){throw 'SUPERVISOR_TASK_CAUSE_MISSING'}
             Write-Output "FENCE_CLASSIFICATION_PASS:$name"
           }
           Assert-Fixture 'complete' $true {}
