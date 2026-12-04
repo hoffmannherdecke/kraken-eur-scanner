@@ -769,6 +769,38 @@ $entryPath=Join-Path $repo 'tools/v3-paper-operation.ps1'
 $entryTokens=$null;$entryErrors=$null
 $entryAst=[System.Management.Automation.Language.Parser]::ParseFile($entryPath,[ref]$entryTokens,[ref]$entryErrors)
 if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-String))}
+# Exact protected merged source: exercise the real selector with inert GH responses.
+& {
+ foreach($name in @('Need','Get-V3EntryProtectedMerge')){
+  $fn=$entryAst.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true)
+  . ([scriptblock]::Create($fn.Extent.Text))
+ }
+ $merge='a'*40;$review='b'*40;$tree='c'*40
+ $fixtureHead=@{protected=$true;sha=$merge;tree=$tree}
+ $fixturePR=@{merged_at='2026-12-04T22:00:00Z';merge_commit_sha=$merge;base='main';repo='hoffmannherdecke/kraken-eur-scanner';head=$review}
+ $fixtureTree=$tree
+ function gh.exe {
+  $global:LASTEXITCODE=0
+  if($args[1] -like '*/branches/main'){return ($fixtureHead|ConvertTo-Json -Compress)}
+  if($args[1] -like '*/pulls'){return ('['+($fixturePR|ConvertTo-Json -Compress)+']')}
+  if($args[1] -like '*/git/commits/*'){return $fixtureTree}
+  throw 'V3_ENTRY_UNEXPECTED_GITHUB_FIXTURE'
+ }
+ if((Get-V3EntryProtectedMerge).sha -cne $merge){throw 'V3_ENTRY_MERGED_SOURCE_REJECTED'}
+ foreach($case in @('unprotected','unmerged','wrong_commit','wrong_tree')){
+  $fixtureHead.protected=$true;$fixturePR.merged_at='2026-12-04T22:00:00Z';$fixturePR.merge_commit_sha=$merge;$fixtureTree=$tree
+  switch($case){
+   'unprotected'{$fixtureHead.protected=$false}
+   'unmerged'{$fixturePR.merged_at=$null}
+   'wrong_commit'{$fixturePR.merge_commit_sha='d'*40}
+   'wrong_tree'{$fixtureTree='e'*40}
+  }
+  $rejected=$false
+  try{$null=Get-V3EntryProtectedMerge}catch{if($_.Exception.Message -cne 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'){throw};$rejected=$true}
+  if(-not $rejected){throw ('V3_ENTRY_UNREVIEWED_SOURCE_ACCEPTED '+$case)}
+ }
+}
+
 # Fixed entry publication reuses the signed inventory and is never a phase.
 & {
  $tokens=$null;$errors=$null
@@ -779,6 +811,7 @@ if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-Stri
   . ([scriptblock]::Create($fn.Extent.Text))
  }
  function Read-V3ReleaseLocalBytes([string]$Path,[int]$MaxBytes=65536){return ,([IO.File]::ReadAllBytes($Path))}
+ function Get-V3ReleaseSha256([byte[]]$Bytes){$h=[Security.Cryptography.SHA256]::Create();try{return ([BitConverter]::ToString($h.ComputeHash($Bytes))).Replace('-','').ToLowerInvariant()}finally{$h.Dispose()}}
  $dir=Join-Path ([IO.Path]::GetTempPath()) ('V3-fixed-entry-'+[guid]::NewGuid().ToString('N'))
  $prior=$env:USERPROFILE
  try{
@@ -786,7 +819,7 @@ if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-Stri
   [void](New-Item -ItemType Directory -Path (Join-Path $dir 'Downloads'),(Join-Path $dir 'source/tools') -Force)
   $root=Join-Path $dir 'source'
   $pins=@{}
-  foreach($rel in @('tools/v3-paper-operation.ps1','tools/v3-one-time-release-authorization.psm1','tools/v3-one-time-paper-same-series.ps1')){
+  foreach($rel in @('tools/v3-paper-operation.ps1','tools/v3-one-time-release-authorization.psm1','tools/v3-one-time-paper-same-series.ps1','tools/v3-one-time-paper-release.ps1','tools/v3-one-time-release.ps1')){
    $file=Join-Path $root $rel
    [IO.File]::WriteAllText($file,'param([string]$Mode,[switch]$FixedEntry); "$Mode/$FixedEntry"')
    $pins[$rel]=(Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -796,8 +829,15 @@ if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-Stri
   if(Test-Path -LiteralPath $entry){throw 'V3_FIXED_ENTRY_UNSOLICITED_INSTALL'}
   Set-V3RoutineFixedEntry $root $pins -Initialize
   if((& $entry -Mode Restart) -cne 'Restart/True'){throw 'V3_FIXED_ENTRY_DISPATCH_HOLD'}
+  $manifestPath=Join-Path $root 'v3-paper-inactive-source-manifest.json'
+  [IO.File]::WriteAllText($manifestPath,'fixture manifest')
+  $manifestPin=(Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+  Set-V3RoutineFixedEntry $root $pins $manifestPin
+  $before=[IO.File]::ReadAllText($entry)
+  Set-V3RoutineFixedEntry $root $pins $manifestPin
+  if([IO.File]::ReadAllText($entry) -cne $before){throw 'V3_FIXED_ENTRY_IDEMPOTENCE_HOLD'}
   $pins['tools/v3-paper-operation.ps1']='a'*64
-  Set-V3RoutineFixedEntry $root $pins
+  Set-V3RoutineFixedEntry $root $pins $manifestPin
   $rejected=$false
   try{& $entry -Mode Stop}catch{if($_.Exception.Message -cne 'V3_ENTRY_INSTALLED_OPERATOR_HOLD'){throw};$rejected=$true}
   if(-not $rejected){throw 'V3_FIXED_ENTRY_TAMPER_ACCEPTED'}

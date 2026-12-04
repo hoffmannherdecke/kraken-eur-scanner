@@ -514,6 +514,8 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
    $health=Get-V3PaperRepeatedHealth $ctx $auth $action $started
   }
   if($null -eq $health){throw 'V3_ROUTINE_POST_START_HEALTH_HOLD'}
+  try{Set-V3RoutineFixedEntry $Root $inventory ([string](Read-V3ReleaseJson $admissionBytes).manifest_sha256)}
+  catch{Write-Warning 'V3_ENTRY_INSTALL_READBACK_PENDING_NO_REPLAY' -WarningAction Continue}
   return @{kind='V3_PAPER_ROUTINE_RESTART_READBACK_V1';release_commit=$commit;series_id=$plan.series_id;
    native_health=$health;recovered_read_failure=$recovery;new_personal_signature=$false;cloud_rebind_performed=$false;paper_operational_claimed=$false}
  }catch{

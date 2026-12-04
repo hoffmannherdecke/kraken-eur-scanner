@@ -19,10 +19,13 @@ function Set-V3RoutineFixedEntry([string]$Root,[hashtable]$Inventory,[string]$Ma
   ('$root='''+$Root.Replace("'","''")+'''' ))
  # Only bootstrap pins before execution; the native entry verifies the whole package.
  $pins=@{}
- foreach($rel in @('tools/v3-paper-operation.ps1','tools/v3-one-time-release-authorization.psm1','tools/v3-one-time-paper-same-series.ps1')){
+ foreach($rel in @('tools/v3-paper-operation.ps1','tools/v3-one-time-release-authorization.psm1','tools/v3-one-time-paper-same-series.ps1','tools/v3-one-time-paper-release.ps1','tools/v3-one-time-release.ps1')){
   $pins[$rel]=[string]$Inventory[$rel]
  }
- if($ManifestPin){$pins['v3-paper-inactive-source-manifest.json']=$ManifestPin}
+ if($ManifestPin){
+  if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes (Join-Path $Root 'v3-paper-inactive-source-manifest.json') 131072)) -cne $ManifestPin){throw 'V3_ENTRY_INSTALLED_OPERATOR_HOLD'}
+  $pins['v3-paper-inactive-source-manifest.json']=$ManifestPin
+ }elseif(-not $Initialize){throw 'V3_ENTRY_INSTALLED_OPERATOR_HOLD'}
  foreach($rel in $pins.Keys|Sort-Object){
   if($pins[$rel] -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_ENTRY_INSTALLED_OPERATOR_HOLD'}
   $body+=('if((Get-FileHash -LiteralPath (Join-Path $root '''+$rel+''') -Algorithm SHA256).Hash -ine '''+$pins[$rel]+'''){throw ''V3_ENTRY_INSTALLED_OPERATOR_HOLD''}')
@@ -30,6 +33,7 @@ function Set-V3RoutineFixedEntry([string]$Root,[hashtable]$Inventory,[string]$Ma
  $body+='& (Join-Path $root ''tools/v3-paper-operation.ps1'') @PSBoundParameters -FixedEntry'
  $bytes=[Text.UTF8Encoding]::new($false).GetBytes(($body -join [Environment]::NewLine)+[Environment]::NewLine)
  if(-not (Test-Path -LiteralPath $entry)){Write-V3RoutineNewBytes $entry $bytes;return}
+ if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $entry)) -ceq (Get-V3ReleaseSha256 $bytes)){return}
  $tmp=$entry+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
  try{Write-V3RoutineNewBytes $tmp $bytes;[IO.File]::Replace($tmp,$entry,[NullString]::Value)}
  finally{if([IO.File]::Exists($tmp)){[IO.File]::Delete($tmp)}}
@@ -2256,23 +2260,55 @@ function Assert-V3RoutineObservationReader($C,[byte[]]$Raw,[byte[]]$Cms,[byte[]]
  return $r
 }
 function Publish-V3RoutinePostActivationReader($C,[string]$ReaderPath,[string]$Dir,[string]$Ca) {
- # Activation already returned. Reporting errors are not start failures.
+ # Activation already returned. Only the existing read-only evidence can
+ # be reused or completed here; no signed effectful phase is replayed.
  try{
   $data=Get-V3RoutinePhaseData $C 'PaperActivate'
+  $readyPath=Join-Path $C.share 'operation.reader.ready.json'
+  $ready=$null
+  if(Test-Path -LiteralPath $readyPath -PathType Leaf){
+   $ready=Read-V3ReleaseJson (Read-V3RoutineSharedBytes $C.share 'operation.reader.ready.json' 16384)
+   if([string]$ready.release_id -cne $C.id){throw 'V3_ROUTINE_OBSERVATION_READER_IDENTITY_HOLD'}
+   if([string]$ready.status -ceq 'CURRENT_SIGNED_CLOUD_IDENTITY'){
+    $rr=Read-V3RoutineSharedBytes $C.share 'operation.reader.json' 4096 ([string]$ready.reader_sha256)
+    $rc=Read-V3RoutineSharedBytes $C.share 'operation.reader.cms' 32768 ([string]$ready.cms_sha256)
+    $null=Assert-V3RoutineObservationReader $C $rr $rc $data.readbytes $C.transition.next
+    return 'CURRENT_SIGNED_CLOUD_IDENTITY'
+   }
+   if([string]$ready.status -cne 'CURRENT_CLOUD_READBACK_PENDING' -or $ready.retry_authorized -ne $false){throw 'V3_ROUTINE_OBSERVATION_READER_IDENTITY_HOLD'}
+  }
   $path=Join-Path $Dir 'operation.reader-plan.json'
-  Write-V3RoutineNewBytes $path $data.readbytes
-  Write-Host 'NOTEBOOK: unabhaengiger Cloud-Readback nach Aktivierung'
-  $proof=Get-V3RoutineCurrentCloudObservation $C $ReaderPath $path $data.readbytes $Ca $C.transition.next
-  Write-V3RoutineNewBytes (Join-Path $C.share 'operation.reader.json') $proof.raw
-  Write-V3RoutineNewBytes (Join-Path $C.share 'operation.reader.cms') $proof.cms
-  Write-V3RoutineNewBytes (Join-Path $C.share 'operation.reader.ready.json') (ConvertTo-V3RoutineBytes @{
+  if(-not (Test-Path -LiteralPath $path)){Write-V3RoutineNewBytes $path $data.readbytes}
+  if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $path)) -cne (Get-V3ReleaseSha256 $data.readbytes)){throw 'V3_ROUTINE_OBSERVATION_READER_PLAN_HOLD'}
+  $hasReader=Test-Path -LiteralPath (Join-Path $C.share 'operation.reader.json') -PathType Leaf
+  $hasCms=Test-Path -LiteralPath (Join-Path $C.share 'operation.reader.cms') -PathType Leaf
+  if($hasReader -ne $hasCms){throw 'V3_ROUTINE_OBSERVATION_READER_PENDING'}
+  if($hasReader){
+   $rr=Read-V3RoutineSharedBytes $C.share 'operation.reader.json' 4096
+   $rc=Read-V3RoutineSharedBytes $C.share 'operation.reader.cms' 32768
+   $null=Assert-V3RoutineObservationReader $C $rr $rc $data.readbytes $C.transition.next
+   $proof=@{raw=$rr;cms=$rc}
+  }else{
+   Write-Host 'NOTEBOOK: unabhaengiger Cloud-Readback nach Aktivierung'
+   $proof=Get-V3RoutineCurrentCloudObservation $C $ReaderPath $path $data.readbytes $Ca $C.transition.next
+   Write-V3RoutineNewBytes (Join-Path $C.share 'operation.reader.json') $proof.raw
+   Write-V3RoutineNewBytes (Join-Path $C.share 'operation.reader.cms') $proof.cms
+  }
+  $bytes=ConvertTo-V3RoutineBytes @{
    release_id=$C.id;status='CURRENT_SIGNED_CLOUD_IDENTITY';reader_sha256=(Get-V3ReleaseSha256 $proof.raw);
-   cms_sha256=(Get-V3ReleaseSha256 $proof.cms)})
+   cms_sha256=(Get-V3ReleaseSha256 $proof.cms)}
+  if($null -eq $ready){Write-V3RoutineNewBytes $readyPath $bytes}
+  else{
+   # Only a previously pending observation may be replaced by proven data.
+   $tmp=$readyPath+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+   try{Write-V3RoutineNewBytes $tmp $bytes;[IO.File]::Replace($tmp,$readyPath,[NullString]::Value)}
+   finally{if([IO.File]::Exists($tmp)){[IO.File]::Delete($tmp)}}
+  }
   return 'CURRENT_SIGNED_CLOUD_IDENTITY'
  }catch{
   try{Write-V3RoutineNewBytes (Join-Path $C.share 'operation.reader.ready.json') (ConvertTo-V3RoutineBytes @{
    release_id=$C.id;status='CURRENT_CLOUD_READBACK_PENDING';retry_authorized=$false})}catch{}
-  Write-Warning 'V3_ROUTINE_POSTACTIVATION_READER_PENDING_NO_REPLAY'
+  Write-Warning 'V3_ROUTINE_POSTACTIVATION_READER_PENDING_NO_REPLAY' -WarningAction Continue
   return 'CURRENT_CLOUD_READBACK_PENDING'
  }
 }
@@ -3428,6 +3464,10 @@ function Publish-V3RoutineOperationObservation($C,$Result,$Timings) {
   $record['native_observation_reason']=if($code -cmatch '^V3_ROUTINE_OBSERVATION_[A-Z_]+_HOLD$'){$code}else{'V3_ROUTINE_OBSERVATION_NATIVE_READ_FAILED'}
  }
  if($record.status -ceq 'NATIVE_START_AND_CURRENT_HEARTBEAT_OBSERVED'){
+  # Reuse the already confirmed activation/identity if the local atomic
+  # convenience publication was interrupted. Never replay a phase.
+  try{Set-V3RoutineFixedEntry $C.stage $C.inventory ([string]$C.transition.next.manifest_sha256)}
+  catch{Write-Warning 'V3_ENTRY_INSTALL_READBACK_PENDING_NO_REPLAY' -WarningAction Continue}
   try{
    $progress=Get-V3RoutineNativeWorkProgress $hb $workerStartedAt $heartbeatAt
    $record['native_work_progress']=$progress
