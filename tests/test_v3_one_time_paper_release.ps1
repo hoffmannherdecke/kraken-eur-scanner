@@ -293,7 +293,7 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
  $signedFailure=[pscustomobject]@{kind='V3_ORIGINAL_BOUND_FAILED_PREDECESSOR_V1';heartbeat_sha256=(Get-V3ReleaseSha256 $heartbeatBytes);
   readback_error_sha256=(Get-V3ReleaseSha256 $readbackBytes);observation_sha256=$null;last_task_result=1;last_run_utc=$fixture.lastRun.ToUniversalTime().ToString('o')}
  $plan|Add-Member -NotePropertyName previous_failed_writer -NotePropertyValue $signedFailure
- $plan|Add-Member NoteProperty release_packet_path 'C:\Users\ADMIN\Trading\Staging\fixture\release-packet.json'
+ $plan|Add-Member NoteProperty release_packet_path (Join-Path ([IO.Path]::GetTempPath()) 'release-packet.json')
  $plan|Add-Member NoteProperty repo_sha ('e'*40)
  $plan|Add-Member NoteProperty series_id $series
  $t|Add-Member NoteProperty previous_release_packet_sha256 ('f'*64)
