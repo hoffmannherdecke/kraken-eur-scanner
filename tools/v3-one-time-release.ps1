@@ -720,7 +720,12 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook')){
    }
   }
   if(-not $PaperPlanJson){
-   if(Test-Path -LiteralPath $prep){throw 'V3_ROUTINE_PREPARATION_HANDOFF_REPLAY_HOLD'}
+   if(Test-Path -LiteralPath $prep){
+    $current=Get-V3RoutineCurrentSelection (Split-Path (Get-V3PaperStateBase $RoutineReleaseId) -Parent)
+    if(-not $central -or $null -eq $current -or [string]$current.release_id -cne $RoutineReleaseId -or
+       [string]$current.release_commit -cne $ExpectedReleaseCommit -or [string]$current.request_leaf -cne 'preparation.request.json' -or
+       (Test-Path -LiteralPath (Join-Path $prep 'preparation.completed.json'))){throw 'V3_ROUTINE_PREPARATION_HANDOFF_REPLAY_HOLD'}
+   }
    try{
     $prepared=Initialize-V3RoutineReleasePreparation $PackageRoot $ExpectedReleaseCommit $RoutineReleaseId $ChainWaitSeconds
     Write-V3RoutineNewBytes (Join-Path $prep 'preparation.completed.json') (ConvertTo-V3RoutineBytes @{

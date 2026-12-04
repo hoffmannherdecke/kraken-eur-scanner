@@ -108,7 +108,8 @@ function Test-V3TerminalForwardContinuation {
  $resolutionPassword=[Security.SecureString]::new()
  try{
   $calls=[Collections.Generic.List[string]]::new()
-  function Invoke-V3EntryOperation([string]$Mode,[Security.SecureString]$ContinuationPassword){
+  function Invoke-V3EntryOperation([string]$Mode,[Security.SecureString]$ContinuationPassword,[switch]$ResolvedContinuation){
+   if(-not $ResolvedContinuation){throw 'Forward continuation missing terminal decision'}
    if(-not [object]::ReferenceEquals($resolutionPassword,$ContinuationPassword)){
     throw 'Forward continuation lost the existing credential'
    }
@@ -202,7 +203,10 @@ if($HandoffTimeoutOnly){
  $ast=[System.Management.Automation.Language.Parser]::ParseFile(
   (Join-Path $repo 'tools/v3-one-time-paper-same-series.ps1'),[ref]$tokens,[ref]$errors)
  if($errors.Count){throw ($errors|Out-String)}
- foreach($name in @('Find-V3RoutineNotebookReleaseId','Wait-V3RoutineMarker','Read-V3RoutineSharedBytes')){
+ foreach($name in @('Find-V3RoutineNotebookReleaseId','Wait-V3RoutineMarker','Read-V3RoutineSharedBytes',
+  'Read-V3RoutineCurrentSelectionBytes','Get-V3RoutineCurrentSelection','Read-V3RoutineSelectedRequest',
+  'Write-V3RoutineCurrentSelectionBytes','Assert-V3RoutineCurrentSelectionSuccessor',
+  'Get-V3RoutineSelectedNotebookRelease','ConvertTo-V3RoutineBytes','Write-V3RoutineNewBytes','Test-V3RoutineRebindRequestRepair')){
   $def=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$false)
   if($null -eq $def){throw "Missing function $name"}
   . ([scriptblock]::Create($def.Extent.Text))
@@ -215,6 +219,7 @@ if($HandoffTimeoutOnly){
  function Read-V3ReleaseJson([byte[]]$Bytes,[switch]$ObjectScopedKeys){
   [Text.Encoding]::UTF8.GetString($Bytes) | ConvertFrom-Json
  }
+ function Read-V3ReleaseLocalBytes([string]$Path,[int]$MaxBytes=65536){return ,([IO.File]::ReadAllBytes($Path))}
  function Get-V3RoutineHandoffDirectory([string]$Role,[string]$Id){Join-Path $fixture $Id}
  function Get-V3RoutineRestoreRequestStem {return ''}
  $fixture=Join-Path (Split-Path $repo -Parent) ('R7-HandoffFixture-'+[guid]::NewGuid().ToString('N'))
@@ -258,6 +263,54 @@ if($HandoffTimeoutOnly){
   $record=@{release_id=$id;release_commit=$commit;mode='PaperSameSeriesStop'}|ConvertTo-Json -Compress
   [IO.File]::WriteAllText($request,$record,[Text.UTF8Encoding]::new($false))
   [IO.File]::SetLastWriteTimeUtc($request,[datetime]::UtcNow.AddHours(-2))
+  $current=[ordered]@{kind='V3_ROUTINE_CURRENT_OPERATION_V1';release_id=$id;release_commit=$commit;
+   directory_leaf=$id;request_leaf='PaperSameSeriesStop.request.json';
+   request_sha256=(Get-V3ReleaseSha256 ([IO.File]::ReadAllBytes($request)));stop_reuse=$null}
+  $mirror=Join-Path $fixture 'current-operation.json'
+  # Historical requests without a published selection never choose a peer.
+  try{$null=Find-V3RoutineNotebookReleaseId $commit 1;throw 'Unpublished history selected'}catch{
+   if($_.Exception.Message -cne 'V3_CURRENT_OPERATION_NOT_PUBLISHED_HOLD'){throw}
+  }
+  $foreign='V3-ONETIME-'+('f'*32)
+  $foreignDir=Join-Path $fixture $foreign
+  [void](New-Item -ItemType Directory -Path $foreignDir)
+  [IO.File]::WriteAllText((Join-Path $foreignDir 'PaperSameSeriesStop.request.json'),
+   (@{release_id=$foreign;release_commit=$commit;mode='PaperSameSeriesStop'}|ConvertTo-Json -Compress))
+  $currentBytes=ConvertTo-V3RoutineBytes $current
+  Write-V3RoutineCurrentSelectionBytes $mirror $currentBytes
+  if((Find-V3RoutineNotebookReleaseId $commit 1) -cne $id){throw 'Historical request displaced current selection'}
+  $changed=[ordered]@{};foreach($k in $current.Keys){$changed[$k]=$current[$k]}
+  $changed.request_sha256='0'*64
+  Write-V3RoutineCurrentSelectionBytes $mirror (ConvertTo-V3RoutineBytes $changed)
+  try{$null=Find-V3RoutineNotebookReleaseId $commit 1;throw 'Changed request pin accepted'}catch{
+   if($_.Exception.Message -cne 'V3_ROUTINE_HANDOFF_DIGEST_HOLD'){throw}
+  }
+  Write-V3RoutineCurrentSelectionBytes $mirror $currentBytes
+  if((Find-V3RoutineNotebookReleaseId $commit 1) -cne $id){throw 'Atomic replacement lost operation'}
+  $state=Join-Path $fixture 'State';[void](New-Item -ItemType Directory -Path $state)
+  $localSelection=Join-Path $state 'v3-paper-current-operation.json'
+  Write-V3RoutineCurrentSelectionBytes $localSelection $currentBytes
+  $old=Get-V3RoutineCurrentSelection $state
+  if([string]$old.release_id -cne $id){throw 'Local selection did not persist'}
+  $next=[pscustomobject]@{release_id=$foreign;release_commit=$commit;stop_reuse=$null}
+  try{Assert-V3RoutineCurrentSelectionSuccessor $old $next $state $fixture;throw 'Unresolved operation displaced'}catch{
+   if($_.Exception.Message -cne 'V3_CURRENT_OPERATION_UNRESOLVED_HOLD'){throw}
+  }
+  $link=[pscustomobject]@{release_id=$id;transition_sha256='a'*64;approval_sha256='b'*64;
+   stop_receipt_sha256='c'*64;release_packet_sha256='d'*64}
+  $next.stop_reuse=$link
+  try{Assert-V3RoutineCurrentSelectionSuccessor $old $next $state $fixture;throw 'Missing audit guessed NOT_EXECUTED'}catch{
+   if($_.Exception.Message -cne 'V3_CURRENT_OPERATION_UNRESOLVED_HOLD'){throw}
+  }
+  $terminal=Join-Path $state ($id+'.cas.not-executed.json')
+  [IO.File]::WriteAllText($terminal,(@{kind='V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1';transition_sha256=$link.transition_sha256;
+   approval_sha256=$link.approval_sha256;stop_receipt_sha256=$link.stop_receipt_sha256;release_packet_sha256=$link.release_packet_sha256}|ConvertTo-Json -Compress))
+  Assert-V3RoutineCurrentSelectionSuccessor $old $next $state $fixture
+  $link.approval_sha256='0'*64
+  try{Assert-V3RoutineCurrentSelectionSuccessor $old $next $state $fixture;throw 'Foreign successor STOP accepted'}catch{
+   if($_.Exception.Message -cne 'V3_CURRENT_OPERATION_STOP_LINK_HOLD'){throw}
+  }
+
   $timeout=''
   try{$null=Wait-V3RoutineMarker $share 'PaperSameSeriesStop.ready.json' 1}catch{$timeout=$_.Exception.Message}
   if($timeout -cne 'V3_ROUTINE_HANDOFF_TIMEOUT_NO_REPLAY'){throw "Unexpected wait result $timeout"}
@@ -547,6 +600,26 @@ function Test-V3EntryResumeSelection($entryAst) {
  $records.Remove($commitPath)
  $plan.previous_stop_reuse.approval_sha256='0'*64
  try{$null=Get-V3RoutineStopChainTip $order $state;throw 'Accepted changed STOP binding'}catch{if($_.Exception.Message -cne 'V3_STOP_CHAIN_BINDING_HOLD'){throw}}
+ $runtimeA=[pscustomobject]@{repo_sha='a'*40;bundle_sha256='a'*64;strategy_sha256='b'*64;manifest_sha256='c'*64}
+ $runtimeB=[pscustomobject]@{repo_sha='d'*40;bundle_sha256='d'*64;strategy_sha256='e'*64;manifest_sha256='f'*64}
+ $transition=[pscustomobject]@{kind='V3_SAME_SERIES_RUNTIME_TRANSITION_V1';series_id='PAPER-V3-20261124T140152Z';previous=$runtimeA;next=$runtimeB}
+ $epoch='V3CAS-AUDIT-'+('a'*32)
+ $binding=@{transition_sha256='a'*64;approval_sha256='b'*64;stop_receipt_sha256='c'*64;release_packet_sha256='d'*64}
+ if((Get-V3SameSeriesCasOutcome $binding $null $transition $epoch) -cne 'DISPATCH_UNKNOWN'){throw 'Missing audit guessed terminal'}
+ foreach($sample in @(
+  @{kind='V3_SAME_SERIES_RUNTIME_REBIND_V1';outcome='COMMITTED'},
+  @{kind='V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1';outcome='NOT_EXECUTED'}
+ )){
+  $receipt=[pscustomobject]($binding+@{kind=$sample.kind;epoch_id=$epoch;series_id=$transition.series_id;previous=$runtimeA;next=$runtimeB})
+  if((Get-V3SameSeriesCasOutcome $binding $receipt $transition $epoch) -cne $sample.outcome){throw 'CAS outcome drift'}
+  foreach($field in $binding.Keys){
+   $saved=$receipt.$field;$receipt.$field='0'*64
+   try{$null=Get-V3SameSeriesCasOutcome $binding $receipt $transition $epoch;throw 'Accepted foreign CAS receipt'}catch{if($_.Exception.Message -cne 'V3_REBIND_OUTCOME_BINDING_HOLD'){throw}}
+   $receipt.$field=$saved
+  }
+  $receipt.epoch_id='V3CAS-AUDIT-'+('b'*32)
+  try{$null=Get-V3SameSeriesCasOutcome $binding $receipt $transition $epoch;throw 'Accepted foreign CAS epoch'}catch{if($_.Exception.Message -cne 'V3_REBIND_OUTCOME_CONTEXT_HOLD'){throw}}
+ }
  $same=@('same-series.stop.attempted','same-series.stop.completed','cas.attempted')
  $initial=@('stop.attempted','stop.completed','cas.attempted')
  foreach($case in @(
@@ -555,7 +628,9 @@ function Test-V3EntryResumeSelection($entryAst) {
   @{markers=$same+@('cas.returned','same-series.prepare.attempted','same-series.prepare.completed');expected='PaperActivate'},
   @{markers=$same+@('same-series.prepare.attempted');expected=''},
   @{markers=$same+@('activate.attempted');expected=''},
-  @{markers=$initial;expected='PaperActivate'},
+  @{markers=$initial;expected=''},
+  @{markers=$initial+@('cas.returned');expected='PaperActivate'},
+  @{markers=$same+@('cas.returned','cas.not-executed');expected=''},
   @{markers=$initial+@('same-series.stop.completed');expected=''},
   @{markers=$initial+@('rollback.attempted');expected=''},
   @{markers=@('stop.attempted','stop.completed','cas.returned');expected=''}

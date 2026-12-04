@@ -14,7 +14,7 @@ if($PSBoundParameters.ContainsKey('ParameterContractJson') -and $Mode -cne 'Para
 if($Mode -ceq 'Parameters' -and [string]::IsNullOrWhiteSpace($ParameterContractJson)){throw 'V3_ENTRY_PARAMETER_CONTRACT_INPUT_REQUIRED'}
 function Need([bool]$Ok,[string]$Message) { if(-not $Ok){throw $Message} }
 function Get-V3EntryCommittedResumePhase([string[]]$Markers) {
- if('cas.attempted' -cnotin $Markers -or
+ if('cas.attempted' -cnotin $Markers -or 'cas.returned' -cnotin $Markers -or 'cas.not-executed' -cin $Markers -or
     @($Markers | Where-Object {$_ -cin @('activate.attempted','rollback.attempted',
       'same-series.restore.attempted','same-series.restore.completed')}).Count){return ''}
  $initialStop='stop.attempted' -cin $Markers -or 'stop.completed' -cin $Markers
@@ -101,7 +101,7 @@ if($Mode -cin @('Install','Reinstall')){
  if($writer.Count -eq 1){$Mode='Update'}
  else{throw 'V3_ENTRY_EXISTING_WRITER_REQUIRED'}
 }
-function Invoke-V3EntryOperation([string]$Mode,[string]$ReleaseId='', [Security.SecureString]$ContinuationPassword){
+function Invoke-V3EntryOperation([string]$Mode,[string]$ReleaseId='', [Security.SecureString]$ContinuationPassword,[switch]$ResolvedContinuation){
 $Phase=$PrecommitSha256=$AdmissionSha256=$AdmissionJson=$ApprovalJson=$ApprovalCms=$PaperPlanJson=$RuntimeSpecJson=$HostReceiptJson=$HostReceiptCms=''
 $repairCommit=$script:ReleaseCommit
 $ReleaseCommit=$repairCommit
@@ -109,12 +109,25 @@ $stage=Join-Path $trading ('Staging\V3Paper-INACTIVE-'+$ReleaseCommit.Substring(
 $reuseOperationCode=$false
 $readerRepairPassword=$null
 $boundContinuation=Get-Variable -Name 'V3NativeReaderRepair' -ValueOnly -ErrorAction SilentlyContinue
+if($Mode -ceq 'Update' -and -not $ResolvedContinuation -and -not $ReleaseId){
+ $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
+ if([string]$task.State -ceq 'Disabled'){
+  Invoke-V3EntryOperation Resume
+  return
+ }
+}
 if($Mode -ceq 'Resume' -and (-not $ReleaseId -or
    ($null -ne $boundContinuation -and [string]$boundContinuation.release_id -ceq $ReleaseId))){
  # Continue an interrupted local operation before looking for an unstarted
  # preparation. A complete local phase does not depend on Mistral.
  $staging=Join-Path $trading 'Staging'
- $interrupted=@(foreach($dir in Get-ChildItem -LiteralPath $staging -Directory -Filter 'V3Routine-V3-ONETIME-*'){
+ . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
+ $current=Get-V3RoutineCurrentSelection (Join-Path $trading 'State')
+ $selectedId=if($ReleaseId){$ReleaseId}elseif($null -ne $current){[string]$current.release_id}
+ if($selectedId -and $null -ne $current -and [string]$current.release_id -cne $selectedId){throw 'V3_CURRENT_OPERATION_RESUME_ID_HOLD'}
+ $dirs=if($selectedId){Get-Item -LiteralPath (Join-Path $staging ('V3Routine-'+$selectedId)) -ErrorAction SilentlyContinue}
+  else{Get-ChildItem -LiteralPath $staging -Directory -Filter 'V3Routine-V3-ONETIME-*'}
+ $interrupted=@(foreach($dir in $dirs){
   $match=[regex]::Match($dir.Name,'^V3Routine-(V3-ONETIME-[a-f0-9]{32})$')
   if(-not $match.Success -or [bool]($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)){continue}
   $id=$match.Groups[1].Value
@@ -246,6 +259,10 @@ COMMIT;
      $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'))
      Need ((Get-V3ReleaseSha256 $xml) -ceq [string]$stop.value.disabled_writer_xml_sha256) 'V3_ENTRY_RESUME_STOPPED_TASK_DRIFT_HOLD'
     }
+    if($null -eq (Get-V3RoutineCurrentSelection (Join-Path $trading 'State'))){
+     # One-time migration from verified local originals, not timestamp order.
+     Publish-V3RoutineCurrentSelection (Join-Path $trading 'State') (Split-Path $share -Parent) $share 'handoff.ready.json'
+    }
     $holdPins=[ordered]@{}
     foreach($name in @('minipc.hold.json','notebook.hold.json')){
      if(Test-Path -LiteralPath (Join-Path $share $name)){
@@ -263,18 +280,9 @@ COMMIT;
      $wire=Invoke-V3ReleasePg -Sql $sql -Password $resolutionPassword -Ca $CaFile
      $result=Read-V3ReleaseJson -ObjectScopedKeys ([Text.Encoding]::UTF8.GetBytes($wire))
     }
-    Need ([string]$result.kind -cin @('V3_SAME_SERIES_RUNTIME_REBIND_V1','V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1') -and
-     [string]$result.epoch_id -ceq $epoch -and [string]$result.series_id -ceq $context.series -and
-     [string]$result.approval_sha256 -ceq [string]$attempt.approval_sha256 -and
-     [string]$result.transition_sha256 -ceq [string]$attempt.transition_sha256 -and
-     [string]$result.stop_receipt_sha256 -ceq $stop.sha -and
-     [string]$result.release_packet_sha256 -ceq [string]$attempt.release_packet_sha256) 'V3_ENTRY_RESUME_RESOLUTION_BINDING_HOLD'
-    foreach($side in @('previous','next')){
-     foreach($key in @('repo_sha','bundle_sha256','strategy_sha256','manifest_sha256')){
-      Need ([string]$result.$side.$key -ceq [string]$context.transition.$side.$key) 'V3_ENTRY_RESUME_RESOLUTION_RUNTIME_HOLD'
-     }
-    }
-    $committed=[string]$result.kind -ceq 'V3_SAME_SERIES_RUNTIME_REBIND_V1'
+    $outcome=Get-V3SameSeriesCasOutcome $attempt $result $context.transition $epoch
+    Need ($outcome -cin @('COMMITTED','NOT_EXECUTED')) 'V3_ENTRY_RESUME_RESOLUTION_UNKNOWN_HOLD'
+    $committed=$outcome -ceq 'COMMITTED'
     Need (-not $prepared -or $committed) 'V3_ENTRY_RESUME_PREPARED_RESOLUTION_DRIFT_HOLD'
     $resultSuffix=if($committed){'cas.returned.json'}else{'cas.not-executed.json'}
     if($priorResult.Count){
@@ -300,7 +308,7 @@ COMMIT;
     # The bound STOP forbids restarting the failed predecessor. Update
     # verifies the same STOP and obtains independent terminal audit evidence.
     Write-Host 'MINIPC: Alter Versuch geschlossen. Bereite den neuen Uebergang mit dem vorhandenen STOP vor.'
-    Invoke-V3EntryOperation Update -ContinuationPassword $resolutionPassword
+    Invoke-V3EntryOperation Update -ContinuationPassword $resolutionPassword -ResolvedContinuation
     return
    }
    Set-V3RoutineField $context 'rebind_resolution' ([pscustomobject]@{
@@ -353,7 +361,9 @@ COMMIT;
   $handoffRoot=Join-Path ([string]$mapping[0].Path) 'V3-PR682-Authority-Handoff'
   $rootItem=Get-Item -LiteralPath $handoffRoot -Force
   Need ($rootItem.PSIsContainer -and -not [bool]($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_RESUME_HANDOFF_ROOT_HOLD'
-  $preparedCandidates=@(foreach($dir in Get-ChildItem -LiteralPath $handoffRoot -Directory -Filter 'V3-ONETIME-*-READONLY-PREPARATION'){
+  $prepDirs=if($selectedId){Get-Item -LiteralPath (Join-Path $handoffRoot ($selectedId+'-READONLY-PREPARATION')) -ErrorAction SilentlyContinue}
+   else{Get-ChildItem -LiteralPath $handoffRoot -Directory -Filter 'V3-ONETIME-*-READONLY-PREPARATION'}
+  $preparedCandidates=@(foreach($dir in $prepDirs){
    $match=[regex]::Match($dir.Name,'^(V3-ONETIME-[a-f0-9]{32})-READONLY-PREPARATION$')
    if(-not $match.Success -or [bool]($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)){continue}
    $id=$match.Groups[1].Value
@@ -366,9 +376,17 @@ COMMIT;
       $record.PSObject.Properties['precommit_plan_sha256'] -and
       [string]$record.precommit_plan_sha256 -cmatch '^[a-f0-9]{64}$'){$record}
   })
-  Need ($preparedCandidates.Count -eq 1) 'V3_ENTRY_RESUME_REQUIRES_ONE_MATCHING_OPERATION'
-  $ReleaseId=[string]$preparedCandidates[0].release_id
-  $PrecommitSha256=[string]$preparedCandidates[0].precommit_plan_sha256
+  if($preparedCandidates.Count -eq 0 -and $null -ne $current -and
+     [string]$current.request_leaf -ceq 'preparation.request.json' -and [string]$current.release_commit -ceq $ReleaseCommit -and
+     -not (Test-Path -LiteralPath (Join-Path (Join-Path $handoffRoot ([string]$current.directory_leaf)) 'preparation.completed.json'))){
+   $null=Read-V3RoutineSelectedRequest $current $handoffRoot
+   $ReleaseId=[string]$current.release_id
+   $Mode='Update'
+  }else{
+   Need ($preparedCandidates.Count -eq 1) 'V3_ENTRY_RESUME_REQUIRES_ONE_MATCHING_OPERATION'
+   $ReleaseId=[string]$preparedCandidates[0].release_id
+   $PrecommitSha256=[string]$preparedCandidates[0].precommit_plan_sha256
+  }
  }
 }
 if($Mode -ceq 'Resume'){
@@ -378,7 +396,7 @@ if($Mode -ceq 'Resume'){
  $rollbackArchive=Join-Path (Split-Path $prefix -Parent) ('v3-experimental-paper-old-intake-fence.json.'+$ReleaseId+'.rollback')
  $suffixes=@('epoch.attempted','install.attempted','prepare.attempted','seal.attempted',
   'stop.attempted','stop.completed','same-series.stop.attempted','same-series.stop.completed',
-  'cas.attempted','cas.returned','same-series.prepare.attempted','same-series.prepare.completed',
+  'cas.attempted','cas.returned','cas.not-executed','same-series.prepare.attempted','same-series.prepare.completed',
   'activate.attempted','same-series.restore.attempted','same-series.restore.completed','rollback.attempted')
  $markers=@($suffixes | Where-Object {Test-Path -LiteralPath ($prefix+'.'+$_+'.json')})
  $epochMarkers=@(Get-ChildItem -LiteralPath (Split-Path $prefix -Parent) -Filter ($ReleaseId+'.*.epoch.attempted.json') -File)
@@ -850,7 +868,11 @@ if($routes.ContainsKey($Mode)){
  # package, actual state and repeat protection before any modification.
  if($Mode -cin @('Restore','Rollback') -and
     -not ($ApprovalJson -or $ApprovalCms -or $PaperPlanJson -or $HostReceiptJson -or $HostReceiptCms -or $AdmissionJson)){
-  $recovery=@(foreach($dir in Get-ChildItem -LiteralPath (Join-Path $trading 'Staging') -Directory -Filter 'V3Routine-V3-ONETIME-*'){
+  . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
+  $current=Get-V3RoutineCurrentSelection (Join-Path $trading 'State')
+  $recoveryDirs=if($null -ne $current){Get-Item -LiteralPath (Join-Path $trading ('Staging/V3Routine-'+[string]$current.release_id)) -ErrorAction Stop}
+   else{Get-ChildItem -LiteralPath (Join-Path $trading 'Staging') -Directory -Filter 'V3Routine-V3-ONETIME-*'}
+  $recovery=@(foreach($dir in $recoveryDirs){
    if($dir.Name -cnotmatch '^V3Routine-(V3-ONETIME-[a-f0-9]{32})$' -or
       [bool]($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)){continue}
    $id=$Matches[1]
@@ -1162,4 +1184,10 @@ if($CaFile){$params.CaFile=$CaFile}
 & $operator @params
 }
 
-Invoke-V3EntryOperation $Mode
+$operationMutex=[Threading.Mutex]::new($false,'Global\V3Pr661OriginalhostOneShotOperator')
+$operationHeld=$false
+try{
+ try{$operationHeld=$operationMutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$operationHeld=$true;throw 'V3_CURRENT_OPERATION_ABANDONED_HOLD'}
+ Need $operationHeld 'V3_CURRENT_OPERATION_CONCURRENT_HOLD'
+ Invoke-V3EntryOperation $Mode
+}finally{if($operationHeld){$operationMutex.ReleaseMutex()};$operationMutex.Dispose()}
