@@ -81,6 +81,30 @@ class ProjectionTests(unittest.TestCase):
         r,h,k=fixture();r["accounting"].update(initial_budget_eur=None,available_cash_eur=None,spendable_cash_eur=None)
         self.assertIsNone(project(r,h,**k)["accounting"]["initial_budget_eur"])
 
+    def test_shared_budget_is_not_historical_opening_capital(self):
+        r,h,k=fixture();a=r["accounting"]
+        a.update(initial_budget_eur=None, configured_paper_budget_eur=800,
+                 paper_budget=dict(kind="PAPER_APP_BUDGET_V1", series_id=SID, read_at=OBS,
+                                   currency="EUR", amount_eur=800, source="OWNER_CONFIGURED_PAPER", real_money=False))
+        v=project(r,h,**k)["accounting"]
+        self.assertIsNone(v["initial_budget_eur"])
+        self.assertEqual(v["configured_paper_budget_eur"],800)
+        self.assertEqual(v["available_cash_eur"],749.1)
+        self.assertEqual(v["paper_budget"],a["paper_budget"])
+        for field,value in [("series_id","OTHER"),("read_at","2000-01-01T00:01:01Z"),("read_at","1999-12-31T23:59:29Z"),("amount_eur",801),("real_money",True)]:
+            with self.subTest(field=field,value=value):
+                original=a["paper_budget"].copy();a["paper_budget"][field]=value
+                with self.assertRaises(ValueError):project(r,h,**k)
+                a["paper_budget"]=original
+        a["available_cash_eur"]=750
+        with self.assertRaises(ValueError):project(r,h,**k)
+        a.update(available_cash_eur=749.1,initial_budget_eur=800)
+        with self.assertRaises(ValueError):project(r,h,**k)
+        a.update(initial_budget_eur=None,configured_paper_budget_eur=None,paper_budget=None,available_cash_eur=None,spendable_cash_eur=None)
+        self.assertIsNone(project(r,h,**k)["accounting"]["configured_paper_budget_eur"])
+        a["available_cash_eur"]=1
+        with self.assertRaises(ValueError):project(r,h,**k)
+
     def test_native_empty_positions_only_when_original_totals_reconcile(self):
         r,h,k=fixture();r["open_positions_after"]=0;r["accounting"].update(positions={},total_buy_cost_eur=0,open_cost_eur=0,cash_released_eur=0,realized_net_pnl_eur=0,available_cash_eur=800,spendable_cash_eur=800)
         self.assertEqual(project(r,h,**k)["accounting"]["positions"],{})

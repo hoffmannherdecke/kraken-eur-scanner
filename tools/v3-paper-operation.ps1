@@ -110,16 +110,13 @@ function Get-V3EntryReviewedCheckout([string]$Commit,[switch]$LocalOnly) {
  $root=Join-Path (Join-Path $env:USERPROFILE 'Downloads') ('R7-Source-'+$Commit)
  if(-not (Test-Path -LiteralPath $root)){
   if($LocalOnly){return}
-  $tmp=$root+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
-  try{
-   & git.exe init --quiet $tmp
-   Need ($LASTEXITCODE -eq 0) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
-   & git.exe -C $tmp fetch --quiet --no-tags --depth=1 'https://github.com/hoffmannherdecke/kraken-eur-scanner.git' $Commit
-   Need ($LASTEXITCODE -eq 0) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
-   & git.exe -C $tmp -c core.autocrlf=false checkout --quiet --detach $Commit
-   Need ($LASTEXITCODE -eq 0) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
-   [IO.Directory]::Move($tmp,$root)
-  }finally{if([IO.Directory]::Exists($tmp)){Remove-Item -LiteralPath $tmp -Recurse -Force}}
+  # Use Git's own worktree creation and cleanup, not operator-side deletion.
+  # The one-time local source checkout retains the exact reviewed objects.
+  $repo=Join-Path (Join-Path $env:USERPROFILE 'Downloads') 'R7-Source'
+  & git.exe -C $repo fetch --quiet --no-tags --depth=1 'https://github.com/hoffmannherdecke/kraken-eur-scanner.git' $Commit
+  Need ($LASTEXITCODE -eq 0) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+  & git.exe -C $repo -c core.autocrlf=false worktree add --quiet --detach $root $Commit
+  Need ($LASTEXITCODE -eq 0) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
  }
  $head=@(& git.exe -C $root rev-parse HEAD)
  Need ($LASTEXITCODE -eq 0 -and $head.Count -eq 1 -and $head[0] -ceq $Commit) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
