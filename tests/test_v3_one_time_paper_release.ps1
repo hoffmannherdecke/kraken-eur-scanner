@@ -1455,7 +1455,7 @@ try{
    series_id=$plan.series_id;release_repo_sha=$plan.repo_sha;runtime_bundle_sha256=$plan.bundle_sha256;
    strategy_sha256=$plan.strategy_sha256;runtime_approval_sha256=$approval;runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';
    expires_at_utc=$null;paper_only=$true;orders=$false;real_money_actions=$false}
-  $fixture=@{terminal=$true;workerAbsent=$true;requestSeen=$false}
+  $fixture=@{terminal=$true;workerAbsent=$true;requestSeen=$false;expectedRequestSha=$null}
   function Get-V3PaperNativeWriterIdentity {return [pscustomobject]@{worker_pid=123;launcher_pid=122;worker_started_at_utc=$now.AddMinutes(-2).ToString('o')}}
   function Get-V3PaperNativeWriterProcesses {if(-not $fixture.workerAbsent){return @{ProcessId=123}}}
   function Stop-ScheduledTask {throw 'FORCED_STOP_FORBIDDEN'}
@@ -1464,6 +1464,7 @@ try{
   function Read-V3ReleaseLocalBytes {param($Path,$MaxBytes);return ,([IO.File]::ReadAllBytes($Path))}
   function Get-ScheduledTask {
    $req=Join-Path $dir 'v3-paper-routine-stop-123.json'
+   if($null -ne $fixture.expectedRequestSha){Need ((Get-V3ReleaseSha256 ([IO.File]::ReadAllBytes($req))) -ceq $fixture.expectedRequestSha) 'ORIGINAL_STOP_REQUEST_REPLACED'}
    $request=[IO.File]::ReadAllText($req)|ConvertFrom-Json
    Need ($request.kind -ceq 'V3_PAPER_ROUTINE_STOP_REQUEST_V1' -and $request.pid -eq 123 -and
     $request.series_id -ceq $plan.series_id -and $request.release_commit -ceq $plan.repo_sha -and
@@ -1482,6 +1483,30 @@ try{
   Reject {Invoke-V3PaperControlledStop $task $info $hb $plan $approval $dir} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
   $fixture.terminal=$true;$fixture.workerAbsent=$false
   Reject {Invoke-V3PaperControlledStop $task $info $hb $plan $approval $dir} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
+  $fixture.workerAbsent=$true
+  $anchor=New-V3PaperStopAnchor (Get-V3PaperNativeWriterIdentity) $info
+  $req=Join-Path $dir 'v3-paper-routine-stop-123.json'
+  Write-V3PaperReceipt $req @{kind='V3_PAPER_ROUTINE_STOP_REQUEST_V1';pid=123;series_id=$plan.series_id;
+   release_commit=$plan.repo_sha;runtime_approval_sha256=$approval;requested_at_utc=$anchor.requested_at_utc}
+  $fixture.expectedRequestSha=Get-V3ReleaseSha256 ([IO.File]::ReadAllBytes($req))
+  $r=Invoke-V3PaperControlledStop $task $info $hb $plan $approval $dir $anchor
+  $fixture.expectedRequestSha=$null
+  Need ($r.journal_ack_drained -and -not (Test-Path -LiteralPath $req)) 'ORIGINAL_STOP_RESUME_REJECTED'
+  $final=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes (Join-Path $dir 'v3-paper-single-writer-heartbeat.json'))
+  $ready=[pscustomobject]@{TaskName=$task.TaskName;State='Ready';Actions=@($action)}
+  $null=Invoke-V3PaperControlledStop $ready $info $final $plan $approval $dir $anchor
+  Reject {Assert-V3PaperStopCompletion $task $info $final $plan $approval $dir $anchor} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
+  $fixture.workerAbsent=$false
+  Reject {Assert-V3PaperStopCompletion $ready $info $final $plan $approval $dir $anchor} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
+  $fixture.workerAbsent=$true
+  $saved=$final.checked_at_utc;$final.checked_at_utc=$now.AddMinutes(-3).ToString('o')
+  Reject {Assert-V3PaperStopCompletion $ready $info $final $plan $approval $dir $anchor} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
+  $final.checked_at_utc=$saved;$final.pid=124
+  Reject {Assert-V3PaperStopCompletion $ready $info $final $plan $approval $dir $anchor} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
+  $final.pid=123
+  $changed=[pscustomobject]@{LastRunTime=$info.LastRunTime.AddSeconds(1);LastTaskResult=0}
+  Reject {Assert-V3PaperStopCompletion $ready $changed $final $plan $approval $dir $anchor} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
+  Write-Output 'V3_ORIGINAL_STOP_RESUME_AND_TERMINAL_NEGATIVES_PASS'
   Write-Output 'V3_SHARED_CONTROLLED_STOP_DRAIN_AND_PROCESS_ABSENCE_PASS'
  }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
 }

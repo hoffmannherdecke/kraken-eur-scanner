@@ -3010,6 +3010,29 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     initial_ack = run_phase("CLOUD_RECEIPT_ACK")
                     ack_drained = (initial_ack.get("status") == "NO_UNSYNCED_V3_RECEIPTS"
                                    and type(initial_ack.get("count")) is int and initial_ack["count"] == 0)
+                    # An original-bound cooperative STOP has priority over all
+                    # new optional journal work. Retain the request until the
+                    # entire journal (not only trade receipts) is acknowledged.
+                    if unbounded:
+                        stop_path = state / f"v3-paper-routine-stop-{os.getpid()}.json"
+                        try:
+                            stop = _bounded_release_json(stop_path)
+                            matching = _routine_stop_request_matches(
+                                stop, pid=os.getpid(), series_id=series_id, commit=spec["repo_sha"],
+                                approval_sha=approval_sha, started=writer_started_at,
+                                now=_originalhost_wall_clock_utc())
+                        except (OSError, ValueError, TypeError, KeyError):
+                            matching = False
+                        if matching:
+                            position_state = position_inventory(params["journal"], series_id, params["ack_file"])
+                            if not any(position_state[key] for key in
+                                       ("conflicts", "pending_event_ids", "acked_without_local")):
+                                stop_path.unlink()
+                                publish("STOPPED_BY_OPERATOR", "ROUTINE_STOP_JOURNAL_ACK_DRAINED")
+                                return
+                            publish("DEGRADED_CLOUD_ACK", "WAITING_TO_RECONCILE_PAPER_RECEIPTS")
+                            time.sleep(30)
+                            continue
                     sources = globals().get("_PAPER_ECONOMICS_SOURCES", {})
                     if (unbounded and sources and time.monotonic() >= economics_due
                             and (economics_worker is None or not economics_worker.is_alive())):
@@ -3188,26 +3211,6 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         if protection_ok:
                             cycle_status = "POSITION_REPORT_UNAVAILABLE_INTAKE_HELD"
                     work_progress["authorized_cycle_completed_at_utc"] = _originalhost_wall_clock_utc().isoformat()
-                    if unbounded:
-                        stop_path = state / f"v3-paper-routine-stop-{os.getpid()}.json"
-                        try:
-                            stop = _bounded_release_json(stop_path)
-                            now = _originalhost_wall_clock_utc()
-                            matching = _routine_stop_request_matches(
-                                stop, pid=os.getpid(), series_id=series_id, commit=spec["repo_sha"],
-                                approval_sha=approval_sha, started=writer_started_at, now=now)
-                        except (OSError, ValueError, TypeError, KeyError):
-                            matching = False
-                        if matching:
-                            if (now - utc(stop["requested_at_utc"])).total_seconds() > 120:
-                                stop_path.unlink()
-                            else:
-                                position_state = position_inventory(params["journal"], series_id, params["ack_file"])
-                                if not any(position_state[key] for key in
-                                           ("conflicts", "pending_trade_event_ids", "acked_without_local")):
-                                    stop_path.unlink()
-                                    publish("STOPPED_BY_OPERATOR", "ROUTINE_STOP_JOURNAL_ACK_DRAINED")
-                                    return
                     publish("DEGRADED_FOLLOWUP_SOURCE" if cycle_status == "FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE" else
                             "HEALTHY" if scanner_ready else "DEGRADED_SCANNER_INPUT", cycle_status,
                             failure_detail={"kind": "V3_CYCLE_RESTRICTION_V1",

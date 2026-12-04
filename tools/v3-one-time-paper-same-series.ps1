@@ -28,7 +28,7 @@ function Read-V3SameSeriesTradingBytes([string]$Path,[int]$Limit=65536) {
 function Get-V3SameSeriesWriterProcesses {
  Get-V3PaperNativeWriterProcesses
 }
-function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped,[switch]$AlreadyFailed,$Heartbeat=$null) {
+function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped,[switch]$AlreadyFailed,$Heartbeat=$null,[ref]$LiveIdentity=$null) {
  if($Stopped -and $AlreadyFailed){throw 'V3_REBIND_STOP_MODE_HOLD'}
  Assert-V3PaperTaskPins $OldContext.plan -AllowDisabledIntake -AllowRunningWriter:(-not $Stopped)
  Assert-V3PaperProcesses $OldContext.plan -Absent
@@ -65,6 +65,7 @@ function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped,[switch]$Alr
   if($null -eq $Heartbeat){$Heartbeat=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')}
   $identity=Get-V3PaperLiveWriterIdentity $writer.Actions[0] $Heartbeat $OldContext.plan ([string]$OldContext.commit) ([string]$Plan.previous_runtime_approval_sha256) $null
   if($null -eq $identity){throw 'V3_REBIND_RUNNING_WRITER_IDENTITY_HOLD'}
+  if($null -ne $LiveIdentity){$LiveIdentity.Value=$identity}
  }
  return $writer
 }
@@ -715,20 +716,9 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
     }
     Assert-V3RoutineStoppedPredecessorAudit $reader $originalStop
    }
-   $hbRaw=Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json'
-   $hb=Read-V3ReleaseJson -ObjectScopedKeys $hbRaw
-   $writer=Assert-V3SameSeriesHost $ctx $plan -AlreadyFailed:($failedMode -and -not $reuseStop) -Stopped:($failedActivation -or $reuseStop) -Heartbeat $hb
-   if($failedActivation){Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $PackageRoot $writer}
-   if($failedMode){Assert-V3SameSeriesFailedPredecessor $plan $t $writer $hbRaw -Stopped:$reuseStop}
-   if($failedMode -and -not $reuseStop){
-    $writer=Assert-V3SameSeriesHost $ctx $plan -AlreadyFailed
-    Assert-V3SameSeriesFailedPredecessor $plan $t $writer (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
-   }
-   Assert-V3PaperDeadline $ctx
-   if(-not (Test-V3SameSeriesReaderCurrent $reader)){
-    throw 'V3_REBIND_READER_STALE_BEFORE_STOP_HOLD'
-   }
-   Write-V3PaperReceipt ($base+'.same-series.stop.attempted.json') @{
+   $attemptPath=$base+'.same-series.stop.attempted.json'
+   if(Test-Path -LiteralPath $stopPath){throw 'V3_REBIND_STOP_COMPLETED_NO_REPLAY'}
+   $attempt=[ordered]@{
     approval_sha256=$Auth.approval_sha256;transition_sha256=$plan.transition_sha256;
     release_packet_sha256=$plan.release_packet_sha256;
     operation_commit=[string]$Auth.claims.release_commit;
@@ -736,19 +726,60 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
     operation_package_sha256=if($b.PSObject.Properties['same_series_package_binding_sha256']){
      [string]$b.same_series_package_binding_sha256
     }else{''}}
+   $continuing=Test-Path -LiteralPath $attemptPath -PathType Leaf
+   $anchor=$null
+   if($continuing){
+    $originalAttempt=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $attemptPath)
+    foreach($key in $attempt.Keys){
+     if([string]$originalAttempt.$key -cne [string]$attempt[$key]){throw 'V3_REBIND_STOP_ORIGINAL_ATTEMPT_HOLD'}
+    }
+    if($failedActivation -or ($failedMode -eq [bool]$originalAttempt.PSObject.Properties['live_stop'])){throw 'V3_REBIND_STOP_ORIGINAL_ATTEMPT_HOLD'}
+    if(-not $failedMode){
+    $anchor=$originalAttempt.live_stop
+    if($null -eq $anchor -or (($anchor.PSObject.Properties.Name|Sort-Object)-join '|') -cne 'last_run_utc|pid|requested_at_utc|worker_started_at_utc' -or
+       ($anchor.pid -isnot [int] -and $anchor.pid -isnot [long]) -or $anchor.pid -le 0 -or
+       [datetimeoffset]$anchor.worker_started_at_utc -lt ([datetimeoffset]$anchor.last_run_utc).AddSeconds(-2) -or
+       [datetimeoffset]$anchor.requested_at_utc -lt [datetimeoffset]$anchor.worker_started_at_utc -or
+       [datetimeoffset]$anchor.requested_at_utc -gt [datetimeoffset]::UtcNow){throw 'V3_REBIND_STOP_ORIGINAL_ATTEMPT_HOLD'}
+    }
+   }
+   $hbRaw=Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json'
+   $hb=Read-V3ReleaseJson -ObjectScopedKeys $hbRaw
+   $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'
+   $continuingIdle=$continuing -and $task.State -ceq 'Ready'
+   $continuingDisabled=$continuing -and $task.State -ceq 'Disabled'
+   $identity=$null
+   $writer=Assert-V3SameSeriesHost $ctx $plan -AlreadyFailed:((($failedMode -and -not $reuseStop) -or $continuingIdle) -and -not $continuingDisabled) -Stopped:($failedActivation -or $reuseStop -or $continuingDisabled) -Heartbeat $hb -LiveIdentity ([ref]$identity)
+   if($failedActivation){Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $PackageRoot $writer}
+   if($failedMode){Assert-V3SameSeriesFailedPredecessor $plan $t $writer $hbRaw -Stopped:($reuseStop -or $continuingDisabled)}
+   Assert-V3PaperDeadline $ctx
+   $info=Get-ScheduledTaskInfo -TaskName $writer.TaskName -TaskPath '\' -ErrorAction Stop
+   if(-not $continuing){
+    if(-not (Test-V3SameSeriesReaderCurrent $reader)){throw 'V3_REBIND_READER_STALE_BEFORE_STOP_HOLD'}
+    if(-not $failedActivation -and -not $failedMode){
+     if($null -eq $identity -or [datetimeoffset]$identity.worker_started_at_utc -lt ([datetimeoffset]$info.LastRunTime).AddSeconds(-2)){throw 'V3_ROUTINE_STOP_WRITER_IDENTITY_HOLD'}
+     $anchor=New-V3PaperStopAnchor $identity $info
+     $attempt['live_stop']=$anchor
+    }
+    Write-V3PaperReceipt $attemptPath $attempt
+   }
    if(-not $failedActivation -and -not $failedMode){
-    $info=Get-ScheduledTaskInfo -TaskName $writer.TaskName -TaskPath '\' -ErrorAction Stop
-    $null=Invoke-V3PaperControlledStop $writer $info $hb $old $plan.previous_runtime_approval_sha256 (Split-Path $ctx.fence -Parent)
+    $null=Invoke-V3PaperControlledStop $writer $info $hb $old $plan.previous_runtime_approval_sha256 (Split-Path $ctx.fence -Parent) $anchor $identity
    }
    Assert-V3PaperDeadline $ctx
-   if(-not $failedActivation -and -not $reuseStop){Disable-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop|Out-Null}
+   if(-not $failedActivation -and -not $reuseStop -and -not $continuingDisabled){Disable-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop|Out-Null}
    $until=[datetimeoffset]::UtcNow.AddSeconds(40)
    do{
     $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'
     if($task.State -ceq 'Disabled' -and -not $task.Settings.Enabled -and @(Get-V3SameSeriesWriterProcesses).Count -eq 0){break}
     Start-Sleep -Seconds 1
    }while([datetimeoffset]::UtcNow -lt $until)
-   $null=Assert-V3SameSeriesHost $ctx $plan -Stopped
+   $disabled=Assert-V3SameSeriesHost $ctx $plan -Stopped
+   if($null -ne $anchor){
+    $finalInfo=Get-ScheduledTaskInfo -TaskName $disabled.TaskName -TaskPath '\' -ErrorAction Stop
+    $final=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
+    Assert-V3PaperStopCompletion $disabled $finalInfo $final $old $plan.previous_runtime_approval_sha256 (Split-Path $ctx.fence -Parent) $anchor
+   }
    $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'))
    $stopReceipt=[ordered]@{
     kind='V3_SAME_SERIES_STOP_ORIGINALHOST_V1';state='DISABLED_NO_WRITER_PROCESS';
@@ -1904,8 +1935,8 @@ function Assert-V3RoutinePriorPhaseSignature($C,[string]$Mode,[string]$ExpectedS
  # A completed phase's CMS is historical provenance, not renewed authority.
  return $a
 }
-function Get-V3RoutineStop($C) {
- $bytes=Read-V3RoutineSharedBytes $C.share 'stop.completed.json'
+function Get-V3RoutineStop($C,[byte[]]$OriginalBytes) {
+ $bytes=if($null -ne $OriginalBytes){,$OriginalBytes}else{,(Read-V3RoutineSharedBytes $C.share 'stop.completed.json')}
  $s=Read-V3ReleaseJson -ObjectScopedKeys $bytes
  if([string]$s.kind -cne 'V3_SAME_SERIES_STOP_ORIGINALHOST_V1' -or [string]$s.state -cne 'DISABLED_NO_WRITER_PROCESS' -or
     [string]$s.release_id -cne $C.id -or [string]$s.series_id -cne $C.series -or
@@ -3340,9 +3371,7 @@ function Publish-V3RoutineOperationObservation($C,$Result,$Timings) {
   $identityPlan=[pscustomobject]@{series_id=$C.series;bundle_sha256=$C.transition.next.bundle_sha256;strategy_sha256=$C.transition.next.strategy_sha256}
   if($Result.kind -cne 'V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1' -or
      [string]$Result.series_id -cne $C.series -or [string]$Result.release_commit -cne $C.commit -or
-     -not (Test-V3PaperHeartbeatBinding $hb $identityPlan ([string]$C.commit) ([string]$Result.runtime_approval_sha256) $null) -or
-     [int]$hb.pid -ne [int]$Result.writer_pid -or
-     -not (Test-V3PaperActiveHeartbeatState $hb) -or $heartbeatAt -lt $firstAt){throw 'V3_ROUTINE_OBSERVATION_HEARTBEAT_IDENTITY_HOLD'}
+     [int]$hb.pid -ne [int]$Result.writer_pid -or $heartbeatAt -lt $firstAt){throw 'V3_ROUTINE_OBSERVATION_HEARTBEAT_IDENTITY_HOLD'}
   $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
   if([string]$task.State -cne 'Running' -or @($task.Actions).Count -ne 1 -or
      (Get-V3PaperTaskActionSha256 $task.Actions[0]) -cne [string]$Result.task_action_sha256){throw 'V3_ROUTINE_OBSERVATION_TASK_IDENTITY_HOLD'}
@@ -3497,7 +3526,7 @@ function Invoke-V3RoutineCoordinatedRelease([string]$Role,[string]$Root,[string]
   $leases=Open-V3ReleasePackageReadLease $Root $c.inventory
   return Invoke-V3RoutineNotebook $c $Ca
  }catch{
-  if($started -and $_.Exception.Message -cne 'V3_ROUTINE_HANDOFF_TIMEOUT_NO_REPLAY'){
+  if($started -and $_.Exception.Message -cnotin @('V3_ROUTINE_HANDOFF_TIMEOUT_NO_REPLAY','V3_ROUTINE_STOP_TIMEOUT_NO_FORCED_TERMINATION')){
    $name=if($Role -ceq 'MiniPC'){'minipc.hold.json'}else{'notebook.hold.json'}
    try{Write-V3RoutineNewBytes (Join-Path $share $name) (ConvertTo-V3RoutineBytes @{release_id=$Id;status='HOLD_NO_REPLAY';production_effects_not_assumed_absent=$true;automatic_retry=$false})}catch{}
   }

@@ -377,46 +377,84 @@ function Get-V3PaperRepeatedHealth([object]$Context,[object]$Runtime,[object]$Ac
 # The same cooperative STOP is used by a routine stop and a signed update.
 # Only a PID/runtime-bound request; never forcibly terminate an identified
 # writer with potentially unsynchronized journal/ACK work.
-function Invoke-V3PaperControlledStop($Task,$Info,$Heartbeat,$Plan,[string]$ApprovalSha,[string]$State) {
- $action=$Task.Actions[0]
- $worker=Get-V3PaperLiveWriterIdentity $action $Heartbeat $Plan ([string]$Plan.repo_sha) $ApprovalSha $null (([datetimeoffset]$Info.LastRunTime).AddSeconds(-2))
- if($null -eq $worker){throw 'V3_ROUTINE_STOP_WRITER_IDENTITY_HOLD'}
- $pidValue=[int]$worker.worker_pid
- $requestPath=Join-Path $State ('v3-paper-routine-stop-'+$pidValue+'.json')
- $requested=[datetimeoffset]::UtcNow
- $temporary=$requestPath+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
- try{
-  Write-V3PaperReceipt $temporary @{kind='V3_PAPER_ROUTINE_STOP_REQUEST_V1';pid=$pidValue;
-   series_id=$Plan.series_id;release_commit=$Plan.repo_sha;runtime_approval_sha256=$ApprovalSha;
-   requested_at_utc=$requested.ToString('o')}
-  [IO.File]::Move($temporary,$requestPath)
- }finally{
-  if(Test-Path -LiteralPath $temporary -PathType Leaf){Remove-Item -LiteralPath $temporary -ErrorAction SilentlyContinue}
- }
- $clock=[Diagnostics.Stopwatch]::StartNew()
- do{
-  $current=Get-ScheduledTask -TaskName $Task.TaskName -TaskPath '\' -ErrorAction Stop
-  if(@($current.Actions).Count -ne 1 -or (Get-V3PaperTaskActionSha256 $current.Actions[0]) -cne (Get-V3PaperTaskActionSha256 $action)){
-   throw 'V3_ROUTINE_STOP_TASK_ACTION_DRIFT_HOLD'
-  }
-  if($current.State -ceq 'Ready'){
-   $finalInfo=Get-ScheduledTaskInfo -TaskName $Task.TaskName -TaskPath '\' -ErrorAction Stop
-   $final=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes (Join-Path $State 'v3-paper-single-writer-heartbeat.json'))
-   if($finalInfo.LastRunTime -ne $Info.LastRunTime -or $finalInfo.LastTaskResult -ne 0 -or
-      -not (Test-V3RoutineCleanStopHeartbeat $final) -or
-      -not (Test-V3PaperHeartbeatBinding $final $Plan ([string]$Plan.repo_sha) $ApprovalSha $null) -or
-      [int]$final.pid -ne $pidValue -or [datetimeoffset]$final.checked_at_utc -lt $requested -or
-      [datetimeoffset]$final.checked_at_utc -gt [datetimeoffset]::UtcNow -or
-      (Test-Path -LiteralPath $requestPath) -or @(Get-V3PaperNativeWriterProcesses).Count){
-    throw 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
+function New-V3PaperStopAnchor($Identity,$Info) {
+ $now=[datetimeoffset]::UtcNow
+ return [ordered]@{pid=[int]$Identity.worker_pid;
+  worker_started_at_utc=[string]$Identity.worker_started_at_utc;
+  last_run_utc=([datetimeoffset]$Info.LastRunTime).ToUniversalTime().ToString('o');
+  requested_at_utc=$now.ToString('o')}
+}
+function Assert-V3PaperStopCompletion($Task,$Info,$Heartbeat,$Plan,[string]$ApprovalSha,[string]$State,$Anchor) {
+ # A scheduler exit and original terminal drain are jointly required. Neither
+ # a stale heartbeat nor an absent individual PID proves that the writer stopped.
+ $last=[datetimeoffset]$Info.LastRunTime
+ $requested=if($null -ne $Anchor){[datetimeoffset]$Anchor.requested_at_utc}else{$last}
+ if([string]$Task.State -cnotin @('Ready','Disabled') -or $Info.LastTaskResult -ne 0 -or
+    -not (Test-V3RoutineCleanStopHeartbeat $Heartbeat) -or
+    -not (Test-V3PaperHeartbeatBinding $Heartbeat $Plan ([string]$Plan.repo_sha) $ApprovalSha $null) -or
+    [datetimeoffset]$Heartbeat.checked_at_utc -lt $last -or
+    [datetimeoffset]$Heartbeat.checked_at_utc -lt $requested -or
+    [datetimeoffset]$Heartbeat.checked_at_utc -gt [datetimeoffset]::UtcNow -or
+    ($null -ne $Anchor -and ($last -ne [datetimeoffset]$Anchor.last_run_utc -or
+      [int]$Heartbeat.pid -ne [int]$Anchor.pid)) -or
+    (Test-Path -LiteralPath (Join-Path $State ('v3-paper-routine-stop-'+[int]$Heartbeat.pid+'.json'))) -or
+    @(Get-V3PaperNativeWriterProcesses).Count){throw 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'}
+}
+function Invoke-V3PaperControlledStop($Task,$Info,$Heartbeat,$Plan,[string]$ApprovalSha,[string]$State,$Anchor=$null,$Identity=$null) {
+ if([string]$Task.State -cin @('Ready','Disabled')){
+  Assert-V3PaperStopCompletion $Task $Info $Heartbeat $Plan $ApprovalSha $State $Anchor
+ }else{
+  if([string]$Task.State -cne 'Running'){throw 'V3_ROUTINE_STOP_TASK_STATE_DRIFT_HOLD'}
+  $action=$Task.Actions[0]
+  if($null -eq $Identity){$Identity=Get-V3PaperLiveWriterIdentity $action $Heartbeat $Plan ([string]$Plan.repo_sha) $ApprovalSha $null (([datetimeoffset]$Info.LastRunTime).AddSeconds(-2))}
+  if($null -eq $Identity){throw 'V3_ROUTINE_STOP_WRITER_IDENTITY_HOLD'}
+  if($null -eq $Anchor){$Anchor=New-V3PaperStopAnchor $Identity $Info}
+  if([int]$Identity.worker_pid -ne [int]$Anchor.pid -or
+     [datetimeoffset]$Identity.worker_started_at_utc -ne [datetimeoffset]$Anchor.worker_started_at_utc -or
+     [datetimeoffset]$Info.LastRunTime -ne [datetimeoffset]$Anchor.last_run_utc){throw 'V3_ROUTINE_STOP_ORIGINAL_PROCESS_DRIFT_HOLD'}
+  $requestPath=Join-Path $State ('v3-paper-routine-stop-'+[int]$Anchor.pid+'.json')
+  if(Test-Path -LiteralPath $requestPath -PathType Leaf){
+   $pending=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes $requestPath 16384)
+   if([string]$pending.kind -cne 'V3_PAPER_ROUTINE_STOP_REQUEST_V1' -or
+      $pending.pid -ne $Anchor.pid -or [string]$pending.series_id -cne [string]$Plan.series_id -or
+      [string]$pending.release_commit -cne [string]$Plan.repo_sha -or
+      [string]$pending.runtime_approval_sha256 -cne $ApprovalSha -or
+      [datetimeoffset]$pending.requested_at_utc -lt [datetimeoffset]$Anchor.worker_started_at_utc -or
+      [datetimeoffset]$pending.requested_at_utc -gt [datetimeoffset]::UtcNow){throw 'V3_ROUTINE_STOP_REQUEST_IDENTITY_HOLD'}
+   # An interrupted caller may only wait for the same existing request.
+   # Do not replace bytes the worker might already be consuming.
+  }else{
+   $requested=[datetimeoffset]::UtcNow
+   $temporary=$requestPath+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+   try{
+    Write-V3PaperReceipt $temporary @{kind='V3_PAPER_ROUTINE_STOP_REQUEST_V1';pid=[int]$Anchor.pid;
+     series_id=$Plan.series_id;release_commit=$Plan.repo_sha;runtime_approval_sha256=$ApprovalSha;
+     requested_at_utc=$requested.ToString('o')}
+    [IO.File]::Move($temporary,$requestPath)
+   }finally{
+    if(Test-Path -LiteralPath $temporary -PathType Leaf){Remove-Item -LiteralPath $temporary -ErrorAction SilentlyContinue}
    }
-   return @{kind='V3_PAPER_ROUTINE_STOP_READBACK_V1';release_commit=$Plan.repo_sha;series_id=$Plan.series_id;
-    status='STOPPED_BY_OPERATOR';journal_ack_drained=$true;new_personal_signature=$false;cloud_rebind_performed=$false}
   }
-  if($current.State -cne 'Running'){throw 'V3_ROUTINE_STOP_TASK_STATE_DRIFT_HOLD'}
-  Start-Sleep -Seconds 1
- }while($clock.Elapsed.TotalSeconds -lt 125)
- throw 'V3_ROUTINE_STOP_TIMEOUT_NO_FORCED_TERMINATION'
+  $actionPin=Get-V3PaperTaskActionSha256 $action
+  $clock=[Diagnostics.Stopwatch]::StartNew()
+  do{
+   $current=Get-ScheduledTask -TaskName $Task.TaskName -TaskPath '\' -ErrorAction Stop
+   if(@($current.Actions).Count -ne 1 -or (Get-V3PaperTaskActionSha256 $current.Actions[0]) -cne $actionPin){
+    throw 'V3_ROUTINE_STOP_TASK_ACTION_DRIFT_HOLD'
+   }
+   if($current.State -ceq 'Ready'){
+    $finalInfo=Get-ScheduledTaskInfo -TaskName $Task.TaskName -TaskPath '\' -ErrorAction Stop
+    $final=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes (Join-Path $State 'v3-paper-single-writer-heartbeat.json'))
+    Assert-V3PaperStopCompletion $current $finalInfo $final $Plan $ApprovalSha $State $Anchor
+    break
+   }
+   if($current.State -cne 'Running'){throw 'V3_ROUTINE_STOP_TASK_STATE_DRIFT_HOLD'}
+   Start-Sleep -Seconds 1
+  }while($clock.Elapsed.TotalSeconds -lt 125)
+  if($current.State -cne 'Ready'){throw 'V3_ROUTINE_STOP_TIMEOUT_NO_FORCED_TERMINATION'}
+ }
+ return @{kind='V3_PAPER_ROUTINE_STOP_READBACK_V1';release_commit=$Plan.repo_sha;series_id=$Plan.series_id;
+  status='STOPPED_BY_OPERATOR';journal_ack_drained=$true;new_personal_signature=$false;cloud_rebind_performed=$false}
 }
 function Assert-V3PaperTaskPins([object]$Plan,[switch]$AllowDisabledIntake,[switch]$AllowRunningWriter,[switch]$ObserveAftercareRestart) {
  $names=@('CryptoMiniPC-V2R4PaperCandidates','CryptoMiniPC-V2R4PaperWait',

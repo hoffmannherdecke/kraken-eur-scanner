@@ -95,7 +95,10 @@ class WriterControlFlow(unittest.TestCase):
     def test_outage_then_recovery_then_controlled_stop_after_ack(self):
         self._run_outage_scenario(stop_requested=True)
 
-    def _run_outage_scenario(self, *, stop_requested):
+    def test_stop_waits_for_nontrade_ack_and_retains_original_request(self):
+        self._run_outage_scenario(stop_requested=True, ack_backlog=True)
+
+    def _run_outage_scenario(self, *, stop_requested, ack_backlog=False):
         # Same real loop, with no network, task, order, journal or Cloud access.
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -131,7 +134,7 @@ class WriterControlFlow(unittest.TestCase):
                     # First completed cycle reconciles the existing candidate;
                     # the next cycle sees an empty pending inventory, then
                     # the following read observes a real fixed-code HOLD.
-                    if len(actions) >= 4:
+                    if len(actions) >= 4 and not ack_backlog:
                         raise failure(403, category="POWERSHELL_REPORTED_FIXED_CODE")
                 return dict(kind="V3_PAPER_RUNTIME_BOOTSTRAP_V1",
                             runtime_lease=dict(scope="UNTIL_REVOKED",
@@ -154,6 +157,8 @@ class WriterControlFlow(unittest.TestCase):
                     }), encoding="utf-8")
                 if kwargs.get("position_sweep") is True:
                     self.assertEqual(phase, "FOLLOWUP_6H24H72H")
+                    if ack_backlog and len(actions) > 1:
+                        self.assertTrue(stop_path.exists())
                     return {"position_checks_complete": True, "new_intake_allowed_before_recheck": True,
                             "positions": []}
                 if phase == "FOLLOWUP_6H24H72H":
@@ -195,7 +200,9 @@ class WriterControlFlow(unittest.TestCase):
                 _one_canary_owner=lambda state: contextlib.nullcontext(),
                 dispatch_from_original_windows_one_shot=dispatch,
                 position_inventory=lambda *a: {"seen": {"existing-paper-candidate"}, "research_pending": set(pending),
-                    "positions": {}, "conflicts": {}, "pending_trade_event_ids": [], "acked_without_local": []},
+                    "positions": {}, "conflicts": {}, "pending_trade_event_ids": [],
+                    "pending_event_ids": ["research-receipt"] if ack_backlog and len(actions) < 4 else [],
+                    "acked_without_local": []},
                 _scanner_candidate_capture=lambda *a: capture / "candidate.json",
                 _bounded_release_json=read_json, _replace_json=write_json,
                 prepare_next_scanner_input=lambda **kw: None,
@@ -215,6 +222,7 @@ class WriterControlFlow(unittest.TestCase):
                 self.assertGreaterEqual(current-previous, base-1e-5)
                 self.assertLessEqual(current-previous, min(300,base+5)+1e-5)
             self.assertEqual([p for _,p in actions],
+                ["FOLLOWUP_6H24H72H","CLOUD_RECEIPT_ACK"] if stop_requested and not ack_backlog else
                 ["FOLLOWUP_6H24H72H","CLOUD_RECEIPT_ACK","FOLLOWUP_6H24H72H","CLOUD_RECEIPT_ACK"])
             self.assertTrue(all(t >= attempts[7] for t,_ in actions))
             waiting = [(t,h) for t,h in heartbeats if t < attempts[7] and h["status"] != "STARTING"]
@@ -228,10 +236,12 @@ class WriterControlFlow(unittest.TestCase):
                 self.assertEqual(heartbeats[-1][1]["cycle_status"], "ROUTINE_STOP_JOURNAL_ACK_DRAINED")
                 self.assertFalse(stop_path.exists())
                 self.assertEqual(actions[-1][1], "CLOUD_RECEIPT_ACK")
+                if ack_backlog:
+                    self.assertTrue(any(h["status"] == "DEGRADED_CLOUD_ACK" for _,h in heartbeats))
             else:
                 self.assertTrue(any(h["status"]=="HEALTHY" for _,h in heartbeats))
                 self.assertEqual(heartbeats[-1][1]["status"],"HOLD")
-            self.assertEqual(pending,set())
+            self.assertEqual(pending,{"existing-paper-candidate"} if stop_requested else set())
 
 
 class LocalAlert(unittest.TestCase):

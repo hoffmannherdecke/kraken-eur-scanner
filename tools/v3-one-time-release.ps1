@@ -247,7 +247,7 @@ function Invoke-V3PaperSignedPhaseChain {
   }catch{
    # A dispatched operation may already have effects. Do not retry,
    # delete a latch, restore or infer that the writer is absent.
-   if($_.Exception.Message -ceq 'V3_ROUTINE_HANDOFF_TIMEOUT_NO_REPLAY'){throw}
+   if($_.Exception.Message -cin @('V3_ROUTINE_HANDOFF_TIMEOUT_NO_REPLAY','V3_ROUTINE_STOP_TIMEOUT_NO_FORCED_TERMINATION')){throw}
    throw ('V3_CHAIN_HOLD_NO_RETRY '+$phase+': '+$_.Exception.Message)
   }finally{foreach($lease in $leases){$lease.Dispose()}}
  }
@@ -400,7 +400,7 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
   try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{throw 'V3_ROUTINE_ABANDONED_OPERATOR_HOLD'}
   if(-not $held){throw 'V3_ROUTINE_CONCURRENT_OPERATOR_HOLD'}
   $task=Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop
-  $requiredState=if($Stop){'Running'}else{'Ready'}
+  $requiredState=if($Stop -and $task.State -ceq 'Running'){'Running'}else{'Ready'}
   $inputs=Get-V3PaperRoutineTaskInputs $task $Root $requiredState
   $commit=$inputs['expected-source-sha']
   if($ExpectedCommit -and $ExpectedCommit -cne $commit){throw 'V3_ROUTINE_EXPECTED_SOURCE_HOLD'}

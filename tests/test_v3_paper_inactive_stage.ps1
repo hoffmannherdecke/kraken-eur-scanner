@@ -606,6 +606,10 @@ function Test-V3EntryResumeSelection($entryAst) {
   @{task=$disabledTask;info=$err;hb=$failedHb;count=0;expected='TRANSITION_STOPPED'}
  )){if((Get-V3RoutineObservedWriterState $sample.task $sample.info $sample.hb $sample.count) -cne $sample.expected){throw 'Writer state classifier drift'}}
  try{$null=Get-V3RoutineObservedWriterState $readyTask $ok $failedHb 0;throw 'Accepted unproven STOP'}catch{if($_.Exception.Message -cne 'V3_ROUTINE_WRITER_TERMINAL_STATE_UNPROVEN_HOLD'){throw}}
+ foreach($task in @($readyTask,$disabledTask)){
+  try{$null=Get-V3RoutineObservedWriterState $task $ok $cleanHb 1;throw 'Accepted live process as stopped'}catch{if($_.Exception.Message -cne 'V3_ROUTINE_WRITER_PROCESS_STATE_HOLD'){throw}}
+ }
+ try{$null=Get-V3RoutineObservedWriterState $runningTask $ok $cleanHb 0;throw 'Accepted running task without process'}catch{if($_.Exception.Message -cne 'V3_ROUTINE_WRITER_TASK_STATE_HOLD'){throw}}
  $priorApproval='b'*64
  $request=[pscustomobject]@{release_id=$ids[3];release_commit='a'*40;repair_commit='c'*40;
   mode='PaperSameSeriesRebind';plan_sha256='d'*64;action_sha256=$null;stop_receipt_sha256='e'*64;
