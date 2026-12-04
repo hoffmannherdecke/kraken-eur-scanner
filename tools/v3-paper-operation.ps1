@@ -99,7 +99,7 @@ if($Mode -cin @('Install','Reinstall')){
  if($writer.Count -eq 1){$Mode='Update'}
  else{throw 'V3_ENTRY_EXISTING_WRITER_REQUIRED'}
 }
-function Invoke-V3EntryOperation([string]$Mode,[string]$ReleaseId=''){
+function Invoke-V3EntryOperation([string]$Mode,[string]$ReleaseId='', [Security.SecureString]$ContinuationPassword){
 $Phase=$PrecommitSha256=$AdmissionSha256=$AdmissionJson=$ApprovalJson=$ApprovalCms=$PaperPlanJson=$RuntimeSpecJson=$HostReceiptJson=$HostReceiptCms=''
 $repairCommit=$script:ReleaseCommit
 $ReleaseCommit=$repairCommit
@@ -235,6 +235,8 @@ COMMIT;
     $projectCa=Join-Path $env:USERPROFILE 'Downloads\prod-ca-2021.crt'
     if(Test-Path -LiteralPath $projectCa -PathType Leaf -ErrorAction Stop){$CaFile=$projectCa}
    }
+   $resolutionPassword=$null
+   try{
    $mutex=[Threading.Mutex]::new($false,'Global\V3Pr661OriginalhostOneShotOperator')
    $held=$false
    try{
@@ -265,10 +267,9 @@ COMMIT;
     if($priorResult.Count){
      $result=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $priorResult[0])
     }else{
-     $password=Read-Host 'Bestehendes Postgres-Passwort (wird nicht gespeichert)' -AsSecureString
+     $resolutionPassword=Read-Host 'Bestehendes Postgres-Passwort (wird nicht gespeichert)' -AsSecureString
      Write-Host 'MINIPC: Klaere den gespeicherten Rebind-Versuch in PostgreSQL. Bitte warten.'
-     try{$wire=Invoke-V3ReleasePg -Sql $sql -Password $password -Ca $CaFile}
-     finally{$password.Dispose()}
+     $wire=Invoke-V3ReleasePg -Sql $sql -Password $resolutionPassword -Ca $CaFile
      $result=Read-V3ReleaseJson -ObjectScopedKeys ([Text.Encoding]::UTF8.GetBytes($wire))
     }
     Need ([string]$result.kind -cin @('V3_SAME_SERIES_RUNTIME_REBIND_V1','V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1') -and
@@ -309,7 +310,7 @@ COMMIT;
     # The bound STOP forbids restarting the failed predecessor. Update
     # verifies the same STOP and obtains independent terminal audit evidence.
     Write-Host 'MINIPC: Alter Versuch geschlossen. Bereite den neuen Uebergang mit dem vorhandenen STOP vor.'
-    Invoke-V3EntryOperation Update
+    Invoke-V3EntryOperation Update -ContinuationPassword $resolutionPassword
     return
    }
    Set-V3RoutineField $context 'rebind_resolution' ([pscustomobject]@{
@@ -353,6 +354,7 @@ COMMIT;
     Publish-V3RoutineOperationObservation $context $output @() | ConvertTo-Json -Depth 24 -Compress
    }
    return
+   }finally{if($null -ne $resolutionPassword){$resolutionPassword.Dispose()}}
   }
  }else{
   # A prepared, unstarted update already has the required identity and pin.
@@ -1165,6 +1167,7 @@ if(-not $ReleaseId){$ReleaseId='V3-ONETIME-'+[guid]::NewGuid().ToString('N')}
 Write-Host ('Gemeinsamer Vorgang / Notebook ReleaseId: '+$ReleaseId)
 $params=@{Mode='PaperRoutineUpdate';PackageRoot=$stage;ExpectedReleaseCommit=$ReleaseCommit;RoutineReleaseId=$ReleaseId;ChainWaitSeconds=$WaitSeconds}
 if($PrecommitSha256){$params.ExpectedPrecommitPlanSha256=$PrecommitSha256}
+if($null -ne $ContinuationPassword){$params.PostgresPassword=$ContinuationPassword}
 if($CaFile){$params.CaFile=$CaFile}
 & $operator @params
 }

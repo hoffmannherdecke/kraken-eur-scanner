@@ -104,7 +104,8 @@ function Test-V3TerminalForwardContinuation {
  },$true)
  if($null -eq $branch){throw 'Missing terminal forward continuation'}
  $dispatch=[scriptblock]::Create($branch.Extent.Text)
- function Invoke-V3EntryOperation([string]$Mode){$Mode}
+ $resolutionPassword=$null
+ function Invoke-V3EntryOperation([string]$Mode,[Security.SecureString]$ContinuationPassword){$Mode}
  foreach($sample in @(
   @{Committed=$false;Failed=$true;Expected='Update'},
   @{Committed=$true;Failed=$true;Expected=''},
@@ -291,11 +292,15 @@ function Test-V3RebindResumeDispatch($EntryAst) {
   $n.Clauses[0].Item1.Extent.Text -ceq '$pending.commit -cne $ReleaseCommit'
  },$true)
  if(-not $branch){throw 'Resume recovery branch missing'}
- $tail=@($branch.Clauses[0].Item2.Statements | Where-Object {
+ $resolutionBlock=$branch.Clauses[0].Item2.Statements | Where-Object {
+  $_ -is [Management.Automation.Language.TryStatementAst] -and
+  $_.Extent.Text.Contains('$resolutionPassword.Dispose()')
+ }
+ $tail=@($resolutionBlock.Body.Statements | Where-Object {
   $_.Extent.Text.StartsWith('$committed=[string]$result.kind')
  })
  if($tail.Count -ne 1){throw 'Resume recovery dispatch missing'}
- $statements=@($branch.Clauses[0].Item2.Statements | Where-Object {$_.Extent.StartOffset -ge $tail[0].Extent.StartOffset})
+ $statements=@($resolutionBlock.Body.Statements | Where-Object {$_.Extent.StartOffset -ge $tail[0].Extent.StartOffset})
  # This fixture substitutes the signed I/O and native host operations. The
  # real module reload is exercised separately in a fresh Windows process.
  $dispatchStatements=@($statements.Extent.Text -join [Environment]::NewLine)
@@ -331,7 +336,8 @@ function Test-V3RebindResumeDispatch($EntryAst) {
   [pscustomobject]@{mode=$phase;plan_json='plan';runtime_spec_json='spec';approval_json='approval';
    approval_cms='cms';reader_json='reader';reader_cms='reader.cms'}
  }
- function Invoke-V3EntryOperation([string]$Mode){$fixture.invoked.Add($Mode)}
+ $resolutionPassword=$null
+ function Invoke-V3EntryOperation([string]$Mode,[Security.SecureString]$ContinuationPassword){$fixture.invoked.Add($Mode)}
  foreach($case in @('NOT_EXECUTED','FAILED_PREDECESSOR','COMMITTED','UNVERIFIED','INTERRUPTED_AFTER_PREPARE')){
   $stop=[pscustomobject]@{value=[pscustomobject]@{failed_writer_no_restart=($case -ceq 'FAILED_PREDECESSOR')}}
   $prepared=$case -ceq 'INTERRUPTED_AFTER_PREPARE'
