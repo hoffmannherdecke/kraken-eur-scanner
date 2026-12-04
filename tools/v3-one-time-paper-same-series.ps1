@@ -2550,6 +2550,72 @@ function Read-V3RoutinePreparationOnNotebook([string]$Root,[string]$Commit,[stri
 }
 # Retain the original STOP and unknown-dispatch markers. A fresh signed
 # Notebook read is required before their bindings can authorize reuse.
+function Get-V3RoutineStopChainTip([string[]]$Ids,[string]$State) {
+ $nodes=@{}
+ $parent=@{}
+ $used=@{}
+ foreach($id in $Ids){
+  if($id -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$' -or $nodes.ContainsKey($id)){throw 'V3_STOP_CHAIN_ID_HOLD'}
+  $base=Join-Path $State $id
+  $local=Join-Path (Split-Path $State -Parent) ('Staging/V3Routine-'+$id)
+  $preBytes=Read-V3ReleaseLocalBytes (Join-Path $local 'precommit.json')
+  $pre=Read-V3ReleaseJson -ObjectScopedKeys $preBytes
+  $latch=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ($base+'.same-series.stop.attempted.json'))
+  $raw=Read-V3ReleaseLocalBytes ($base+'.same-series.stop.completed.json')
+  $stop=Read-V3ReleaseJson -ObjectScopedKeys $raw
+  if($stop.release_id -cne $id -or $stop.kind -cne 'V3_SAME_SERIES_STOP_ORIGINALHOST_V1' -or
+     $stop.state -cne 'DISABLED_NO_WRITER_PROCESS' -or $stop.failed_writer_no_restart -ne $true -or
+     $stop.transition_sha256 -cne $pre.transition_sha256 -or $stop.release_packet_sha256 -cne $pre.release_packet_sha256 -or
+     $latch.approval_sha256 -cne $stop.stop_approval_sha256 -or $latch.operation_commit -cne $pre.repo_sha -or
+     $latch.operation_precommit_sha256 -cne (Get-V3ReleaseSha256 $preBytes)){throw 'V3_STOP_CHAIN_ORIGINAL_HOLD'}
+  $nodes[$id]=@{stop=$stop;sha=(Get-V3ReleaseSha256 $raw);base=$base;pre=$pre}
+ }
+ foreach($id in $Ids){
+  $node=$nodes[$id]
+  if(-not $node.pre.PSObject.Properties['previous_stop_reuse']){continue}
+  $link=$node.pre.previous_stop_reuse
+  $previous=[string]$link.release_id
+  if($previous -ceq $id -or $used.ContainsKey($previous) -or -not $nodes.ContainsKey($previous)){throw 'V3_STOP_CHAIN_LINK_HOLD'}
+  $source=$nodes[$previous]
+  foreach($field in @('series_id','previous_fence_sha256','previous_writer_action_sha256','disabled_writer_xml_sha256')){
+   if($source.stop.$field -cne $node.stop.$field){throw 'V3_STOP_CHAIN_RUNTIME_HOLD'}
+  }
+  foreach($phase in @('cas.returned','same-series.prepare.attempted','activate.attempted','same-series.restore.attempted','rollback.attempted')){
+   if(Test-Path -LiteralPath ($source.base+'.'+$phase+'.json')){throw 'V3_STOP_CHAIN_OUTCOME_HOLD'}
+  }
+  $attempt=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ($source.base+'.cas.attempted.json'))
+  if($attempt.state -cne 'DISPATCH_UNKNOWN' -or $source.sha -cne $link.stop_receipt_sha256 -or
+     $source.stop.transition_sha256 -cne $link.transition_sha256 -or
+     $source.stop.release_packet_sha256 -cne $link.release_packet_sha256){throw 'V3_STOP_CHAIN_ATTEMPT_HOLD'}
+  # The successor STOP is issued only after its signed reader has proven NOT_EXECUTED.
+  # Cross-check any locally persisted terminal CAS result against the same bindings.
+  $terminal=$null
+  $resultPath=$source.base+'.cas.not-executed.json'
+  if(Test-Path -LiteralPath $resultPath){
+   $terminal=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $resultPath)
+   if($terminal.kind -cne 'V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1' -or
+      $terminal.series_id -cne $source.stop.series_id){throw 'V3_STOP_CHAIN_OUTCOME_HOLD'}
+  }
+  foreach($field in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+   if($link.$field -cnotmatch '^[a-f0-9]{64}$' -or $link.$field -cne $attempt.$field -or
+      ($null -ne $terminal -and $link.$field -cne $terminal.$field)){throw 'V3_STOP_CHAIN_BINDING_HOLD'}
+  }
+  $parent[$id]=$previous
+  $used[$previous]=$true
+ }
+ $tips=@($Ids | Where-Object {-not $used.ContainsKey($_)})
+ if($tips.Count -ne 1){throw 'V3_STOP_CHAIN_AMBIGUOUS_HOLD'}
+ $cursor=$tips[0]
+ $count=1
+ while($parent.ContainsKey($cursor)){
+  $cursor=$parent[$cursor]
+  $count++
+  if($count -gt $Ids.Count){throw 'V3_STOP_CHAIN_CYCLE_HOLD'}
+ }
+ if($count -ne $Ids.Count){throw 'V3_STOP_CHAIN_DISCONNECTED_HOLD'}
+ return $tips[0]
+}
+
 function Get-V3RoutineStoppedPredecessorBinding($Context,$Plan,$Transition,[string]$Id='') {
  $null=Assert-V3SameSeriesHost $Context $Plan -Stopped
  $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'))
@@ -2595,29 +2661,9 @@ function Get-V3RoutineStoppedPredecessorBinding($Context,$Plan,$Transition,[stri
   }
   [pscustomobject]$binding
  })
- if(-not $Id -and $candidates.Count -eq 2){
-  # Two verified STOP receipts can represent the same physical stop. A
-  # successor can supersede its source only by naming all four original pins.
-  $superseded=@(foreach($candidate in $candidates){
-   $local=Join-Path (Split-Path $state -Parent) ('Staging/V3Routine-'+[string]$candidate.release_id)
-   $path=Join-Path $local 'precommit.json'
-   if(-not (Test-Path -LiteralPath $path -PathType Leaf)){continue}
-   $preBytes=Read-V3ReleaseLocalBytes $path
-   $latch=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ((Get-V3PaperStateBase $candidate.release_id)+'.same-series.stop.attempted.json'))
-   if(-not $latch.PSObject.Properties['operation_precommit_sha256'] -or
-      [string]$latch.operation_precommit_sha256 -cne (Get-V3ReleaseSha256 $preBytes)){continue}
-   $pre=Read-V3ReleaseJson -ObjectScopedKeys $preBytes
-   if(-not $pre.PSObject.Properties['previous_stop_reuse']){continue}
-   $prior=$pre.previous_stop_reuse
-   foreach($source in $candidates){
-    if($source.release_id -cne $candidate.release_id -and $source.release_id -ceq $prior.release_id -and
-       $source.transition_sha256 -ceq $prior.transition_sha256 -and
-       $source.approval_sha256 -ceq $prior.approval_sha256 -and
-       $source.stop_receipt_sha256 -ceq $prior.stop_receipt_sha256 -and
-       $source.release_packet_sha256 -ceq $prior.release_packet_sha256){$source.release_id}
-   }
-  })
-  if($superseded.Count -eq 1){$candidates=@($candidates | Where-Object {$_.release_id -cne $superseded[0]})}
+ if(-not $Id -and $candidates.Count -gt 1){
+  $tip=Get-V3RoutineStopChainTip @($candidates.release_id) $state
+  $candidates=@($candidates | Where-Object {$_.release_id -ceq $tip})
  }
  if($candidates.Count -ne 1){throw 'V3_ROUTINE_STOP_REUSE_ORIGINAL_HOLD'}
  return $candidates[0]

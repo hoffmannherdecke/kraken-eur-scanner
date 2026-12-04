@@ -459,23 +459,37 @@ function Test-V3EntryResumeSelection($entryAst) {
   $n.Name -ceq 'Get-V3EntryCommittedResumePhase'},$true))
  if($resume.Count -ne 1){throw 'V3_ENTRY_RESUME_SELECTOR_MISSING'}
  . ([scriptblock]::Create($resume[0].Extent.Text))
- $relation=$entryAst.Find({param($n)
-  $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
-  $n.Name -ceq 'Select-V3EntryResumeCandidates'
- },$true)
- . ([scriptblock]::Create($relation.Extent.Text))
- $old=[pscustomobject]@{id='V3-ONETIME-'+('a'*32);prior_stop='';precas=$false}
- $successor=[pscustomobject]@{id='V3-ONETIME-'+('b'*32);prior_stop=$old.id;precas=$false}
- $other=[pscustomobject]@{id='V3-ONETIME-'+('c'*32);prior_stop='';precas=$false}
- foreach($preCas in @($true,$false)){
-  $successor.precas=$preCas
-  $selected=@(Select-V3EntryResumeCandidates @($old,$successor))
-  if($selected.Count -ne 1 -or $selected[0].id -cne $successor.id){throw 'Linked Resume successor not selected'}
+ . (Join-Path $repo 'tools/v3-one-time-paper-same-series.ps1')
+ $state=Join-Path $repo 'State'
+ $records=@{}
+ function Read-V3ReleaseLocalBytes($Path){return $records[$Path]}
+ function Read-V3ReleaseJson([switch]$ObjectScopedKeys,$Value){return $Value}
+ function Get-V3ReleaseSha256($Value){return $Value.fixture_pin}
+ function Test-Path($LiteralPath,$PathType){return $records.ContainsKey($LiteralPath)}
+ $ids=@('a','b','c','d' | ForEach-Object {'V3-ONETIME-'+($_*32)})
+ $before=$null
+ foreach($id in $ids){
+  $pin=$id.Substring($id.Length-1)*64
+  $base=Join-Path $state $id
+  $plan=[pscustomobject]@{fixture_pin=$pin;repo_sha=$pin.Substring(0,40);transition_sha256=$pin;release_packet_sha256=$pin}
+  if($before){$plan | Add-Member NoteProperty previous_stop_reuse $before}
+  $records[(Join-Path (Join-Path $repo ('Staging/V3Routine-'+$id)) 'precommit.json')]=$plan
+  $records[$base+'.same-series.stop.attempted.json']=@{approval_sha256=$pin;operation_commit=$plan.repo_sha;operation_precommit_sha256=$pin}
+  $records[$base+'.same-series.stop.completed.json']=@{fixture_pin=$pin;release_id=$id;kind='V3_SAME_SERIES_STOP_ORIGINALHOST_V1';
+   state='DISABLED_NO_WRITER_PROCESS';failed_writer_no_restart=$true;series_id='paper';previous_fence_sha256='f'*64;
+   previous_writer_action_sha256='e'*64;disabled_writer_xml_sha256='a'*64;transition_sha256=$pin;release_packet_sha256=$pin;stop_approval_sha256=$pin}
+  $before=@{release_id=$id;transition_sha256=$pin;release_packet_sha256=$pin;stop_receipt_sha256=$pin;approval_sha256=$pin}
+  $records[$base+'.cas.attempted.json']=$before+@{state='DISPATCH_UNKNOWN'}
+  $records[$base+'.cas.not-executed.json']=$before+@{kind='V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1';series_id='paper'}
  }
- if(@(Select-V3EntryResumeCandidates @($old,$other)).Count -ne 2 -or
-    @(Select-V3EntryResumeCandidates @($old,$successor,$other)).Count -ne 3){
-  throw 'Ambiguous Resume unexpectedly selected'
- }
+ $order=@($ids[2],$ids[0],$ids[3],$ids[1])
+ if((Get-V3RoutineStopChainTip $order $state) -cne $ids[3]){throw 'Wrong Resume chain tip'}
+ $commitPath=(Join-Path $state $ids[0])+'.cas.returned.json'
+ $records[$commitPath]=@{}
+ try{$null=Get-V3RoutineStopChainTip $order $state;throw 'Accepted conflicting CAS'}catch{if($_.Exception.Message -cne 'V3_STOP_CHAIN_OUTCOME_HOLD'){throw}}
+ $records.Remove($commitPath)
+ $plan.previous_stop_reuse.approval_sha256='0'*64
+ try{$null=Get-V3RoutineStopChainTip $order $state;throw 'Accepted changed STOP binding'}catch{if($_.Exception.Message -cne 'V3_STOP_CHAIN_BINDING_HOLD'){throw}}
  $same=@('same-series.stop.attempted','same-series.stop.completed','cas.attempted')
  $initial=@('stop.attempted','stop.completed','cas.attempted')
  foreach($case in @(
