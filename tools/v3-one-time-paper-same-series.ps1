@@ -1380,12 +1380,12 @@ function Get-V3RoutineHandoffDirectory([string]$Role,[string]$Id) {
  if($Role -ceq 'MiniPC'){
   Assert-V3OriginalInteractiveOwner
   $mapping=@(Get-SmbShare -Name 'Mistral_450' -ErrorAction Stop)
-  if($mapping.Count -ne 1 -or [string]$mapping[0].Path -cnotmatch '^[A-Za-z]:\\'){throw 'V3_ROUTINE_EXISTING_MISTRAL_MAPPING_HOLD'}
+  if($mapping.Count -ne 1 -or ([string]$mapping[0].Path).TrimEnd('\') -ine 'D:'){throw 'V3_ROUTINE_EXISTING_MISTRAL_MAPPING_HOLD'}
   $base=Join-Path ([string]$mapping[0].Path) 'V3-PR682-Authority-Handoff'
  }elseif($Role -ceq 'Notebook'){
   if($env:COMPUTERNAME -ieq 'MINI-PC'){throw 'V3_ROUTINE_INDEPENDENT_NOTEBOOK_REQUIRED'}
   $mapping=@(Get-PSDrive -Name M -PSProvider FileSystem -ErrorAction Stop)
-  if($mapping.Count -ne 1 -or ([string]$mapping[0].DisplayRoot).TrimEnd('\') -notin @('\\192.168.178.179\Mistral_450','\\MINI-PC\Mistral_450')){
+  if($mapping.Count -ne 1 -or ([string]$mapping[0].DisplayRoot).TrimEnd('\') -ine '\\192.168.178.179\Mistral_450'){
    throw 'V3_ROUTINE_EXISTING_MISTRAL_MAPPING_HOLD'
   }
   $base='M:\V3-PR682-Authority-Handoff'
@@ -1415,6 +1415,17 @@ function Get-V3RoutineRestoreRequestStem([string]$Share,
  if($pending.Count -gt 1){throw 'V3_ROUTINE_RESTORE_REQUEST_AMBIGUOUS'}
  if($pending.Count -eq 1){return $pending[0]}
 }
+function Test-V3RoutineRebindRequestRepair($Request,[string]$Leaf,[string]$RepairCommit) {
+ if(-not $Request.PSObject.Properties['repair_commit']){return $false}
+ if([string]$Request.repair_commit -ceq $RepairCommit){return $true}
+ # Preserve the already published request of the interrupted repair. The
+ # caller still verifies the original plan, package, STOP and signed inputs.
+ return ([string]$Request.repair_commit -ceq 'dc8d2e80d543f042dccfc9af790ba1e7688cba82' -and
+  [string]$Request.release_id -ceq 'V3-ONETIME-90754fa988384b44bd731e6c3f2a052c' -and
+  [string]$Request.release_commit -ceq 'b59c1bc5a07e867e4a25eb2323b3738936621d5e' -and
+  [string]$Request.mode -ceq 'PaperSameSeriesRebind' -and
+  $Leaf -ceq 'PaperSameSeriesRebind-96251439b7ff071d17af7eed1ce3b5a8.request.json')
+}
 function Find-V3RoutineNotebookReleaseId([string]$Commit,[int]$Wait,[switch]$InstalledOperator,[switch]$IncludeRebindRecovery) {
  # Use the same device, drive and directory checks as an explicit handoff.
  $base=Split-Path (Get-V3RoutineHandoffDirectory 'Notebook' ('V3-ONETIME-'+('0'*32))) -Parent
@@ -1436,7 +1447,9 @@ function Find-V3RoutineNotebookReleaseId([string]$Commit,[int]$Wait,[switch]$Ins
    elseif($readOnlyPending){$readOnlyStem+'.request.json'}
    else{
     $restoreStem=Get-V3RoutineRestoreRequestStem $handoff
-    $rebindStem=Get-V3RoutineRestoreRequestStem $handoff 'PaperSameSeriesRebind' $Commit
+    # The request release commit belongs to the original Writer package.
+    # The repair checkout is matched against repair_commit below.
+    $rebindStem=Get-V3RoutineRestoreRequestStem $handoff 'PaperSameSeriesRebind'
     if($restoreStem -and $rebindStem){throw 'V3_ROUTINE_NOTEBOOK_PHASE_REQUEST_AMBIGUOUS'}
     if($restoreStem){$restoreStem+'.request.json'}
     elseif($rebindStem){$rebindStem+'.request.json'}
@@ -1465,7 +1478,7 @@ function Find-V3RoutineNotebookReleaseId([string]$Commit,[int]$Wait,[switch]$Ins
      $request.PSObject.Properties['rebind_resolution']){$request.rebind_resolution}
   $repair=$null -ne $resolution -and [string]$resolution.repair_commit -ceq $Commit
   $refresh=$IncludeRebindRecovery -and $leaf -cmatch '^PaperSameSeriesRebind-[a-f0-9]{32}[.]request[.]json$' -and
-   $request.PSObject.Properties['repair_commit'] -and [string]$request.repair_commit -ceq $Commit
+   (Test-V3RoutineRebindRequestRepair $request $leaf $Commit)
   if([string]$request.release_id -ceq $id -and $candidateCommit -cmatch '^[a-f0-9]{40}$' -and
      ($repair -or $refresh -or (-not $held.Count -and ($InstalledOperator -or $candidateCommit -ceq $Commit)))){
    [pscustomobject]@{id=$id;commit=$candidateCommit;resolution=$resolution;precas_refresh=[bool]$refresh}

@@ -62,21 +62,8 @@ if($Mode -ceq 'Notebook'){
  $params=@{Mode='PaperRoutineUpdateNotebook';PackageRoot=$source;ExpectedReleaseCommit=$ReleaseCommit;
   RoutineNotebookStageFromHandoff=$true;ChainWaitSeconds=$WaitSeconds}
  if($CaFile){$params.CaFile=$CaFile}
- $createdMapping=$false
- try{
-  if(-not (Get-PSDrive -Name M -ErrorAction SilentlyContinue)){
-   $share=@('\\192.168.178.179\Mistral_450','\\MINI-PC\Mistral_450') |
-    Where-Object {Test-Path -LiteralPath $_ -PathType Container -ErrorAction SilentlyContinue} |
-    Select-Object -First 1
-   Need ([bool]$share) 'V3_ENTRY_EXISTING_MISTRAL_SHARE_UNREACHABLE'
-   & net.exe use M: $share /persistent:no | Out-Host
-   Need ($LASTEXITCODE -eq 0) 'V3_ENTRY_TEMPORARY_MISTRAL_MAPPING_FAILED'
-   $createdMapping=$true
-  }
-  & (Join-Path $source 'tools/v3-one-time-release.ps1') @params
- }finally{
-  if($createdMapping){& net.exe use M: /delete | Out-Host}
- }
+ Need (Test-Path -LiteralPath 'M:\' -PathType Container -ErrorAction SilentlyContinue) 'V3_ENTRY_EXISTING_MISTRAL_SHARE_UNREACHABLE'
+ & (Join-Path $source 'tools/v3-one-time-release.ps1') @params
  return
 }
 Need ($env:COMPUTERNAME -ceq 'MINI-PC') 'V3_ENTRY_ORIGINAL_MINIPC_REQUIRED'
@@ -357,7 +344,7 @@ COMMIT;
  }else{
   # A prepared, unstarted update already has the required identity and pin.
   $mapping=@(Get-SmbShare -Name 'Mistral_450' -ErrorAction Stop)
-  Need ($mapping.Count -eq 1 -and [string]$mapping[0].Path -cmatch '^[A-Za-z]:\\') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
+  Need ($mapping.Count -eq 1 -and ([string]$mapping[0].Path).TrimEnd('\') -ieq 'D:') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
   $handoffRoot=Join-Path ([string]$mapping[0].Path) 'V3-PR682-Authority-Handoff'
   $rootItem=Get-Item -LiteralPath $handoffRoot -Force
   Need ($rootItem.PSIsContainer -and -not [bool]($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'V3_ENTRY_RESUME_HANDOFF_ROOT_HOLD'
@@ -414,7 +401,7 @@ if($Mode -ceq 'Resume'){
  $prepared=$null
  if(-not $hasEffects){
   $mapping=@(Get-SmbShare -Name 'Mistral_450' -ErrorAction Stop)
-  Need ($mapping.Count -eq 1 -and [string]$mapping[0].Path -cmatch '^[A-Za-z]:\\') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
+  Need ($mapping.Count -eq 1 -and ([string]$mapping[0].Path).TrimEnd('\') -ieq 'D:') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
   $handoff=Join-Path (Join-Path ([string]$mapping[0].Path) 'V3-PR682-Authority-Handoff') $ReleaseId
   $prep=Join-Path ($handoff+'-READONLY-PREPARATION') 'preparation.completed.json'
   if(-not $hasEffects -and (Test-Path -LiteralPath $handoff)){
@@ -567,13 +554,18 @@ COMMIT;
     $requestLeaf=$refreshStem+'.request.json'
     if((Test-Path -LiteralPath (Join-Path $context.share $requestLeaf) -PathType Leaf) -or
        $repairCommit -cne $ReleaseCommit -or -not (Test-V3SameSeriesReaderCurrent $receipt)){
-     $requestBytes=ConvertTo-V3RoutineBytes ([ordered]@{
+     $requestRecord=[ordered]@{
       release_id=$ReleaseId;release_commit=$ReleaseCommit;mode=$modeName;plan_sha256=$context.prepin;
-      action_sha256=$null;stop_receipt_sha256=$stop.sha;prior_approval_sha256=$priorPin;repair_commit=$repairCommit})
+      action_sha256=$null;stop_receipt_sha256=$stop.sha;prior_approval_sha256=$priorPin;repair_commit=$repairCommit}
      $requestPath=Join-Path $context.share $requestLeaf
      if(Test-Path -LiteralPath $requestPath -PathType Leaf){
-      $null=Read-V3RoutineSharedBytes $context.share $requestLeaf 16384 (Get-V3ReleaseSha256 $requestBytes)
+      $requestBytes=Read-V3RoutineSharedBytes $context.share $requestLeaf 16384
+      $published=Read-V3ReleaseJson -ObjectScopedKeys $requestBytes
+      Need (Test-V3RoutineRebindRequestRepair $published $requestLeaf $repairCommit) 'V3_ENTRY_RESUME_REBIND_REQUEST_BINDING_HOLD'
+      $requestRecord.repair_commit=[string]$published.repair_commit
+      Need ((Get-V3ReleaseSha256 $requestBytes) -ceq (Get-V3ReleaseSha256 (ConvertTo-V3RoutineBytes $requestRecord))) 'V3_ENTRY_RESUME_REBIND_REQUEST_BINDING_HOLD'
      }else{
+      $requestBytes=ConvertTo-V3RoutineBytes $requestRecord
       Need (-not (Test-Path -LiteralPath ($prefix+'.cas.attempted.json'))) 'V3_ENTRY_RESUME_RESOLUTION_STATE_CHANGED_HOLD'
       Write-V3RoutineNewBytes $requestPath $requestBytes
      }
@@ -638,7 +630,7 @@ COMMIT;
       [string]$stop.operation_commit -ceq $ReleaseCommit -and [string]$stop.operation_precommit_sha256 -ceq $prePin -and
       [string]$stop.operation_package_sha256 -ceq $admissionPin){
     $mapping=@(Get-SmbShare -Name 'Mistral_450' -ErrorAction Stop)
-    Need ($mapping.Count -eq 1 -and [string]$mapping[0].Path -cmatch '^[A-Za-z]:\\') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
+    Need ($mapping.Count -eq 1 -and ([string]$mapping[0].Path).TrimEnd('\') -ieq 'D:') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
     $share=Join-Path (Join-Path ([string]$mapping[0].Path) 'V3-PR682-Authority-Handoff') $ReleaseId
     $handoff=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share 'handoff.ready.json' 16384)
     Need ([string]$handoff.release_id -ceq $ReleaseId -and [string]$handoff.release_commit -ceq $ReleaseCommit -and
@@ -710,7 +702,7 @@ COMMIT;
    }
    if(@($phaseFiles | Where-Object {-not (Test-Path -LiteralPath $_ -PathType Leaf)}).Count){
     $mapping=@(Get-SmbShare -Name 'Mistral_450' -ErrorAction Stop)
-    Need ($mapping.Count -eq 1 -and [string]$mapping[0].Path -cmatch '^[A-Za-z]:\\') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
+    Need ($mapping.Count -eq 1 -and ([string]$mapping[0].Path).TrimEnd('\') -ieq 'D:') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
     $share=Join-Path (Join-Path ([string]$mapping[0].Path) 'V3-PR682-Authority-Handoff') $ReleaseId
     $leaf=$nextPhase+'.ready.json'
     if(Test-Path -LiteralPath (Join-Path $share $leaf) -PathType Leaf){
@@ -804,7 +796,7 @@ if($Mode -ceq 'Rollback' -and $RollbackReadOnly){
   Need ($commit -cmatch '^[a-f0-9]{40}$') 'V3_ENTRY_SAME_SERIES_COMMIT_HOLD'
   . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
   $mapping=@(Get-SmbShare -Name 'Mistral_450' -ErrorAction Stop)
-  Need ($mapping.Count -eq 1 -and [string]$mapping[0].Path -cmatch '^[A-Za-z]:\\') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
+  Need ($mapping.Count -eq 1 -and ([string]$mapping[0].Path).TrimEnd('\') -ieq 'D:') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
   $share=Join-Path (Join-Path ([string]$mapping[0].Path) 'V3-PR682-Authority-Handoff') $id
   $handoff=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share 'handoff.ready.json' 16384)
   Need ([string]$handoff.release_id -ceq $id -and [string]$handoff.release_commit -ceq $commit) 'V3_ENTRY_RECOVERY_HANDOFF_IDENTITY_HOLD'
@@ -932,7 +924,7 @@ if($routes.ContainsKey($Mode)){
    }
    if($missing.Count -or $renew){
     $mapping=@(Get-SmbShare -Name 'Mistral_450' -ErrorAction Stop)
-    Need ($mapping.Count -eq 1 -and [string]$mapping[0].Path -cmatch '^[A-Za-z]:\\') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
+    Need ($mapping.Count -eq 1 -and ([string]$mapping[0].Path).TrimEnd('\') -ieq 'D:') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
     $share=Join-Path (Join-Path ([string]$mapping[0].Path) 'V3-PR682-Authority-Handoff') $id
     . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
     $stem=if($latest){Split-Path $generation -Leaf}else{$nativeMode}
@@ -1054,12 +1046,18 @@ if($routes.ContainsKey($Mode)){
    return
   }
  }
+ $confirmedResume=$Mode -ceq 'Resume' -and $reuseOperationCode -and
+  $nativeMode -cin @('PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperActivate')
  if($installed){
   # Use installed operator code. The native routine authenticates the
   # registered writer's package even when its version differs.
   $operator=Join-Path $source 'tools/v3-one-time-release.ps1'
   Need ((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $operator)) -ceq
    $pins['tools/v3-one-time-release.ps1']) 'V3_ENTRY_NATIVE_SOURCE_PIN_HOLD'
+ }elseif($confirmedResume){
+  # The clean repair checkout runs the native phase. The original signed
+  # Writer package remains the PackageRoot and is checked by the native phase.
+  $operator=Join-Path $source 'tools/v3-one-time-release.ps1'
  }else{
   $operator=Join-Path $stage 'tools/v3-one-time-release.ps1'
   Need (Test-Path -LiteralPath $operator -PathType Leaf) 'V3_ENTRY_EXISTING_NATIVE_PACKAGE_REQUIRED'
@@ -1082,12 +1080,11 @@ if($routes.ContainsKey($Mode)){
  if(-not ($reuseOperationCode -or $RollbackReadOnly)){
   Confirm-V3PaperOperationCode $Mode $nativeCommit $nativeMode
  }
- if($Mode -ceq 'Resume' -and $reuseOperationCode -and
-    $nativeMode -cin @('PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperActivate')){
+ if($confirmedResume){
   . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
   . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
   $mapping=@(Get-SmbShare -Name 'Mistral_450' -ErrorAction Stop)
-  Need ($mapping.Count -eq 1 -and [string]$mapping[0].Path -cmatch '^[A-Za-z]:\\') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
+  Need ($mapping.Count -eq 1 -and ([string]$mapping[0].Path).TrimEnd('\') -ieq 'D:') 'V3_ENTRY_RESUME_MISTRAL_MAPPING_HOLD'
   $share=Join-Path (Join-Path ([string]$mapping[0].Path) 'V3-PR682-Authority-Handoff') $resumeId
   $handoff=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share 'handoff.ready.json' 16384)
   Need ([string]$handoff.release_id -ceq $resumeId -and [string]$handoff.release_commit -ceq $ReleaseCommit -and

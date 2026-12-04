@@ -787,7 +787,7 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook')){
      $stem=Get-V3RoutineRestoreRequestStem $share 'PaperSameSeriesRebind' $ExpectedReleaseCommit
      if(-not $stem){throw 'V3_ROUTINE_NOTEBOOK_RECOVERY_SOURCE_HOLD'}
      $request=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share ($stem+'.request.json') 16384)
-     if([string]$request.repair_commit -cne $repairCommit -or
+     if(-not (Test-V3RoutineRebindRequestRepair $request ($stem+'.request.json') $repairCommit) -or
         [string]$request.release_id -cne $RoutineReleaseId -or
         [string]$request.release_commit -cne $ExpectedReleaseCommit){
       throw 'V3_ROUTINE_NOTEBOOK_RECOVERY_SOURCE_HOLD'

@@ -15,6 +15,8 @@
 5. **Ausführung:** Nach belegten Teilschritten selbstständig bis zum autorisierten Ziel fortfahren. Echtgeld, aktives Paper/CAS/STOP/Restore, neue Credentials/Rechte, Ausgaben und irreversible Aktionen nur nach ihrem bestehenden spezifischen Gate. Keine aktive Strategie implizit umstellen.
 6. **Übergabe:** Entscheidend sind aktueller `main`, neueste fachliche Originalnachweise und genau ein nächster Owner/Gate. Datiertes Material ist Historie, kein neuer Auftrag. Keine automatische Chat-Kontextübernahme behaupten.
 
+7. **Mistral:** KRYPTO nutzt dauerhaft vorhandenes `D:\` (Mini-PC) bzw. `M:\` (Notebook, `\\192.168.178.179\Mistral_450`). Alle Betriebsoperatoren prüfen bei Bedarf die Erreichbarkeit. Sie dürfen die Windows-Verbindung weder einrichten noch ändern, löschen oder trennen, auch bei Fehler, Abbruch, Wiederherstellung und regulärem Ende.
+
 ---
 
 ## Dauerhafter Einstieg – Original-Owner statt statischer PR
