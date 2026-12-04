@@ -1046,12 +1046,18 @@ if($routes.ContainsKey($Mode)){
    return
   }
  }
+ $confirmedResume=$Mode -ceq 'Resume' -and $reuseOperationCode -and
+  $nativeMode -cin @('PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperActivate')
  if($installed){
   # Use installed operator code. The native routine authenticates the
   # registered writer's package even when its version differs.
   $operator=Join-Path $source 'tools/v3-one-time-release.ps1'
   Need ((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $operator)) -ceq
    $pins['tools/v3-one-time-release.ps1']) 'V3_ENTRY_NATIVE_SOURCE_PIN_HOLD'
+ }elseif($confirmedResume){
+  # The clean repair checkout runs the native phase. The original signed
+  # Writer package remains the PackageRoot and is checked by the native phase.
+  $operator=Join-Path $source 'tools/v3-one-time-release.ps1'
  }else{
   $operator=Join-Path $stage 'tools/v3-one-time-release.ps1'
   Need (Test-Path -LiteralPath $operator -PathType Leaf) 'V3_ENTRY_EXISTING_NATIVE_PACKAGE_REQUIRED'
@@ -1074,8 +1080,7 @@ if($routes.ContainsKey($Mode)){
  if(-not ($reuseOperationCode -or $RollbackReadOnly)){
   Confirm-V3PaperOperationCode $Mode $nativeCommit $nativeMode
  }
- if($Mode -ceq 'Resume' -and $reuseOperationCode -and
-    $nativeMode -cin @('PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperActivate')){
+ if($confirmedResume){
   . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
   . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
   $mapping=@(Get-SmbShare -Name 'Mistral_450' -ErrorAction Stop)
