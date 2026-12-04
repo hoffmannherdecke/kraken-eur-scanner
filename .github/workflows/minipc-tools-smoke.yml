@@ -673,7 +673,7 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $source=Get-Content -LiteralPath 'tools/minipc-watchdog.ps1' -Raw
-          $start=$source.IndexOf('      # Display evidence only:')
+          $start=$source.IndexOf('      # The expected committed fence is not a fault.')
           $end=$source.IndexOf('      Add-Check "runtime_supervisor" $ok $detail "WARNING"')
           if($start -lt 0 -or $end -le $start){throw 'FENCE_CLASSIFIER_SOURCE_BOUNDARY_MISSING'}
           $classifier=[ScriptBlock]::Create($source.Substring($start,$end-$start))
@@ -691,17 +691,23 @@ jobs:
             }
             return ($state | ConvertTo-Json -Depth 10 | ConvertFrom-Json)
           }
-          function Assert-Fixture([string]$name,[bool]$expected,[ScriptBlock]$mutate,[int]$age=60){
+          function Assert-Fixture([string]$name,[bool]$expected,[ScriptBlock]$mutate,[int]$age=60,[bool]$writerHealthy=$true){
             $s=New-Fixture
+            $ok=$false
+            $checks=[ordered]@{v3_paper_single_writer=@{ok=$writerHealthy}}
             $checked=[datetime]::UtcNow.AddSeconds(-$age)
             $detail='status=WARNING age_sec=60 restarted='
             if($mutate){ . $mutate }
             . $classifier
             $marked=$detail.EndsWith(' classification=EXPECTED_V3_FENCE_ONLY_V1')
-            if($marked -ne $expected){throw "FENCE_CLASSIFICATION_FAIL:$name"}
+            if($marked -ne $expected -or $ok -ne ($expected -and $writerHealthy)){throw "FENCE_CLASSIFICATION_FAIL:$name"}
+            if($ok -ne $detail.StartsWith('status=HEALTHY supervisor_observed=WARNING ')){throw "FENCE_EFFECTIVE_STATUS_FAIL:$name"}
+            if($name -eq 'successor_hold' -and $detail -notmatch 'successor_status=HOLD_SUCCESSOR_HEARTBEAT_MISSING'){throw 'SUPERVISOR_ORIGINAL_CAUSE_MISSING'}
+            if($name -eq 'unhealthy_regular_task' -and $detail -notmatch 'affected_task=CryptoMiniPC-KrakenCanary action=NONE'){throw 'SUPERVISOR_TASK_CAUSE_MISSING'}
             Write-Output "FENCE_CLASSIFICATION_PASS:$name"
           }
           Assert-Fixture 'complete' $true {}
+          Assert-Fixture 'writer_unhealthy' $true {} 60 $false
           Assert-Fixture 'stale' $false {} 301
           Assert-Fixture 'future' $false {} -30
           Assert-Fixture 'missing_failed_restarts' $false {$s.PSObject.Properties.Remove('failed_restarts')}

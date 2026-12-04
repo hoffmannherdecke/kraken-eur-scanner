@@ -68,10 +68,8 @@ function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped,[switch]$Alr
  }
  return $writer
 }
-# Explicit signed exception for an already terminated AFTERCARE_READY-only
-# predecessor. A historical HOLD is identity/evidence, never current health.
-# No fallback from normal STOP; all existing task/fence/process/CMS gates
-# remain in force. Only the exact failed instance in the signed plan qualifies.
+# Historical HOLD is evidence, never authority or current health.
+# Only the exact original-bound predecessor in a new signed plan qualifies.
 function Convert-V3SameSeriesFailureUtc($Value) {
  # Windows PowerShell returns ISO strings; newer PowerShell may deserialize
  # timezone-qualified JSON timestamps as DateTime. Neither admits a
@@ -108,7 +106,7 @@ function Assert-V3OriginalBoundFailurePacket($Failure,$PacketFailure) {
   if([string]$Failure.$key -cne [string]$PacketFailure.$key){throw 'V3_ORIGINAL_BOUND_FAILED_PACKET_PLAN_MISMATCH_HOLD'}
  }
 }
-function Assert-V3OriginalBoundFailedPredecessor($Plan,$Transition,$Writer,[byte[]]$HeartbeatBytes,[switch]$Stopped) {
+function Assert-V3SameSeriesFailedPredecessor($Plan,$Transition,$Writer,[byte[]]$HeartbeatBytes,[switch]$Stopped) {
  $failure=$Plan.previous_failed_writer
  Assert-V3OriginalBoundFailurePlan $failure
  $clean=[string]$failure.kind -ceq 'V3_ORIGINAL_BOUND_STOPPED_PREDECESSOR_V1'
@@ -160,177 +158,6 @@ function Assert-V3OriginalBoundFailedPredecessor($Plan,$Transition,$Writer,[byte
   if([string]$obs.$key -cne [string]$Plan.$key){throw 'V3_ORIGINAL_BOUND_FAILED_ORIGINAL_PIN_HOLD'}
  }
 }
-
-function Assert-V3SameSeriesFailedPredecessor($Plan,$Transition,$Writer,[byte[]]$HeartbeatBytes,[switch]$Stopped) {
- $failure=$Plan.previous_failed_writer
- if($null -ne $failure -and [string]$failure.kind -cin @('V3_ORIGINAL_BOUND_FAILED_PREDECESSOR_V1','V3_ORIGINAL_BOUND_STOPPED_PREDECESSOR_V1')){
-  Assert-V3OriginalBoundFailedPredecessor $Plan $Transition $Writer $HeartbeatBytes -Stopped:$Stopped
-  return
- }
- $clockFailure=($null -ne $failure -and [string]$failure.kind -ceq 'V3_CLOUD_RELEASE_CLOCK_FAILED_PREDECESSOR_V1')
- $scannerFailure=($null -ne $failure -and [string]$failure.kind -ceq 'V3_SCANNER_EXPIRY_FAILED_PREDECESSOR_V1')
- if($null -eq $failure -or
-    (@($failure.PSObject.Properties.Name|Sort-Object)-join '|') -cne 'heartbeat_sha256|kind|last_run_utc|last_task_result|readback_error_sha256' -or
-    ([string]$failure.kind -cne 'V3_AFTERCARE_READY_FAILED_PREDECESSOR_V1' -and -not $clockFailure -and -not $scannerFailure) -or
-    ($Stopped -and -not $clockFailure -and -not $scannerFailure) -or
-    [string]$failure.heartbeat_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
-    [string]$failure.readback_error_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
-    ($failure.last_task_result -isnot [int] -and $failure.last_task_result -isnot [long]) -or
-    $failure.last_task_result -ne 1){
-  throw 'V3_REBIND_FAILED_PREDECESSOR_SIGNED_EVIDENCE_HOLD'
- }
- $lastRun=Convert-V3SameSeriesFailureUtc $failure.last_run_utc
- $info=Get-ScheduledTaskInfo -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
- $expectedState=if($Stopped){'Disabled'}else{'Ready'}
- $expectedEnabled=-not $Stopped
- if($Writer.State -cne $expectedState -or $Writer.Settings.Enabled -ne $expectedEnabled -or
-    [long]$info.LastTaskResult -ne 1 -or
-    ([datetimeoffset]$info.LastRunTime).ToUniversalTime() -ne $lastRun -or
-    @(Get-V3SameSeriesWriterProcesses).Count -ne 0){
-  throw 'V3_REBIND_FAILED_PREDECESSOR_NOT_ABSENT_HOLD'
- }
- $errorBytes=Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-originalhost-readback-error.json'
- if((Get-V3ReleaseSha256 $HeartbeatBytes) -cne [string]$failure.heartbeat_sha256 -or
-    (Get-V3ReleaseSha256 $errorBytes) -cne [string]$failure.readback_error_sha256){
-  throw 'V3_REBIND_FAILED_PREDECESSOR_RECEIPT_DRIFT_HOLD'
- }
- $hb=Read-V3ReleaseJson -ObjectScopedKeys $HeartbeatBytes
- $err=Read-V3ReleaseJson -ObjectScopedKeys $errorBytes
- $now=[datetimeoffset]::UtcNow
- if($clockFailure){
-  # PR816 passed its signed start, then terminated in the shared Cloud
-  # release guard. Its older PR812 PowerShell error is history, not the
-  # current exception. Admit only this exact signed failed predecessor.
-  if([string]$Transition.series_id -cne 'PAPER-V3-20261124T140152Z' -or
-     [string]$Transition.previous.repo_sha -cne '13f25a0d765381c702c81760d69b66087fec7267' -or
-     [string]$Transition.previous.bundle_sha256 -cne 'b973200a45fb209e6c1146d8bff1ea9253cda2fa1ef5419c50dfb21fe67b0ea5' -or
-     [string]$Transition.previous.strategy_sha256 -cne '8c34368c75597d3af6eb63f0cc582f72c04f8080212653e21a376678f79e913d' -or
-     [string]$Transition.previous.manifest_sha256 -cne 'a8059e163083cfb4cc1cfbe685493705993e2d212591fd14546a08950e03f769' -or
-     [string]$Transition.previous_release_packet_sha256 -cne '9355fa911b0a4010ab1689f5c80786f1b5d5c8355ae42270fcf1a8038b68e0dc' -or
-     [string]$Plan.previous_plan_sha256 -cne '979b529e0fe4c2dd7cc0943a2d6b9aa5f227b60d74d5a4cbeb1df9c9c6f1ea81' -or
-     [string]$Plan.previous_runtime_approval_sha256 -cne 'c7729950b6e76c56aa39e39f36db9d242e2be7bd57f7d1ca45e3c769d90b16d6' -or
-     [string]$failure.readback_error_sha256 -cne '5c72e97df5428677f445511f801c3547a1aca14233bc9d61c8504ed2d2ef8083' -or
-     [string]$hb.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
-     [string]$hb.status -cne 'HOLD' -or [string]$hb.cycle_status -cne 'HOLD_CLOUD_RECEIPT_ACK_VALUEERROR' -or
-     [int]$hb.operating_level -ne 4 -or [int]$hb.pid -le 0 -or
-     [string]$hb.series_id -cne [string]$Transition.series_id -or
-     [string]$hb.release_repo_sha -cne [string]$Transition.previous.repo_sha -or
-     [string]$hb.runtime_bundle_sha256 -cne [string]$Transition.previous.bundle_sha256 -or
-     [string]$hb.strategy_sha256 -cne [string]$Transition.previous.strategy_sha256 -or
-     [string]$hb.runtime_approval_sha256 -cne [string]$Plan.previous_runtime_approval_sha256 -or
-     [string]$hb.runtime_scope -cne 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -or $null -ne $hb.expires_at_utc -or
-     $hb.paper_only -isnot [bool] -or -not $hb.paper_only -or
-     $hb.orders -isnot [bool] -or $hb.orders -or
-     $hb.real_money_actions -isnot [bool] -or $hb.real_money_actions -or
-     [string]$hb.failure_site.file -cne 'v3_paper_minipc_selective_tick_v1.py' -or
-     [string]$hb.failure_site.function -cne '_require_released_paper_cloud' -or
-     [int]$hb.failure_site.line -ne 537 -or
-     [string]$err.kind -cne 'V3_ORIGINALHOST_LOCAL_ERROR_V2' -or
-     [string]$err.series_id -cne [string]$hb.series_id -or
-     [string]$err.runtime_approval_sha256 -cne '7cb94ebf9ae2ba555b522352a5436631914f9ecc1be554aa1cf7bcc58c91e20d' -or
-     [string]$err.failure.reported_code -cne 'V3_PAPER_PROCESS_IDENTITY_HOLD'){
-   throw 'V3_REBIND_CLOUD_CLOCK_FAILED_PREDECESSOR_IDENTITY_HOLD'
-  }
-  $h=Convert-V3SameSeriesFailureUtc $hb.checked_at_utc
-  $e=Convert-V3SameSeriesFailureUtc $err.checked_at_utc
-  if($h -lt $lastRun -or $h -gt $now -or $e -ge $lastRun -or
-     @(Get-V3SameSeriesWriterProcesses).Count){
-   throw 'V3_REBIND_CLOUD_CLOCK_FAILED_PREDECESSOR_CHRONOLOGY_HOLD'
-  }
-  return
- }
- if($scannerFailure){
-  # PR820 exact observed MON/EUR scanner expiry. The older readback
-  # error is retained historical evidence, not the current cause.
-  if([string]$Transition.series_id -cne 'PAPER-V3-20261124T140152Z' -or
-     [string]$Transition.previous.repo_sha -cne '0d50d78bf16bf9b0e44bc2b0996b0bef319a0863' -or
-     [string]$Transition.previous.bundle_sha256 -cne '51b868a765ad508e7941f6b88d473027480007ad7e5b7aec57f0148098705d04' -or
-     [string]$Transition.previous.strategy_sha256 -cne '3ec3c2fb25d646129ed04391eabfabb0b16ed6a9282876520565d0a372b92e67' -or
-     [string]$Transition.previous.manifest_sha256 -cne '05cca4b86e50087161784c530b3ac7e65da86aada49946ad214148a5c8cc9295' -or
-     [string]$Transition.previous_release_packet_sha256 -cne 'aa51418f4b98773a68abf6273621c1304298569918d814749fbdc03554f7946e' -or
-     [string]$Plan.previous_plan_sha256 -cne 'e48ac0b57b5ed4e10171f63c4fb7fcb029be001e0197c6a5ae1c6a2aa1910baf' -or
-     [string]$Plan.previous_runtime_spec_sha256 -cne 'd4132a867e334b205a0e552b8c39890ecf40fe6f18ed9419c0faecc44bbbb3cd' -or
-     [string]$Plan.previous_admission_sha256 -cne 'f4cdcb80d8b8a0d9e32538cf45f834dd91dfba058281c65a665c93a5c4e1d2c2' -or
-     [string]$Plan.previous_runtime_approval_sha256 -cne '90428452879356d33189c5fafe0b90553412c7907f0b11247dfef5e537cd3125' -or
-     [string]$failure.heartbeat_sha256 -cne 'f216abe2bf7be199280f2549d0ca9a209d402100f2c688475436b6d578fce68a' -or
-     [string]$failure.readback_error_sha256 -cne '5c72e97df5428677f445511f801c3547a1aca14233bc9d61c8504ed2d2ef8083' -or
-     $lastRun -ne (Convert-V3SameSeriesFailureUtc '2026-12-02T07:45:52.0000000Z') -or
-     [string]$hb.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
-     [string]$hb.status -cne 'HOLD' -or [string]$hb.cycle_status -cne 'HOLD_FIRST_SCANNER_MODEL_P4_VALUEERROR' -or
-     [int]$hb.operating_level -ne 4 -or [int]$hb.pid -ne 4620 -or
-     [string]$hb.series_id -cne [string]$Transition.series_id -or
-     [string]$hb.release_repo_sha -cne [string]$Transition.previous.repo_sha -or
-     [string]$hb.runtime_bundle_sha256 -cne [string]$Transition.previous.bundle_sha256 -or
-     [string]$hb.strategy_sha256 -cne [string]$Transition.previous.strategy_sha256 -or
-     [string]$hb.runtime_approval_sha256 -cne [string]$Plan.previous_runtime_approval_sha256 -or
-     [string]$hb.runtime_scope -cne 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -or $null -ne $hb.expires_at_utc -or
-     $hb.paper_only -isnot [bool] -or -not $hb.paper_only -or
-     $hb.orders -isnot [bool] -or $hb.orders -or
-     $hb.real_money_actions -isnot [bool] -or $hb.real_money_actions -or
-     [string]$hb.failure_site.file -cne 'v3_paper_minipc_native_launcher_v1.py' -or
-     [string]$hb.failure_site.function -cne '_run_repeated_paper' -or
-     [int]$hb.failure_site.line -ne 2718 -or
-     $null -ne $hb.PSObject.Properties['failure_detail'] -or
-     [string]$err.kind -cne 'V3_ORIGINALHOST_LOCAL_ERROR_V2' -or
-     [string]$err.series_id -cne [string]$hb.series_id -or
-     [int]$err.pid -ne 19524 -or
-     [string]$err.runtime_bundle_sha256 -cne '62521078472b32c7eb1c78b7d0b01fdbdff93fcdae209e8bc8efbaf0c3c61071' -or
-     [string]$err.runtime_approval_sha256 -cne '7cb94ebf9ae2ba555b522352a5436631914f9ecc1be554aa1cf7bcc58c91e20d' -or
-     [string]$err.failure.reported_code -cne 'V3_PAPER_PROCESS_IDENTITY_HOLD'){
-   throw 'V3_REBIND_SCANNER_FAILED_PREDECESSOR_IDENTITY_HOLD'
-  }
-  $h=Convert-V3SameSeriesFailureUtc $hb.checked_at_utc
-  $e=Convert-V3SameSeriesFailureUtc $err.checked_at_utc
-  if($h -ne (Convert-V3SameSeriesFailureUtc '2026-12-02T09:19:57.573858Z') -or
-     $e -ne (Convert-V3SameSeriesFailureUtc '2026-12-01T16:50:26.146043Z') -or
-     $h -lt $lastRun -or $h -gt $now -or $e -ge $lastRun -or
-     @(Get-V3SameSeriesWriterProcesses).Count){
-   throw 'V3_REBIND_SCANNER_FAILED_PREDECESSOR_CHRONOLOGY_HOLD'
-  }
-  return
- }
- $guard=$err.native.native_guard_failure
- $code='V3_PAPER_ACTUAL_NATIVE_TASK_PROCESS_SOURCE_HOLD'
- if([string]$hb.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
-    [string]$hb.status -cne 'HOLD' -or [string]$hb.cycle_status -cne 'HOLD_FOLLOWUP_6H24H72H_VALUEERROR' -or
-    [int]$hb.pid -le 0 -or
-    [string]$hb.series_id -cne [string]$Transition.series_id -or
-    [string]$hb.release_repo_sha -cne [string]$Transition.previous.repo_sha -or
-    [string]$hb.runtime_bundle_sha256 -cne [string]$Transition.previous.bundle_sha256 -or
-    [string]$hb.strategy_sha256 -cne [string]$Transition.previous.strategy_sha256 -or
-    [string]$hb.runtime_approval_sha256 -cne [string]$Plan.previous_runtime_approval_sha256 -or
-    [string]$hb.runtime_scope -cne 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -or $null -ne $hb.expires_at_utc -or
-    $hb.paper_only -isnot [bool] -or -not $hb.paper_only -or
-    $hb.orders -isnot [bool] -or $hb.orders -or
-    $hb.real_money_actions -isnot [bool] -or $hb.real_money_actions -or
-    [string]$err.kind -cne 'V3_ORIGINALHOST_LOCAL_ERROR_V2' -or
-    [int]$err.pid -ne [int]$hb.pid -or
-    [string]$err.series_id -cne [string]$hb.series_id -or
-    [string]$err.runtime_bundle_sha256 -cne [string]$hb.runtime_bundle_sha256 -or
-    [string]$err.runtime_approval_sha256 -cne [string]$hb.runtime_approval_sha256 -or
-    [string]$err.phase -cne 'FOLLOWUP_6H24H72H' -or $null -ne $err.retry_at_utc -or
-    [string]$guard.inventory_status -cne 'COMPLETE' -or $null -ne $guard.read_failure -or
-    @($guard.failed_checks).Count -ne 1 -or [string]$guard.failed_checks[0] -cne 'AFTERCARE_READY'){
-  throw 'V3_REBIND_FAILED_PREDECESSOR_CAUSE_OR_IDENTITY_HOLD'
- }
- foreach($detail in @($hb.failure_detail,$err.failure)){
-  if([string]$detail.kind -cne 'ORIGINALHOST_READBACK_FAILURE_V1' -or
-     [string]$detail.category -cne 'POWERSHELL_REPORTED_FIXED_CODE' -or
-     [string]$detail.reported_code -cne $code -or $detail.returncode -ne 1){
-   throw 'V3_REBIND_FAILED_PREDECESSOR_CAUSE_OR_IDENTITY_HOLD'
-  }
- }
- $h=Convert-V3SameSeriesFailureUtc $hb.checked_at_utc
- $e=Convert-V3SameSeriesFailureUtc $err.checked_at_utc
- if($h -lt $lastRun -or $e -lt $h -or
-    ($e-$h).TotalSeconds -gt 5 -or $e -gt $now){
-  throw 'V3_REBIND_FAILED_PREDECESSOR_CHRONOLOGY_HOLD'
- }
- if(@(Get-V3SameSeriesWriterProcesses).Count -ne 0){
-  throw 'V3_REBIND_FAILED_PREDECESSOR_NOT_ABSENT_HOLD'
- }
-}
-
 
 # A completed previous same-series CAS followed by a failed pre-heartbeat
 # activation is forward-only. The previous activation/prepare/CAS receipts
@@ -594,23 +421,16 @@ function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transiti
   throw 'V3_REBIND_PROOF_FILE_BINDING_HOLD'
  }
  $packetObject=Read-V3ReleaseJson -ObjectScopedKeys $packet
- $generalFailed=($null -ne $Plan.PSObject.Properties['previous_failed_writer'] -and
-  [string]$Plan.previous_failed_writer.kind -cin @('V3_ORIGINAL_BOUND_FAILED_PREDECESSOR_V1','V3_ORIGINAL_BOUND_STOPPED_PREDECESSOR_V1'))
+ $generalFailed=$null -ne $Plan.PSObject.Properties['previous_failed_writer']
+ if($generalFailed){Assert-V3OriginalBoundFailurePlan $Plan.previous_failed_writer}
  $packetFailed=$null -ne $packetObject.PSObject.Properties['failed_predecessor_recovery']
  if($generalFailed -ne $packetFailed){throw 'V3_ORIGINAL_BOUND_FAILED_PACKET_REQUIRED'}
  if($generalFailed){
   if([string]$packetObject.routine_original_scope_reuse -cne 'V3_R7_ROUTINE_ORIGINAL_SCOPE_REUSE_V1'){throw 'V3_ORIGINAL_BOUND_FAILED_INDEPENDENT_SCOPE_REQUIRED'}
   Assert-V3OriginalBoundFailurePacket $Plan.previous_failed_writer $packetObject.failed_predecessor_recovery
  }
- if($null -ne $Plan.PSObject.Properties['previous_failed_writer'] -and
-    [string]$Plan.previous_failed_writer.kind -ceq 'V3_SCANNER_EXPIRY_FAILED_PREDECESSOR_V1'){
-  $original=Get-V3RoutineOriginalPredecessor $Plan $Transition $oldRoot
-  $retained=Read-V3SameSeriesTradingBytes (Join-Path (Split-Path $Plan.release_packet_path -Parent) 'research\same-series-previous-release-packet.json')
-  if((Get-V3ReleaseSha256 $retained) -cne (Get-V3ReleaseSha256 $original.packet)){throw 'V3_REBIND_SCANNER_PRIOR_PACKET_HOLD'}
- }
  if($null -ne $packetObject.PSObject.Properties['routine_original_scope_reuse']){
   if([string]$packetObject.routine_original_scope_reuse -cne 'V3_R7_ROUTINE_ORIGINAL_SCOPE_REUSE_V1' -or
-     ($null -ne $Plan.PSObject.Properties['previous_failed_writer'] -and -not $generalFailed) -or
      $null -ne $Plan.PSObject.Properties['previous_failed_activation']){throw 'V3_ROUTINE_NORMAL_OR_ORIGINAL_BOUND_FAILED_TRANSITION_REQUIRED'}
   $original=Get-V3RoutineOriginalPredecessor $Plan $Transition $oldRoot
   $retained=Read-V3SameSeriesTradingBytes (Join-Path (Split-Path $Plan.release_packet_path -Parent) 'research\same-series-previous-release-packet.json')
@@ -888,11 +708,11 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
    $failedMode=$null -ne $plan.PSObject.Properties['previous_failed_writer']
    $failedActivation=$null -ne $plan.PSObject.Properties['previous_failed_activation']
    if($failedActivation -and $failedMode){throw 'V3_REBIND_STOP_MODE_HOLD'}
-   $failedClockRuntime=($failedMode -and ([string]$plan.previous_failed_writer.kind -cin @('V3_CLOUD_RELEASE_CLOCK_FAILED_PREDECESSOR_V1','V3_SCANNER_EXPIRY_FAILED_PREDECESSOR_V1','V3_ORIGINAL_BOUND_FAILED_PREDECESSOR_V1')))
+   $failedRuntime=($failedMode -and [string]$plan.previous_failed_writer.kind -ceq 'V3_ORIGINAL_BOUND_FAILED_PREDECESSOR_V1')
    $cleanStop=($failedMode -and [string]$plan.previous_failed_writer.kind -ceq 'V3_ORIGINAL_BOUND_STOPPED_PREDECESSOR_V1')
    $reuseStop=$null -ne $plan.PSObject.Properties['previous_stop_reuse']
    if($reuseStop){
-    if((-not $failedClockRuntime -and -not $cleanStop) -or $failedActivation -or
+    if((-not $failedRuntime -and -not $cleanStop) -or $failedActivation -or
        [string]$plan.previous_stop_reuse.release_id -ceq [string]$Auth.claims.release_id){
      throw 'V3_ROUTINE_STOP_REUSE_SCOPE_HOLD'
     }
@@ -955,7 +775,7 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
     disabled_writer_xml_sha256=(Get-V3ReleaseSha256 $xml);observed_at_utc=[datetimeoffset]::UtcNow.ToString('o');
     cloud_cas_performed=$false;writer_started=$false;real_money_actions=$false}
    if($failedActivation){$stopReceipt['failed_activation_no_restart']=$true}
-   if($failedClockRuntime){$stopReceipt['failed_writer_no_restart']=$true}
+   if($failedRuntime){$stopReceipt['failed_writer_no_restart']=$true}
    if($cleanStop){$stopReceipt['stopped_writer_no_restart']=$true}
    Write-V3PaperReceipt $stopPath $stopReceipt
    return @{kind='V3_SAME_SERIES_STOP_RETURNED';stop_receipt_path=$stopPath;
@@ -979,10 +799,10 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
   $failedActivation=$null -ne $plan.PSObject.Properties['previous_failed_activation']
   $receiptFailedActivation=($null -ne $stop.PSObject.Properties['failed_activation_no_restart'] -and $stop.failed_activation_no_restart -eq $true)
   if($failedActivation -ne $receiptFailedActivation){throw 'V3_REBIND_FAILED_ACTIVATION_STOP_BINDING_HOLD'}
-  $failedClockRuntime=($null -ne $plan.PSObject.Properties['previous_failed_writer'] -and
-    ([string]$plan.previous_failed_writer.kind -cin @('V3_CLOUD_RELEASE_CLOCK_FAILED_PREDECESSOR_V1','V3_SCANNER_EXPIRY_FAILED_PREDECESSOR_V1','V3_ORIGINAL_BOUND_FAILED_PREDECESSOR_V1')))
+  $failedRuntime=($null -ne $plan.PSObject.Properties['previous_failed_writer'] -and
+    [string]$plan.previous_failed_writer.kind -ceq 'V3_ORIGINAL_BOUND_FAILED_PREDECESSOR_V1')
   $receiptFailedWriter=($null -ne $stop.PSObject.Properties['failed_writer_no_restart'] -and $stop.failed_writer_no_restart -eq $true)
-  if($failedClockRuntime -ne $receiptFailedWriter){throw 'V3_REBIND_FAILED_WRITER_STOP_BINDING_HOLD'}
+  if($failedRuntime -ne $receiptFailedWriter){throw 'V3_REBIND_FAILED_WRITER_STOP_BINDING_HOLD'}
   $cleanStop=($null -ne $plan.PSObject.Properties['previous_failed_writer'] -and
    [string]$plan.previous_failed_writer.kind -ceq 'V3_ORIGINAL_BOUND_STOPPED_PREDECESSOR_V1')
   $receiptCleanStop=($null -ne $stop.PSObject.Properties['stopped_writer_no_restart'] -and $stop.stopped_writer_no_restart -eq $true)
@@ -991,7 +811,7 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
    throw 'V3_REBIND_FAILED_ACTIVATION_FORWARD_ONLY_HOLD'
   }
   $writer=Assert-V3SameSeriesHost $ctx $plan -Stopped
-  if($failedClockRuntime -or $cleanStop){
+  if($failedRuntime -or $cleanStop){
    Assert-V3SameSeriesFailedPredecessor $plan $t $writer (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json') -Stopped
   }
   if($failedActivation){Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $PackageRoot $writer}
@@ -1362,8 +1182,7 @@ function Stop-V3SameSeriesFailedStart {
 function Invoke-V3SameSeriesPrecommitRestore($Context,$Plan,$Transition,$Reader,
  [string]$PackageRoot,[string]$Base,[string]$StopSha) {
  if($null -ne $Plan.PSObject.Properties['previous_failed_activation'] -or
-    ($null -ne $Plan.PSObject.Properties['previous_failed_writer'] -and
-     ([string]$Plan.previous_failed_writer.kind -cin @('V3_CLOUD_RELEASE_CLOCK_FAILED_PREDECESSOR_V1','V3_SCANNER_EXPIRY_FAILED_PREDECESSOR_V1','V3_ORIGINAL_BOUND_FAILED_PREDECESSOR_V1','V3_ORIGINAL_BOUND_STOPPED_PREDECESSOR_V1')))){
+    $null -ne $Plan.PSObject.Properties['previous_failed_writer']){
   throw 'V3_REBIND_FAILED_ACTIVATION_FORWARD_ONLY_HOLD'
  }
  if([string]$Context.authorization.claims.scope -cne 'V3_PAPER_SAME_SERIES_PRECOMMIT_RESTORE' -or
@@ -1954,25 +1773,19 @@ function Get-V3RoutinePhaseRows([string]$Local,[string]$Commit,[string]$Id,[stri
  }
  return [pscustomobject]@{kind='V3_PAPER_SIGNED_PHASE_CHAIN_V1';release_commit=$Commit;release_id=$Id;series_id=$Series;phases=$phases}
 }
-# Only the already established exact PR816 forward-only recovery may use
-# the coordinated path without a running predecessor. The native original
-# guard, not this selector, authenticates the failed host evidence.
+# Current original-bound recovery only; the native guard authenticates the
+# evidence. Historic special-case contracts are retained in old source only.
 function Get-V3RoutinePredecessorTaskState($Plan) {
  if($null -ne $Plan.PSObject.Properties['previous_failed_activation']){
   throw 'V3_ROUTINE_UNSUPPORTED_FAILED_PREDECESSOR_HOLD'
  }
  if($null -eq $Plan.PSObject.Properties['previous_failed_writer']){return 'Running'}
  $failure=$Plan.previous_failed_writer
- if($null -ne $failure -and [string]$failure.kind -cin @('V3_ORIGINAL_BOUND_FAILED_PREDECESSOR_V1','V3_ORIGINAL_BOUND_STOPPED_PREDECESSOR_V1')){
-  Assert-V3OriginalBoundFailurePlan $failure
-  if($Plan.PSObject.Properties['previous_stop_reuse']){return 'Disabled'}
-  return 'Ready'
- }
- if($null -eq $failure -or
-    (@($failure.PSObject.Properties.Name|Sort-Object)-join '|') -cne 'heartbeat_sha256|kind|last_run_utc|last_task_result|readback_error_sha256' -or
-    [string]$failure.kind -cnotin @('V3_CLOUD_RELEASE_CLOCK_FAILED_PREDECESSOR_V1','V3_SCANNER_EXPIRY_FAILED_PREDECESSOR_V1','V3_ORIGINAL_BOUND_FAILED_PREDECESSOR_V1')){
+ if($null -eq $failure -or [string]$failure.kind -cnotin @('V3_ORIGINAL_BOUND_FAILED_PREDECESSOR_V1','V3_ORIGINAL_BOUND_STOPPED_PREDECESSOR_V1')){
   throw 'V3_ROUTINE_UNSUPPORTED_FAILED_PREDECESSOR_HOLD'
  }
+ Assert-V3OriginalBoundFailurePlan $failure
+ if($Plan.PSObject.Properties['previous_stop_reuse']){return 'Disabled'}
  return 'Ready'
 }
 # The personal package decision is fixed before any STOP. The later
