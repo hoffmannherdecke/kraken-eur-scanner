@@ -1155,7 +1155,7 @@ if($routes.ContainsKey($Mode)){
   # Use installed operator code. The native routine authenticates the
   # registered writer's package even when its version differs.
   $operator=Join-Path $source 'tools/v3-one-time-release.ps1'
-  Need ((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $operator)) -ceq
+  Need ((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $operator 1048576)) -ceq
    $pins['tools/v3-one-time-release.ps1']) 'V3_ENTRY_NATIVE_SOURCE_PIN_HOLD'
  }elseif($confirmedResume){
   # The clean repair checkout runs the native phase. The original signed
