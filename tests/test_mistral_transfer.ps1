@@ -37,6 +37,14 @@ $leaf='PaperSameSeriesRebind-96251439b7ff071d17af7eed1ce3b5a8.request.json'
 $nextRepair='f'*40
 Must (Test-V3RoutineRebindRequestRepair $request $leaf $nextRepair) 'PENDING_REQUEST_REUSED'
 Must (-not (Test-V3RoutineRebindRequestRepair $request 'other.request.json' $nextRepair)) 'OTHER_REQUEST_REJECTED'
+$writerCommit=$request.release_commit
+$request.release_commit='1'*40
+Must (-not (Test-V3RoutineRebindRequestRepair $request $leaf $nextRepair)) 'OTHER_WRITER_REJECTED'
+$request.release_commit=$writerCommit
+$repairCommit=$request.repair_commit
+$request.repair_commit='2'*40
+Must (-not (Test-V3RoutineRebindRequestRepair $request $leaf $nextRepair)) 'OTHER_REPAIR_REJECTED'
+$request.repair_commit=$repairCommit
 $request.release_id='V3-ONETIME-'+('0'*32)
 Must (-not (Test-V3RoutineRebindRequestRepair $request $leaf $nextRepair)) 'OTHER_RELEASE_REJECTED'
 $request.repair_commit=$nextRepair

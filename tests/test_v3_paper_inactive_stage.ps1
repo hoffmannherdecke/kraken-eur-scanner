@@ -38,7 +38,7 @@ param([string]$Mode,[string]$PackageRoot,[string]$ExpectedReleaseCommit,[string]
       [switch]$RoutineNotebookStageFromHandoff,[int]$ChainWaitSeconds,
       [string]$ExpectedPrecommitPlanSha256,[string]$ExpectedAuthorityAdmissionSha256,[string]$CaFile)
 if($dispatchOutcome -ceq 'error'){throw 'V3_FIXTURE_NOTEBOOK_ERROR'}
-if($dispatchOutcome -ceq 'abort'){throw [System.Management.Automation.PipelineStoppedException]::new()}
+if($dispatchOutcome -ceq 'abort'){exit 73}
 [ordered]@{Mode=$Mode;PackageRoot=$PackageRoot;ExpectedReleaseCommit=$ExpectedReleaseCommit;
  RoutineReleaseId=$RoutineReleaseId;RoutineNotebookStageFromHandoff=[bool]$RoutineNotebookStageFromHandoff;
  ChainWaitSeconds=$ChainWaitSeconds;ExpectedPrecommitPlanSha256=$ExpectedPrecommitPlanSha256;
@@ -72,16 +72,14 @@ if($dispatchOutcome -ceq 'abort'){throw [System.Management.Automation.PipelineSt
     throw 'V3_ENTRY_NOTEBOOK_ARGUMENT_BINDING_DRIFT'
    }
   }
-  foreach($dispatchOutcome in @('error','abort')){
-   $caught=$null
-   try{& $dispatch | Out-Null}catch{$caught=$_}
-   if($null -eq $caught -or ($dispatchOutcome -ceq 'error' -and
-      $caught.Exception.Message -cne 'V3_FIXTURE_NOTEBOOK_ERROR') -or
-      ($dispatchOutcome -ceq 'abort' -and
-       $caught.Exception -isnot [System.Management.Automation.PipelineStoppedException])){
-    throw 'V3_ENTRY_NOTEBOOK_FAILURE_NOT_PROPAGATED'
-   }
-  }
+  $dispatchOutcome='error'
+  $caught=$null
+  try{& $dispatch | Out-Null}catch{$caught=$_.Exception.Message}
+  if($caught -cne 'V3_FIXTURE_NOTEBOOK_ERROR'){throw 'V3_ENTRY_NOTEBOOK_FAILURE_NOT_PROPAGATED'}
+  $dispatchOutcome='abort'
+  $null=& $dispatch
+  if($LASTEXITCODE -ne 73){throw 'V3_ENTRY_NOTEBOOK_ABORT_NOT_PROPAGATED'}
+  $global:LASTEXITCODE=0
   $mistralAvailable=$false
   $dispatchOutcome='error'
   $caught=$null
