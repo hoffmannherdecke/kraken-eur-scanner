@@ -205,7 +205,7 @@ if($HandoffTimeoutOnly){
  if($errors.Count){throw ($errors|Out-String)}
  foreach($name in @('Find-V3RoutineNotebookReleaseId','Wait-V3RoutineMarker','Read-V3RoutineSharedBytes',
   'Read-V3RoutineCurrentSelectionBytes','Get-V3RoutineCurrentSelection','Read-V3RoutineSelectedRequest',
-  'Write-V3RoutineCurrentSelectionBytes','Assert-V3RoutineCurrentSelectionSuccessor',
+  'Write-V3RoutineCurrentSelectionBytes','Assert-V3RoutineCurrentSelectionSuccessor','Publish-V3RoutineCurrentSelection',
   'Get-V3RoutineSelectedNotebookRelease','ConvertTo-V3RoutineBytes','Write-V3RoutineNewBytes','Test-V3RoutineRebindRequestRepair')){
   $def=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$false)
   if($null -eq $def){throw "Missing function $name"}
@@ -289,7 +289,7 @@ if($HandoffTimeoutOnly){
   if((Find-V3RoutineNotebookReleaseId $commit 1) -cne $id){throw 'Atomic replacement lost operation'}
   $state=Join-Path $fixture 'State';[void](New-Item -ItemType Directory -Path $state)
   $localSelection=Join-Path $state 'v3-paper-current-operation.json'
-  Write-V3RoutineCurrentSelectionBytes $localSelection $currentBytes
+  Publish-V3RoutineCurrentSelection $state $fixture $share 'PaperSameSeriesStop.request.json' -MigrationOnly
   $old=Get-V3RoutineCurrentSelection $state
   if([string]$old.release_id -cne $id){throw 'Local selection did not persist'}
   # Simulate another operation binding the authority after legacy proof was read.
