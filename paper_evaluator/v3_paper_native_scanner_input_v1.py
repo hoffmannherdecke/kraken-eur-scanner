@@ -8,11 +8,16 @@ import re
 from urllib.parse import urlencode
 
 from market_data.universe import online_eur_universe
-from paper_evaluator.evaluate import http_json, kraken_ticker
+from paper_evaluator.evaluate import (http_json, kraken_ticker, HTTP_JSON_TIMEOUT_SECONDS,
+                                     KRAKEN_PUBLIC_SLOT_WAIT_SECONDS)
 from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence
 from paper_evaluator.v3_p3_ab_five_bounded_research import verified_spot_metadata
 from paper_evaluator.v3_paper_positive_source_entry_v1 import STREAMS, utc
 from paper_evaluator.v3_paper_single_writer_preflight_v1 import plan_writer_preflight
+
+
+PUBLIC_READ_TIMEOUT_SECONDS = 9
+PUBLIC_READ_RESERVE_SECONDS = PUBLIC_READ_TIMEOUT_SECONDS + KRAKEN_PUBLIC_SLOT_WAIT_SECONDS
 
 
 def original_candidate(event: dict, *, observed: datetime, series_started: datetime) -> dict | None:
@@ -68,7 +73,8 @@ def original_candidate(event: dict, *, observed: datetime, series_started: datet
 
 
 def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: datetime,
-                               seen: set[str], attempted: set[str], clock, read_json):
+                               seen: set[str], attempted: set[str], clock, read_json,
+                               before_public_read=lambda seconds: None):
     """At most one new canonical original and one public-only PIT acquisition per cycle."""
     if (not source.is_dir() or any(p.is_symlink() or getattr(p, "is_junction", lambda: False)()
                                   for p in (source, *source.parents))):
@@ -96,7 +102,8 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
         attempted.add(candidate["candidate_id"])
         pair = candidate["pair"]
         clock()
-        asset_pairs = http_json("https://api.kraken.com/0/public/AssetPairs", timeout=9)
+        before_public_read(PUBLIC_READ_RESERVE_SECONDS)
+        asset_pairs = http_json("https://api.kraken.com/0/public/AssetPairs", timeout=PUBLIC_READ_TIMEOUT_SECONDS)
         if asset_pairs.get("error") or not isinstance(asset_pairs.get("result"), dict):
             return None
         matches = [row for row in online_eur_universe(asset_pairs["result"]) if row["symbol"] == pair]
@@ -108,11 +115,13 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
         candidate["altname"] = alt
         candidate["scanner_candidate"]["altname"] = alt
         def load_ohlc(symbol, interval):
+            before_public_read(PUBLIC_READ_RESERVE_SECONDS)
             return http_json("https://api.kraken.com/0/public/OHLC?" + urlencode({
-                "pair": symbol, "interval": interval}), timeout=9)
+                "pair": symbol, "interval": interval}), timeout=PUBLIC_READ_TIMEOUT_SECONDS)
 
         evidence = fetch_public_entry_evidence(alt, pair, clock=clock, loader=load_ohlc)
         clock()
+        before_public_read(HTTP_JSON_TIMEOUT_SECONDS + KRAKEN_PUBLIC_SLOT_WAIT_SECONDS)
         ticker = dict(kraken_ticker(alt), pair=pair, observed_at_utc=clock().isoformat())
         metadata = dict(verified_spot_metadata(alt, pair, ticker), altname=alt)
         snapshot = {"entry_evidence": evidence, "ticker": ticker, "pair_metadata": metadata}

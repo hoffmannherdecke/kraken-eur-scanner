@@ -19,6 +19,8 @@ except ImportError:
 MODEL=os.getenv("OPENAI_MODEL","gpt-6-luna")
 FEE_PCT=0.60
 PROMPT_SCHEMA_VERSION=2
+HTTP_JSON_TIMEOUT_SECONDS=30
+KRAKEN_PUBLIC_SLOT_WAIT_SECONDS=1.5
 
 def utcnow():
     return datetime.now(timezone.utc).isoformat().replace("+00:00","Z")
@@ -175,7 +177,7 @@ def apply_public_tradability_gate(d,current,external,spec):
     })
     return out
 
-def http_json(url, method="GET", headers=None, body=None, timeout=30):
+def http_json(url, method="GET", headers=None, body=None, timeout=HTTP_JSON_TIMEOUT_SECONDS):
     # Only Kraken SPOT public REST shares the MINI-PC request budget.
     # OpenAI model calls and non-Kraken hosts must never consume a slot.
     parts=urllib.parse.urlsplit(url)
@@ -183,7 +185,7 @@ def http_json(url, method="GET", headers=None, body=None, timeout=30):
                  and parts.path.startswith("/0/public/"))
     req=urllib.request.Request(url,data=body,method=method,headers=headers or {})
     if spot_public:
-        reserve_public_request(url,max_wait_seconds=1.5)
+        reserve_public_request(url,max_wait_seconds=KRAKEN_PUBLIC_SLOT_WAIT_SECONDS)
     try:
         with urllib.request.urlopen(req,timeout=timeout) as r:
             payload=json.loads(r.read().decode())

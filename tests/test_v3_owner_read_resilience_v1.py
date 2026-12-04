@@ -178,7 +178,9 @@ class WriterControlFlow(unittest.TestCase):
             def check_deadline(deadline):
                 self.assertIsNone(deadline)
 
-            env = load(LAUNCHER, ["_owner_http_retry_at", "_native_guard_retry_at", "_aftercare_guard_retry_at", "_publish_optional_position_report", "_terminal_writer_failure_detail", "_routine_stop_request_matches", "_run_repeated_paper"],
+            from paper_evaluator.v3_paper_native_scanner_input_v1 import PUBLIC_READ_RESERVE_SECONDS
+            env = load(LAUNCHER, ["_owner_http_retry_at", "_native_guard_retry_at", "_aftercare_guard_retry_at", "_publish_optional_position_report", "_terminal_writer_failure_detail", "_routine_stop_request_matches", "_PositionPriorityDeferred", "_run_repeated_paper"],
+                PUBLIC_READ_RESERVE_SECONDS=PUBLIC_READ_RESERVE_SECONDS,
                 _OriginalhostReadbackHold=ReadbackHold,
                 TransientCloudReadUnavailable=type("CloudRead", (Exception,), {}),
                 TransientCloudReceiptAckUnavailable=type("CloudAck", (Exception,), {}),
