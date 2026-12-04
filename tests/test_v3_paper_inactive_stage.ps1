@@ -769,6 +769,59 @@ $entryPath=Join-Path $repo 'tools/v3-paper-operation.ps1'
 $entryTokens=$null;$entryErrors=$null
 $entryAst=[System.Management.Automation.Language.Parser]::ParseFile($entryPath,[ref]$entryTokens,[ref]$entryErrors)
 if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-String))}
+# Fixed entry source selection and atomic local binding; no native dispatch.
+& {
+ $tokens=$null;$errors=$null
+ $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $repo 'tools/v3-paper-entry.ps1'),[ref]$tokens,[ref]$errors)
+ if(@($errors).Count){throw ('V3_FIXED_ENTRY_PARSE_FAILED '+($errors|Out-String))}
+ foreach($name in @('Get-V3FixedBinding','Get-V3FixedPath','Set-V3FixedBinding')){
+  $fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true)
+  if($null -eq $fn){throw 'V3_FIXED_ENTRY_FUNCTION_MISSING'}
+  . ([scriptblock]::Create($fn.Extent.Text))
+ }
+ $dir=Join-Path ([IO.Path]::GetTempPath()) ('V3-fixed-entry-'+[guid]::NewGuid().ToString('N'))
+ [void](New-Item -ItemType Directory -Path $dir)
+ try{
+  $commit='a'*40;$pin='b'*64
+  $old='package:'+$commit+':'+$pin
+  $next='package:'+('c'*40)+':'+('d'*64)
+  $p=Get-V3FixedBinding $old $dir $false
+  if($p.root -cne (Join-Path $dir ('V3Paper-INACTIVE-'+('a'*12))) -or $p.manifest -cne $pin){throw 'V3_FIXED_ENTRY_NOTEBOOK_PATH_HOLD'}
+  $g=Get-V3FixedBinding ('git:'+$commit) $dir $true
+  if($g.root -cne (Join-Path $dir ('R7-Operator-'+$commit)) -or $g.manifest){throw 'V3_FIXED_ENTRY_CHECKOUT_PATH_HOLD'}
+  foreach($bad in @('UNBOUND',('git:'+$commit),('package:'+$commit+':bad'),('package:../bad:'+$pin))){
+   $rejected=$false
+   try{$null=Get-V3FixedBinding $bad $dir $false}catch{$rejected=$true}
+   if(-not $rejected){throw 'V3_FIXED_ENTRY_UNTRUSTED_PATH_ACCEPTED'}
+  }
+  $path=Join-Path $dir 'R7.ps1'
+  $original='# R7 fixture'+[Environment]::NewLine+'$binding = '''+$old+''''+[Environment]::NewLine+'# rest unchanged'
+  [IO.File]::WriteAllText($path,$original)
+  Set-V3FixedBinding $path $old $next
+  $expected=$original.Replace($old,$next)
+  if([IO.File]::ReadAllText($path) -cne $expected){throw 'V3_FIXED_ENTRY_ATOMIC_BINDING_HOLD'}
+  $rejected=$false
+  try{Set-V3FixedBinding $path $old $next}catch{$rejected=$true}
+  if(-not $rejected -or [IO.File]::ReadAllText($path) -cne $expected){throw 'V3_FIXED_ENTRY_STALE_BINDING_ACCEPTED'}
+ }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
+ $gate=$entryAst.Find({param($n) $n -is [Management.Automation.Language.IfStatementAst] -and
+  $n.Extent.Text.Contains("throw 'V3_ENTRY_STABLE_NEW_SOURCE_REQUIRED'") -and
+  $n.Clauses[0].Item1.Extent.Text.StartsWith('$StableRefresh -and')
+ },$true)
+ if($null -eq $gate){throw 'V3_FIXED_ENTRY_NATIVE_REFRESH_GATE_MISSING'}
+ $check=[scriptblock]::Create($gate.Extent.Text)
+ $StableRefresh=$true;$Mode='Update';$ReleaseId='';$PrecommitSha256='';$ResolvedContinuation=$false
+ $signal=$false
+ try{& $check}catch{if($_.Exception.Message -cne 'V3_ENTRY_STABLE_NEW_SOURCE_REQUIRED'){throw};$signal=$true}
+ if(-not $signal){throw 'V3_FIXED_ENTRY_NEW_UPDATE_GATE_HOLD'}
+ $ReleaseId='V3-ONETIME-'+('a'*32);& $check
+ $ReleaseId='';$PrecommitSha256='b'*64;& $check
+ $PrecommitSha256='';$ResolvedContinuation=$true;& $check
+ $ResolvedContinuation=$false;$Mode='Resume';& $check
+ $Mode='Stop';& $check
+ $Mode='Update';$StableRefresh=$false;& $check
+}
+
 # The installed operator's source is an artifact, not a 64 KiB approval.
 # Exercise its actual pin check with the real bounded local reader.
 & {

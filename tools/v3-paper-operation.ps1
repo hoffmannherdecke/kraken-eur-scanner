@@ -5,7 +5,8 @@ param(
  [Parameter(Mandatory=$true)][ValidateSet('Start','Stop','Restart','Install','Reinstall','Update','Parameters','Resume','Restore','Rollback','Notebook','RepairObserver','InstallStatusSync','UninstallStatusSync','InstallRuntimeSupervisor')][string]$Mode,
  [string]$ParameterContractJson,
  [string]$CaFile,
- [switch]$RollbackReadOnly
+ [switch]$RollbackReadOnly,
+ [switch]$StableRefresh
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -1226,6 +1227,12 @@ $hb=Get-Content -LiteralPath (Join-Path $trading 'State\v3-paper-single-writer-h
 $series=[string]$hb.series_id
 Need ($series -cmatch '^PAPER-V3-[0-9]{8}T[0-9]{6}Z$') 'V3_ENTRY_ORIGINAL_SERIES_REQUIRED'
 Need ([string]$task.State -cin @('Running','Ready','Disabled')) 'V3_ENTRY_NATIVE_PREDECESSOR_STATE_HOLD'
+# The fixed entry may acquire a new reviewed source only here, after the
+# existing native selection has handled any unfinished operation.
+if($StableRefresh -and $Mode -ceq 'Update' -and -not $ReleaseId -and
+   -not $PrecommitSha256 -and -not $ResolvedContinuation){
+ throw 'V3_ENTRY_STABLE_NEW_SOURCE_REQUIRED'
+}
 if(-not (Test-Path -LiteralPath $stage)){
  Need (-not $installed) 'V3_ENTRY_INSTALLED_PACKAGE_MISSING'
  & (Join-Path $source 'tools/stage-minipc-v3-paper-inactive.ps1') -SourceRoot $source -ExpectedSourceSha $ReleaseCommit -TradingRoot $trading -Stage -CanonicalGitBytes -RoutineSeriesId $series
