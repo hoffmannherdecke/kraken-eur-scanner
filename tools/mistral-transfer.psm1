@@ -6,7 +6,7 @@ function Get-MistralTransferRoot {
  [CmdletBinding()]
  param([Parameter(Mandatory=$true)][ValidateSet('MiniPc','Notebook')][string]$Role,
        [string]$RelativeDirectory='')
- $root=if($Role -ceq 'MiniPc'){'D:\'}else{'\\192.168.178.179\Mistral_450'}
+ $root=if($Role -ceq 'MiniPc'){'D:\'}else{'M:\'}
  if($RelativeDirectory) {
   if([IO.Path]::IsPathRooted($RelativeDirectory) -or
      $RelativeDirectory -match '(^|[\\/])\.\.([\\/]|$)' -or
