@@ -28,8 +28,9 @@ function Read-V3SameSeriesTradingBytes([string]$Path,[int]$Limit=65536) {
 function Get-V3SameSeriesWriterProcesses {
  Get-V3PaperNativeWriterProcesses
 }
-function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped,[switch]$AlreadyFailed,$Heartbeat=$null,[ref]$LiveIdentity=$null) {
+function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped,[switch]$AlreadyFailed,$Heartbeat=$null,[switch]$IncludeLiveIdentity) {
  if($Stopped -and $AlreadyFailed){throw 'V3_REBIND_STOP_MODE_HOLD'}
+ $identity=$null
  Assert-V3PaperTaskPins $OldContext.plan -AllowDisabledIntake -AllowRunningWriter:(-not $Stopped)
  Assert-V3PaperProcesses $OldContext.plan -Absent
  Assert-V3PaperNoCompetingTasks
@@ -65,8 +66,8 @@ function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped,[switch]$Alr
   if($null -eq $Heartbeat){$Heartbeat=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')}
   $identity=Get-V3PaperLiveWriterIdentity $writer.Actions[0] $Heartbeat $OldContext.plan ([string]$OldContext.commit) ([string]$Plan.previous_runtime_approval_sha256) $null
   if($null -eq $identity){throw 'V3_REBIND_RUNNING_WRITER_IDENTITY_HOLD'}
-  if($null -ne $LiveIdentity){$LiveIdentity.Value=$identity}
  }
+ if($IncludeLiveIdentity){return [pscustomobject]@{task=$writer;identity=$identity}}
  return $writer
 }
 # Historical HOLD is evidence, never authority or current health.
@@ -748,8 +749,8 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
    $task=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'
    $continuingIdle=$continuing -and $task.State -ceq 'Ready'
    $continuingDisabled=$continuing -and $task.State -ceq 'Disabled'
-   $identity=$null
-   $writer=Assert-V3SameSeriesHost $ctx $plan -AlreadyFailed:((($failedMode -and -not $reuseStop) -or $continuingIdle) -and -not $continuingDisabled) -Stopped:($failedActivation -or $reuseStop -or $continuingDisabled) -Heartbeat $hb -LiveIdentity ([ref]$identity)
+   $hostState=Assert-V3SameSeriesHost $ctx $plan -AlreadyFailed:((($failedMode -and -not $reuseStop) -or $continuingIdle) -and -not $continuingDisabled) -Stopped:($failedActivation -or $reuseStop -or $continuingDisabled) -Heartbeat $hb -IncludeLiveIdentity
+   $writer=$hostState.task;$identity=$hostState.identity
    if($failedActivation){Assert-V3SameSeriesFailedActivation $ctx $plan $t $reader $PackageRoot $writer}
    if($failedMode){Assert-V3SameSeriesFailedPredecessor $plan $t $writer $hbRaw -Stopped:($reuseStop -or $continuingDisabled)}
    Assert-V3PaperDeadline $ctx
