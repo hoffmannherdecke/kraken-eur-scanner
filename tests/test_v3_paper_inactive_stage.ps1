@@ -93,8 +93,45 @@ if($dispatchOutcome -ceq 'abort'){exit 73}
  }
 }
 }
+function Test-V3TerminalForwardContinuation {
+ $tokens=$null; $errors=$null
+ $entryAst=[System.Management.Automation.Language.Parser]::ParseFile(
+  (Join-Path $repo 'tools/v3-paper-operation.ps1'),[ref]$tokens,[ref]$errors)
+ if($errors.Count){throw ($errors|Out-String)}
+ $branch=$entryAst.Find({param($n)
+  $n -is [Management.Automation.Language.IfStatementAst] -and
+  $n.Clauses[0].Item1.Extent.Text.StartsWith('-not $committed -and $stop.value.PSObject.Properties')
+ },$true)
+ if($null -eq $branch){throw 'Missing terminal forward continuation'}
+ $dispatch=[scriptblock]::Create($branch.Extent.Text)
+ $resolutionPassword=[Security.SecureString]::new()
+ try{
+  $calls=[Collections.Generic.List[string]]::new()
+  function Invoke-V3EntryOperation([string]$Mode,[Security.SecureString]$ContinuationPassword){
+   if(-not [object]::ReferenceEquals($resolutionPassword,$ContinuationPassword)){
+    throw 'Forward continuation lost the existing credential'
+   }
+   $calls.Add($Mode)
+  }
+  foreach($sample in @(
+   @{Committed=$false;Failed=$true;Expected='Update'},
+   @{Committed=$true;Failed=$true;Expected=''},
+   @{Committed=$false;Failed=$false;Expected=''}
+  )){
+   $calls.Clear()
+   $committed=$sample.Committed
+   $stop=[pscustomobject]@{value=[pscustomobject]@{failed_writer_no_restart=$sample.Failed}}
+   & $dispatch
+   $actual=$calls -join '|'
+   if($actual -cne $sample.Expected){
+    throw ('Wrong continuation for committed='+$committed+' and failed='+$sample.Failed+': '+$actual)
+   }
+  }
+ }finally{$resolutionPassword.Dispose()}
+}
 if($HandoffTimeoutOnly){
  Test-V3NotebookDispatch
+ Test-V3TerminalForwardContinuation
  $ErrorActionPreference='Stop'
  $tokens=$null; $errors=$null
  $ast=[System.Management.Automation.Language.Parser]::ParseFile(
@@ -268,11 +305,15 @@ function Test-V3RebindResumeDispatch($EntryAst) {
   $n.Clauses[0].Item1.Extent.Text -ceq '$pending.commit -cne $ReleaseCommit'
  },$true)
  if(-not $branch){throw 'Resume recovery branch missing'}
- $tail=@($branch.Clauses[0].Item2.Statements | Where-Object {
+ $resolutionBlock=$branch.Clauses[0].Item2.Statements | Where-Object {
+  $_ -is [Management.Automation.Language.TryStatementAst] -and
+  $_.Extent.Text.Contains('$resolutionPassword.Dispose()')
+ }
+ $tail=@($resolutionBlock.Body.Statements | Where-Object {
   $_.Extent.Text.StartsWith('$committed=[string]$result.kind')
  })
  if($tail.Count -ne 1){throw 'Resume recovery dispatch missing'}
- $statements=@($branch.Clauses[0].Item2.Statements | Where-Object {$_.Extent.StartOffset -ge $tail[0].Extent.StartOffset})
+ $statements=@($resolutionBlock.Body.Statements | Where-Object {$_.Extent.StartOffset -ge $tail[0].Extent.StartOffset})
  # This fixture substitutes the signed I/O and native host operations. The
  # real module reload is exercised separately in a fresh Windows process.
  $dispatchStatements=@($statements.Extent.Text -join [Environment]::NewLine)
@@ -308,7 +349,10 @@ function Test-V3RebindResumeDispatch($EntryAst) {
   [pscustomobject]@{mode=$phase;plan_json='plan';runtime_spec_json='spec';approval_json='approval';
    approval_cms='cms';reader_json='reader';reader_cms='reader.cms'}
  }
- foreach($case in @('NOT_EXECUTED','COMMITTED','UNVERIFIED','INTERRUPTED_AFTER_PREPARE')){
+ $resolutionPassword=$null
+ function Invoke-V3EntryOperation([string]$Mode,[Security.SecureString]$ContinuationPassword){$fixture.invoked.Add($Mode)}
+ foreach($case in @('NOT_EXECUTED','FAILED_PREDECESSOR','COMMITTED','UNVERIFIED','INTERRUPTED_AFTER_PREPARE')){
+  $stop=[pscustomobject]@{value=[pscustomobject]@{failed_writer_no_restart=($case -ceq 'FAILED_PREDECESSOR')}}
   $prepared=$case -ceq 'INTERRUPTED_AFTER_PREPARE'
   $successor=$case -cin @('COMMITTED','INTERRUPTED_AFTER_PREPARE')
   $context=[pscustomobject]@{local=$PSScriptRoot;readerpin=('f'*64);chain=@{phases=$rows}}
@@ -324,11 +368,16 @@ function Test-V3RebindResumeDispatch($EntryAst) {
   try{& $dispatch | Out-Null}catch{$failure=$_.Exception.Message}
   $expected=switch($case){
    'NOT_EXECUTED' {'PaperSameSeriesRestore'}
+   'FAILED_PREDECESSOR' {'Update'}
    'COMMITTED' {'PaperSameSeriesPrepareStart|PaperActivate'}
    'INTERRUPTED_AFTER_PREPARE' {'PaperActivate'}
    'UNVERIFIED' {''}
   }
-  $expectedRequests=if($case -ceq 'UNVERIFIED'){'PaperSameSeriesRestore'}else{$expected}
+  $expectedRequests=switch($case){
+   'UNVERIFIED' {'PaperSameSeriesRestore'}
+   'FAILED_PREDECESSOR' {''}
+   default {$expected}
+  }
   if(($fixture.invoked -join '|') -cne $expected -or
      ($fixture.requested -join '|') -cne $expectedRequests -or
      $fixture.observations -ne [int]($successor) -or

@@ -99,7 +99,7 @@ if($Mode -cin @('Install','Reinstall')){
  if($writer.Count -eq 1){$Mode='Update'}
  else{throw 'V3_ENTRY_EXISTING_WRITER_REQUIRED'}
 }
-function Invoke-V3EntryOperation([string]$Mode,[string]$ReleaseId=''){
+function Invoke-V3EntryOperation([string]$Mode,[string]$ReleaseId='', [Security.SecureString]$ContinuationPassword){
 $Phase=$PrecommitSha256=$AdmissionSha256=$AdmissionJson=$ApprovalJson=$ApprovalCms=$PaperPlanJson=$RuntimeSpecJson=$HostReceiptJson=$HostReceiptCms=''
 $repairCommit=$script:ReleaseCommit
 $ReleaseCommit=$repairCommit
@@ -148,6 +148,7 @@ if($Mode -ceq 'Resume' -and (-not $ReleaseId -or
  if($interrupted.Count -eq 1){
   $pending=$interrupted[0]
   $ReleaseId=[string]$pending.id
+  Write-Host ('MINIPC: Setze Vorgang '+$ReleaseId+' fort und pruefe vorhandene Belege.')
   if($pending.precas -and $pending.commit -cne $ReleaseCommit){
    $ReleaseCommit=[string]$pending.commit
    $stage=Join-Path $staging ('V3Paper-INACTIVE-'+$ReleaseCommit.Substring(0,12))
@@ -217,10 +218,7 @@ if($Mode -ceq 'Resume' -and (-not $ReleaseId -or
     ([regex]::Matches($sql,[regex]::Escape($inactive))).Count -eq 1) 'V3_ENTRY_RESUME_MIGRATION_SOURCE_HOLD'
    $sql=$sql.Substring($outerBegin.Length,$sql.Length-$outerBegin.Length-7).Replace($inactive,'-- Existing operation and repair package verified by Resume.')
    $transitionB64=[Convert]::ToBase64String($original.transition)
-   $definition=[regex]::Matches($sql,'(?s)AS [$]rebind[$](?<body>.*?)END [$]rebind[$];')
-   Need ($definition.Count -eq 1) 'V3_ENTRY_RESUME_REBIND_DEFINITION_HOLD'
-   $rebindBody=$definition[0].Groups['body'].Value.Replace([string][char]13,'')+'END '
-   $rebindBodyPin=Get-V3ReleaseSha256 ([Text.Encoding]::UTF8.GetBytes($rebindBody))
+   $rebindBodyPin=Get-V3RoutineRebindRepairBodySha256 $sql
    $sql=@"
 BEGIN;
 SET LOCAL v3_same_series.scope='V3_PAPER_SAME_SERIES_INSTALL';
@@ -237,6 +235,8 @@ COMMIT;
     $projectCa=Join-Path $env:USERPROFILE 'Downloads\prod-ca-2021.crt'
     if(Test-Path -LiteralPath $projectCa -PathType Leaf -ErrorAction Stop){$CaFile=$projectCa}
    }
+   $resolutionPassword=$null
+   try{
    $mutex=[Threading.Mutex]::new($false,'Global\V3Pr661OriginalhostOneShotOperator')
    $held=$false
    try{
@@ -267,9 +267,9 @@ COMMIT;
     if($priorResult.Count){
      $result=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $priorResult[0])
     }else{
-     $password=Read-Host 'Bestehendes Postgres-Passwort (wird nicht gespeichert)' -AsSecureString
-     try{$wire=Invoke-V3ReleasePg -Sql $sql -Password $password -Ca $CaFile}
-     finally{$password.Dispose()}
+     $resolutionPassword=Read-Host 'Bestehendes Postgres-Passwort (wird nicht gespeichert)' -AsSecureString
+     Write-Host 'MINIPC: Klaere den gespeicherten Rebind-Versuch in PostgreSQL. Bitte warten.'
+     $wire=Invoke-V3ReleasePg -Sql $sql -Password $resolutionPassword -Ca $CaFile
      $result=Read-V3ReleaseJson -ObjectScopedKeys ([Text.Encoding]::UTF8.GetBytes($wire))
     }
     Need ([string]$result.kind -cin @('V3_SAME_SERIES_RUNTIME_REBIND_V1','V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1') -and
@@ -304,6 +304,15 @@ COMMIT;
    }
    $committed=[string]$result.kind -ceq 'V3_SAME_SERIES_RUNTIME_REBIND_V1'
    $outcome=if($committed){'COMMITTED'}else{'NOT_EXECUTED'}
+   Write-Host ('MINIPC: Rebind-Ergebnis geprueft: '+$outcome)
+   if(-not $committed -and $stop.value.PSObject.Properties['failed_writer_no_restart'] -and
+      $stop.value.failed_writer_no_restart){
+    # The bound STOP forbids restarting the failed predecessor. Update
+    # verifies the same STOP and obtains independent terminal audit evidence.
+    Write-Host 'MINIPC: Alter Versuch geschlossen. Bereite den neuen Uebergang mit dem vorhandenen STOP vor.'
+    Invoke-V3EntryOperation Update -ContinuationPassword $resolutionPassword
+    return
+   }
    Set-V3RoutineField $context 'rebind_resolution' ([pscustomobject]@{
     release_id=$ReleaseId;outcome=$outcome;repair_commit=$ReleaseCommit;hold_pins=[pscustomobject]$holdPins;
     transition_sha256=$result.transition_sha256;approval_sha256=$result.approval_sha256;
@@ -333,13 +342,19 @@ COMMIT;
      AuthorityAdmissionJson=(Join-Path $context.local 'authority-admission.json');ExpectedAuthorityAdmissionSha256=$admissionPin;
      PaperPlanJson=$row.plan_json;RuntimeSpecJson=$row.runtime_spec_json;ApprovalJson=$row.approval_json;
      ApprovalCms=$row.approval_cms;HostReceiptJson=$row.reader_json;HostReceiptCms=$row.reader_cms}
+    Write-Host ('MINIPC: Fuehre '+$row.mode+' aus. Bitte warten.')
     $output=Invoke-V3OneTimePaperRelease @phaseInputs
     Microsoft.PowerShell.Core\Import-Module -Name $authorizationModulePath -Scope Local -ErrorAction Stop
     if($committed){Publish-V3RoutineOriginalReceipt $context $row.mode $output}
+    Write-Host ('MINIPC: '+$row.mode+' abgeschlossen.')
     $output | ConvertTo-Json -Depth 24 -Compress
    }
-   if($committed){Publish-V3RoutineOperationObservation $context $output @() | ConvertTo-Json -Depth 24 -Compress}
+   if($committed){
+    Write-Host 'MINIPC: Erfasse Writer-Heartbeat und Cloud-ACK.'
+    Publish-V3RoutineOperationObservation $context $output @() | ConvertTo-Json -Depth 24 -Compress
+   }
    return
+   }finally{if($null -ne $resolutionPassword){$resolutionPassword.Dispose()}}
   }
  }else{
   # A prepared, unstarted update already has the required identity and pin.
@@ -516,9 +531,12 @@ SET LOCAL v3_same_series.predecessor_reader_sha256='$($context.pre.reader_defini
 $($readerBlock[0].Value)
 COMMIT;
 "@
+     Write-Host 'MINIPC: Pruefe und aktualisiere bei Bedarf den PostgreSQL-Reader. Bitte warten.'
      try{$null=Invoke-V3ReleasePg -Sql $readerSql -Password $readerRepairPassword -Ca $CaFile}
      catch{$readerRepairPassword.Dispose();throw}
+     Write-Host 'MINIPC: PostgreSQL-Reader ist einsatzbereit.'
     }
+    Write-Host 'MINIPC: STOP und Writer-Zustand geprueft. Pruefe die vorhandene Notebook-Uebergabe.'
     $historicalHoldPins=[ordered]@{}
     foreach($holdLeaf in @('minipc.hold.json','notebook.hold.json')){
      if(Test-Path -LiteralPath (Join-Path $share $holdLeaf) -PathType Leaf){
@@ -564,10 +582,12 @@ COMMIT;
       Need (Test-V3RoutineRebindRequestRepair $published $requestLeaf $repairCommit) 'V3_ENTRY_RESUME_REBIND_REQUEST_BINDING_HOLD'
       $requestRecord.repair_commit=[string]$published.repair_commit
       Need ((Get-V3ReleaseSha256 $requestBytes) -ceq (Get-V3ReleaseSha256 (ConvertTo-V3RoutineBytes $requestRecord))) 'V3_ENTRY_RESUME_REBIND_REQUEST_BINDING_HOLD'
+      Write-Host ('MINIPC: Verwende vorhandene Notebook-Anforderung fuer '+$ReleaseId+'.')
      }else{
       $requestBytes=ConvertTo-V3RoutineBytes $requestRecord
       Need (-not (Test-Path -LiteralPath ($prefix+'.cas.attempted.json'))) 'V3_ENTRY_RESUME_RESOLUTION_STATE_CHANGED_HOLD'
       Write-V3RoutineNewBytes $requestPath $requestBytes
+      Write-Host ('MINIPC: Notebook-Anforderung fuer '+$ReleaseId+' bereitgestellt.')
      }
      $responseLeaf=$refreshStem+'.ready.json'
      # This local context can only receive the exact Notebook response.
@@ -576,6 +596,7 @@ COMMIT;
       share=$context.share;ready_leaf=$responseLeaf;release_id=$ReleaseId;
       request_sha256=(Get-V3ReleaseSha256 $requestBytes);hold_pins=[pscustomobject]$historicalHoldPins}
      $responseBytes=Wait-V3RoutineMarker $context.share $responseLeaf $WaitSeconds $null $null $preCasNotebookRequest -AsBytes
+     Write-Host 'MINIPC: Notebook-Antwort erhalten. Pruefe Signatur und Cloud-Zustand.'
      $ready=Read-V3ReleaseJson -ObjectScopedKeys $responseBytes
      Need ([string]$ready.release_id -ceq $ReleaseId -and [string]$ready.mode -ceq $modeName -and
       [string]$ready.request_sha256 -ceq (Get-V3ReleaseSha256 $requestBytes)) 'V3_ENTRY_RESUME_REBIND_RESPONSE_BINDING_HOLD'
@@ -616,6 +637,7 @@ COMMIT;
      $row=@{mode=$modeName;approval_json=$paths.ApprovalJson;approval_cms=$paths.ApprovalCms;
       reader_json=$paths.HostReceiptJson;reader_cms=$paths.HostReceiptCms}
      Copy-V3RoutineSignedPhase $context.share $local $ReleaseId $row $ready $address
+     Write-Host 'MINIPC: Notebook-Nachweise geprueft und uebernommen.'
      $missingPhase=@($paths.Values | Where-Object {-not (Test-Path -LiteralPath $_ -PathType Leaf)})
     }
    }
@@ -1089,6 +1111,7 @@ if($routes.ContainsKey($Mode)){
   $handoff=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share 'handoff.ready.json' 16384)
   Need ([string]$handoff.release_id -ceq $resumeId -and [string]$handoff.release_commit -ceq $ReleaseCommit -and
    [string]$handoff.admission_sha256 -ceq $AdmissionSha256) 'V3_ENTRY_RESUME_HANDOFF_IDENTITY_HOLD'
+  Write-Host ('MINIPC: Fuehre '+$nativeMode+' aus. Bitte warten.')
   $repairContext=Get-Variable -Name 'V3NativeReaderRepair' -ValueOnly -ErrorAction SilentlyContinue
   if($nativeMode -ceq 'PaperSameSeriesRebind' -and $null -ne $repairContext){
    if($null -ne $readerRepairPassword){$params.PostgresPassword=$readerRepairPassword}
@@ -1106,6 +1129,7 @@ if($routes.ContainsKey($Mode)){
    PaperActivate='V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1'}[$nativeMode]
   Need ([string]$result.kind -ceq $expectedKind) 'V3_CHAIN_NATIVE_RESULT_HOLD'
   Publish-V3RoutineOriginalReceipt @{id=$resumeId;share=$share} $nativeMode $result
+  Write-Host ('MINIPC: '+$nativeMode+' abgeschlossen.')
   $wire[0]
   if($nativeMode -cne 'PaperActivate'){
    Invoke-V3EntryOperation Resume $resumeId
@@ -1143,6 +1167,7 @@ if(-not $ReleaseId){$ReleaseId='V3-ONETIME-'+[guid]::NewGuid().ToString('N')}
 Write-Host ('Gemeinsamer Vorgang / Notebook ReleaseId: '+$ReleaseId)
 $params=@{Mode='PaperRoutineUpdate';PackageRoot=$stage;ExpectedReleaseCommit=$ReleaseCommit;RoutineReleaseId=$ReleaseId;ChainWaitSeconds=$WaitSeconds}
 if($PrecommitSha256){$params.ExpectedPrecommitPlanSha256=$PrecommitSha256}
+if($null -ne $ContinuationPassword){$params.PostgresPassword=$ContinuationPassword}
 if($CaFile){$params.CaFile=$CaFile}
 & $operator @params
 }
