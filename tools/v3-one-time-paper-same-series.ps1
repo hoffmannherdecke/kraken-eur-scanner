@@ -2561,7 +2561,7 @@ function Invoke-V3RoutineNotebook($C,[string]$Ca) {
  $cloudObservation=Publish-V3RoutinePostActivationReader $C $readerPath $dir $Ca
  if($cloudObservation -ceq 'CURRENT_SIGNED_CLOUD_IDENTITY'){
   try{Set-V3RoutineFixedEntry (Join-Path (Join-Path $env:USERPROFILE 'Downloads') ('V3Paper-INACTIVE-'+$C.commit.Substring(0,12))) $C.inventory ([string]$C.transition.next.manifest_sha256)}
-  catch{Write-Warning 'V3_ENTRY_INSTALL_READBACK_PENDING_NO_REPLAY'}
+  catch{Write-Warning 'V3_ENTRY_INSTALL_READBACK_PENDING_NO_REPLAY' -WarningAction Continue}
  }
  return @{kind='V3_PAPER_ROUTINE_NOTEBOOK_HANDOFF_RETURNED_V1';release_id=$C.id;native_start_readback=$done;cloud_observation_status=$cloudObservation;paper_operational_claimed=$false}
 }
