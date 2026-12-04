@@ -167,7 +167,7 @@ function Get-V3EntryBoundStage($Current,[string]$TradingRoot) {
  Need ([string]$identity.repo_sha -ceq $commit -and [string]$identity.code_identity.source_manifest_sha256 -ceq (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $manifest 131072))) 'V3_ENTRY_EXISTING_STAGE_EVIDENCE_HOLD'
  # Only bootstrap code is checked here. The selected installed operator
  # validates its existing complete stage and all original signed phases.
- Assert-V3EntryGitSourcePins $repo $commit $root @('tools/v3-paper-operation.ps1','tools/v3-one-time-release-authorization.psm1','tools/v3-one-time-paper-same-series.ps1')
+ Assert-V3EntryGitSourcePins $repo $commit $root @('tools/v3-paper-operation.ps1','tools/v3-one-time-release-authorization.psm1','tools/v3-one-time-paper-same-series.ps1','tools/v3-one-time-paper-release.ps1','tools/v3-one-time-release.ps1')
  return (Join-Path $root 'tools/v3-paper-operation.ps1')
 }
 function Invoke-V3EntryOperation([string]$Mode,[string]$ReleaseId='', [Security.SecureString]$ContinuationPassword,[switch]$ResolvedContinuation,[string]$RecoveryIntent=''){
