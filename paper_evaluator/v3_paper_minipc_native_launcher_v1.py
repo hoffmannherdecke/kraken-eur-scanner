@@ -2040,7 +2040,7 @@ def _originalhost_native_diagnostics(stderr):
         elif key == "aftercare_diagnostic":
             allowed = {"READY", "RESTART_WAIT", "HISTORICAL_DELAY", "UNKNOWN",
                        "IDENTITY_HOLD", "TASK_STATE_HOLD", "HEARTBEAT_HOLD",
-                       "TIME_HOLD", "RESTART_EVIDENCE_EXPIRED"}
+                       "TIME_HOLD", "RESTART_EVIDENCE_EXPIRED", "HEARTBEAT_WAIT"}
             if (set(obj) != {"lifecycle", "cloudsync"}
                     or not all(isinstance(v, str) and v in allowed for v in obj.values())):
                 continue
@@ -2104,7 +2104,7 @@ def _native_guard_retry_at(exc, now, attempt):
 
 
 def _aftercare_guard_retry_at(exc, now, attempt):
-    """Retry only an isolated, evidenced restart attempt; never authorize a phase."""
+    """Retry only isolated, evidenced aftercare recovery; never authorize a phase."""
     if (type(exc) is not _OriginalhostReadbackHold
             or exc.detail.get("category") != "POWERSHELL_REPORTED_FIXED_CODE"
             or exc.detail.get("reported_code") != "V3_PAPER_ACTUAL_NATIVE_TASK_PROCESS_SOURCE_HOLD"
@@ -2119,8 +2119,8 @@ def _aftercare_guard_retry_at(exc, now, attempt):
             or guard.get("failed_checks") != ["AFTERCARE_READY"]
             or guard.get("read_failure") is not None
             or not isinstance(diag, dict) or set(diag) != {"lifecycle", "cloudsync"}
-            or not all(v in ("READY", "RESTART_WAIT") for v in diag.values())
-            or "RESTART_WAIT" not in diag.values()):
+            or not all(v in ("READY", "RESTART_WAIT", "HEARTBEAT_WAIT") for v in diag.values())
+            or not any(v in ("RESTART_WAIT", "HEARTBEAT_WAIT") for v in diag.values())):
         return None
     return now + timedelta(seconds=(5, 15, 30, 45)[attempt])
 

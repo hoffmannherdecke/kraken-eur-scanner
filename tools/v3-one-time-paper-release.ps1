@@ -458,7 +458,7 @@ function Test-V3PaperHistoricalAftercareDelayOnHost($Observed,[string]$Successor
 # Read-only classification: never grants phase authority or changes a task.
 # A recent scheduler start after a valid prior healthy heartbeat establishes a
 # restart attempt. Only the full subsequent readback may establish recovery.
-function Get-V3PaperAftercareRestartDiagnostic($Observed,$Lifecycle,$CloudSync,[string]$Successor,[datetimeoffset]$Now) {
+function Get-V3PaperAftercareRestartDiagnostic($Observed,$Lifecycle,$CloudSync,[string]$Successor,[datetimeoffset]$Now,[datetimeoffset]$NotBefore=[datetimeoffset]::MinValue) {
  $out=[ordered]@{lifecycle='UNKNOWN';cloudsync='UNKNOWN'}
  $roles=[ordered]@{lifecycle='CryptoMiniPC-V2R4PaperLifecycle';cloudsync='CryptoMiniPC-V2R4PaperCloudSync'}
  $rows=@($Observed.physical_v2r4_paper_task_readback|Where-Object {$_.task_name -cin @($roles.Values)})
@@ -477,16 +477,28 @@ function Get-V3PaperAftercareRestartDiagnostic($Observed,$Lifecycle,$CloudSync,[
    $out[$role]='TASK_STATE_HOLD'
    if([string]$row.state -cnotin @('Running','Ready','Queued')){continue}
    $out[$role]='HEARTBEAT_HOLD'
-   if($null -eq $hb -or $hb.schema_version -ne 1 -or [string]$hb.status -cne 'HEALTHY' -or
+   if($null -eq $hb -or $hb.schema_version -ne 1 -or
       $hb.paper_only -isnot [bool] -or -not $hb.paper_only -or
       $hb.order_api -isnot [bool] -or $hb.order_api -or
       $hb.real_money_actions -isnot [bool] -or $hb.real_money_actions){continue}
+   $degraded=$false
    if($role -ceq 'lifecycle'){
     if([string]$hb.kind -cne 'V2R4_PAPER_LIFECYCLE_HEARTBEAT_V1' -or
-       $null -eq $hb.errors -or @($hb.errors).Count -ne 0 -or
+       $hb.errors -isnot [array] -or $hb.ran -isnot [array]){continue}
+    $expectedRan=@('paper_followup.py','paper_position_tracker.py','recheck_reconciliation')
+    if([string]$hb.status -ceq 'DEGRADED'){
+     # A valid, current Paper-only lifecycle error can request a READ-ONLY
+     # recheck, never grant permission to execute a Writer phase.
+     if(@($hb.errors).Count -lt 1 -or @($hb.errors).Count -gt 10 -or
+        @($hb.errors|Where-Object {$_ -isnot [string] -or [string]::IsNullOrWhiteSpace($_)}).Count -or
+        @($hb.ran|Where-Object {$_ -cnotin $expectedRan}).Count -or
+        @($hb.ran|Sort-Object -Unique).Count -ne @($hb.ran).Count){continue}
+     $degraded=$true
+    }elseif([string]$hb.status -cne 'HEALTHY' -or @($hb.errors).Count -ne 0 -or
        (@($hb.ran|Sort-Object)-join '|') -cne 'paper_followup.py|paper_position_tracker.py|recheck_reconciliation'){continue}
    }else{
     if([string]$hb.kind -cne 'V2R4_PAPER_CLOUD_SYNC_HEARTBEAT_V1' -or
+       [string]$hb.status -cne 'HEALTHY' -or
        [string]$hb.mode -cne 'CLOSED_ORIGINAL_AFTERCARE' -or
        [string]$hb.series_id -cne 'PAPER-V2R4-20261009T110135Z' -or
        [string]$hb.successor_series_id -cne $Successor){continue}
@@ -498,8 +510,9 @@ function Get-V3PaperAftercareRestartDiagnostic($Observed,$Lifecycle,$CloudSync,[
    $started=[datetimeoffset]::Parse([string]$row.last_run_utc)
    $age=($Now-$checked).TotalSeconds
    $restartAge=($Now-$started).TotalSeconds
-   if($age -lt -30 -or $restartAge -lt 0){continue}
+   if($age -lt -30 -or $restartAge -lt 0 -or $checked -le $NotBefore){continue}
    if($checked -lt $started){
+    if($degraded){$out[$role]='HEARTBEAT_HOLD';continue}
     # Do not accept the previous process's heartbeat as current health.
     # A recent, exact-task restart attempt permits waiting only, not a phase.
     # The historical heartbeat may be older than one reporting interval;
@@ -512,17 +525,23 @@ function Get-V3PaperAftercareRestartDiagnostic($Observed,$Lifecycle,$CloudSync,[
    $out[$role]='TASK_STATE_HOLD'
    if([string]$row.state -cne 'Running'){continue}
    $out[$role]='HEARTBEAT_HOLD'
-   if($age -le 180 -and $row.heartbeat_fresh_for_role -eq $true){$out[$role]='READY'}
-   elseif($age -gt 180 -and $row.heartbeat_fresh_for_role -eq $false){$out[$role]='HISTORICAL_DELAY'}
+   if($age -le 180 -and $degraded){$out[$role]='HEARTBEAT_WAIT'}
+   elseif(-not $degraded -and $age -le 180 -and $row.heartbeat_fresh_for_role -eq $true){$out[$role]='READY'}
+   elseif(-not $degraded -and $age -gt 180 -and $row.heartbeat_fresh_for_role -eq $false){$out[$role]='HISTORICAL_DELAY'}
+   elseif(-not $degraded -and $age -le 180 -and $row.heartbeat_fresh_for_role -eq $false){
+    # Two independently read heartbeat snapshots may straddle a refresh.
+    # Retry the complete original observer, not a cached positive decision.
+    $out[$role]='HEARTBEAT_WAIT'
+   }
   }catch{$out[$role]='UNKNOWN'}
  }
  return [pscustomobject]$out
 }
-function Get-V3PaperAftercareRestartDiagnosticOnHost($Observed,[string]$Successor) {
+function Get-V3PaperAftercareRestartDiagnosticOnHost($Observed,[string]$Successor,[datetimeoffset]$NotBefore=[datetimeoffset]::MinValue) {
  $life=$null;$sync=$null
  try{$life=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v2r4-paper-lifecycle-heartbeat.json' 131072)}catch{}
  try{$sync=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v2r4-paper-cloud-sync-heartbeat.json' 131072)}catch{}
- Get-V3PaperAftercareRestartDiagnostic $Observed $life $sync $Successor ([datetimeoffset]::UtcNow)
+ Get-V3PaperAftercareRestartDiagnostic $Observed $life $sync $Successor ([datetimeoffset]::UtcNow) $NotBefore
 }
 
 function Assert-V3PaperProcesses([object]$Plan,[switch]$Absent) {

@@ -484,7 +484,7 @@ class NativeGuardReadRecoveryCandidate(unittest.TestCase):
                     '''        elif key == "aftercare_diagnostic":
             allowed = {"READY", "RESTART_WAIT", "HISTORICAL_DELAY", "UNKNOWN",
                        "IDENTITY_HOLD", "TASK_STATE_HOLD", "HEARTBEAT_HOLD",
-                       "TIME_HOLD", "RESTART_EVIDENCE_EXPIRED"}
+                       "TIME_HOLD", "RESTART_EVIDENCE_EXPIRED", "HEARTBEAT_WAIT"}
             if (set(obj) != {"lifecycle", "cloudsync"}
                     or not all(isinstance(v, str) and v in allowed for v in obj.values())):
                 continue

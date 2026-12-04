@@ -1988,6 +1988,8 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         for i, delay in enumerate((5, 15, 30, 45)):
             self.assertEqual(launcher._aftercare_guard_retry_at(self.failure(), now, i),
                              now + timedelta(seconds=delay))
+        self.assertEqual(launcher._aftercare_guard_retry_at(self.failure("HEARTBEAT_WAIT"), now, 0),
+                         now + timedelta(seconds=5))
         for bad in (
                 self.failure("UNKNOWN"), self.failure("HEARTBEAT_HOLD"),
                 self.failure("RESTART_EVIDENCE_EXPIRED"),
@@ -2278,6 +2280,14 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         self.assertEqual(sum(row[0] == "inventory" for row in trace), 2)
         self.assertIn(("DEGRADED_AUTHORITY_READ", "WAITING_FOR_AFTERCARE_RESTART_RECOVERY"), statuses)
         self.assertEqual(elapsed, 20)
+
+    def test_heartbeat_wait_requires_full_recheck_before_effect(self):
+        trace, statuses, calls, elapsed = self.exercise_loop(
+            [self.failure("HEARTBEAT_WAIT"), "ok", "ok"], expect_effect=True)
+        self.assertEqual([x[0] for x in calls], [False, True, True])
+        self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
+        self.assertIn(("DEGRADED_AUTHORITY_READ", "WAITING_FOR_AFTERCARE_RESTART_RECOVERY"), statuses)
+        self.assertEqual(elapsed, 5)
 
     def test_persistent_restart_exhausts_attempts_and_keeps_hold(self):
         trace, statuses, calls, elapsed = self.exercise_loop([self.failure() for _ in range(5)])

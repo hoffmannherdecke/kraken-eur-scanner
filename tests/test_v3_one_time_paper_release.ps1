@@ -1215,6 +1215,10 @@ try{
  $c.heartbeat_fresh_for_role=$true
  $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 10) (R7Sync 20) $series $now
  Need ($d.lifecycle -ceq 'READY' -and $d.cloudsync -ceq 'READY') 'R7_FRESH_AFTERCARE_NOT_RECOGNIZED'
+ $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 10) (R7Sync 20) $series $now ($now.AddSeconds(-5))
+ Need ($d.lifecycle -ceq 'TIME_HOLD' -and $d.cloudsync -ceq 'TIME_HOLD') 'R7_PRE_FAILURE_HEARTBEAT_NOT_RECOVERY_PROOF'
+ $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 10) (R7Sync 20) $series $now ($now.AddSeconds(-25))
+ Need ($d.lifecycle -ceq 'READY' -and $d.cloudsync -ceq 'READY') 'R7_POST_FAILURE_FRESH_HEARTBEATS_NOT_RECOGNIZED'
  # Previous execution heartbeat is not current, even if its age is below 180 seconds.
  $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 125) (R7Sync 20) $series $now
  Need ($d.lifecycle -ceq 'RESTART_WAIT') 'R7_PRE_RESTART_HEARTBEAT_TREATED_AS_CURRENT'
@@ -1228,6 +1232,15 @@ try{
  $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 200) (R7Sync 20) $series $now
  Need ($d.lifecycle -ceq 'HISTORICAL_DELAY') 'R7_HISTORICAL_CURRENT_EXECUTION_CLASSIFICATION_LOST'
  $l.last_run_utc=$now.AddSeconds(-92).ToString('o')
+ $life=R7Life 10
+ $d=Get-V3PaperAftercareRestartDiagnostic $observed $life (R7Sync 20) $series $now
+ Need ($d.lifecycle -ceq 'HEARTBEAT_WAIT' -and $d.cloudsync -ceq 'READY') 'R7_REFRESH_SNAPSHOT_NOT_RECHECKED'
+ $life.status='DEGRADED';$life.errors=@('paper_followup.py:TimeoutExpired');$life.ran=@('paper_position_tracker.py','recheck_reconciliation')
+ $d=Get-V3PaperAftercareRestartDiagnostic $observed $life (R7Sync 20) $series $now
+ Need ($d.lifecycle -ceq 'HEARTBEAT_WAIT') 'R7_VALID_DEGRADED_LIFECYCLE_NOT_RECHECKED'
+ $life.order_api=$true
+ $d=Get-V3PaperAftercareRestartDiagnostic $observed $life (R7Sync 20) $series $now
+ Need ($d.lifecycle -ceq 'HEARTBEAT_HOLD') 'R7_UNSAFE_DEGRADED_LIFECYCLE_RETRY'
  foreach($bad in @('principal','xml','mode','disabled','missing','orders','series','future','old')){
   $l=R7Role 'CryptoMiniPC-V2R4PaperLifecycle' 'lifecycle' 92 $false 'Ready'
   $c=R7Role 'CryptoMiniPC-V2R4PaperCloudSync' 'UNREAD' 210
@@ -1934,6 +1947,11 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
   aftercare_diagnostic=@{lifecycle='RESTART_EVIDENCE_EXPIRED';cloudsync='READY'}}
  Verify-R7Recovered $fixed $after 'AFTERCARE_RESTART'
  foreach($bad in @('pin','pid','series','future','real')){Verify-R7Recovered $fixed $after '' $bad}
+ $after.aftercare_diagnostic.lifecycle='HEARTBEAT_HOLD';Verify-R7Recovered $fixed $after 'AFTERCARE_HEARTBEAT_RECOVERED'
+ foreach($bad in @('pin','pid','series','future','real')){Verify-R7Recovered $fixed $after '' $bad}
+ $after.aftercare_diagnostic.cloudsync='IDENTITY_HOLD';Verify-R7Recovered $fixed $after ''
+ $after.aftercare_diagnostic.cloudsync='READY'
+ $after.aftercare_diagnostic.lifecycle='HEARTBEAT_WAIT';Verify-R7Recovered $fixed $after 'AFTERCARE_HEARTBEAT_RECOVERED'
  $after.aftercare_diagnostic.lifecycle='IDENTITY_HOLD';Verify-R7Recovered $fixed $after ''
  $after.aftercare_diagnostic.lifecycle='RESTART_WAIT';$after.native_guard_failure.failed_checks=@('AFTERCARE_READY','LAUNCHER_PIN')
  Verify-R7Recovered $fixed $after ''
