@@ -182,7 +182,8 @@ function paperFinanceSnapshotModel(snapshot,quoteCache,now=Date.now(),policy={})
  const netValue=ledger.openCount===0?0:valuation&&Number.isSafeInteger(valuation.estimatedExitFees)&&result.unrealized!==null?result.value-valuation.estimatedExitFees:null;
  const outcome=Number.isSafeInteger(result.realized)&&Number.isSafeInteger(result.unrealized)&&Number.isSafeInteger(result.realized+result.unrealized)?result.realized+result.unrealized:null;
  const total=outcome!==null&&result.available!==null&&Number.isSafeInteger(budget+outcome)&&netValue!==null&&Math.abs((result.available+netValue)-(budget+outcome))<=2?budget+outcome:null;
- return {ledger,result,budget,netValue,outcome,total,spendable:result.available!==null?ledger.nativeSpendable:null,observedAt:e.observed_at,quoteAt:valuation&&ledger.openCount?quoteCache.at:null,marks:valuation?.marks??[],history:paperFinanceHistoryPoints(snapshot,e,readAt)};
+ const unrealizedPct=Number.isSafeInteger(result.unrealized)&&result.bound>0?result.unrealized/result.bound*100:null;
+ return {ledger,result,budget,netValue,unrealizedPct,outcome,total,spendable:result.available!==null?ledger.nativeSpendable:null,observedAt:e.observed_at,quoteAt:valuation&&ledger.openCount?quoteCache.at:null,marks:valuation?.marks??[],history:paperFinanceHistoryPoints(snapshot,e,readAt)};
 }
 
 // Original purchase quantity only; not a current position or realized profit.
