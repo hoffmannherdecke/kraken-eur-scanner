@@ -85,6 +85,63 @@ def main():
         assert arms["P1"]["remaining_qty"] == 0
         assert arms["P2"]["partial_count"] == 1
 
+        automatic = json.loads(hook["evaluate_aftercare"](*report_args,latest_only=True).read_bytes())
+        assert set(automatic["horizon_results"]) == {"30","60","120","360","1440","4320"}
+        assert automatic["horizon_results"]["30"]["economic_report"] == doc["economic_report"]
+        assert automatic["runtime_identity_at_report"] == manifest["runtime"]
+        assert automatic["original_case_events"][case["case_id"]]
+        assert automatic["journal_phase_counts"]["PAPER_FILL:PAPER_FILLED"]["acked"] == 1
+
+        # Use the exact archive/quote fixture bytes and an acknowledged terminal
+        # receipt. Failed archive publication must leave original quotes intact.
+        adapter = runpy.run_path(str(HERE/"R7-Paper-Beobachtung.py"))
+        capture_dir = root/"retirement"
+        capture_dir.mkdir()
+        augmented = root/"retire.zip"
+        quote = next(observed.glob("*.json")).read_bytes()
+        quote_name = hashlib.sha256(quote).hexdigest()+".quote"
+        quote_path = capture_dir/quote_name
+        quote_path.write_bytes(quote)
+        cid = json.loads(quote)["candidate_id"]
+        records = [(path.stem,json.loads(path.read_bytes())) for path in scenario.journal.glob("*.json")]
+        fill_row = next(row for _,row in records if row["phase"] == "PAPER_FILL")
+        terminal = {**fill_row,"phase":"PAPER_EXIT","result":"CLOSED",
+                    "event_key":"TERMINAL","known_at_utc":(start+timedelta(minutes=30)).isoformat()}
+        terminal_id = hashlib.sha256("|".join(terminal[k] for k in ("series_id","candidate_id","phase","event_key")).encode()).hexdigest()
+        records.append((terminal_id,terminal))
+        with zipfile.ZipFile(augmented,"w") as z:
+            z.writestr("manifest.json",json.dumps(manifest))
+            z.writestr("ack.json",ack_bytes)
+            for eid,row in records:
+                z.writestr("journal/"+eid+".json",adapter["encode"](row))
+            z.writestr("quotes/"+quote_name,quote)
+        retention = {"minimum_hours":72,"maximum_case_reports":2}
+        args = (adapter,augmented,{cid:records},{terminal_id},doc["observations"],root,
+                capture_dir,series,retention,start+timedelta(days=8))
+        namespace = hook["retain_completed_quotes"].__globals__
+        original_publish = namespace["publish_report"]
+        def fail_publish(path,raw):
+            raise OSError("simulated unavailable Mistral")
+        namespace["publish_report"] = fail_publish
+        try:
+            hook["retain_completed_quotes"](*args)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("Unavailable archive accepted")
+        finally:
+            namespace["publish_report"] = original_publish
+        assert quote_path.read_bytes() == quote
+        hook["retain_completed_quotes"](*args)
+        assert not quote_path.exists()
+        case_report = json.loads(next(root.glob("R7-Wirkungsfall-*.json")).read_bytes())
+        original_path = root/("R7-Originalfall-"+case_report["original_archive_sha256"]+".zip")
+        assert hashlib.sha256(original_path.read_bytes()).hexdigest() == case_report["original_archive_sha256"]
+        with zipfile.ZipFile(original_path) as archived:
+            assert archived.read("quotes/"+quote_name) == quote
+            assert archived.read("ack.json") == ack_bytes
+            assert json.loads(archived.read("journal/"+terminal_id+".json")) == terminal
+
         gap = next(path for path in observed.glob("*.json")
                    if json.loads(path.read_bytes())["at_utc"] == (start+timedelta(minutes=4)).isoformat())
         gap.unlink()
@@ -154,7 +211,7 @@ def main():
                           "complete_synthetic_cases":doc["economic_report"]["complete_cases"],
                           "native_observations_to_replay":"PASS",
                           "aftercare_idempotent":"PASS","native_aftercare_without_manual_export":"PASS","gap_excluded":"PASS","native_parameter_contract":"PASS",
-                          "profile_mismatch_rejected":"PASS"},indent=2))
+                          "profile_mismatch_rejected":"PASS","automatic_six_horizons":"PASS","archive_before_retirement":"PASS"},indent=2))
 
 
 if __name__ == "__main__":
