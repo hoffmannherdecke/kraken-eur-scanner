@@ -60,6 +60,24 @@ class TransientCloudReceiptAckUnavailable(ValueError):
     """A released series receipt upload has no confirmed transport outcome."""
 
 
+def cloud_transport_exception_detail(exc: BaseException) -> dict[str, Any] | None:
+    """Retain typed original transport evidence, never URLs, text or credentials."""
+    original = exc.__cause__
+    if not isinstance(original, OSError):
+        return None
+    reason = original.reason if isinstance(original, urllib.error.URLError) else original
+    detail: dict[str, Any] = {"exception_class": type(original).__name__[:100]}
+    if isinstance(reason, BaseException):
+        detail["reason_class"] = type(reason).__name__[:100]
+    if isinstance(original, urllib.error.HTTPError):
+        detail["http_status"] = original.code
+    for key in ("errno", "winerror", "verify_code"):
+        value = getattr(reason, key, None)
+        if type(value) is int:
+            detail[key] = value
+    return detail
+
+
 def _transient_transport_error(exc: OSError) -> bool:
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code in (408, 500, 502, 503, 504)

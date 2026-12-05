@@ -14,6 +14,35 @@ trap {
  break
 }
 $repo=Split-Path $PSScriptRoot -Parent
+function Test-V3EntryCaResolution {
+ $tokens=$null; $errors=$null
+ $ast=[System.Management.Automation.Language.Parser]::ParseFile(
+  (Join-Path $repo 'tools/v3-paper-operation.ps1'),[ref]$tokens,[ref]$errors)
+ if($errors.Count){throw ($errors|Out-String)}
+ $f=@($ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-V3EntryCaFile'},$true))
+ if($f.Count -ne 1){throw 'V3_ENTRY_CA_RESOLVER_MISSING'}
+ . ([scriptblock]::Create($f[0].Extent.Text))
+ $profileBefore=$env:USERPROFILE
+ $root=Join-Path ([IO.Path]::GetTempPath()) ('V3 CA '+[guid]::NewGuid().ToString('N'))
+ try{
+  $env:USERPROFILE=$root
+  $downloads=Join-Path $root 'Downloads'
+  [void](New-Item -ItemType Directory -Path $downloads -Force)
+  if(Get-V3EntryCaFile 'Notebook' ''){throw 'V3_ENTRY_CA_MISSING_FALLBACK_DRIFT'}
+  $ca=Join-Path $downloads 'prod-ca-2021.crt'
+  [IO.File]::WriteAllText($ca,'offline fixture, native CA validation is not bypassed')
+  foreach($mode in @('Install','Reinstall','Update','Notebook','Resume','Restore','Rollback')){
+   if((Get-V3EntryCaFile $mode '') -cne $ca){throw ('V3_ENTRY_CA_NOT_PROPAGATED '+$mode)}
+   if((Get-V3EntryCaFile $mode 'explicit override.crt') -cne 'explicit override.crt'){throw 'V3_ENTRY_CA_OVERRIDE_DRIFT'}
+  }
+  foreach($mode in @('Start','Stop','Restart','Parameters','RepairObserver','InstallStatusSync','UninstallStatusSync','InstallRuntimeSupervisor')){
+   if(Get-V3EntryCaFile $mode ''){throw ('V3_ENTRY_CA_UNEXPECTED_MODE '+$mode)}
+  }
+ }finally{
+  $env:USERPROFILE=$profileBefore
+  Remove-Item -LiteralPath $root -Recurse -Force
+ }
+}
 function Test-V3NotebookDispatch {
  $tokens=$null; $errors=$null
  $entryAst=[System.Management.Automation.Language.Parser]::ParseFile(
@@ -970,6 +999,7 @@ if(@($entryErrors).Count){throw ('V3_ENTRY_PARSE_FAILED '+($entryErrors|Out-Stri
 Test-V3EntryResumeSelection $entryAst
 Test-V3LegacyPreparedMigration
 Test-V3RebindResumeDispatch $entryAst
+Test-V3EntryCaResolution
 Test-V3NotebookDispatch
 # Actual native read-only observation identity checks. No host calls.
 $recoveryAst=[System.Management.Automation.Language.Parser]::ParseFile(

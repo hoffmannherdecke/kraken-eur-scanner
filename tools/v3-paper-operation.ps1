@@ -14,6 +14,15 @@ if($RollbackReadOnly -and $Mode -cne 'Rollback'){throw 'V3_ROLLBACK_READONLY_MOD
 if($PSBoundParameters.ContainsKey('ParameterContractJson') -and $Mode -cne 'Parameters'){throw 'V3_PARAMETER_INPUTS_OUTSIDE_MODE'}
 if($Mode -ceq 'Parameters' -and [string]::IsNullOrWhiteSpace($ParameterContractJson)){throw 'V3_ENTRY_PARAMETER_CONTRACT_INPUT_REQUIRED'}
 function Need([bool]$Ok,[string]$Message) { if(-not $Ok){throw $Message} }
+# Resolve the already provisioned project CA on each host before dispatch.
+# Explicit CA selection remains supported; absent local CA retains system trust.
+# The original release readers/writers validate the file and use verify-full.
+function Get-V3EntryCaFile([string]$Mode,[string]$Requested) {
+ if($Requested -or $Mode -cnotin @('Install','Reinstall','Update','Notebook','Resume','Restore','Rollback')){return $Requested}
+ $projectCa=Join-Path $env:USERPROFILE 'Downloads\prod-ca-2021.crt'
+ if(Test-Path -LiteralPath $projectCa -PathType Leaf -ErrorAction Stop){return $projectCa}
+ return ''
+}
 function Get-V3EntryCommittedResumePhase([string[]]$Markers) {
  if('cas.attempted' -cnotin $Markers -or 'cas.returned' -cnotin $Markers -or 'cas.not-executed' -cin $Markers -or
     @($Markers | Where-Object {$_ -cin @('activate.attempted','rollback.attempted',
@@ -60,6 +69,7 @@ if($installed){
  Need ($LASTEXITCODE -eq 0 -and $dirty.Count -eq 0) 'V3_ENTRY_CLEAN_CHECKOUT_REQUIRED'
 }
 $WaitSeconds=1800
+$CaFile=Get-V3EntryCaFile $Mode $CaFile
 if($Mode -ceq 'Notebook'){
  Need ($env:COMPUTERNAME -ine 'MINI-PC') 'V3_ENTRY_INDEPENDENT_NOTEBOOK_REQUIRED'
  $params=@{Mode='PaperRoutineUpdateNotebook';PackageRoot=$source;ExpectedReleaseCommit=$ReleaseCommit;
@@ -354,10 +364,6 @@ if($Mode -ceq 'Resume'){
     Need ([string]$pin -cmatch '^[a-f0-9]{64}$') 'V3_ENTRY_RESUME_RESOLUTION_PIN_HOLD'
    }
 
-   if(-not $CaFile){
-    $projectCa=Join-Path $env:USERPROFILE 'Downloads\prod-ca-2021.crt'
-    if(Test-Path -LiteralPath $projectCa -PathType Leaf -ErrorAction Stop){$CaFile=$projectCa}
-   }
    $resolutionPassword=$null
    try{
    $mutex=[Threading.Mutex]::new($false,'Global\V3Pr661OriginalhostOneShotOperator')
@@ -670,10 +676,6 @@ if($Mode -ceq 'Resume'){
      $readerBlock=[regex]::Matches($repairText,'(?ms)^DO \$reader_patch\$\r?\n.*?^END \$reader_patch\$;')
      Need ($readerBlock.Count -eq 1 -and $repairText.Contains('v3_same_series.reader_verify_only') -and
       [string]$context.pre.reader_definition_sha256 -cmatch '^[a-f0-9]{64}$') 'V3_ENTRY_RESUME_READER_REPAIR_SOURCE_HOLD'
-     if(-not $CaFile){
-      $projectCa=Join-Path $env:USERPROFILE 'Downloads\prod-ca-2021.crt'
-      if(Test-Path -LiteralPath $projectCa -PathType Leaf){$CaFile=$projectCa}
-     }
      $readerRepairPassword=Read-Host 'Bestehendes Postgres-Passwort (wird nicht gespeichert)' -AsSecureString
      $readerSql=@"
 BEGIN;

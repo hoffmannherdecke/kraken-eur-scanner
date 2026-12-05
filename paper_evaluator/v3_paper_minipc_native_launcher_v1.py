@@ -277,6 +277,7 @@ from paper_evaluator.v3_paper_positive_source_entry_v1 import utc
 from paper_evaluator.v3_paper_cloud_receipt_sync_v1 import (
     TransientCloudReadUnavailable, TransientCloudReceiptAckUnavailable,
     _post_to_existing_relay, _replace_json, read_active_paper_series,
+    cloud_transport_exception_detail,
 )
 from paper_evaluator.v3_paper_minipc_selective_tick_v1 import (
     CloudReleaseGuardError, CloudReleaseClockDeferred,
@@ -2705,7 +2706,7 @@ def _publish_optional_position_report(state, sweep, replace_json):
 
 def _terminal_writer_failure_detail(exc, phase, site, failure_class):
     """Bounded diagnostic, never recovery authorization or raw exception text."""
-    return {
+    detail = {
         "kind": "V3_WRITER_TERMINAL_FAILURE_V1",
         "category": "UNCLASSIFIED_TERMINAL_FAILURE",
         "phase": phase,
@@ -2714,6 +2715,11 @@ def _terminal_writer_failure_detail(exc, phase, site, failure_class):
         "recovery_authorized": False,
         "automatic_replay": False,
     }
+    if site and site.get("file") == "v3_paper_cloud_receipt_sync_v1.py":
+        transport = cloud_transport_exception_detail(exc)
+        if transport is not None:
+            detail["transport_exception"] = transport
+    return detail
 
 
 def _routine_stop_request_matches(request, *, pid, series_id, commit, approval_sha, started, now):
@@ -3237,7 +3243,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         publish("DEGRADED_CLOUD_READ", "WAITING_FOR_FRESH_ACTIVE_PAPER_SERIES",
                                 failure_detail=exc.detail)
                     else:
-                        publish("DEGRADED_CLOUD_READ", "WAITING_FOR_FRESH_ACTIVE_PAPER_SERIES")
+                        transport = cloud_transport_exception_detail(exc)
+                        publish("DEGRADED_CLOUD_READ", "WAITING_FOR_FRESH_ACTIVE_PAPER_SERIES",
+                                failure_detail=({"transport_exception": transport}
+                                                if transport is not None else None))
                 except TransientCloudReceiptAckUnavailable:
                     _check_runtime_deadline(deadline)
                     publish("DEGRADED_CLOUD_ACK", "WAITING_TO_RECONCILE_PAPER_RECEIPTS")
