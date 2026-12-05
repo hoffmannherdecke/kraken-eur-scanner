@@ -1144,6 +1144,8 @@ try {
         # Preserve the first bounded original reason instead of an opaque WARNING.
         $successorStatus = [string]$s.v3_paper_successor_readonly.status
         if($successorStatus -cmatch '^[A-Z0-9_]{1,100}$'){$detail += " successor_status=$successorStatus"}
+        $successorReason = [string]$s.v3_paper_successor_readonly.heartbeat_reason
+        if($successorReason -cin @('IDENTITY_MISMATCH','PAPER_GUARD_MISMATCH','HEARTBEAT_TIME_INVALID','WRITER_STATUS_OR_LEVEL_MISMATCH')){$detail += " successor_reason=$successorReason"}
         $fault = $s.tasks | Where-Object {
           ($_.task -cin ($regular + $protected)) -and
           ($_.installed -ne $true -or $_.healthy_after -eq $false -or $_.action -ceq "V3_FENCE_VIOLATION_WINDOWS_TASK_NOT_DISABLED")

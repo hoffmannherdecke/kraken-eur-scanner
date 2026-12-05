@@ -1114,12 +1114,13 @@ class OptionalProjectionIsolation(unittest.TestCase):
                       and ast.unparse(n.test) == "not position_report_ok"
                       and any(isinstance(c, ast.If) for c in n.body))
         for protection in (True, False):
-            env = dict(position_report_ok=False, scanner_ready=True,
+            env = dict(position_report_ok=False, scanner_ready=True, position_restricted=False,
                        cycle_status="POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD",
                        protection_ok=protection)
             exec(compile(ast.Module(body=[branch], type_ignores=[]),
                          "actual cycle reporting hold", "exec"), env)
-            self.assertFalse(env["scanner_ready"])
+            self.assertTrue(env["scanner_ready"])
+            self.assertTrue(env["position_restricted"])
             self.assertEqual(env["cycle_status"],
                              "POSITION_REPORT_UNAVAILABLE_INTAKE_HELD" if protection else
                              "POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD")

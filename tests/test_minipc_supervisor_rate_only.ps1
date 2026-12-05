@@ -1867,6 +1867,14 @@ if($specBegin -lt 0 -or $specEnd -lt 0 -or
    $supervisorText.Substring($specBegin,$specEnd-$specBegin).Contains('CryptoMiniPC-V3PaperSingleWriter')){
  throw 'V3 successor MUST NOT enter auto-restarting Supervisor specs'
 }
+# The original successor sample must be taken after historical restart
+# verification, so the final supervisor timestamp cannot hide an old peek.
+$sampleAt=$supervisorText.IndexOf('$v3SuccessorObservation=Get-V3PaperSuccessorReadOnlyObservation')
+$reportAt=$supervisorText.IndexOf('$report = [pscustomobject]@{')
+$waitAt=$supervisorText.IndexOf('Start-Sleep -Seconds $PostRestartVerifySeconds')
+if($sampleAt -lt 0 -or $reportAt -lt 0 -or $waitAt -lt 0 -or $sampleAt -le $waitAt -or $sampleAt -ge $reportAt){
+ throw 'V3_SUPERVISOR_SUCCESSOR_SAMPLE_NOT_AT_PUBLICATION'
+}
 $nowV3=[datetime]'2026-10-17T14:10:00Z'
 $markerV3=[pscustomobject]@{
  proposed_successor_series_id='PAPER-V3-20261017T140000Z'
@@ -1911,9 +1919,13 @@ $t=$nativeV3.PSObject.Copy();$t.State='Disabled'
 ExpectV3 'HOLD_NATIVE_SUCCESSOR_TASK_NOT_RUNNING' (ObserveV3 'CLOUD_COMMITTED' $markerV3 $t $heartV3) 'disabled task'
 ExpectV3 'HOLD_SUCCESSOR_HEARTBEAT_MISSING' (ObserveV3 'CLOUD_COMMITTED' $markerV3 $nativeV3 $null) 'no heartbeat'
 $h=$heartV3.PSObject.Copy();$h.series_id='PAPER-V3-20261017T140001Z'
-ExpectV3 'HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN' (ObserveV3 'CLOUD_COMMITTED' $markerV3 $nativeV3 $h) 'foreign series'
+$observation=ObserveV3 'CLOUD_COMMITTED' $markerV3 $nativeV3 $h
+ExpectV3 'HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN' $observation 'foreign series'
+if($observation.heartbeat_reason -cne 'IDENTITY_MISMATCH'){throw 'V3_SUPERVISOR_IDENTITY_CAUSE_NOT_DISTINGUISHED'}
 $h=$heartV3.PSObject.Copy();$h.checked_at_utc='2026-10-17T14:00:00Z'
-ExpectV3 'HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN' (ObserveV3 'CLOUD_COMMITTED' $markerV3 $nativeV3 $h) 'stale heartbeat'
+$observation=ObserveV3 'CLOUD_COMMITTED' $markerV3 $nativeV3 $h
+ExpectV3 'HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN' $observation 'stale heartbeat'
+if($observation.heartbeat_reason -cne 'HEARTBEAT_TIME_INVALID' -or $observation.heartbeat_age_sec -ne 600){throw 'V3_SUPERVISOR_TIME_CAUSE_NOT_DISTINGUISHED'}
 $h=$heartV3.PSObject.Copy();$h.checked_at_utc='2026-10-17T14:11:00Z'
 ExpectV3 'HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN' (ObserveV3 'CLOUD_COMMITTED' $markerV3 $nativeV3 $h) 'future timestamp'
 ExpectV3 'LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF' (ObserveV3 'CLOUD_COMMITTED' $markerV3 $nativeV3 $heartV3) 'source-only compatible not physical proof'

@@ -1031,6 +1031,10 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
     # Second pass: optional risk-reducing partial sales, after all hard stop
     # attempts. Existing policy and individual ACK requirements still apply.
     analysis_started = monotonic()
+    # Identical pair/minute windows in one sweep consume the same original
+    # evidence. Reuse only an already authenticated, earlier observation;
+    # never refresh its timestamp or reuse it between sweeps.
+    assembled_paths = {}
     for cid, p, q, state in eligible:
         policy = (partial_policies or {}).get(cid)
         strategy = (exit_policies or {}).get(cid)
@@ -1045,11 +1049,18 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                 from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import assemble
                 # Bounded by existing capture-file capacity; use only the recent
                 # required window, with genuine witnessed original snapshots.
-                if sum(1 for _ in capture_dir.glob("*.json"))>MAX_CAPTURE_FILES:
-                    raise ValueError("capture capacity exceeded")
                 n=max(strategy["atr_period"],strategy["momentum_period"])+CAPTURE_CADENCE_MINUTES+3
                 begin=max(clock(p["fill"]["known_at_utc"]),clock(decision_at)-timedelta(minutes=n))
-                path=assemble(snapshots=capture_dir,pair=p["fill"]["pair"],entry_at_utc=begin.isoformat(),observed_at_utc=decision_at,max_live_capture_lag_minutes=CAPTURE_LAG_MINUTES)
+                # Only whole closed minutes at or after begin are eligible.
+                minute=begin.replace(second=0,microsecond=0)
+                if minute < begin:
+                    minute += timedelta(minutes=1)
+                key=(p["fill"]["pair"],minute)
+                if key not in assembled_paths:
+                    if sum(1 for _ in capture_dir.glob("*.json"))>MAX_CAPTURE_FILES:
+                        raise ValueError("capture capacity exceeded")
+                    assembled_paths[key]=assemble(snapshots=capture_dir,pair=p["fill"]["pair"],entry_at_utc=minute.isoformat(),observed_at_utc=decision_at,max_live_capture_lag_minutes=CAPTURE_LAG_MINUTES)
+                path=assembled_paths[key]
                 decision_at=clock_now()
                 if monotonic()-analysis_started>=10.0 or not fresh(q,decision_at): raise ValueError("optional analysis budget or quote age exceeded")
                 result=strategic_protection(p,q,decision_at,strategy,path)
@@ -1064,7 +1075,15 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError) as exc:
             spendable = None
             strategy_complete=False
-            state.update(strategy_status="STRATEGIC_EVIDENCE_UNKNOWN", strategy_failure_class=type(exc).__name__)
+            # The old class alone cannot distinguish a genuine candle conflict
+            # from the local analysis budget or a policy lineage error.
+            tb=exc.__traceback__
+            while tb is not None and tb.tb_next is not None:
+                tb=tb.tb_next
+            site=None if tb is None else {"file":Path(tb.tb_frame.f_code.co_filename).name,
+                                         "function":tb.tb_frame.f_code.co_name,"line":tb.tb_lineno}
+            state.update(strategy_status="STRATEGIC_EVIDENCE_UNKNOWN", strategy_failure_class=type(exc).__name__,
+                         strategy_failure_site=site)
             continue
         if r is not None:
             try:

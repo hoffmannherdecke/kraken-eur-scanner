@@ -1278,14 +1278,49 @@ function Invoke-V3PaperPostArchiveRestore($Auth,[string]$TerminalJson,[string]$T
 # The protected local channel is data for the existing runtime, not a second
 # release, authority, writer, or Cloud configuration. The Writer commits
 # accepted versions at its existing lifetime-lock phase boundary.
-function Get-V3PaperParameterDirectory($Context) {
- $id=[string]$Context.authorization.claims.release_id
- if($id -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$' -or
-    [string]$Context.authorization.claims.scope -cne 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -or
-    [string]$Context.authorization.approval_sha256 -cnotmatch '^[a-f0-9]{64}$'){
+# The signed Runtime may retain the original parameter-channel identity.
+# This is provenance of the existing independently signed channel, not the
+# current executable/CAS identity (which is still verified independently).
+function Get-V3PaperParameterIdentity($Context) {
+ $auth=$Context.authorization
+ $binding=$null;$prop=$null
+ if($auth.claims.PSObject.Properties['bindings']){
+  $prop=$auth.claims.bindings.PSObject.Properties['position_parameter_channel_binding']
+  if($prop){
+   if($null -eq $prop.Value){throw 'V3_PARAMETER_RUNTIME_SCOPE_HOLD'}
+   $binding=$prop.Value
+  }
+ }
+ if($null -eq $binding){
+  $binding=[pscustomobject][ordered]@{release_id=[string]$auth.claims.release_id;
+   runtime_approval_sha256=[string]$auth.approval_sha256;release_commit=[string]$Context.commit;
+   series_id=[string]$Context.plan.series_id;strategy_fingerprint_sha256=[string]$Context.plan.strategy_sha256}
+ }
+ if([string]$auth.claims.scope -cne 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -or
+    $binding -isnot [pscustomobject] -or
+    (($binding.PSObject.Properties.Name|Sort-Object)-join '|') -cne 'release_commit|release_id|runtime_approval_sha256|series_id|strategy_fingerprint_sha256' -or
+    [string]$binding.release_id -cnotmatch '^V3-ONETIME-[a-f0-9]{32}$' -or
+    [string]$binding.runtime_approval_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+    [string]$binding.release_commit -cnotmatch '^[a-f0-9]{40}$' -or
+    [string]$binding.strategy_fingerprint_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+    [string]$binding.series_id -cne [string]$Context.plan.series_id){
   throw 'V3_PARAMETER_RUNTIME_SCOPE_HOLD'
  }
- return ((Get-V3PaperStateBase $id)+'.position-parameters')
+ $planBinding=$Context.plan.PSObject.Properties['position_parameter_channel_binding']
+ if($planBinding){
+  if($null -eq $prop -or $null -eq $planBinding.Value -or
+     (($planBinding.Value.PSObject.Properties.Name|Sort-Object)-join '|') -cne (($binding.PSObject.Properties.Name|Sort-Object)-join '|')){
+   throw 'V3_PARAMETER_CHANNEL_SIGNED_BINDING_HOLD'
+  }
+  foreach($key in $binding.PSObject.Properties.Name){
+   if([string]$binding.$key -cne [string]$planBinding.Value.$key){throw 'V3_PARAMETER_CHANNEL_SIGNED_BINDING_HOLD'}
+  }
+ }
+ return $binding
+}
+function Get-V3PaperParameterDirectory($Context) {
+ $identity=Get-V3PaperParameterIdentity $Context
+ return ((Get-V3PaperStateBase ([string]$identity.release_id))+'.position-parameters')
 }
 function Assert-V3PaperParameterAcl([string]$Path,[switch]$Directory) {
  $item=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
@@ -1304,14 +1339,15 @@ function Assert-V3PaperParameterAcl([string]$Path,[switch]$Directory) {
  }
 }
 function Assert-V3PaperParameterPayload($p,$Context) {
+ $identity=Get-V3PaperParameterIdentity $Context
  $fields='contract|kind|previous_update_sha256|release_commit|release_id|runtime_approval_sha256|series_id|strategy_fingerprint_sha256|version'
  if(((@($p.PSObject.Properties.Name)|Sort-Object)-join '|') -cne $fields -or
     [string]$p.kind -cne 'V3_PAPER_POSITION_PARAMETER_UPDATE_V1' -or
-    [string]$p.release_id -cne [string]$Context.authorization.claims.release_id -or
-    [string]$p.runtime_approval_sha256 -cne [string]$Context.authorization.approval_sha256 -or
-    [string]$p.release_commit -cne [string]$Context.commit -or
+    [string]$p.release_id -cne [string]$identity.release_id -or
+    [string]$p.runtime_approval_sha256 -cne [string]$identity.runtime_approval_sha256 -or
+    [string]$p.release_commit -cne [string]$identity.release_commit -or
     [string]$p.series_id -cne [string]$Context.plan.series_id -or
-    [string]$p.strategy_fingerprint_sha256 -cne [string]$Context.plan.strategy_sha256 -or
+    [string]$p.strategy_fingerprint_sha256 -cne [string]$identity.strategy_fingerprint_sha256 -or
     ($p.version -isnot [int] -and $p.version -isnot [long]) -or $p.version -lt 1 -or $p.version -gt 99999999 -or
     ($p.version -eq 1 -and $null -ne $p.previous_update_sha256) -or
     ($p.version -gt 1 -and [string]$p.previous_update_sha256 -cnotmatch '^[a-f0-9]{64}$')){
@@ -1386,7 +1422,25 @@ function Set-V3PaperParameterFileOwner([string]$Path) {
  Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
  Assert-V3PaperParameterAcl $Path
 }
-function Initialize-V3PaperPositionParameterChannel($Context) {
+function Initialize-V3PaperPositionParameterChannel($Context,[string]$Pin) {
+ $identity=Get-V3PaperParameterIdentity $Context
+ if($Context.authorization.claims.PSObject.Properties['bindings'] -and $Context.authorization.claims.bindings.PSObject.Properties['position_parameter_channel_binding']){
+  # Missing, foreign or corrupt originals cannot create a replacement genesis.
+  # The existing signed CAS/STOP binding also pins the final stopped head.
+  $channel=Read-V3PaperParameterHead $Context $Pin
+  $stopPath=(Get-V3PaperStateBase ([string]$Context.authorization.claims.release_id))+'.same-series.stop.completed.json'
+  $stopRaw=Read-V3ReleaseLocalBytes $stopPath
+  if((Get-V3ReleaseSha256 $stopRaw) -cne [string]$Context.plan.same_series_runtime_transition_binding.stop_receipt_sha256){
+   throw 'V3_PARAMETER_STOP_CHANNEL_DRIFT_HOLD'
+  }
+  $stop=Read-V3ReleaseJson -ObjectScopedKeys $stopRaw
+  if([string]$stop.position_parameter_head_sha256 -cne [string]$channel.head_sha256 -or
+     $stop.position_parameter_tail_version -ne $channel.tail_version -or
+     [string]$stop.position_parameter_tail_sha256 -cne [string]$channel.tail_sha256){
+   throw 'V3_PARAMETER_STOP_CHANNEL_DRIFT_HOLD'
+  }
+  return
+ }
  $dir=Get-V3PaperParameterDirectory $Context
  $headPath=Join-Path $dir 'head.json'
  if([IO.Directory]::Exists($dir)){
@@ -1394,7 +1448,7 @@ function Initialize-V3PaperPositionParameterChannel($Context) {
   Assert-V3PaperParameterAcl $headPath
   $head=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes $headPath)
   if([string]$head.kind -cne 'V3_PAPER_POSITION_PARAMETER_HEAD_V1' -or
-     [string]$head.runtime_approval_sha256 -cne [string]$Context.authorization.approval_sha256 -or
+     [string]$head.runtime_approval_sha256 -cne [string]$identity.runtime_approval_sha256 -or
      $head.version -ne 0 -or $null -ne $head.update_sha256 -or $null -ne $head.accepted_at_utc -or
      @($head.existing_policy_migrations.PSObject.Properties).Count -ne 0 -or
      [IO.File]::Exists((Join-Path $dir '00000001.json'))){throw 'V3_PARAMETER_GENESIS_DRIFT_HOLD'}
@@ -1419,6 +1473,7 @@ function Initialize-V3PaperPositionParameterChannel($Context) {
  Set-V3PaperParameterFileOwner $headPath
 }
 function Read-V3PaperParameterHead($Context,[string]$Pin) {
+ $identity=Get-V3PaperParameterIdentity $Context
  $dir=Get-V3PaperParameterDirectory $Context
  Assert-V3PaperParameterAcl $dir -Directory
  $headPath=Join-Path $dir 'head.json'
@@ -1427,7 +1482,7 @@ function Read-V3PaperParameterHead($Context,[string]$Pin) {
  $head=Read-V3ReleaseJson -ObjectScopedKeys $headRaw
  if(((@($head.PSObject.Properties.Name)|Sort-Object)-join '|') -cne 'accepted_at_utc|existing_policy_migrations|kind|runtime_approval_sha256|update_sha256|version' -or
     [string]$head.kind -cne 'V3_PAPER_POSITION_PARAMETER_HEAD_V1' -or
-    [string]$head.runtime_approval_sha256 -cne [string]$Context.authorization.approval_sha256 -or
+    [string]$head.runtime_approval_sha256 -cne [string]$identity.runtime_approval_sha256 -or
     ($head.version -isnot [int] -and $head.version -isnot [long]) -or $head.version -lt 0 -or $head.version -gt 99999999){
   throw 'V3_PARAMETER_HEAD_IDENTITY_HOLD'
  }
@@ -1475,9 +1530,11 @@ function Read-V3PaperPositionParameterChannel($Context,[string]$Pin) {
  # policy and additional intake until the exact signed channel is readable.
  try{
   $s=Read-V3PaperParameterHead $Context $Pin
+  $identity=Get-V3PaperParameterIdentity $Context
   $out=[ordered]@{kind='V3_PAPER_POSITION_PARAMETER_READBACK_V1';status='READY';
-   release_id=[string]$Context.authorization.claims.release_id;version=[int]$s.head.version;update_sha256=$s.head.update_sha256;accepted_at_utc=$s.head.accepted_at_utc;
+   release_id=[string]$identity.release_id;version=[int]$s.head.version;update_sha256=$s.head.update_sha256;accepted_at_utc=$s.head.accepted_at_utc;
    existing_policy_migrations=$s.head.existing_policy_migrations;head_sha256=$s.head_sha256;active_payload_base64=$null;pending_payload_base64=$null;pending_update_sha256=$null}
+  if($Context.authorization.claims.PSObject.Properties['bindings'] -and $Context.authorization.claims.bindings.PSObject.Properties['position_parameter_channel_binding']){$out.channel_binding=$identity}
   if($null -ne $s.active){$out.active_payload_base64=$s.active.payload_base64;$out.accepted_at_utc=([datetimeoffset]$s.head.accepted_at_utc).ToUniversalTime().ToString('o')}
   if($null -ne $s.next){
    $out.pending_payload_base64=$s.next.payload_base64
@@ -1488,8 +1545,21 @@ function Read-V3PaperPositionParameterChannel($Context,[string]$Pin) {
   return @{kind='V3_PAPER_POSITION_PARAMETER_READBACK_V1';status='HOLD_PARAMETER_EVIDENCE';optional_policy_authorized=$false}
  }
 }
+function Assert-V3PaperParameterContractCompatible($Context,$identity,[string]$EnvelopePath,[string]$Digest,[string]$PackageRoot) {
+ # Execute the existing Python contract validator through the exact
+ # retained-snapshot read-only entry before publishing any signed input.
+ $python='C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe'
+ if((Get-FileHash -LiteralPath $python -Algorithm SHA256 -ErrorAction Stop).Hash -ine '72b29481593c5da37c99248c82777fbfb56217ea7809b771bc760d0a9ecb179b'){throw 'V3_PARAMETER_VALIDATOR_PYTHON_PIN_HOLD'}
+ $launcher=Join-Path $PackageRoot 'paper_evaluator/v3_paper_minipc_native_launcher_v1.py'
+ $wire=@(& $python -I -B $launcher --position-parameter-contract-readonly --expected-source-sha $Context.commit --proposed-v3-series $Context.plan.series_id --expected-strategy-sha $Context.plan.strategy_sha256 --parameter-origin-source-sha $identity.release_commit --parameter-origin-strategy-sha $identity.strategy_fingerprint_sha256 --parameter-envelope $EnvelopePath --expected-update-sha $Digest)
+ if($LASTEXITCODE -ne 0 -or $wire.Count -ne 1 -or ([string]$wire[0]).Length -gt 2048){throw 'V3_PARAMETER_VALIDATOR_HOLD'}
+ $verified=$wire[0]|ConvertFrom-Json -ErrorAction Stop
+ if([string]$verified.kind -cne 'V3_PAPER_POSITION_PARAMETER_CONTRACT_READONLY_PASS_V1' -or
+    [string]$verified.update_sha256 -cne $Digest){throw 'V3_PARAMETER_VALIDATOR_READBACK_HOLD'}
+}
 function Stage-V3PaperPositionParameters($Context,[string]$Pin,[string]$EnvelopePath,[string]$PackageRoot) {
  $s=Read-V3PaperParameterHead $Context $Pin
+ $identity=Get-V3PaperParameterIdentity $Context
  $raw=Read-V3ReleaseLocalBytes $EnvelopePath
  $update=Read-V3PaperParameterEnvelope $raw $Context $Pin
  if($update.payload.version -eq $s.head.version -and $update.update_sha256 -ceq [string]$s.head.update_sha256){
@@ -1501,16 +1571,7 @@ function Stage-V3PaperPositionParameters($Context,[string]$Pin,[string]$Envelope
  if($update.payload.version -ne ($s.tail_version+1) -or
     [string]$update.payload.previous_update_sha256 -cne [string]$s.tail_sha256 -or
     ($s.tail_version-$s.head.version) -ge 16){throw 'V3_PARAMETER_NEXT_VERSION_REQUIRED'}
- # Execute the existing Python contract validator through the exact
- # retained-snapshot read-only entry before publishing any signed input.
- $python='C:\Users\ADMIN\Trading\Runtime\kraken-eur-scanner-venv\Scripts\python.exe'
- if((Get-FileHash -LiteralPath $python -Algorithm SHA256 -ErrorAction Stop).Hash -ine '72b29481593c5da37c99248c82777fbfb56217ea7809b771bc760d0a9ecb179b'){throw 'V3_PARAMETER_VALIDATOR_PYTHON_PIN_HOLD'}
- $launcher=Join-Path $PackageRoot 'paper_evaluator/v3_paper_minipc_native_launcher_v1.py'
- $wire=@(& $python -I -B $launcher --position-parameter-contract-readonly --expected-source-sha $Context.commit --proposed-v3-series $Context.plan.series_id --expected-strategy-sha $Context.plan.strategy_sha256 --parameter-envelope $EnvelopePath --expected-update-sha $update.update_sha256)
- if($LASTEXITCODE -ne 0 -or $wire.Count -ne 1 -or ([string]$wire[0]).Length -gt 2048){throw 'V3_PARAMETER_VALIDATOR_HOLD'}
- $verified=$wire[0]|ConvertFrom-Json -ErrorAction Stop
- if([string]$verified.kind -cne 'V3_PAPER_POSITION_PARAMETER_CONTRACT_READONLY_PASS_V1' -or
-    [string]$verified.update_sha256 -cne $update.update_sha256){throw 'V3_PARAMETER_VALIDATOR_READBACK_HOLD'}
+ Assert-V3PaperParameterContractCompatible $Context $identity $EnvelopePath $update.update_sha256 $PackageRoot
  & {
   # Publish immutable input atomically. The Writer, never this transport,
   # advances the protected head only after validating the economic contract
@@ -1586,7 +1647,7 @@ function Invoke-V3OneTimePaperRelease {
     throw 'V3_REBIND_SIGNED_ARTIFACTS_REQUIRED'
    }
    . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
-   return Invoke-V3PaperSameSeries -Mode $Mode -Auth $auth -PackageRoot $PackageRoot -PlanJson $PaperPlanJson -HostReceiptJson $HostReceiptJson -HostReceiptCms $HostReceiptCms -Inventory $inventory -PostgresPassword $PostgresPassword -CaFile $CaFile
+   return Invoke-V3PaperSameSeries -Mode $Mode -Auth $auth -AuthorityPin $pin -PackageRoot $PackageRoot -PlanJson $PaperPlanJson -HostReceiptJson $HostReceiptJson -HostReceiptCms $HostReceiptCms -Inventory $inventory -PostgresPassword $PostgresPassword -CaFile $CaFile
   }
   if($Mode -eq 'PaperPostArchiveRestore'){
    $nativePath=Join-Path $PSScriptRoot 'v3-one-time-originalhost-release.psm1'
@@ -1643,6 +1704,7 @@ function Invoke-V3OneTimePaperRelease {
     Assert-V3PaperTaskPins $plan -AllowDisabledIntake -AllowRunningWriter -ObserveAftercareRestart
     Assert-V3PaperDeadline $ctx
     # The strategy operation carries the complete JSON value inline.
+    $parameterIdentity=Get-V3PaperParameterIdentity $ctx
     $contractText=$ParameterContractJson
     $contractBytes=[Text.UTF8Encoding]::new($false,$true).GetBytes($contractText)
     if($contractBytes.Length -lt 2 -or $contractBytes.Length -gt 18000){throw 'V3_PARAMETER_CONTRACT_SIZE_HOLD'}
@@ -1653,8 +1715,9 @@ function Invoke-V3OneTimePaperRelease {
       $contract.PSObject.Properties.Remove($field)
      }
      foreach($key in @('series_id','strategy_fingerprint_sha256')){
-      $value=if($key -ceq 'series_id'){[string]$plan.series_id}else{[string]$plan.strategy_sha256}
+      $value=if($key -ceq 'series_id'){[string]$plan.series_id}else{[string]$parameterIdentity.strategy_fingerprint_sha256}
       if(-not $contract.PSObject.Properties[$key]){$contract|Add-Member NoteProperty $key $value}
+      elseif($key -ceq 'strategy_fingerprint_sha256' -and [string]$contract.$key -ceq [string]$plan.strategy_sha256){$contract.$key=$value}
      }
     }
     $autoTime=$null -ne $contract -and $contract.PSObject.Properties['effective_from_utc'] -and
@@ -1698,9 +1761,9 @@ function Invoke-V3OneTimePaperRelease {
     if($channel.tail_version -ge 99999999 -or ($channel.tail_version-$channel.head.version) -ge 16){
      throw 'V3_PARAMETER_NEXT_VERSION_REQUIRED'
     }
-    $payload=[ordered]@{kind='V3_PAPER_POSITION_PARAMETER_UPDATE_V1';release_id=[string]$auth.claims.release_id;
-     runtime_approval_sha256=[string]$auth.approval_sha256;release_commit=$ctx.commit;series_id=[string]$plan.series_id;
-     strategy_fingerprint_sha256=[string]$plan.strategy_sha256;version=($channel.tail_version+1);
+    $payload=[ordered]@{kind='V3_PAPER_POSITION_PARAMETER_UPDATE_V1';release_id=[string]$parameterIdentity.release_id;
+     runtime_approval_sha256=[string]$parameterIdentity.runtime_approval_sha256;release_commit=[string]$parameterIdentity.release_commit;series_id=[string]$plan.series_id;
+     strategy_fingerprint_sha256=[string]$parameterIdentity.strategy_fingerprint_sha256;version=($channel.tail_version+1);
      previous_update_sha256=$channel.tail_sha256;contract=$contract}
     $payloadBytes=ConvertTo-V3RoutineBytes $payload
     if($payloadBytes.Length -gt 18000){throw 'V3_PARAMETER_PAYLOAD_SIZE_HOLD'}
@@ -2258,7 +2321,7 @@ function Invoke-V3OneTimePaperRelease {
    $attempt.post_cas_receipt_sha256=$casReceiptHash
    Assert-V3PaperDeadline $runtimeContext
    Assert-V3PaperDeadline $ctx
-   if($runtimeScope -ceq 'V3_PAPER_RUNTIME_UNTIL_REVOKED'){Initialize-V3PaperPositionParameterChannel $runtimeContext}
+   if($runtimeScope -ceq 'V3_PAPER_RUNTIME_UNTIL_REVOKED'){Initialize-V3PaperPositionParameterChannel $runtimeContext $pin}
    Write-V3PaperReceipt ($base+'.activate.attempted.json') $attempt
    $sameSeriesStartAttempted=$false
    try{

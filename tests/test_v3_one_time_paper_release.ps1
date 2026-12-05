@@ -1431,6 +1431,16 @@ try{
  Reject {Assert-V3PaperParameterPayload $p $ctx} 'V3_PARAMETER_CONTRACT_RUNTIME_HOLD'
  $p.contract.series_id=$p.series_id
  Assert-V3PaperParameterPayload $p $ctx
+ $origin=Get-V3PaperParameterIdentity $ctx
+ $successor=[pscustomobject]@{commit=('1'*40);plan=[pscustomobject]@{
+  series_id=$ctx.plan.series_id;strategy_sha256=('2'*64);position_parameter_channel_binding=$origin};
+  authorization=[pscustomobject]@{approval_sha256=('3'*64);claims=[pscustomobject]@{
+   release_id=('V3-ONETIME-'+('4'*32));scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';
+   bindings=[pscustomobject]@{position_parameter_channel_binding=$origin}}}}
+ Assert-V3PaperParameterPayload $p $successor
+ Need ((Get-V3PaperParameterIdentity $successor).release_id -ceq $origin.release_id) 'PARAMETER_CHANNEL_NOT_RETAINED'
+ $successor.plan.position_parameter_channel_binding=[pscustomobject]@{release_id='foreign'}
+ Reject {Assert-V3PaperParameterPayload $p $successor} 'V3_PARAMETER_CHANNEL_SIGNED_BINDING_HOLD'
  Write-Output 'V3_PAPER_PARAMETER_PAYLOAD_OFFLINE_PASS'
 }
 

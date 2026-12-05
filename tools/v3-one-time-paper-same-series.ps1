@@ -646,24 +646,56 @@ function Get-V3SameSeriesRecordedCas([string]$Base,$Binding,$Transition,[string]
  return [pscustomobject]@{outcome=$outcome;result=$result;path=$path}
 }
 
-function Assert-V3SameSeriesParameterContinuity($Plan,$Transition,[string]$PackageRoot,$Heartbeat) {
- # Legacy predecessors without any parameter channel remain supported.
- # A declared channel or parameter-aware heartbeat requires the original
- # authenticated head and entire pending chain; never reset either to zero.
+function Assert-V3SameSeriesParameterContinuity($Plan,$Transition,[string]$PackageRoot,$Heartbeat,[string]$AuthorityPin,[switch]$CheckContract) {
+ # Authenticate the original channel, not the next release's genesis.
  $oldRoot=Join-Path (Split-Path $PackageRoot -Parent) ('V3Paper-INACTIVE-'+([string]$Transition.previous.repo_sha).Substring(0,12))
  $prior=Get-V3RoutineOriginalPredecessor $Plan $Transition $oldRoot
  $directory=Get-V3PaperParameterDirectory $prior.context
- if(-not [IO.Directory]::Exists($directory) -and -not $Heartbeat.PSObject.Properties['position_parameter_version']){return}
- $channel=Read-V3PaperParameterHead $prior.context $prior.pin
- if($channel.head.version -ne 0 -or $channel.tail_version -ne 0 -or
-    ($Heartbeat.PSObject.Properties['position_parameter_version'] -and $Heartbeat.position_parameter_version -ne 0)){
-  throw 'V3_PARAMETER_RUNTIME_CONTINUITY_REQUIRED_BEFORE_REBIND'
+ if(-not [IO.Directory]::Exists($directory) -and -not $Heartbeat.PSObject.Properties['position_parameter_version']){
+  if($Plan -and $Plan.PSObject.Properties['position_parameter_channel_binding']){throw 'V3_PARAMETER_ORIGINAL_CHANNEL_MISSING'}
+  return
  }
+ $channel=Read-V3PaperParameterHead $prior.context $prior.pin
+ # Already-signed old plans may proceed only with a verified empty channel.
+ # New plans bind the exact original channel for every compatible successor.
+ if(-not $Plan -or -not $Plan.PSObject.Properties['position_parameter_channel_binding']){
+  if($channel.head.version -ne 0 -or $channel.tail_version -ne 0 -or
+     ($Heartbeat.PSObject.Properties['position_parameter_version'] -and $Heartbeat.position_parameter_version -ne 0)){
+   throw 'V3_PARAMETER_RUNTIME_CONTINUITY_REQUIRED_BEFORE_REBIND'
+  }
+  return
+ }
+ if($Heartbeat.PSObject.Properties['position_parameter_version'] -and
+    $null -ne $Heartbeat.position_parameter_version -and
+    ($channel.head.version -lt $Heartbeat.position_parameter_version -or
+     ($channel.head.version -eq $Heartbeat.position_parameter_version -and $channel.head.version -gt 0 -and
+      [string]$channel.head.update_sha256 -cne [string]$Heartbeat.position_parameter_update_sha256))){
+  throw 'V3_PARAMETER_ACTIVE_HEAD_DRIFT_HOLD'
+ }
+ $identity=Get-V3PaperParameterIdentity $prior.context
+ $bound=$Plan.position_parameter_channel_binding
+ if($bound -isnot [pscustomobject] -or
+    (($bound.PSObject.Properties.Name|Sort-Object)-join '|') -cne (($identity.PSObject.Properties.Name|Sort-Object)-join '|') -or
+    $AuthorityPin -cne $prior.pin){throw 'V3_PARAMETER_CHANNEL_SIGNED_BINDING_HOLD'}
+ foreach($key in $identity.PSObject.Properties.Name){
+  if([string]$bound.$key -cne [string]$identity.$key){throw 'V3_PARAMETER_CHANNEL_SIGNED_BINDING_HOLD'}
+ }
+ # The successor's actual isolated validator must support every active or
+ # pending contract before STOP. Historical bytes and their CMS are untouched.
+ $target=[pscustomobject]@{commit=[string]$Transition.next.repo_sha;plan=[pscustomobject]@{
+  series_id=[string]$Transition.series_id;strategy_sha256=[string]$Transition.next.strategy_sha256}}
+ for($v=[math]::Max(1,[int]$channel.head.version);$CheckContract -and $v -le $channel.tail_version;$v++){
+  $path=Join-Path $directory ('{0:D8}.json' -f $v)
+  Assert-V3PaperParameterAcl $path
+  $update=Read-V3PaperParameterEnvelope (Read-V3ReleaseLocalBytes $path) $prior.context $prior.pin
+  Assert-V3PaperParameterContractCompatible $target $identity $path $update.update_sha256 $PackageRoot
+ }
+ return $channel
 }
 
 function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[string]$PlanJson,
  [string]$HostReceiptJson,[string]$HostReceiptCms,[hashtable]$Inventory,
- [Security.SecureString]$PostgresPassword,[string]$CaFile) {
+ [Security.SecureString]$PostgresPassword,[string]$CaFile,[string]$AuthorityPin) {
  $scope=@{PaperSameSeriesStop='V3_PAPER_SAME_SERIES_STOP';PaperSameSeriesRebind='V3_PAPER_SAME_SERIES_REBIND';PaperSameSeriesRestore='V3_PAPER_SAME_SERIES_PRECOMMIT_RESTORE'}[$Mode]
  if(-not $scope -or [string]$Auth.claims.scope -cne $scope){throw 'V3_REBIND_AUTHORITY_SCOPE_HOLD'}
  $b=$Auth.claims.bindings
@@ -808,10 +840,8 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
    Assert-V3PaperDeadline $ctx
    $info=Get-ScheduledTaskInfo -TaskName $writer.TaskName -TaskPath '\' -ErrorAction Stop
    if(-not $continuing){
-    # A same-series successor currently initializes its own version-zero
-    # channel. Do not stop a predecessor whose signed parameter history
-    # would be silently lost. Original STOP completion/Restore stay legal.
-    Assert-V3SameSeriesParameterContinuity $plan $t $PackageRoot $hb
+    # Verify the exact retained channel and successor contract before STOP.
+    $null=Assert-V3SameSeriesParameterContinuity $plan $t $PackageRoot $hb $AuthorityPin -CheckContract
     if(-not (Test-V3SameSeriesReaderCurrent $reader)){throw 'V3_REBIND_READER_STALE_BEFORE_STOP_HOLD'}
     if(-not $failedActivation -and -not $failedMode){
      if($null -eq $identity -or [datetimeoffset]$identity.worker_started_at_utc -lt ([datetimeoffset]$info.LastRunTime).AddSeconds(-2)){throw 'V3_ROUTINE_STOP_WRITER_IDENTITY_HOLD'}
@@ -845,6 +875,13 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
     previous_fence_sha256=$plan.previous_fence_sha256;previous_writer_action_sha256=$plan.previous_writer_action_sha256;
     disabled_writer_xml_sha256=(Get-V3ReleaseSha256 $xml);observed_at_utc=[datetimeoffset]::UtcNow.ToString('o');
     cloud_cas_performed=$false;writer_started=$false;real_money_actions=$false}
+   if($plan.PSObject.Properties['position_parameter_channel_binding']){
+    $finalHb=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
+    $channel=Assert-V3SameSeriesParameterContinuity $plan $t $PackageRoot $finalHb $AuthorityPin
+    $stopReceipt['position_parameter_head_sha256']=[string]$channel.head_sha256
+    $stopReceipt['position_parameter_tail_version']=[int]$channel.tail_version
+    $stopReceipt['position_parameter_tail_sha256']=$channel.tail_sha256
+   }
    if($failedActivation){$stopReceipt['failed_activation_no_restart']=$true}
    if($failedRuntime){$stopReceipt['failed_writer_no_restart']=$true}
    if($cleanStop){$stopReceipt['stopped_writer_no_restart']=$true}
@@ -892,7 +929,13 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
    return Invoke-V3SameSeriesPrecommitRestore $ctx $plan $t $reader $PackageRoot $base $stopSha
   }
   $priorHeartbeat=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
-  Assert-V3SameSeriesParameterContinuity $plan $t $PackageRoot $priorHeartbeat
+  $channel=Assert-V3SameSeriesParameterContinuity $plan $t $PackageRoot $priorHeartbeat $AuthorityPin
+  if($plan.PSObject.Properties['position_parameter_channel_binding'] -and
+     ([string]$stop.position_parameter_head_sha256 -cne [string]$channel.head_sha256 -or
+      $stop.position_parameter_tail_version -ne $channel.tail_version -or
+      [string]$stop.position_parameter_tail_sha256 -cne [string]$channel.tail_sha256)){
+   throw 'V3_PARAMETER_STOP_CHANNEL_DRIFT_HOLD'
+  }
   if($plan.cloud_install_required){
    $sqlRel='supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql'
    $sqlBytes=Read-V3ReleaseLocalBytes (Join-Path $PackageRoot $sqlRel) 1048576
@@ -2041,6 +2084,9 @@ function Get-V3RoutinePostcommit($C) {
   Set-V3RoutineField $s $key ([string]$C.transition.next.$key)
  }
  Set-V3RoutineField $p 'same_series_runtime_transition_binding' ([pscustomobject]$rb)
+ if($C.pre.PSObject.Properties['position_parameter_channel_binding']){
+  Set-V3RoutineField $p 'position_parameter_channel_binding' $C.pre.position_parameter_channel_binding
+ }
  Set-V3RoutineField $p 'same_series_precommit_plan_path' (Join-Path $C.local 'precommit.json')
  Set-V3RoutineField $p 'runtime_bootstrap' ([pscustomobject][ordered]@{
   approval_json=(Join-Path $C.local 'runtime-approval.json');approval_cms=(Join-Path $C.local 'runtime-approval.cms');
@@ -2124,6 +2170,9 @@ function Get-V3RoutinePhaseData($C,[string]$Mode) {
  if($Mode -cin @('PaperSameSeriesPrepareStart','PaperActivate')){
   $post=Get-V3RoutinePostcommit $C;$planbytes=$post.planbytes;$readbytes=$planbytes
   $bindings['same_series_runtime_transition_binding']=[pscustomobject]$post.binding
+  if($C.pre.PSObject.Properties['position_parameter_channel_binding']){
+   $bindings['position_parameter_channel_binding']=$C.pre.position_parameter_channel_binding
+  }
   $bindings['same_series_precommit_plan_sha256']=$C.prepin
   $bindings['runtime_spec_sha256']=Get-V3ReleaseSha256 $post.specbytes
   if($Mode -ceq 'PaperActivate'){
@@ -3190,6 +3239,10 @@ function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit,[s
   previous_writer_action_sha256=(Get-V3PaperTaskActionSha256 $task.Actions[0])}
  $p=[pscustomobject]$plan
  $original=Get-V3RoutineOriginalPredecessor $p $transition $oldRoot
+ $parameterDir=Get-V3PaperParameterDirectory $original.context
+ if([IO.Directory]::Exists($parameterDir)){
+  $plan['position_parameter_channel_binding']=Get-V3PaperParameterIdentity $original.context
+ }
  $taskInfo=Get-ScheduledTaskInfo -TaskPath '\' -TaskName $task.TaskName -ErrorAction Stop
  $observedHb=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
  $writerState=Get-V3RoutineObservedWriterState $task $taskInfo $observedHb (@(Get-V3SameSeriesWriterProcesses).Count)

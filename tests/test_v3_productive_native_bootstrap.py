@@ -513,6 +513,35 @@ class SignedPositionParameterChannelTests(unittest.TestCase):
         self.assertIsNone(disabled["contract"])
         self.assertTrue((self.directory/"00000001.json").exists())
 
+    def test_same_series_successor_retains_active_channel_and_original_cutover(self):
+        original = self.payload(contract=self.contract)
+        accepted = self.select(self.channel(original),True)
+        original_head = self.head.read_bytes()
+        original_envelope = (self.directory/"00000001.json").read_bytes()
+        origin = dict(release_id=self.release, release_commit=self.spec["repo_sha"],
+                      runtime_approval_sha256=self.approval, series_id=self.spec["series_id"],
+                      strategy_fingerprint_sha256=self.spec["strategy_sha256"])
+        # A new parameter signed for the same original channel remains
+        # pending until the successor's verified sweep boundary.
+        pending = self.payload(2, original[1], self.contract)
+        self.spec = {**self.spec, "repo_sha":"7"*40, "strategy_sha256":"8"*64}
+        self.approval = "9"*64
+        readback = {**self.channel(active=original[0]), "channel_binding":origin}
+        restored = self.select(readback,False)
+        self.assertEqual(restored["status"],"ACTIVE")
+        self.assertEqual(restored["version"],1)
+        self.assertEqual(restored["update_sha256"],original[1])
+        self.assertEqual(restored["contract"]["effective_from_utc"],accepted["contract"]["effective_from_utc"])
+        self.assertEqual(restored["contract"]["exit_policy"],accepted["contract"]["exit_policy"])
+        self.assertEqual(restored["contract"]["strategy_fingerprint_sha256"],"8"*64)
+        self.assertEqual(self.head.read_bytes(),original_head)
+        self.assertEqual((self.directory/"00000001.json").read_bytes(),original_envelope)
+        self.assertTrue(self.select({**readback,"channel_binding":{**origin,"series_id":"foreign"}},False)["hold_intake"])
+        selected = self.select({**self.channel(pending,active=original[0]),"channel_binding":origin},True)
+        self.assertEqual(selected["version"],2)
+        self.assertEqual(json.loads(self.head.read_bytes())["runtime_approval_sha256"],origin["runtime_approval_sha256"])
+        self.assertEqual((self.directory/"00000001.json").read_bytes(),original_envelope)
+
     def test_unknown_or_conflicting_parameter_evidence_holds_only_optional_policy(self):
         pending=self.payload(contract=self.contract)
         bad=self.channel(pending);bad["pending_update_sha256"]="9"*64
@@ -529,7 +558,8 @@ class SignedPositionParameterChannelTests(unittest.TestCase):
     def test_exact_existing_validator_and_cutover_stage2_guard(self):
         pending=self.payload(contract=self.contract)
         result=native.validate_parameter_contract_readonly(self.directory/"00000001.json",
-            pending[1],self.spec["series_id"],self.spec["strategy_sha256"],self.spec["repo_sha"])
+            pending[1],self.spec["series_id"],self.spec["strategy_sha256"],self.spec["repo_sha"],
+            runtime_strategy_sha="e"*64)
         self.assertEqual(result["kind"],"V3_PAPER_POSITION_PARAMETER_CONTRACT_READONLY_PASS_V1")
         self.assertFalse(result["paper_authorized"])
         from paper_evaluator import v3_paper_position_protection_v1 as protection
