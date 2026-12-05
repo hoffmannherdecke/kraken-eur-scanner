@@ -1612,10 +1612,13 @@ function Get-V3RoutineSelectedNotebookRelease($Current,[string]$Base,[string]$Co
  $repair=$null -ne $resolution -and [string]$resolution.repair_commit -ceq $Commit
  $refresh=$IncludeRebindRecovery -and $leaf -cmatch '^PaperSameSeriesRebind-[a-f0-9]{32}[.]request[.]json$' -and
    (Test-V3RoutineRebindRequestRepair $request $leaf $Commit $id $candidateCommit)
- if(-not ($repair -or $refresh -or $InstalledOperator -or $candidateCommit -ceq $Commit)){
+ $restore=$IncludeRebindRecovery -and $leaf -cmatch '^PaperSameSeriesRestore(?:-[a-f0-9]{32})?[.]request[.]json$' -and
+   [string]$request.mode -ceq 'PaperSameSeriesRestore' -and [string]$request.plan_sha256 -cmatch '^[a-f0-9]{64}$' -and
+   -not $request.PSObject.Properties['rebind_resolution']
+ if(-not ($repair -or $refresh -or $restore -or $InstalledOperator -or $candidateCommit -ceq $Commit)){
   throw 'V3_CURRENT_OPERATION_NOTEBOOK_COMMIT_HOLD'
  }
- if($InstalledOperator -or $IncludeRebindRecovery){return [pscustomobject]@{id=$id;commit=$candidateCommit;resolution=$resolution;precas_refresh=[bool]$refresh}}
+ if($InstalledOperator -or $IncludeRebindRecovery){return [pscustomobject]@{id=$id;commit=$candidateCommit;resolution=$resolution;precas_refresh=[bool]$refresh;precas_restore=[bool]$restore}}
  return $id
 }
 function Find-V3RoutineNotebookReleaseId([string]$Commit,[int]$Wait,[switch]$InstalledOperator,[switch]$IncludeRebindRecovery) {
@@ -1715,7 +1718,7 @@ function Wait-V3RoutineMarker([string]$Dir,[string]$Name,[int]$Seconds,$RebindRe
   if($null -ne $RebindResolution -or $VerifiedPreCasResume.predecessor_verified -ne $true -or
      [string]$VerifiedPreCasResume.share -cne $Dir -or
      [string]$VerifiedPreCasResume.ready_leaf -cne $Name -or
-     $Name -cnotmatch '^PaperSameSeriesRebind(?:-[a-f0-9]{32})?[.]ready[.]json$' -or
+     $Name -cnotmatch '^PaperSameSeries(?:Rebind|Restore)(?:-[a-f0-9]{32})?[.]ready[.]json$' -or
      [string]$VerifiedPreCasResume.release_id -cne (Split-Path $Dir -Leaf)){
    throw 'V3_ROUTINE_PRECAS_WAIT_CONTEXT_HOLD'
   }
@@ -2434,6 +2437,13 @@ function Invoke-V3RoutineNotebook($C,[string]$Ca) {
   }
   $request=if($refreshing){
    Read-V3ReleaseJson -ObjectScopedKeys $refreshRequest
+  }elseif($restoreRequested -and -not $resolution){
+   # The selected immutable Restore request is not a replay of the failed
+   # forward phase. The original STOP CMS and fresh independent reader remain mandatory.
+   $selected=Read-V3RoutineCurrentSelectionBytes (Read-V3RoutineSharedBytes (Split-Path $C.share -Parent) 'current-operation.json' 16384)
+   if([string]$selected.request_leaf -cne $requestLeaf -or [string]$selected.release_id -cne $C.id -or
+      [string]$selected.release_commit -cne $C.commit){throw 'V3_ROUTINE_REQUEST_PLAN_BINDING_HOLD'}
+   Read-V3RoutineSelectedRequest $selected (Split-Path $C.share -Parent)
   }else{Wait-V3RoutineMarker $C.share $requestLeaf $C.wait $resolution}
   $data=Get-V3RoutinePhaseData $C $mode
   if([string]$request.release_id -cne $C.id -or [string]$request.release_commit -cne $C.commit -or
@@ -2487,7 +2497,7 @@ function Invoke-V3RoutineNotebook($C,[string]$Ca) {
   $phaseFiles=@('reader.json','reader.cms','approval.json','approval.cms')
   if($mode -ceq 'PaperActivate'){$phaseFiles+=@('runtime-approval.json','runtime-approval.cms')}
   $existingFiles=@()
-  if($resolution){
+  if($resolution -or $restoreRequested){
    $existingFiles=@($phaseFiles | Where-Object {Test-Path -LiteralPath (Join-Path $C.share ($stem+'.'+$_))})
    if($existingFiles.Count -and $existingFiles.Count -ne $phaseFiles.Count){
     throw 'V3_ROUTINE_RESUME_INCOMPLETE_SIGNED_PHASE_HOLD'
