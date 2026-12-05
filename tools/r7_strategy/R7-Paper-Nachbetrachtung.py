@@ -4,6 +4,7 @@ export and outside the protection decision. Nothing runs on import.
 """
 import argparse
 import hashlib
+import io
 import importlib
 import json
 import os
@@ -11,11 +12,12 @@ import runpy
 import sys
 import tempfile
 import zipfile
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+HORIZONS = (30, 60, 120, 360, 1440, 4320)
 
 
 @lru_cache(maxsize=4)
@@ -100,7 +102,7 @@ def parameter_check(native, trial, envelope, series, strategy_hash, profile):
 
 
 def retain_completed_quotes(adapter, augmented, grouped, acked, matched, output, capture_dir,
-                            series, retention, now):
+                            series, retention, now, horizon_results=None, actual_results=None):
     """Retire completed cases or permanently censored quotes after the retention deadline."""
     if not isinstance(retention, dict) or set(retention) - {"minimum_hours", "maximum_case_reports", "maximum_incomplete_hours"}:
         raise ValueError("Invalid Paper research retention configuration")
@@ -111,8 +113,6 @@ def retain_completed_quotes(adapter, augmented, grouped, acked, matched, output,
         raise ValueError("Incomplete observation retention outside bounds")
     if type(minimum) is not int or not 72 <= minimum <= 720 or type(maximum) is not int or not 1 <= maximum <= 4096:
         raise ValueError("Paper research retention outside bounds")
-    if len(list(output.glob("R7-Wirkungsfall-*.json"))) >= maximum:
-        return
     eligible = {}
     for case in matched["cases"]:
         cid = case["case_id"]
@@ -120,10 +120,11 @@ def retain_completed_quotes(adapter, augmented, grouped, acked, matched, output,
         fills = [row for _,row in records if row["phase"] == "PAPER_FILL" and row["result"] == "PAPER_FILLED"]
         if len(fills) != 1:
             continue
-        closed = any(row["phase"] == "PAPER_EXIT" and row["result"] == "CLOSED" and eid in acked
-                     for eid, row in records)
-        age = now - adapter["instant"](fills[0]["known_at_utc"])
-        if closed and age >= timedelta(hours=minimum if case["complete"] else incomplete_hours):
+        closed = [row for eid, row in records if row["phase"] == "PAPER_EXIT" and row["result"] == "CLOSED" and eid in acked]
+        if len(closed) != 1:
+            continue
+        age = now - adapter["instant"](closed[0]["known_at_utc"])
+        if age >= timedelta(hours=minimum if case["complete"] else incomplete_hours):
             eligible[cid] = case
     if not eligible:
         return
@@ -139,17 +140,54 @@ def retain_completed_quotes(adapter, augmented, grouped, acked, matched, output,
                 evidence[cid].append((Path(member.filename).name, raw))
     available = maximum - len(list(output.glob("R7-Wirkungsfall-*.json")))
     for cid, files in evidence.items():
-        if not files or available <= 0:
+        if not files:
             continue
+        if available <= 0:
+            raise OSError("Economic archive case capacity reached; originals retained")
         case = eligible[cid]
-        # Preserve the compact per-arm results and the exact evidence bindings.
+        # Preserve the verified original bytes before releasing local capture space.
+        # Keep journal identities and the exact ACK and relevant native candles.
+        filled = next(row for _,row in grouped[cid] if row["phase"] == "PAPER_FILL"
+                      and row["result"] == "PAPER_FILLED")
+        first = min(adapter["instant"](row["known_at_utc"]) for _,row in grouped[cid])
+        last = max(adapter["instant"](row["known_at_utc"]) for _,row in grouped[cid])
+        buffer = io.BytesIO()
+        journal_names = {"journal/"+eid+".json" for eid,_ in grouped[cid]}
+        with zipfile.ZipFile(augmented) as original, zipfile.ZipFile(buffer,"w",zipfile.ZIP_DEFLATED) as saved:
+            manifest = json.loads(original.read("manifest.json"))
+            selected = []
+            for name in sorted(original.namelist()):
+                if name in journal_names or name == "ack.json":
+                    selected.append(name)
+                elif name.startswith("capture_dir/"):
+                    snapshot = json.loads(original.read(name))
+                    if snapshot["pair"] == filled["pair"] and first <= adapter["instant"](snapshot["observed_at_utc"]) <= last+timedelta(hours=72, minutes=15):
+                        selected.append(name)
+            if not journal_names <= set(selected):
+                raise ValueError("Incomplete original journal archive")
+            for name in selected:
+                saved.writestr(zipfile.ZipInfo(name),original.read(name),compress_type=zipfile.ZIP_DEFLATED)
+            for name,raw in sorted(files):
+                saved.writestr(zipfile.ZipInfo("quotes/"+name),raw,compress_type=zipfile.ZIP_DEFLATED)
+            manifest.update(journal_count=len(journal_names),capture_count=sum(n.startswith("capture_dir/") for n in selected),
+                            quote_count=len(files),byte_verified_supplemental_snapshots=sum(n.startswith("capture_dir/") for n in selected))
+            saved.writestr(zipfile.ZipInfo("manifest.json"),adapter["encode"](manifest),compress_type=zipfile.ZIP_DEFLATED)
+        original_bytes = buffer.getvalue()
+        if len(original_bytes) > 32 * 1024 * 1024:
+            raise OSError("Economic original archive capacity reached; originals retained")
+        original_digest = hashlib.sha256(original_bytes).hexdigest()
+        original_path = output / f"R7-Originalfall-{original_digest}.zip"
         compact = adapter["encode"]({"kind":"R7_PAPER_WIRKUNGSFALL_V1","series_id":series,
                     "trial_sha256":matched["trial_sha256"],"horizon_minutes":matched["horizon_minutes"],
-                    "case":case,"retired_quote_sha256":[Path(name).stem for name,_ in files]})
+                    "case":case,"retired_quote_sha256":[Path(name).stem for name,_ in files],
+                    "original_archive_sha256":original_digest,"actual_case_economics":(actual_results or {}).get(cid),
+                    "horizon_cases": {str(h): next((c for c in r["observations"]["cases"] if c["case_id"] == cid),None)
+                                      for h,r in (horizon_results or {}).items()}})
         if len(compact) > 524288:
-            continue
+            raise OSError("Economic compact report capacity reached; originals retained")
         key = hashlib.sha256(compact).hexdigest()
         path = output / f"R7-Wirkungsfall-{key}.json"
+        publish_report(original_path,original_bytes)
         publish_report(path,compact)
         for name, raw in files:
             quote = capture_dir / name
@@ -177,12 +215,113 @@ def publish_report(path, raw):
         temp.unlink(missing_ok=True)
 
 
+def candidate_windows(adapter, rows, bars):
+    """Candidate-source price progression, not an executable or simulated fill."""
+    seen = [row for _,row in rows if row["phase"] == "SCANNER_CAPTURE" and row["result"] == "SEEN"]
+    if not seen:
+        return None
+    origin = min(seen,key=lambda row:adapter["instant"](row["known_at_utc"]))
+    known = adapter["instant"](origin["known_at_utc"])
+    minute = timedelta(minutes=1)
+    start = known.replace(second=0,microsecond=0)
+    if start < known:
+        start += minute
+    index = bars.get(origin["pair"],{})
+    windows = {}
+    for h in HORIZONS:
+        records = [index.get(start+i*minute) for i in range(h)]
+        count = sum(record is not None for record in records)
+        complete = count == h
+        # Only original closed-trade candle prices; no bid/ask or fill claim.
+        windows[str(h)] = {"status":"COMPLETE" if complete else "INCOMPLETE",
+                           "original_minutes":count,"expected_minutes":h,
+                           "first_close_eur":records[0][1]["close"] if records[0] else None,
+                           "last_close_eur":records[-1][1]["close"] if records[-1] else None,
+                           "close_to_close_pct":100*(records[-1][1]["close"]/records[0][1]["close"]-1)
+                                                if complete else None}
+    return {"pair":origin["pair"],"candidate_known_at_utc":origin["known_at_utc"],
+            "price_basis":"ORIGINAL_CLOSED_1M_TRADE_CANDLES_NOT_EXECUTION",
+            "windows":windows}
+
+
+def actual_case_economics(native, adapter, rows, acked, quotes):
+    """Original receipts only; witnessed marks are not a reconstructed peak."""
+    order = {"PAPER_FILL":0,"PAPER_STAGE2":1,"PAPER_PARTIAL_EXIT":2,"PAPER_EXIT":3}
+    trades = sorted(((eid,row) for eid,row in rows if row["phase"] in order and
+                     row["result"] in {"PAPER_FILLED","PARTIALLY_CLOSED","CLOSED"}),
+                    key=lambda item:(adapter["instant"](item[1]["known_at_utc"]),order[item[1]["phase"]]))
+    if not trades or trades[0][1]["phase"] != "PAPER_FILL":
+        return None
+    phases = [row["phase"] for _,row in trades]
+    if len(set(phases)) != len(phases) or phases != sorted(phases,key=order.get):
+        return {"status":"INCOMPLETE_ORIGINAL_TRADE_EVIDENCE"}
+    if any(eid not in acked for eid,_ in trades):
+        return {"status":"PENDING_TRADE_ACK"}
+    at = adapter["instant"](trades[0][1]["known_at_utc"])
+    start = at
+    qty = cost = realized = capital = 0.0
+    closed_at = None
+    states = []
+    for _,row in trades:
+        now = adapter["instant"](row["known_at_utc"])
+        capital += cost*(now-at).total_seconds()/60
+        at = now
+        data = row["data"]
+        phase = row["phase"]
+        if phase == "PAPER_FILL":
+            qty = data["paper_entry_qty"]
+            cost = qty*data["paper_entry_ask_eur"]+data["paper_entry_fee_eur"]
+        elif phase == "PAPER_STAGE2":
+            qty,cost = data["position_remaining_qty"],data["position_cost_eur"]
+        elif phase == "PAPER_PARTIAL_EXIT":
+            realized += data["position_net_pnl_eur"]
+            qty,cost = data["position_remaining_qty"],data["position_remaining_cost_eur"]
+        else:
+            realized += data["position_net_pnl_eur"]
+            qty = cost = 0.0
+            closed_at = at
+        states.append((at,qty,cost,realized))
+    observed_peak = None
+    quote_count = 0
+    state_index = 0
+    last_mark = None
+    post_exit = {}
+    for quote in quotes:
+        moment = adapter["instant"](quote["at_utc"])
+        source_time = adapter["instant"](quote["observed_at_utc"])
+        if not 0 <= (moment-source_time).total_seconds() <= 60 or quote["bid"] <= 0:
+            continue
+        if closed_at and moment > closed_at:
+            for h in HORIZONS:
+                offset = (moment-closed_at).total_seconds()-h*60
+                if 0 <= offset <= 60 and str(h) not in post_exit:
+                    post_exit[str(h)] = {"at_utc":quote["at_utc"],"bid_eur":quote["bid"],
+                                         "ask_eur":quote["ask"],"source_at_utc":quote["observed_at_utc"]}
+        elif moment >= start:
+            while state_index+1 < len(states) and states[state_index+1][0] <= moment:
+                state_index += 1
+            _,q,c,r = states[state_index]
+            mark = r+q*quote["bid"]*(1-native.SLIPPAGE)*(1-native.FEE)-c
+            observed_peak = mark if observed_peak is None else max(observed_peak,mark)
+            quote_count += 1
+            last_mark = (moment,mark)
+    if closed_at is None and last_mark is not None and last_mark[0] >= at:
+        capital += cost*(last_mark[0]-at).total_seconds()/60
+    return {"status":"ACKED_CLOSED" if closed_at else "ACKED_OPEN",
+            "realized_net_eur":realized,"remaining_cost_eur":cost,"remaining_qty":qty,
+            "capital_eur_minutes":capital,"capital_through_utc":(closed_at or max(at,last_mark[0] if last_mark else at)).isoformat(),
+            "observed_peak_net_eur":observed_peak,"observed_mark_count":quote_count,
+            "observed_peak_giveback_lower_bound_eur":max(0,observed_peak-realized) if closed_at and observed_peak is not None else None,
+            "peak_completeness":"NOT_ASSUMED_FROM_OBSERVED_QUOTES",
+            "post_exit_quotes":{str(h):post_exit.get(str(h)) for h in HORIZONS}}
+
+
 def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, output, horizon_minutes, *, latest_only=False):
     adapter = components("R7-Paper-Beobachtung.py")
     api = components("R7-Originaldaten-Vergleich-v2.py")
     replay = components("R7-Paper-Wirtschaftsreplay.py")
     scorer = components("R7-Paper-Lernvergleich-v3.py")
-    if horizon_minutes not in (30,60,120,360,1440,4320):
+    if horizon_minutes not in HORIZONS:
         raise ValueError("Unsupported comparison horizon")
     with tempfile.TemporaryDirectory(prefix="r7-aftercare-") as directory:
         augmented = Path(directory)/"verified.zip"
@@ -194,8 +333,14 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
         else:
             tape = adapter["quote_tape"](observation_dir,series)
         tapes = tape["candidates"]
-        matched = replay["observations"](native,api,grouped,bars,acked,tapes,trial,
-                                          timedelta(minutes=horizon_minutes))
+        def compare(horizon):
+            matched = replay["observations"](native,api,grouped,bars,acked,tapes,trial,timedelta(minutes=horizon))
+            return {"observations":matched,"economic_report":scorer["evaluate"](matched),
+                    "quote_quality_report":replay["quality_report"](matched),
+                    "early_cost_floor_sensitivity":replay["sensitivity_report"](matched,scorer),
+                    "structure_price_diagnostic":replay["structure_price_report"](matched)}
+        primary = compare(horizon_minutes)
+        matched = primary["observations"]
         result = {"kind":"R7_PAPER_AFTERCARE_ECONOMICS_V1","series_id":series,
                   "native_git_blob":trial["native_position_module_git_blob"],
                   "source_commit":trial["source_commit"],
@@ -203,19 +348,47 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
                   "ack_evidence_sha256":manifest["original_sha256"]["ack"],
                   "decision_quotes_sha256":api["fingerprint"](tapes),
                   "verified_supplemental_snapshots":manifest["byte_verified_supplemental_snapshots"],
-                  "observations":matched,"economic_report":scorer["evaluate"](matched),
-                  "quote_quality_report":replay["quality_report"](matched),
-                  "early_cost_floor_sensitivity":replay["sensitivity_report"](matched,scorer),
-                  "structure_price_diagnostic":replay["structure_price_report"](matched)}
+                  **primary}
+        horizon_results = {}
+        if latest_only:
+            horizon_results = {str(h): primary if h == horizon_minutes else compare(h) for h in HORIZONS}
+            result["horizon_results"] = horizon_results
+            result["runtime_identity_at_report"] = manifest["runtime"]
+            result["journal_phase_counts"] = {}
+            result["original_case_events"] = {}
+            result["actual_case_economics"] = {}
+            result["candidate_price_windows"] = {}
+            result["retained_original_cases"] = sorted(p.name for p in output.glob("R7-Wirkungsfall-*.json"))
+            for cid,rows in sorted(grouped.items()):
+                events = []
+                for eid,row in sorted(rows,key=lambda item: (item[1]["known_at_utc"],item[0])):
+                    data = row["data"]
+                    events.append({"receipt_id":eid,"phase":row["phase"],"result":row["result"],
+                                   "known_at_utc":row["known_at_utc"],"acked":eid in acked,
+                                   "pair":row["pair"],"data":data})
+                result["original_case_events"][cid] = events
+                candidate = candidate_windows(adapter,rows,bars)
+                if candidate is not None:
+                    result["candidate_price_windows"][cid] = candidate
+                try:
+                    actual = actual_case_economics(native,adapter,rows,acked,tapes.get(cid,[]))
+                except (ValueError,KeyError,TypeError,OverflowError):
+                    actual = {"status":"INCOMPLETE_ORIGINAL_TRADE_EVIDENCE"}
+                if actual is not None:
+                    result["actual_case_economics"][cid] = actual
+                for eid,row in rows:
+                    key = row["phase"] + ":" + row["result"]
+                    counts = result["journal_phase_counts"].setdefault(key,{"total":0,"acked":0})
+                    counts["total"] += 1
+                    counts["acked"] += int(eid in acked)
         raw = adapter["encode"](result)
         path = output/("R7-Wirkung-aktuell.json" if latest_only else
                        "R7-Wirkung-"+hashlib.sha256(raw).hexdigest()+".json")
         publish_report(path,raw)
         retention = trial.get("observation_retention")
         if latest_only and retention and observation_dir.resolve() == snapshot_dir.resolve():
-            from datetime import datetime, timezone
             retain_completed_quotes(adapter,augmented,grouped,acked,matched,output,snapshot_dir,
-                                    series,retention,datetime.now(timezone.utc))
+                                    series,retention,datetime.now(timezone.utc),horizon_results,result["actual_case_economics"])
         return path
 
 

@@ -2199,6 +2199,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                    repo_sha="a"*40, bundle_sha256="b"*64, strategy_sha256="c"*64),
                    approval_sha="d"*64, deadline=None, unbounded=True,
                    UNBOUNDED_SCOPE=launcher.UNBOUNDED_SCOPE, parameter_selection=None,
+                   economics_status={"status":"UNAVAILABLE","failure_class":"OSError"},
                    work_progress={}, _originalhost_wall_clock_utc=lambda: now,
                    _replace_json=lambda path, value: rows.append(value))
         exec(compile(ast.Module(body=[fn], type_ignores=[]), "<actual-heartbeat>", "exec"), env)
@@ -2215,6 +2216,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 self.assertFalse(rows[-1]["real_money_actions"])
         env["publish"]("HEALTHY", "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL")
         self.assertEqual(rows[-1]["operating_level"], 2)
+        self.assertEqual(rows[-1]["paper_economics"], env["economics_status"])
         env["publish"]("HOLD")
         self.assertEqual(rows[-1]["operating_level"], 4)
 

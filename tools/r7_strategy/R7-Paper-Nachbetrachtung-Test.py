@@ -85,6 +85,101 @@ def main():
         assert arms["P1"]["remaining_qty"] == 0
         assert arms["P2"]["partial_count"] == 1
 
+        automatic = json.loads(hook["evaluate_aftercare"](*report_args,latest_only=True).read_bytes())
+        assert set(automatic["horizon_results"]) == {"30","60","120","360","1440","4320"}
+        assert automatic["horizon_results"]["30"]["economic_report"] == doc["economic_report"]
+        assert automatic["runtime_identity_at_report"] == manifest["runtime"]
+        assert automatic["original_case_events"][case["case_id"]]
+        assert automatic["journal_phase_counts"]["PAPER_FILL:PAPER_FILLED"]["acked"] == 1
+        actual = automatic["actual_case_economics"][case["case_id"]]
+        assert actual["status"] == "ACKED_OPEN",actual
+        assert actual["remaining_cost_eur"] > 0 and actual["observed_mark_count"] == 30
+        assert actual["capital_eur_minutes"] > 0 and actual["observed_peak_net_eur"] > 0
+        assert actual["peak_completeness"] == "NOT_ASSUMED_FROM_OBSERVED_QUOTES"
+
+        # Use the exact archive/quote fixture bytes and an acknowledged terminal
+        # receipt. Failed archive publication must leave original quotes intact.
+        adapter = runpy.run_path(str(HERE/"R7-Paper-Beobachtung.py"))
+        capture_dir = root/"retirement"
+        capture_dir.mkdir()
+        augmented = root/"retire.zip"
+        quote = next(observed.glob("*.json")).read_bytes()
+        quote_name = hashlib.sha256(quote).hexdigest()+".quote"
+        quote_path = capture_dir/quote_name
+        quote_path.write_bytes(quote)
+        cid = json.loads(quote)["candidate_id"]
+        records = [(path.stem,json.loads(path.read_bytes())) for path in scenario.journal.glob("*.json")]
+        fill_row = next(row for _,row in records if row["phase"] == "PAPER_FILL")
+        terminal = {**fill_row,"phase":"PAPER_EXIT","result":"CLOSED",
+                    "event_key":"TERMINAL","known_at_utc":(start+timedelta(minutes=30)).isoformat()}
+        terminal_id = hashlib.sha256("|".join(terminal[k] for k in ("series_id","candidate_id","phase","event_key")).encode()).hexdigest()
+        fill_cost = fill_row["data"]["paper_entry_qty"]*fill_row["data"]["paper_entry_ask_eur"]+fill_row["data"]["paper_entry_fee_eur"]
+        terminal["data"] = {"position_net_pnl_eur":2.0}
+        records.append((terminal_id,terminal))
+        quote_rows = [json.loads(path.read_bytes()) for path in observed.glob("*.json")]
+        quote_rows.sort(key=lambda row:row["at_utc"])
+        actual = hook["actual_case_economics"](native,adapter,records,{eid for eid,_ in records},quote_rows)
+        assert actual["status"] == "ACKED_CLOSED" and actual["realized_net_eur"] == 2.0
+        assert abs(actual["capital_eur_minutes"] - fill_cost*30) < 1e-8
+        assert actual["observed_peak_giveback_lower_bound_eur"] > 0
+        assert all(value is None for value in actual["post_exit_quotes"].values())
+        assert hook["actual_case_economics"](native,adapter,records,set(),quote_rows)["status"] == "PENDING_TRADE_ACK"
+        with zipfile.ZipFile(augmented,"w") as z:
+            z.writestr("manifest.json",json.dumps(manifest))
+            z.writestr("ack.json",ack_bytes)
+            for eid,row in records:
+                z.writestr("journal/"+eid+".json",adapter["encode"](row))
+            z.writestr("quotes/"+quote_name,quote)
+        retention = {"minimum_hours":72,"maximum_case_reports":2}
+        args = (adapter,augmented,{cid:records},{terminal_id},doc["observations"],root,
+                capture_dir,series,retention,start+timedelta(days=8))
+        namespace = hook["retain_completed_quotes"].__globals__
+        original_publish = namespace["publish_report"]
+        def fail_publish(path,raw):
+            raise OSError("simulated unavailable Mistral")
+        namespace["publish_report"] = fail_publish
+        try:
+            hook["retain_completed_quotes"](*args)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("Unavailable archive accepted")
+        finally:
+            namespace["publish_report"] = original_publish
+        assert quote_path.read_bytes() == quote
+        hook["retain_completed_quotes"](*args)
+        assert not quote_path.exists()
+        case_report = json.loads(next(root.glob("R7-Wirkungsfall-*.json")).read_bytes())
+        original_path = root/("R7-Originalfall-"+case_report["original_archive_sha256"]+".zip")
+        assert hashlib.sha256(original_path.read_bytes()).hexdigest() == case_report["original_archive_sha256"]
+        with zipfile.ZipFile(original_path) as archived:
+            assert archived.read("quotes/"+quote_name) == quote
+            assert archived.read("ack.json") == ack_bytes
+            assert json.loads(archived.read("journal/"+terminal_id+".json")) == terminal
+        quote_path.write_bytes(quote)
+        capped = (*args[:-2],{"minimum_hours":72,"maximum_case_reports":1},args[-1])
+        try:
+            hook["retain_completed_quotes"](*capped)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("Archive capacity failure not reported")
+        assert quote_path.read_bytes() == quote
+
+        # A candidate with no fill still has witnessed original candle evidence.
+        unfilled = {**fill_row,"candidate_id":"not-filled","phase":"SCANNER_CAPTURE","result":"SEEN","event_key":"FIRST"}
+        unfilled_id = hashlib.sha256("|".join(unfilled[k] for k in ("series_id","candidate_id","phase","event_key")).encode()).hexdigest()
+        unfilled_archive = root/"unfilled.zip"
+        with zipfile.ZipFile(unfilled_archive,"w") as z:
+            z.writestr("manifest.json",json.dumps(manifest))
+            z.writestr("ack.json",ack_bytes)
+            z.writestr("journal/"+unfilled_id+".json",adapter["encode"](unfilled))
+        unfilled_report = json.loads(hook["evaluate_aftercare"](native,trial,unfilled_archive,observed,scenario.snapshots,root,30,latest_only=True).read_bytes())
+        windows = unfilled_report["candidate_price_windows"]["not-filled"]["windows"]
+        assert windows["30"]["status"] == "COMPLETE" and windows["30"]["close_to_close_pct"] == 0
+        assert windows["60"]["status"] == "INCOMPLETE" and windows["60"]["close_to_close_pct"] is None
+        assert unfilled_report["actual_case_economics"] == {}
+
         gap = next(path for path in observed.glob("*.json")
                    if json.loads(path.read_bytes())["at_utc"] == (start+timedelta(minutes=4)).isoformat())
         gap.unlink()
@@ -154,7 +249,7 @@ def main():
                           "complete_synthetic_cases":doc["economic_report"]["complete_cases"],
                           "native_observations_to_replay":"PASS",
                           "aftercare_idempotent":"PASS","native_aftercare_without_manual_export":"PASS","gap_excluded":"PASS","native_parameter_contract":"PASS",
-                          "profile_mismatch_rejected":"PASS"},indent=2))
+                          "profile_mismatch_rejected":"PASS","automatic_six_horizons":"PASS","archive_before_retirement":"PASS","actual_economics_ack_and_capital":"PASS","unfilled_candidate_original_windows":"PASS"},indent=2))
 
 
 if __name__ == "__main__":
