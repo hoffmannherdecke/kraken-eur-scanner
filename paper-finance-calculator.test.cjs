@@ -39,7 +39,7 @@ const calcSource=fs.readFileSync(path.join(__dirname,'paper-finance-calculator.j
 const htmlSource=fs.readFileSync(path.join(__dirname,'index.html'),'utf8');
 function el(tag,txt,cls){return {tag,txt,className:cls||'',children:[],append(...x){this.children.push(...x);}};}
 function panel(...c){const x=el('div',undefined,'panel');x.append(...c);return x;}
-const ui=new Function('el','panel','time','detail',calcSource+'\n'+tradeSource+'\nreturn {paperFinanceSummary,paperFinancePositionView,resetPaperFinanceCache};')(el,panel,x=>x,(l,t)=>el(l,t));
+const ui=new Function('el','panel','time','detail',calcSource+'\n'+tradeSource+'\nreturn {paperFinanceSummary,paperFinancePositionView,resetPaperFinanceCache,paperFinanceOverview};')(el,panel,x=>x,(l,t)=>el(l,t));
 beforeEach(()=>ui.resetPaperFinanceCache());
 const flatten=x=>[x,...x.children.flatMap(flatten)];
 const texts=x=>flatten(x).map(n=>n.txt).filter(Boolean);
@@ -54,7 +54,7 @@ test('invalid purchase remainder stays unknown',()=>{for(const x of [null,undefi
 test('no canonical adapter means all position results remain unknown',()=>{const s=snapshot();s.ledger=base().ledger;s.valuation=base().valuation;s.paper_positions={verified:true};assert.ok(Object.values(ui.paperFinancePositionView(s,true)).every(x=>x===null));const view=ui.paperFinanceSummary(s,true,purchases);const cells=flatten(view).filter(x=>x.className==='paper-finance-unknown-item');assert.equal(cells.length,11);assert.ok(cells.slice(1).every(x=>x.children[1].txt===unknownText));});
 test('stale Cloud snapshot cannot produce current positions',()=>{assert.equal(ui.paperFinancePositionView(snapshot(),false),null);assert.ok(uiText(snapshot(),false).some(t=>t.includes('nicht aktuell')));});
 test('existing purchase display survives missing budget',()=>{const s=snapshot();delete s.paper_budget;const t=uiText(s);assert.ok(t.some(v=>v.includes('251,50')));assert.ok(t.includes('Budgetkonfiguration fehlt oder ist ungültig'));});
-test('production loads calculator before trade view and never test file',()=>{const a=htmlSource.indexOf('src="./paper-finance-calculator.js?v=0.18.28"'),b=htmlSource.indexOf('src="./trade-view.js?v=0.18.31"');assert.ok(a>=0&&b>a);assert.ok(htmlSource.includes('Version 0.18.31'));assert.ok(!/<script[^>]+(?:test\.cjs|fixture)/i.test(htmlSource));});
+test('production loads calculator before trade view and never test file',()=>{const a=htmlSource.indexOf('src="./paper-finance-calculator.js?v=0.18.32"'),b=htmlSource.indexOf('src="./trade-view.js?v=0.18.32"');assert.ok(a>=0&&b>a);assert.ok(htmlSource.includes('Version 0.18.32'));assert.ok(!/<script[^>]+(?:test\.cjs|fixture)/i.test(htmlSource));});
 
 const {paperEntryMark}=require('./paper-finance-calculator.js');
 const quoteAt=new Date(100000).toISOString(),entry={pair:'TEST/EUR',qty:100,ask_eur:.5,fee_eur:.3},bid={pair:'TEST/EUR',available:true,bid:.55};
@@ -311,4 +311,46 @@ test('invalid current envelope cannot be masked as a gap; fresh original data re
  const gap={...partial,paper_position_accounting:null};
  t=texts(ui.paperFinanceSummary(gap,true,purchases,null,11000));
  assert.ok(t.some(x=>x.includes('Restmenge: 10')));
+});
+
+test('overview tile uses the same verified model and shared open-position rows',()=>{
+ const s=nativeTransport(),m=fullFinance(s,nativeCache(),10000,policy);
+ const tile=ui.paperFinanceOverview(s,true,nativeCache(),10000);
+ const t=texts(tile);
+ assert.ok(t.includes('Portfolio')&&t.includes('1 offene Position'));
+ assert.ok(t.some(x=>x.includes('59,59'))&&t.some(x=>x.includes('50,30')));
+ assert.ok(t.some(x=>x.includes('+9,29'))&&t.some(x=>x.includes('+18,47')));
+ assert.equal(m.unrealizedPct,m.result.unrealized/m.result.bound*100);
+ assert.ok(flatten(tile).some(n=>n.className.includes('finance-profit')&&n.txt?.includes('+9,29')));
+ const detail=flatten(tile).find(n=>n.className==='paper-finance-position-row');
+ const full=ui.paperFinanceSummary(s,true,purchases,nativeCache(),10000);
+ assert.deepEqual(texts(detail),texts(flatten(full).find(n=>n.className==='paper-finance-position-row')));
+ assert.ok(detail.children.some(n=>n.txt?.includes('Teilverkauf')));
+});
+test('overview tile distinguishes unavailable quotes, missing inventory and verified empty',()=>{
+ const s=nativeTransport();
+ let t=texts(ui.paperFinanceOverview(s,true,null,10000));
+ assert.ok(t.includes('1 offene Position')&&t.some(x=>x.includes('Nettobewertung nicht belegt')));
+ assert.ok(t.includes('Nicht belegt'));
+ assert.equal(fullFinance(s,null,10000,policy).unrealizedPct,null);
+ ui.resetPaperFinanceCache();
+ t=texts(ui.paperFinanceOverview({...s,paper_position_accounting:null},true,null,10000));
+ assert.ok(t.includes('Bestand nicht belegt')&&!t.includes('0 offene Positionen'));
+ const a=s.paper_position_accounting.accounting;
+ Object.assign(a,{positions:{},open_cost_eur:0,total_buy_cost_eur:0,cash_released_eur:0,realized_net_pnl_eur:0,available_cash_eur:800,spendable_cash_eur:800});
+ t=texts(ui.paperFinanceOverview(s,true,null,10000));
+ assert.ok(t.includes('0 offene Positionen')&&t.includes('Bestätigter Bestand: keine offenen Positionen.'));
+ assert.equal(fullFinance(s,null,10000,policy).unrealizedPct,null);
+});
+test('overview tile preserves time and distinguishes gap, stale, invalid and losing positions',()=>{
+ const s=nativeTransport(),q=nativeCache();q.rows[0].bid=1.8;
+ let tile=ui.paperFinanceOverview(s,true,q,10000);
+ assert.ok(flatten(tile).some(n=>n.className.includes('finance-loss')&&n.txt?.startsWith('-')));
+ const gap={...s,paper_position_accounting:null};
+ let t=texts(ui.paperFinanceOverview(gap,true,null,11000));
+ assert.ok(t.some(x=>x.includes('Übertragungslücke'))&&t.some(x=>x.includes(s.paper_position_accounting.observed_at)));
+ t=texts(ui.paperFinanceOverview(gap,true,null,200000));
+ assert.ok(t.some(x=>x.includes('Veraltet'))&&t.includes('Letzter Netto-Positionswert'));
+ const bad=nativeTransport();bad.paper_position_accounting.accounting.cloud_trade_ack_complete=false;
+ assert.ok(texts(ui.paperFinanceOverview(bad,true,null,11000)).includes('Bestand nicht belegt'));
 });
