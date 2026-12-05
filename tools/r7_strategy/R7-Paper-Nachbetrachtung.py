@@ -215,6 +215,35 @@ def publish_report(path, raw):
         temp.unlink(missing_ok=True)
 
 
+def candidate_windows(adapter, rows, bars):
+    """Candidate-source price progression, not an executable or simulated fill."""
+    seen = [row for _,row in rows if row["phase"] == "SCANNER_CAPTURE" and row["result"] == "SEEN"]
+    if not seen:
+        return None
+    origin = min(seen,key=lambda row:adapter["instant"](row["known_at_utc"]))
+    known = adapter["instant"](origin["known_at_utc"])
+    minute = timedelta(minutes=1)
+    start = known.replace(second=0,microsecond=0)
+    if start < known:
+        start += minute
+    index = bars.get(origin["pair"],{})
+    windows = {}
+    for h in HORIZONS:
+        records = [index.get(start+i*minute) for i in range(h)]
+        count = sum(record is not None for record in records)
+        complete = count == h
+        # Only original closed-trade candle prices; no bid/ask or fill claim.
+        windows[str(h)] = {"status":"COMPLETE" if complete else "INCOMPLETE",
+                           "original_minutes":count,"expected_minutes":h,
+                           "first_close_eur":records[0][1]["close"] if records[0] else None,
+                           "last_close_eur":records[-1][1]["close"] if records[-1] else None,
+                           "close_to_close_pct":100*(records[-1][1]["close"]/records[0][1]["close"]-1)
+                                                if complete else None}
+    return {"pair":origin["pair"],"candidate_known_at_utc":origin["known_at_utc"],
+            "price_basis":"ORIGINAL_CLOSED_1M_TRADE_CANDLES_NOT_EXECUTION",
+            "windows":windows}
+
+
 def actual_case_economics(native, adapter, rows, acked, quotes):
     """Original receipts only; witnessed marks are not a reconstructed peak."""
     order = {"PAPER_FILL":0,"PAPER_STAGE2":1,"PAPER_PARTIAL_EXIT":2,"PAPER_EXIT":3}
@@ -328,6 +357,7 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
             result["journal_phase_counts"] = {}
             result["original_case_events"] = {}
             result["actual_case_economics"] = {}
+            result["candidate_price_windows"] = {}
             result["retained_original_cases"] = sorted(p.name for p in output.glob("R7-Wirkungsfall-*.json"))
             for cid,rows in sorted(grouped.items()):
                 events = []
@@ -337,6 +367,9 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
                                    "known_at_utc":row["known_at_utc"],"acked":eid in acked,
                                    "pair":row["pair"],"data":data})
                 result["original_case_events"][cid] = events
+                candidate = candidate_windows(adapter,rows,bars)
+                if candidate is not None:
+                    result["candidate_price_windows"][cid] = candidate
                 try:
                     actual = actual_case_economics(native,adapter,rows,acked,tapes.get(cid,[]))
                 except (ValueError,KeyError,TypeError,OverflowError):
