@@ -16,6 +16,7 @@ import json
 import math
 import re
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,6 +26,7 @@ SHA64 = re.compile(r"[0-9a-f]{64}")
 PAIR = re.compile(r"[A-Z0-9]{1,20}/EUR")
 REPORT_LIMIT = 2_000_000
 MAX_AGE = 150
+HEARTBEAT_RETRY_SECONDS = 30
 REL = "paper_evaluator/v3_paper_position_protection_v1.py"
 
 
@@ -146,7 +148,6 @@ def project(report, heartbeat, *, series, repo_sha, bundle_sha, strategy_sha, pi
     observed = clock(report.get("checked_at_utc"))
     require(started <= observed, "REPORT_BEFORE_WRITER")
     require(observed <= host_cutoff, "REPORT_AFTER_CUTOFF")
-    require(observed <= hb, "REPORT_AFTER_HEARTBEAT")
     require((now-observed).total_seconds() <= MAX_AGE, "REPORT_AGE")
     require(report.get("conflicts") == {}, "REPORT_CONFLICTS")
     require(type(report.get("pending_trade_acks")) is int and report["pending_trade_acks"] == 0, "PENDING_ACK")
@@ -198,7 +199,22 @@ def project(report, heartbeat, *, series, repo_sha, bundle_sha, strategy_sha, pi
     if shared:
         projected.update(paper_budget=a["paper_budget"], configured_paper_budget_eur=a["configured_paper_budget_eur"])
     projected["positions"] = positions
+    require(observed <= hb, "REPORT_AFTER_HEARTBEAT")
     return {"verified":True, "source":"LOCAL_ORIGINAL_JOURNAL", "series_id":series, "observed_at":report["checked_at_utc"], "accounting":projected, "execution_costs":None, "history":None}
+
+
+def project_with_heartbeat_retry(report, heartbeat, args, read_heartbeat):
+    """Wait only for the real heartbeat to catch up with the captured report."""
+    deadline = time.monotonic() + HEARTBEAT_RETRY_SECONDS
+    while True:
+        try:
+            return project(report, heartbeat, **args, now=datetime.now(timezone.utc))
+        except AccountingRejected as exc:
+            remaining = deadline - time.monotonic()
+            if str(exc) != "REPORT_AFTER_HEARTBEAT" or remaining <= 0:
+                raise
+            time.sleep(min(1, remaining))
+            heartbeat = read_heartbeat()
 
 
 def main():
@@ -217,9 +233,11 @@ def main():
         stage = "REPORT_READ"
         report = captured_report(sys.stdin.buffer) if use_capture else read_json(state / "v3-paper-position-protection.json", REPORT_LIMIT)
         stage = "HEARTBEAT_READ"
-        heartbeat = read_json(state / "v3-paper-single-writer-heartbeat.json", 65536)
+        def read_heartbeat():
+            return read_json(state / "v3-paper-single-writer-heartbeat.json", 65536)
+        heartbeat = read_heartbeat()
         stage = "PROJECT"
-        result = project(report, heartbeat, **args, now=datetime.now(timezone.utc))
+        result = project_with_heartbeat_retry(report, heartbeat, args, read_heartbeat)
         result["execution_costs"] = verified_costs(root, args["repo_sha"])
         print(json.dumps(result, ensure_ascii=True, separators=(",", ":"), allow_nan=False))
     except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, binascii.Error) as exc:

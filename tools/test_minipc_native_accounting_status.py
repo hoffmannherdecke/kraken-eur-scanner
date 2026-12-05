@@ -5,10 +5,11 @@ import hashlib
 import json
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 from datetime import datetime, timezone
 from pathlib import Path
 
-from minipc_native_accounting_status import project, verified_costs, read_json, captured_report
+from minipc_native_accounting_status import project, verified_costs, read_json, captured_report, project_with_heartbeat_retry, AccountingRejected
 
 SID = "PAPER-V3-20000101T000000Z"
 REPO, BUNDLE, STRATEGY = "a"*40, "b"*64, "c"*64
@@ -78,6 +79,53 @@ class ProjectionTests(unittest.TestCase):
             r,h,k=fixture();r.update(report_changes);k.update(arg_changes)
             with self.subTest(code=code), self.assertRaisesRegex(AccountingRejected, "^"+code+"$"):
                 project(r,h,**k)
+
+    def test_retry_only_real_heartbeat_catches_up_to_unchanged_report(self):
+        r,h,k=fixture()
+        r["checked_at_utc"]="2000-01-01T00:01:21Z"
+        k.pop("now")
+        newer=dict(h, checked_at_utc="2000-01-01T00:01:23Z")
+        read=Mock(side_effect=[h,newer])
+        with patch("minipc_native_accounting_status.datetime") as dt, patch("minipc_native_accounting_status.time.sleep"), patch("minipc_native_accounting_status.time.monotonic", side_effect=[0,1,2]):
+            dt.now.return_value=NOW
+            dt.fromisoformat.side_effect=datetime.fromisoformat
+            result=project_with_heartbeat_retry(r,h,k,read)
+        self.assertEqual(result["observed_at"],r["checked_at_utc"])
+        self.assertEqual(read.call_count,2)
+
+    def test_retry_revalidates_identity_and_does_not_retry_other_errors(self):
+        r,h,k=fixture()
+        r["checked_at_utc"]="2000-01-01T00:01:21Z"
+        k.pop("now")
+        read=Mock(return_value=dict(h, pid=124, checked_at_utc="2000-01-01T00:01:23Z"))
+        with patch("minipc_native_accounting_status.datetime") as dt, patch("minipc_native_accounting_status.time.sleep"):
+            dt.now.return_value=NOW
+            dt.fromisoformat.side_effect=datetime.fromisoformat
+            with self.assertRaisesRegex(AccountingRejected,"^HEARTBEAT_IDENTITY$"):
+                project_with_heartbeat_retry(r,h,k,read)
+            self.assertEqual(read.call_count,1)
+            read.reset_mock()
+            r["pending_trade_acks"]=1
+            with self.assertRaisesRegex(AccountingRejected,"^PENDING_ACK$"):
+                project_with_heartbeat_retry(r,h,k,read)
+            read.assert_not_called()
+
+    def test_retry_is_bounded_and_original_cutoff_never_extended(self):
+        r,h,k=fixture()
+        r["checked_at_utc"]="2000-01-01T00:01:21Z"
+        k.pop("now")
+        read=Mock(return_value=h)
+        with patch("minipc_native_accounting_status.datetime") as dt, patch("minipc_native_accounting_status.time.sleep"), patch("minipc_native_accounting_status.time.monotonic", side_effect=[0,1,30]):
+            dt.now.return_value=NOW
+            dt.fromisoformat.side_effect=datetime.fromisoformat
+            with self.assertRaisesRegex(AccountingRejected,"^REPORT_AFTER_HEARTBEAT$"):
+                project_with_heartbeat_retry(r,h,k,read)
+            self.assertEqual(read.call_count,1)
+        with patch("minipc_native_accounting_status.datetime") as dt, patch("minipc_native_accounting_status.time.sleep"):
+            dt.now.side_effect=[NOW,datetime(2000,1,1,0,4,0,tzinfo=timezone.utc)]
+            dt.fromisoformat.side_effect=datetime.fromisoformat
+            with self.assertRaisesRegex(AccountingRejected,"^CUTOFF_AGE$"):
+                project_with_heartbeat_retry(r,h,k,read)
 
     def test_conflicts_pending_ack_and_wrong_count_fail_closed(self):
         for field,value in [("pending_trade_acks",1),("pending_trade_acks",False),("conflicts",{"x":"ValueError"}),("open_positions_after",0)]:
