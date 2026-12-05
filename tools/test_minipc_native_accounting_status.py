@@ -65,6 +65,20 @@ class ProjectionTests(unittest.TestCase):
         r,h,k=fixture();k["writer_started"]="2000-01-01T00:01:10Z"
         with self.assertRaises(ValueError):project(r,h,**k)
 
+    def test_distinct_time_and_ack_rejection_codes(self):
+        from minipc_native_accounting_status import AccountingRejected
+        cases = [
+            ("REPORT_AFTER_CUTOFF", {"checked_at_utc": "2000-01-01T00:01:26Z"}, {}),
+            ("REPORT_AFTER_HEARTBEAT", {"checked_at_utc": "2000-01-01T00:01:21Z"}, {}),
+            ("PENDING_ACK", {"pending_trade_acks": 1}, {}),
+            ("REPORT_CONFLICTS", {"conflicts": {"private": "never export"}}, {}),
+            ("REPORT_BEFORE_WRITER", {}, {"writer_started": "2000-01-01T00:01:10Z"}),
+        ]
+        for code, report_changes, arg_changes in cases:
+            r,h,k=fixture();r.update(report_changes);k.update(arg_changes)
+            with self.subTest(code=code), self.assertRaisesRegex(AccountingRejected, "^"+code+"$"):
+                project(r,h,**k)
+
     def test_conflicts_pending_ack_and_wrong_count_fail_closed(self):
         for field,value in [("pending_trade_acks",1),("pending_trade_acks",False),("conflicts",{"x":"ValueError"}),("open_positions_after",0)]:
             r,h,k=fixture();r[field]=value
