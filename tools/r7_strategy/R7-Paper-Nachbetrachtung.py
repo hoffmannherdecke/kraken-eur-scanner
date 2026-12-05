@@ -102,7 +102,7 @@ def parameter_check(native, trial, envelope, series, strategy_hash, profile):
 
 
 def retain_completed_quotes(adapter, augmented, grouped, acked, matched, output, capture_dir,
-                            series, retention, now, horizon_results=None):
+                            series, retention, now, horizon_results=None, actual_results=None):
     """Retire completed cases or permanently censored quotes after the retention deadline."""
     if not isinstance(retention, dict) or set(retention) - {"minimum_hours", "maximum_case_reports", "maximum_incomplete_hours"}:
         raise ValueError("Invalid Paper research retention configuration")
@@ -180,7 +180,7 @@ def retain_completed_quotes(adapter, augmented, grouped, acked, matched, output,
         compact = adapter["encode"]({"kind":"R7_PAPER_WIRKUNGSFALL_V1","series_id":series,
                     "trial_sha256":matched["trial_sha256"],"horizon_minutes":matched["horizon_minutes"],
                     "case":case,"retired_quote_sha256":[Path(name).stem for name,_ in files],
-                    "original_archive_sha256":original_digest,
+                    "original_archive_sha256":original_digest,"actual_case_economics":(actual_results or {}).get(cid),
                     "horizon_cases": {str(h): next((c for c in r["observations"]["cases"] if c["case_id"] == cid),None)
                                       for h,r in (horizon_results or {}).items()}})
         if len(compact) > 524288:
@@ -213,6 +213,75 @@ def publish_report(path, raw):
             raise OSError("Paper report readback differs from published bytes")
     finally:
         temp.unlink(missing_ok=True)
+
+
+def actual_case_economics(native, adapter, rows, acked, quotes):
+    """Original receipts only; witnessed marks are not a reconstructed peak."""
+    order = {"PAPER_FILL":0,"PAPER_STAGE2":1,"PAPER_PARTIAL_EXIT":2,"PAPER_EXIT":3}
+    trades = sorted(((eid,row) for eid,row in rows if row["phase"] in order and
+                     row["result"] in {"PAPER_FILLED","PARTIALLY_CLOSED","CLOSED"}),
+                    key=lambda item:(adapter["instant"](item[1]["known_at_utc"]),order[item[1]["phase"]]))
+    if not trades or trades[0][1]["phase"] != "PAPER_FILL":
+        return None
+    if any(eid not in acked for eid,_ in trades):
+        return {"status":"PENDING_TRADE_ACK"}
+    at = adapter["instant"](trades[0][1]["known_at_utc"])
+    start = at
+    qty = cost = realized = capital = 0.0
+    closed_at = None
+    states = []
+    for _,row in trades:
+        now = adapter["instant"](row["known_at_utc"])
+        capital += cost*(now-at).total_seconds()/60
+        at = now
+        data = row["data"]
+        phase = row["phase"]
+        if phase == "PAPER_FILL":
+            qty = data["paper_entry_qty"]
+            cost = qty*data["paper_entry_ask_eur"]+data["paper_entry_fee_eur"]
+        elif phase == "PAPER_STAGE2":
+            qty,cost = data["position_remaining_qty"],data["position_cost_eur"]
+        elif phase == "PAPER_PARTIAL_EXIT":
+            realized += data["position_net_pnl_eur"]
+            qty,cost = data["position_remaining_qty"],data["position_remaining_cost_eur"]
+        else:
+            realized += data["position_net_pnl_eur"]
+            qty = cost = 0.0
+            closed_at = at
+        states.append((at,qty,cost,realized))
+    observed_peak = None
+    quote_count = 0
+    state_index = 0
+    last_mark = None
+    post_exit = {}
+    for quote in quotes:
+        moment = adapter["instant"](quote["at_utc"])
+        source_time = adapter["instant"](quote["observed_at_utc"])
+        if not 0 <= (moment-source_time).total_seconds() <= 60 or quote["bid"] <= 0:
+            continue
+        if closed_at and moment > closed_at:
+            for h in HORIZONS:
+                offset = (moment-closed_at).total_seconds()-h*60
+                if 0 <= offset <= 60 and str(h) not in post_exit:
+                    post_exit[str(h)] = {"at_utc":quote["at_utc"],"bid_eur":quote["bid"],
+                                         "ask_eur":quote["ask"],"source_at_utc":quote["observed_at_utc"]}
+        elif moment >= start:
+            while state_index+1 < len(states) and states[state_index+1][0] <= moment:
+                state_index += 1
+            _,q,c,r = states[state_index]
+            mark = r+q*quote["bid"]*(1-native.SLIPPAGE)*(1-native.FEE)-c
+            observed_peak = mark if observed_peak is None else max(observed_peak,mark)
+            quote_count += 1
+            last_mark = (moment,mark)
+    if closed_at is None and last_mark is not None and last_mark[0] >= at:
+        capital += cost*(last_mark[0]-at).total_seconds()/60
+    return {"status":"ACKED_CLOSED" if closed_at else "ACKED_OPEN",
+            "realized_net_eur":realized,"remaining_cost_eur":cost,"remaining_qty":qty,
+            "capital_eur_minutes":capital,"capital_through_utc":(closed_at or max(at,last_mark[0] if last_mark else at)).isoformat(),
+            "observed_peak_net_eur":observed_peak,"observed_mark_count":quote_count,
+            "observed_peak_giveback_lower_bound_eur":max(0,observed_peak-realized) if closed_at and observed_peak is not None else None,
+            "peak_completeness":"NOT_ASSUMED_FROM_OBSERVED_QUOTES",
+            "post_exit_quotes":{str(h):post_exit.get(str(h)) for h in HORIZONS}}
 
 
 def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, output, horizon_minutes, *, latest_only=False):
@@ -255,6 +324,8 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
             result["runtime_identity_at_report"] = manifest["runtime"]
             result["journal_phase_counts"] = {}
             result["original_case_events"] = {}
+            result["actual_case_economics"] = {}
+            result["retained_original_cases"] = sorted(p.name for p in output.glob("R7-Wirkungsfall-*.json"))
             for cid,rows in sorted(grouped.items()):
                 events = []
                 for eid,row in sorted(rows,key=lambda item: (item[1]["known_at_utc"],item[0])):
@@ -263,6 +334,12 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
                                    "known_at_utc":row["known_at_utc"],"acked":eid in acked,
                                    "pair":row["pair"],"data":data})
                 result["original_case_events"][cid] = events
+                try:
+                    actual = actual_case_economics(native,adapter,rows,acked,tapes.get(cid,[]))
+                except (ValueError,KeyError,TypeError,OverflowError):
+                    actual = {"status":"INCOMPLETE_ORIGINAL_TRADE_EVIDENCE"}
+                if actual is not None:
+                    result["actual_case_economics"][cid] = actual
                 for eid,row in rows:
                     key = row["phase"] + ":" + row["result"]
                     counts = result["journal_phase_counts"].setdefault(key,{"total":0,"acked":0})
@@ -275,7 +352,7 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
         retention = trial.get("observation_retention")
         if latest_only and retention and observation_dir.resolve() == snapshot_dir.resolve():
             retain_completed_quotes(adapter,augmented,grouped,acked,matched,output,snapshot_dir,
-                                    series,retention,datetime.now(timezone.utc),horizon_results)
+                                    series,retention,datetime.now(timezone.utc),horizon_results,result["actual_case_economics"])
         return path
 
 
