@@ -225,7 +225,26 @@ if($Mode -ceq 'Update' -and -not $ResolvedContinuation -and -not $ReleaseId){
     [string]$done.release_commit -ceq [string]$current.release_commit -and [string]$done.status -ceq 'PREPARATION_READONLY_FAILED'
   }
  }
- if(($prepPending -and -not $failedPreparation) -or ([string]$task.State -ceq 'Disabled' -and -not ($failedPreparation -and $null -ne $current.stop_reuse))){
+ # An explicit Update with an exact newer protected checkout may correct
+ # a committed successor that has never reached PrepareStart. Resume must
+ # not select the known older package in this case.
+ if(-not $prepPending -and $null -ne $current -and [string]$task.State -ceq 'Disabled' -and
+    (Test-Path -LiteralPath ((Join-Path $state ([string]$current.release_id))+'.cas.returned.json') -PathType Leaf) -and
+    -not (Test-Path -LiteralPath ((Join-Path $state ([string]$current.release_id))+'.same-series.prepare.attempted.json'))){
+  $head=Get-V3EntryProtectedMerge
+  if([string]$head.sha -cne [string]$current.release_commit){
+   if($installed -or [string]$head.sha -cne $repairCommit){
+    $next=Get-V3EntryReviewedCheckout ([string]$head.sha) ([string]$head.tree)
+    & $next -Mode Update -CaFile $CaFile
+    return
+   }
+   $tree=@(& git.exe -C $source rev-parse 'HEAD^{tree}')
+   Need ($LASTEXITCODE -eq 0 -and $tree.Count -eq 1 -and $tree[0] -ceq [string]$head.tree) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+   $null=Get-V3RoutineCommittedUnstartedBinding $state ([string]$current.release_id) $WaitSeconds
+   $ResolvedContinuation=$true
+  }
+ }
+ if(-not $ResolvedContinuation -and (($prepPending -and -not $failedPreparation) -or ([string]$task.State -ceq 'Disabled' -and -not ($failedPreparation -and $null -ne $current.stop_reuse)))){
   Invoke-V3EntryOperation Resume
   return
  }

@@ -1488,6 +1488,42 @@ def _r7_original_bound_recovery_delta_allowed(delta):
                     and v["previous_sha256"] != v["next_sha256"] for v in delta.values()))
 
 
+def _r7_current_cloud_predecessor(transition, native, reader):
+    """Return the independently witnessed Cloud identity, not the physical one."""
+    previous = transition["previous"]
+    link = transition.get("committed_predecessor")
+    if link is None:
+        if native.get("committed_predecessor") is not None:
+            raise ValueError("unexpected committed predecessor")
+        if native["writer_state"] == "Disabled":
+            resolution = reader["rebind_resolution"]
+            if resolution["outcome"] != "NOT_EXECUTED" or any(
+                    resolution[key] != value for key, value in native["previous_stop_reuse"].items()
+                    if key != "release_id"):
+                raise ValueError("bound terminal STOP reuse audit")
+        return previous
+    pins = {"transition_sha256", "approval_sha256", "stop_receipt_sha256", "release_packet_sha256"}
+    if (not isinstance(link, dict) or set(link) != pins | {"identity"}
+            or any(not isinstance(link[key], str) or not SHA.fullmatch(link[key]) for key in pins)
+            or native.get("committed_predecessor") != link or native.get("writer_state") != "Disabled"):
+        raise ValueError("committed predecessor link")
+    identity = link["identity"]
+    resolution = reader["rebind_resolution"]
+    original = reader["same_series_runtime_transition"]
+    stop = native["previous_stop_reuse"]
+    if (not isinstance(identity, dict) or set(identity) != set(previous)
+            or identity in (previous, transition["next"])
+            or not re.fullmatch(r"[a-f0-9]{40}", identity["repo_sha"])
+            or any(not SHA.fullmatch(identity[k]) for k in ("bundle_sha256", "strategy_sha256", "manifest_sha256"))
+            or resolution["outcome"] != "COMMITTED"
+            or any(resolution[k] != link[k] or stop[k] != link[k] for k in pins)
+            or original["series_id"] != transition["series_id"]
+            or original["previous"] != previous or original["next"] != identity
+            or original["previous_release_packet_sha256"] != transition["previous_release_packet_sha256"]):
+        raise ValueError("committed predecessor audit identity")
+    return identity
+
+
 def _r7_original_bound_failure_error(native, failure, transition):
     """Check exact captured originals and, when supplied, independent verdict.
 
@@ -1903,6 +1939,7 @@ def _r7_component_scope_error(root, packet, series, by_id):
         native = json.loads(base64.b64decode(request["current_native_original_b64"], validate=True))
         reader = json.loads(base64.b64decode(request["current_reader_original_b64"], validate=True))
         failed = "failed_predecessor_recovery" in packet
+        cloud_previous = _r7_current_cloud_predecessor(transition, native, reader)
         if (combined.get("kind") != "V3_ROUTINE_CURRENT_PRETRANSITION_OBSERVATIONS_V1"
                 or combined.get("release_commit") != successor["repo_sha"]
                 or combined.get("native_observation_sha256") != host["current_native_observation_sha256"]
@@ -1927,7 +1964,7 @@ def _r7_component_scope_error(root, packet, series, by_id):
                 or reader.get("release_id") != combined.get("release_id")
                 or reader.get("successor_series_id") != series
                 or reader.get("plan_sha256") != native.get("previous_plan_sha256")
-                or any(reader.get(k) != previous[k] for k in ("repo_sha", "bundle_sha256", "strategy_sha256"))):
+                or any(reader.get(k) != cloud_previous[k] for k in ("repo_sha", "bundle_sha256", "strategy_sha256"))):
             return "current original host/Cloud identity incomplete"
         def stamp(value):
             v = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -2761,6 +2798,8 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
         candidate_native = json.loads(read(stage.parent / ("V3R7-NACHWEISE-" + commit[:12])
             / ("native-pretransition-" + candidate_native_pin + ".json"), 49152, candidate_native_pin))
         failure = candidate_native.get("failed_predecessor_recovery")
+        if "committed_predecessor" in candidate_native:
+            transition["committed_predecessor"] = candidate_native["committed_predecessor"]
         if candidate_native.get("writer_state") in {"Ready", "Disabled"}:
             need(failure is not None, "failed predecessor requires exact originals")
             error = _r7_original_bound_failure_error(candidate_native, failure, transition)
@@ -2816,11 +2855,7 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
         native = json.loads(read(root / ("native-pretransition-" + npin + ".json"), 49152, npin))
         reader = json.loads(read(root / ("cloud-pretransition-" + cpin + ".json"), 4096, cpin))
         read(root / ("cloud-pretransition-" + cspin + ".cms"), 32768, cspin)
-        if native["writer_state"] == "Disabled":
-            resolution = reader["rebind_resolution"]
-            need(resolution["outcome"] == "NOT_EXECUTED" and all(
-                resolution[key] == value for key, value in native["previous_stop_reuse"].items()
-                if key != "release_id"), "bound terminal STOP reuse audit")
+        cloud_previous = _r7_current_cloud_predecessor(transition, native, reader)
         need(native["kind"] == "V3_ROUTINE_CURRENT_NATIVE_PRETRANSITION_READBACK_V1"
              and native["computer_name"] == "MINI-PC"
              and native["proposed_release_commit"] == commit
@@ -2838,7 +2873,7 @@ def prepare_r7_routine_release_evidence(stage: Path, prior_packet_path: Path,
              and reader["release_id"] == combined["release_id"]
              and reader["successor_series_id"] == series
              and reader["plan_sha256"] == native["previous_plan_sha256"]
-             and all(reader[k] == prev[k] for k in ("repo_sha", "bundle_sha256", "strategy_sha256")),
+             and all(reader[k] == cloud_previous[k] for k in ("repo_sha", "bundle_sha256", "strategy_sha256")),
              "actual predecessor identity")
         def stamp(value):
             moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -2957,6 +2992,7 @@ def validate_experimental_paper_packet(root: Path, revision: str,
             cms = base64.b64decode(request["current_reader_cms_original_b64"], validate=True)
             prior = _r7_component_read(root / "research" / "same-series-previous-release-packet.json",
                                        root / "research", 65536, t["previous_release_packet_sha256"])
+            cloud_previous = _r7_current_cloud_predecessor(t, native, reader)
             if (request["transition"] != t or not 32 <= len(cms) <= 32768
                     or json.loads(prior)["same_series_runtime_transition"]["next"] != t["previous"]
                     or native["kind"] != "V3_ROUTINE_CURRENT_NATIVE_PRETRANSITION_READBACK_V1"
@@ -2972,14 +3008,8 @@ def validate_experimental_paper_packet(root: Path, revision: str,
                     or reader["state"] != "CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE"
                     or reader["successor_series_id"] != postcas_runtime_series
                     or reader["plan_sha256"] != native["previous_plan_sha256"]
-                    or any(reader[k] != t["previous"][k] for k in ("repo_sha", "bundle_sha256", "strategy_sha256"))):
+                    or any(reader[k] != cloud_previous[k] for k in ("repo_sha", "bundle_sha256", "strategy_sha256"))):
                 raise ValueError("routine native or independent Cloud original")
-            if native["writer_state"] == "Disabled":
-                resolution = reader["rebind_resolution"]
-                if resolution["outcome"] != "NOT_EXECUTED" or any(
-                        resolution[key] != value for key, value in native["previous_stop_reuse"].items()
-                        if key != "release_id"):
-                    raise ValueError("bound terminal STOP reuse audit")
             failure = packet.get("failed_predecessor_recovery")
             if failure is not None:
                 issue = _r7_original_bound_failure_error(native, failure, t)

@@ -393,6 +393,30 @@ function Assert-V3SameSeriesFailedActivation($Context,$Plan,$Transition,$Reader,
 # Routine retention authenticates the actual prior signed runtime, not a
 # copied proof packet merely labelled "previous". The existing current
 # physical/Cloud/review witness and all native effect gates remain mandatory.
+function Get-V3RoutineCloudPrevious($Transition) {
+ if($Transition.PSObject.Properties['committed_predecessor']){
+  return $Transition.committed_predecessor.identity
+ }
+ return $Transition.previous
+}
+function Assert-V3RoutineCommittedReader($Reader,$Transition) {
+ $link=$Transition.PSObject.Properties['committed_predecessor']
+ if($null -eq $link){return}
+ $b=$link.Value
+ if($Reader.rebind_resolution.outcome -cne 'COMMITTED' -or
+    [string]$Reader.same_series_runtime_transition.previous_release_packet_sha256 -cne [string]$Transition.previous_release_packet_sha256){
+  throw 'V3_ROUTINE_COMMITTED_PREDECESSOR_READER_HOLD'
+ }
+ foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+  if([string]$b.$key -cnotmatch '^[a-f0-9]{64}$' -or
+     [string]$Reader.rebind_resolution.$key -cne [string]$b.$key){throw 'V3_ROUTINE_COMMITTED_PREDECESSOR_READER_HOLD'}
+ }
+ foreach($key in @('repo_sha','bundle_sha256','strategy_sha256','manifest_sha256')){
+  if([string]$Reader.same_series_runtime_transition.previous.$key -cne [string]$Transition.previous.$key -or
+     [string]$Reader.same_series_runtime_transition.next.$key -cne [string]$b.identity.$key){throw 'V3_ROUTINE_COMMITTED_PREDECESSOR_READER_HOLD'}
+ }
+}
+
 function Get-V3RoutineOriginalPredecessor($Plan,$Transition,[string]$OldRoot) {
  $oldRaw=Read-V3SameSeriesTradingBytes $Plan.previous_plan_path
  if((Get-V3ReleaseSha256 $oldRaw) -cne [string]$Plan.previous_plan_sha256){throw 'V3_ROUTINE_PRIOR_PLAN_PIN_HOLD'}
@@ -507,8 +531,9 @@ function Assert-V3SameSeriesPreflightPacket([string]$PackageRoot,$Plan,$Transiti
    throw 'V3_ROUTINE_ORIGINAL_READER_BINDING_HOLD'
   }
   foreach($key in @('repo_sha','bundle_sha256','strategy_sha256')){
-   if([string]$reader.$key -cne [string]$Transition.previous.$key){throw 'V3_ROUTINE_ORIGINAL_READER_RUNTIME_HOLD'}
+   if([string]$reader.$key -cne [string](Get-V3RoutineCloudPrevious $Transition).$key){throw 'V3_ROUTINE_ORIGINAL_READER_RUNTIME_HOLD'}
   }
+  Assert-V3RoutineCommittedReader $reader $Transition
  }
  # Validate the exact packet and current transition originals before native dispatch.
  $code="import sys,json,hashlib; from pathlib import Path; r=Path(sys.argv[1]); sys.path.insert(0,str(r)); from tools import v3_experimental_paper_technical_gate as g; p=Path(sys.argv[2]); t=Path(sys.argv[3]); pb=p.read_bytes(); tb=t.read_bytes(); o=json.loads(pb); v=json.loads(tb); c=lambda x:json.dumps(x,sort_keys=True,separators=(',',':'),allow_nan=False).encode('utf-8'); assert sys.flags.optimize==0 and Path(g.__file__).resolve()==(r/'tools/v3_experimental_paper_technical_gate.py').resolve() and hashlib.sha256(pb).hexdigest()==sys.argv[4] and hashlib.sha256(tb).hexdigest()==sys.argv[5] and tb==c(v) and hashlib.sha256(c(o)).hexdigest()==sys.argv[6] and o['same_series_runtime_transition']==v and 'historical_proof_reuse' not in o; e=g.validate_experimental_paper_packet(p.parent,'V3-EXPERIMENTAL-PAPER-20261011-ALL-LESSONS-001',o,postcas_runtime_series=v['series_id']); print(json.dumps({'errors':e})); sys.exit(2 if e else 0)"
@@ -756,8 +781,9 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
   throw 'V3_REBIND_INDEPENDENT_PREVIOUS_READER_HOLD'
  }
  foreach($key in @('repo_sha','bundle_sha256','strategy_sha256')){
-  if([string]$reader.$key -cne [string]$t.previous.$key){throw 'V3_REBIND_READER_PREVIOUS_IDENTITY_HOLD'}
+  if([string]$reader.$key -cne [string](Get-V3RoutineCloudPrevious $t).$key){throw 'V3_REBIND_READER_PREVIOUS_IDENTITY_HOLD'}
  }
+ Assert-V3RoutineCommittedReader $reader $t
  Assert-V3PaperEpochReceipt $reader $old.cas_epoch
  foreach($key in @('preinvoke_epoch_id','preinvoke_intent_id','preinvoke_request_sha256',
     'preinvoke_source_sha256','preinvoke_fence_sha256','preinvoke_inhibit_receipt_sha256')){
@@ -776,6 +802,7 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
   $stopPath=$base+'.same-series.stop.completed.json'
   $casLatch=$base+'.cas.attempted.json'
   Assert-V3PaperDeadline $ctx
+  if($Mode -ceq 'PaperSameSeriesRestore' -and $t.PSObject.Properties['committed_predecessor']){throw 'V3_CURRENT_OPERATION_FORWARD_ONLY_HOLD'}
   if($Mode -ceq 'PaperSameSeriesRestore'){
    $oldRoot=Join-Path (Split-Path $PackageRoot -Parent) ('V3Paper-INACTIVE-'+([string]$t.previous.repo_sha).Substring(0,12))
    $null=Read-V3SameSeriesStage $oldRoot $t.previous
@@ -799,7 +826,7 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
     foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
      if([string]$originalStop.$key -cne [string]$plan.previous_stop_reuse.$key){throw 'V3_ROUTINE_STOP_REUSE_BINDING_HOLD'}
     }
-    Assert-V3RoutineStoppedPredecessorAudit $reader $originalStop
+    Assert-V3RoutineStoppedPredecessorAudit $reader $originalStop $(if($t.PSObject.Properties['committed_predecessor']){'COMMITTED'}else{'NOT_EXECUTED'})
    }
    $attemptPath=$base+'.same-series.stop.attempted.json'
    if(Test-Path -LiteralPath $stopPath){throw 'V3_REBIND_STOP_COMPLETED_NO_REPLAY'}
@@ -919,6 +946,13 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
    throw 'V3_REBIND_FAILED_ACTIVATION_FORWARD_ONLY_HOLD'
   }
   $writer=Assert-V3SameSeriesHost $ctx $plan -Stopped
+  if($t.PSObject.Properties['committed_predecessor']){
+   if(-not $plan.PSObject.Properties['previous_stop_reuse']){throw 'V3_ROUTINE_STOP_REUSE_ORIGINAL_HOLD'}
+   $originalStop=Get-V3RoutineStoppedPredecessorBinding $ctx $plan $t ([string]$plan.previous_stop_reuse.release_id)
+   foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+    if([string]$originalStop.$key -cne [string]$plan.previous_stop_reuse.$key){throw 'V3_ROUTINE_STOP_REUSE_BINDING_HOLD'}
+   }
+  }
   if($failedRuntime -or $cleanStop){
    Assert-V3SameSeriesFailedPredecessor $plan $t $writer (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json') -Stopped
   }
@@ -936,7 +970,7 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
       [string]$stop.position_parameter_tail_sha256 -cne [string]$channel.tail_sha256)){
    throw 'V3_PARAMETER_STOP_CHANNEL_DRIFT_HOLD'
   }
-  if($plan.cloud_install_required){
+  if($plan.cloud_install_required -or $t.PSObject.Properties['committed_predecessor']){
    $sqlRel='supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql'
    $sqlBytes=Read-V3ReleaseLocalBytes (Join-Path $PackageRoot $sqlRel) 1048576
    if((Get-V3ReleaseSha256 $sqlBytes) -cne $Inventory[$sqlRel]){throw 'V3_REBIND_SQL_ARTIFACT_HOLD'}
@@ -947,6 +981,13 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
       -not $sql.TrimEnd().EndsWith('COMMIT;')){throw 'V3_REBIND_INACTIVE_SQL_ANCHOR_HOLD'}
    $sql=$sql.Replace($lock,'-- Exact signed same-series installation admitted by existing operator.')
    $sql=$sql.Replace('BEGIN;','BEGIN;'+[char]10+"SET LOCAL v3_same_series.scope='V3_PAPER_SAME_SERIES_INSTALL';")
+   if($t.PSObject.Properties['committed_predecessor']){
+    $sql=$sql.Replace("SET LOCAL v3_same_series.scope='V3_PAPER_SAME_SERIES_INSTALL';",
+     "SET LOCAL v3_same_series.scope='V3_PAPER_SAME_SERIES_INSTALL';"+[char]10+
+     "SET LOCAL v3_same_series.repair_body_sha256='"+(Get-V3RoutineRebindRepairBodySha256 $sql)+"';"+[char]10+
+     "SET LOCAL v3_same_series.predecessor_reader_sha256='"+[string]$plan.reader_definition_sha256+"';"+[char]10+
+     "SET LOCAL v3_same_series.committed_package_correction='on';")
+   }
    $sql=$sql.TrimEnd().Substring(0,$sql.TrimEnd().Length-7)
   }else{
    foreach($key in @('rebind_definition_sha256','reader_definition_sha256')){
@@ -1113,6 +1154,16 @@ function Get-V3SameSeriesAuditContext($Context,$Reader) {
  }
  if([string]$t.kind -cne 'V3_SAME_SERIES_RUNTIME_TRANSITION_V1' -or [string]$t.series_id -cne [string]$p.series_id){
   throw 'V3_REBIND_POSTCOMMIT_TRANSITION_KIND_HOLD'
+ }
+ $tc=$t.PSObject.Properties['committed_predecessor'];$cc=$ct.PSObject.Properties['committed_predecessor']
+ if(($null -eq $tc) -ne ($null -eq $cc)){throw 'V3_REBIND_POSTCOMMIT_TRANSITION_HOLD'}
+ if($null -ne $tc){
+  foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+   if([string]$tc.Value.$key -cne [string]$cc.Value.$key){throw 'V3_REBIND_POSTCOMMIT_TRANSITION_HOLD'}
+  }
+  foreach($key in @('repo_sha','bundle_sha256','strategy_sha256','manifest_sha256')){
+   if([string]$tc.Value.identity.$key -cne [string]$cc.Value.identity.$key){throw 'V3_REBIND_POSTCOMMIT_TRANSITION_HOLD'}
+  }
  }
  $oldRaw=Read-V3SameSeriesTradingBytes $pre.previous_plan_path
  if((Get-V3ReleaseSha256 $oldRaw) -cne [string]$pre.previous_plan_sha256){throw 'V3_REBIND_POSTCOMMIT_PREVIOUS_PLAN_HOLD'}
@@ -1582,9 +1633,14 @@ function Assert-V3RoutineCurrentSelectionSuccessor($Previous,$Next,[string]$Stat
  # A new stopped-predecessor preparation is possible only after the locked
  # resolver has persisted terminal NOT_EXECUTED for this exact old operation.
  if($null -ne $Next.stop_reuse -and [string]$Next.stop_reuse.release_id -ceq [string]$Previous.release_id){
-  if(-not $notExecuted -or $committed){throw 'V3_CURRENT_OPERATION_UNRESOLVED_HOLD'}
-  $terminal=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ($base+'.cas.not-executed.json'))
-  if([string]$terminal.kind -cne 'V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1'){throw 'V3_CURRENT_OPERATION_CAS_CONFLICT_HOLD'}
+  if($committed){
+   $proof=Get-V3RoutineCommittedUnstartedBinding $State ([string]$Previous.release_id)
+   $terminal=$proof.recorded.result
+  }else{
+   if(-not $notExecuted){throw 'V3_CURRENT_OPERATION_UNRESOLVED_HOLD'}
+   $terminal=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ($base+'.cas.not-executed.json'))
+   if([string]$terminal.kind -cne 'V3_SAME_SERIES_REBIND_NOT_EXECUTED_V1'){throw 'V3_CURRENT_OPERATION_CAS_CONFLICT_HOLD'}
+  }
   foreach($field in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
    if([string]$terminal.$field -cne [string]$Next.stop_reuse.$field){throw 'V3_CURRENT_OPERATION_STOP_LINK_HOLD'}
   }
@@ -2035,7 +2091,8 @@ function Assert-V3RoutinePriorPhaseSignature($C,[string]$Mode,[string]$ExpectedS
   }
   $read=Read-V3RoutineSharedBytes $C.share ($stem+'.reader.json') 65536 ([string]$set.files.'reader.json')
   $readCms=Read-V3RoutineSharedBytes $C.share ($stem+'.reader.cms') 32768 ([string]$set.files.'reader.cms')
-  $null=Assert-V3RoutineObservationReader $C $read $readCms $C.raw.oldplan $C.transition.previous
+  $observed=Assert-V3RoutineObservationReader $C $read $readCms $C.raw.oldplan (Get-V3RoutineCloudPrevious $C.transition)
+  Assert-V3RoutineCommittedReader $observed $C.transition
  }
  # A completed phase's CMS is historical provenance, not renewed authority.
  return $a
@@ -2316,6 +2373,14 @@ function Get-V3RoutineCurrentCloudObservation($C,[string]$ReaderPath,[string]$Pl
  }
  $rr=Read-V3ReleaseLocalBytes (Join-Path $rows[0].local_directory 'reader.json') 4096
  $rc=Read-V3ReleaseLocalBytes (Join-Path $rows[0].local_directory 'reader.cms') 32768
+ $observed=Read-V3ReleaseJson -ObjectScopedKeys $rr
+ if($StopReuse -and $observed.PSObject.Properties['rebind_resolution'] -and $observed.rebind_resolution.outcome -ceq 'COMMITTED'){
+  Assert-V3RoutineStoppedPredecessorAudit $observed $StopReuse 'COMMITTED'
+  foreach($key in @('repo_sha','bundle_sha256','strategy_sha256','manifest_sha256')){
+   if([string]$observed.same_series_runtime_transition.previous.$key -cne [string]$Identity.$key){throw 'V3_ROUTINE_COMMITTED_PREDECESSOR_READER_HOLD'}
+  }
+  $Identity=$observed.same_series_runtime_transition.next
+ }
  $receipt=Assert-V3RoutineObservationReader $C $rr $rc $PlanBytes $Identity
  return [pscustomobject]@{raw=$rr;cms=$rc;receipt=$receipt}
 }
@@ -2510,7 +2575,7 @@ function Invoke-V3RoutineNotebook($C,[string]$Ca) {
   Write-Host ('NOTEBOOK '+$mode+': unabhaengige Cloud-Lesung')
   $readerArgs=@{PaperReleaseSignedCurrent=$true;ReviewedNotebookCertificateSha256=$C.readerpin;
    PaperPlanJson=$readerPlan;PaperReleaseId=$C.id;CaFile=$Ca}
-  if($mode -ceq 'PaperSameSeriesStop' -and $C.pre.PSObject.Properties['previous_stop_reuse']){
+  if(($mode -ceq 'PaperSameSeriesStop' -or ($mode -ceq 'PaperSameSeriesRebind' -and $C.transition.PSObject.Properties['committed_predecessor'])) -and $C.pre.PSObject.Properties['previous_stop_reuse']){
    $readerArgs.RebindResolution=@{}
    foreach($field in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
     $readerArgs.RebindResolution[$field]=[string]$C.pre.previous_stop_reuse.$field
@@ -2532,7 +2597,7 @@ function Invoke-V3RoutineNotebook($C,[string]$Ca) {
     throw 'V3_ROUTINE_REBIND_REFRESH_REQUEST_BINDING_HOLD'
    }
   }
-  $expectedOutcome=if(($readerArgs.ContainsKey('RebindResolution') -and -not $refreshing) -or $mode -ceq 'PaperSameSeriesRestore'){'NOT_EXECUTED'}
+  $expectedOutcome=if($C.transition.PSObject.Properties['committed_predecessor'] -and $mode -cin @('PaperSameSeriesStop','PaperSameSeriesRebind') -and -not $refreshing){'COMMITTED'}elseif(($readerArgs.ContainsKey('RebindResolution') -and -not $refreshing) -or $mode -ceq 'PaperSameSeriesRestore'){'NOT_EXECUTED'}
    elseif($mode -cin @('PaperSameSeriesPrepareStart','PaperActivate')){'COMMITTED'}
   if($resolution -and $expectedOutcome){
    if([string]$resolution.release_id -cne $C.id -or [string]$resolution.outcome -cne $expectedOutcome){
@@ -2879,6 +2944,74 @@ function Read-V3RoutineBoundStopContext([string]$State,[string]$Id,[int]$Wait=18
     [string]$latch.release_packet_sha256 -cne [string]$c.pre.release_packet_sha256){throw 'V3_CURRENT_OPERATION_ORIGINAL_STOP_HOLD'}
  return [pscustomobject]@{context=$c;stop=$stop;latch=$latch;root=$root;base=$base;local=$local}
 }
+# Read-only proof for a committed Cloud successor which has never reached
+# PrepareStart. The physical predecessor remains the original signed Runtime;
+# Postcommit supplies only the expected Cloud observation plan, not a Runtime
+# authorization or an activation receipt. Callers must independently witness
+# the current Cloud binding before authorizing any corrective transition.
+function Get-V3RoutineCommittedUnstartedBinding([string]$State,[string]$Id,[int]$Wait=1800,$SignedSuccessorPlan=$null) {
+ $current=Get-V3RoutineCurrentSelection $State
+ if($null -eq $current -or ([string]$current.release_id -cne $Id -and
+     ((($null -eq $current.PSObject.Properties['stop_reuse']) -or ($null -eq $current.stop_reuse) -or [string]$current.stop_reuse.release_id -cne $Id) -and
+      ($null -eq $SignedSuccessorPlan -or [string]$SignedSuccessorPlan.repo_sha -cne [string]$current.release_commit -or [string]$SignedSuccessorPlan.previous_stop_reuse.release_id -cne $Id)))){
+  throw 'V3_ROUTINE_UNSTARTED_CURRENT_OPERATION_HOLD'
+ }
+ $bound=Read-V3RoutineBoundStopContext $State $Id $Wait
+ $c=$bound.context
+ if([string]$current.release_id -ceq $Id -and [string]$current.release_commit -cne [string]$c.commit){
+  throw 'V3_ROUTINE_UNSTARTED_CURRENT_OPERATION_HOLD'
+ }
+ foreach($suffix in @('same-series.prepare.attempted','same-series.prepare.completed',
+   'activate.attempted','rollback.attempted','same-series.restore.attempted','same-series.restore.completed')){
+  if(Test-Path -LiteralPath ($bound.base+'.'+$suffix+'.json')){
+   throw 'V3_ROUTINE_UNSTARTED_EFFECT_HOLD'
+  }
+ }
+ $null=Read-V3RoutineSelectedRequest $current (Split-Path $c.share -Parent)
+ $post=Get-V3RoutinePostcommit $c
+ $recorded=Get-V3SameSeriesRecordedCas $bound.base $post.binding $c.transition ([string]$c.old.cas_epoch.epoch_id)
+ if($recorded.outcome -cne 'COMMITTED' -or
+    (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $recorded.path)) -cne
+    (Get-V3ReleaseSha256 (Read-V3RoutineSharedBytes $c.share 'cas.returned.json'))){
+  throw 'V3_ROUTINE_UNSTARTED_CAS_HOLD'
+ }
+ $approval=Assert-V3RoutinePriorPhaseSignature $c 'PaperSameSeriesRebind' ([string]$recorded.result.approval_sha256) 'V3_PAPER_SAME_SERIES_REBIND'
+ if($approval.artifacts -isnot [pscustomobject] -or
+    @($approval.artifacts.PSObject.Properties).Count -ne $c.inventory.Count){
+  throw 'V3_ROUTINE_UNSTARTED_INVENTORY_HOLD'
+ }
+ foreach($path in $c.inventory.Keys){
+  $artifact=$approval.artifacts.PSObject.Properties[$path]
+  if($null -eq $artifact -or [string]$artifact.Value -cne $c.inventory[$path]){
+   throw 'V3_ROUTINE_UNSTARTED_INVENTORY_HOLD'
+  }
+ }
+ $oldRoot=Join-Path (Split-Path $bound.root -Parent) ('V3Paper-INACTIVE-'+([string]$c.transition.previous.repo_sha).Substring(0,12))
+ $original=Get-V3RoutineOriginalPredecessor $c.pre $c.transition $oldRoot
+ $task=Assert-V3SameSeriesHost $original.context $c.pre -Stopped
+ $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName $task.TaskName))
+ if((Get-V3ReleaseSha256 $xml) -cne [string]$bound.stop.value.disabled_writer_xml_sha256){
+  throw 'V3_ROUTINE_UNSTARTED_STOPPED_TASK_DRIFT_HOLD'
+ }
+ $hb=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes (Join-Path $State 'v3-paper-single-writer-heartbeat.json'))
+ if(-not (Test-V3RoutineCleanStopHeartbeat $hb) -or
+    -not (Test-V3PaperHeartbeatBinding $hb $original.plan ([string]$original.plan.repo_sha) ([string]$c.pre.previous_runtime_approval_sha256) $null)){
+  throw 'V3_ROUTINE_UNSTARTED_HEARTBEAT_HOLD'
+ }
+ $channel=Assert-V3SameSeriesParameterContinuity $c.pre $c.transition $bound.root $hb $original.pin
+ if($c.pre.PSObject.Properties['position_parameter_channel_binding'] -and
+    ([string]$bound.stop.value.position_parameter_head_sha256 -cne [string]$channel.head_sha256 -or
+     $bound.stop.value.position_parameter_tail_version -ne $channel.tail_version -or
+     [string]$bound.stop.value.position_parameter_tail_sha256 -cne [string]$channel.tail_sha256)){
+  throw 'V3_PARAMETER_STOP_CHANNEL_DRIFT_HOLD'
+ }
+ return [pscustomobject]@{
+  original=$original;bound=$bound;post=$post;recorded=$recorded;
+  physical_previous=$c.transition.previous;cloud_previous=$c.transition.next;
+  parameter_channel=$channel
+ }
+}
+
 function Assert-V3RoutineLegacyConsumedStop([string]$State,[string]$SuccessorId,$Link) {
  $bound=Read-V3RoutineBoundStopContext $State $SuccessorId
  $c=$bound.context
@@ -2949,7 +3082,7 @@ function Initialize-V3RoutineLegacyStoppedSelection([string]$State,$Writer) {
  return Get-V3RoutineCurrentSelection $State
 }
 
-function Get-V3RoutineStoppedPredecessorBinding($Context,$Plan,$Transition,[string]$Id='') {
+function Get-V3RoutineStoppedPredecessorBinding($Context,$Plan,$Transition,[string]$Id='', [switch]$AllowCommittedDiscovery) {
  $null=Assert-V3SameSeriesHost $Context $Plan -Stopped
  $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'))
  $xmlPin=Get-V3ReleaseSha256 $xml
@@ -2961,6 +3094,31 @@ function Get-V3RoutineStoppedPredecessorBinding($Context,$Plan,$Transition,[stri
   }
  }
  if(-not $Id){throw 'V3_CURRENT_OPERATION_MIGRATION_REQUIRED_HOLD'}
+ if(Test-Path -LiteralPath ((Get-V3PaperStateBase $Id)+'.cas.returned.json') -PathType Leaf){
+  if(-not $AllowCommittedDiscovery -and -not $Transition.PSObject.Properties['committed_predecessor']){throw 'V3_ROUTINE_STOP_REUSE_ORIGINAL_HOLD'}
+  $proof=Get-V3RoutineCommittedUnstartedBinding $state $Id -SignedSuccessorPlan $(if(-not $AllowCommittedDiscovery){$Plan})
+  $prior=$proof.bound.context.transition
+  foreach($key in @('repo_sha','bundle_sha256','strategy_sha256','manifest_sha256')){
+   if([string]$prior.previous.$key -cne [string]$Transition.previous.$key){throw 'V3_ROUTINE_STOP_REUSE_ORIGINAL_HOLD'}
+  }
+  if([string]$prior.previous_release_packet_sha256 -cne [string]$Transition.previous_release_packet_sha256){throw 'V3_ROUTINE_STOP_REUSE_ORIGINAL_HOLD'}
+  $binding=[ordered]@{release_id=$Id}
+  foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+   $binding[$key]=[string]$proof.recorded.result.$key
+  }
+  $cloud=[ordered]@{}
+  foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){$cloud[$key]=$binding[$key]}
+  $cloud.identity=$proof.cloud_previous
+  if($Transition.PSObject.Properties['committed_predecessor']){
+   foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
+    if([string]$Transition.committed_predecessor.$key -cne $cloud[$key]){throw 'V3_ROUTINE_STOP_REUSE_ORIGINAL_HOLD'}
+   }
+   foreach($key in @('repo_sha','bundle_sha256','strategy_sha256','manifest_sha256')){
+    if([string]$Transition.committed_predecessor.identity.$key -cne [string]$cloud.identity.$key){throw 'V3_ROUTINE_STOP_REUSE_ORIGINAL_HOLD'}
+   }
+  }else{Set-V3RoutineField $Transition 'committed_predecessor' ([pscustomobject]$cloud)}
+  return [pscustomobject]$binding
+ }
  $stopFiles=Get-Item -LiteralPath (Join-Path $state ($Id+'.same-series.stop.completed.json')) -ErrorAction Stop
  $candidates=@(foreach($item in $stopFiles){
   if($item.Name -cnotmatch '^(V3-ONETIME-[a-f0-9]{32})\.same-series\.stop\.completed\.json$'){continue}
@@ -3006,9 +3164,9 @@ function Get-V3RoutineStoppedPredecessorBinding($Context,$Plan,$Transition,[stri
  return $candidates[0]
 }
 
-function Assert-V3RoutineStoppedPredecessorAudit($Reader,$Binding) {
+function Assert-V3RoutineStoppedPredecessorAudit($Reader,$Binding,[string]$Outcome='NOT_EXECUTED') {
  $field=$Reader.PSObject.Properties['rebind_resolution']
- if($null -eq $field -or [string]$field.Value.outcome -cne 'NOT_EXECUTED'){
+ if($null -eq $field -or [string]$field.Value.outcome -cne $Outcome){
   throw 'V3_ROUTINE_STOP_REUSE_AUDIT_HOLD'
  }
  foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
@@ -3021,7 +3179,7 @@ function Get-V3RoutinePretransitionCloudReader($Original,[byte[]]$OldPlan,[byte[
   $base=Get-V3PaperStateBase ([string]$StopReuse.release_id)
   $priorShare=Get-V3RoutineHandoffDirectory 'MiniPC' ([string]$StopReuse.release_id)
   $prior=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $priorShare 'transition.bin' 16384 ([string]$StopReuse.transition_sha256))
-  if((Get-V3SameSeriesRecordedCas $base $StopReuse $prior ([string]$Original.plan.cas_epoch.epoch_id)).outcome -cne 'NOT_EXECUTED'){
+  if((Get-V3SameSeriesRecordedCas $base $StopReuse $prior ([string]$Original.plan.cas_epoch.epoch_id)).outcome -cne $(if($Transition.PSObject.Properties['committed_predecessor']){'COMMITTED'}else{'NOT_EXECUTED'})){
    throw 'V3_CURRENT_OPERATION_REQUIRES_LOCKED_CAS_RESOLUTION'
   }
  }
@@ -3065,7 +3223,8 @@ function Get-V3RoutinePretransitionCloudReader($Original,[byte[]]$OldPlan,[byte[
  $rr=Read-V3RoutineSharedBytes $prep 'reader.json' 4096 ([string]$marker.reader_sha256)
  $rc=Read-V3RoutineSharedBytes $prep 'reader.cms' 32768 ([string]$marker.cms_sha256)
  $ctx=[pscustomobject]@{id=$Id;series=[string]$Transition.series_id;readerpin=[string]$Original.auth.claims.bindings.reader_certificate_sha256}
- $receipt=Assert-V3RoutineObservationReader $ctx $rr $rc $OldPlan $Transition.previous
+ $receipt=Assert-V3RoutineObservationReader $ctx $rr $rc $OldPlan (Get-V3RoutineCloudPrevious $Transition)
+ Assert-V3RoutineCommittedReader $receipt $Transition
  return [pscustomobject]@{raw=$rr;cms=$rc;receipt=$receipt}
 }
 # General failed-predecessor ORIGINAL observation only, independent of failure
@@ -3249,7 +3408,7 @@ function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit,[s
  $stopped=$writerState -ceq 'TRANSITION_STOPPED'
  $idle=$writerState -cin @('STOPPED','FAILED','TRANSITION_STOPPED')
  $cleanStop=($writerState -ceq 'STOPPED' -or ($stopped -and $taskInfo.LastTaskResult -eq 0 -and (Test-V3RoutineCleanStopHeartbeat $observedHb)))
- $stopReuse=if($stopped){Get-V3RoutineStoppedPredecessorBinding $original.context $p $transition}
+ $stopReuse=if($stopped){Get-V3RoutineStoppedPredecessorBinding $original.context $p $transition -AllowCommittedDiscovery}
  if($stopped -and -not $Id){throw 'V3_ROUTINE_STOP_REUSE_NEW_OPERATION_REQUIRED'}
  if($idle -and -not $Id){
   return Get-V3RoutineFailedPredecessorObservation $original $p $transition $Root $Commit -CleanStop:$cleanStop
@@ -3257,7 +3416,7 @@ function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit,[s
  $cloud=$null
  if($Id){$cloud=Get-V3RoutinePretransitionCloudReader $original $oldRaw $specRaw $approval $transition $Commit $Id $Wait $stopReuse}
  if($stopped){
-  Assert-V3RoutineStoppedPredecessorAudit $cloud.receipt $stopReuse
+  Assert-V3RoutineStoppedPredecessorAudit $cloud.receipt $stopReuse $(if($transition.PSObject.Properties['committed_predecessor']){'COMMITTED'}else{'NOT_EXECUTED'})
   $plan['previous_stop_reuse']=$stopReuse
  }
  if($idle){
@@ -3292,6 +3451,7 @@ function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit,[s
    failed_predecessor_recovery=$failure;failed_observation_original_b64=[Convert]::ToBase64String($obsRaw);
    failed_heartbeat_original_b64=[Convert]::ToBase64String($heartbeatBytes);failed_error_original_b64=$err64}
   if($stopped){$nativeObservation['previous_stop_reuse']=$stopReuse}
+  if($transition.PSObject.Properties['committed_predecessor']){$nativeObservation['committed_predecessor']=$transition.committed_predecessor}
  }else{
  # Actual current native read-only observation, not a physical STOP/restore
  # test or the independent WORK review needed by the six-proof validator.

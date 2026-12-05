@@ -285,3 +285,40 @@ begin
 end $forward$;
 rollback to forward_after_resolution;
 \echo V3_SAME_SERIES_PG17_FORWARD_AFTER_TERMINAL_RESOLUTION_PASS
+
+-- A never-prepared committed successor may be corrected with a fresh
+-- signed transition while the original physical STOP remains immutable.
+savepoint committed_package_correction;
+do $correction$
+declare prior v3_cas_audit.runtime_rebind_v1%rowtype;
+        active_before jsonb; candidate jsonb; link jsonb; raw text; digest text; r jsonb;
+begin
+ select * into strict prior from v3_cas_audit.runtime_rebind_v1 where outcome='COMMITTED';
+ select config into strict active_before from public.paper_series where status='active';
+ link:=jsonb_build_object('transition_sha256',prior.transition_sha256,'approval_sha256',prior.approval_sha256,
+  'stop_receipt_sha256',prior.stop_receipt_sha256,'release_packet_sha256',prior.release_packet_sha256,
+  'identity',prior.transition->'next');
+ candidate:=jsonb_set(prior.transition,'{next,repo_sha}',to_jsonb(repeat('1',40)))
+  ||jsonb_build_object('committed_predecessor',link);
+ perform set_config('v3_same_series.scope','V3_PAPER_SAME_SERIES_REBIND',true);
+ raw:=jsonb_set(candidate,'{committed_predecessor,release_packet_sha256}',to_jsonb(repeat('0',64)))::text;
+ digest:=encode(sha256(convert_to(raw,'UTF8')),'hex');
+ begin
+  perform v3_cas_audit.rebind_paper_runtime_v1(prior.epoch_id,raw,digest,repeat('e',64),repeat('f',64),repeat('6',64));
+  raise exception 'incorrect committed predecessor accepted';
+ exception when others then
+  if sqlerrm<>'V3_SAME_SERIES_CORRECTION_LINK_HOLD' then raise; end if;
+ end;
+ raw:=candidate::text; digest:=encode(sha256(convert_to(raw,'UTF8')),'hex');
+ r:=v3_cas_audit.rebind_paper_runtime_v1(prior.epoch_id,raw,digest,repeat('e',64),repeat('f',64),repeat('6',64));
+ if r->>'kind' is distinct from 'V3_SAME_SERIES_RUNTIME_REBIND_V1'
+    or r->'previous' is distinct from prior.transition->'previous'
+    or (select config from public.paper_series where status='active') is distinct from
+      active_before||jsonb_build_object('release_repo_sha',repeat('1',40))
+    or (select to_jsonb(x) from v3_cas_audit.runtime_rebind_v1 x where x.transition_sha256=prior.transition_sha256)
+       is distinct from to_jsonb(prior) then
+  raise exception 'corrective CAS altered original evidence or wrong binding';
+ end if;
+end $correction$;
+rollback to committed_package_correction;
+\echo V3_SAME_SERIES_PG17_COMMITTED_PACKAGE_CORRECTION_PASS

@@ -36,6 +36,8 @@ BEGIN
      AND pg_get_userbyid(p.proowner)='postgres' AND NOT p.prosecdef AND p.provolatile='v'
      AND (CASE WHEN migrated THEN encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')=
           current_setting('v3_same_series.repair_body_sha256',true)
+          OR (current_setting('v3_same_series.committed_package_correction',true)='on'
+              AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')='12a0810ec4f779df248531b83f2e438b4cf1d863ea214b7effe629c2ee1b941f')
          ELSE encode(sha256(convert_to(pg_get_functiondef(p.oid),'UTF8')),'hex')=
           current_setting('v3_same_series.predecessor_rebind_sha256',true) END)
      AND NOT EXISTS (SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
@@ -91,7 +93,7 @@ DECLARE t jsonb; old_id jsonb; new_id jsonb; cfg jsonb; new_cfg jsonb;
  e record;
  attempt v3_cas_audit.runtime_rebind_v1%ROWTYPE;
  last_binding v3_cas_audit.runtime_rebind_v1%ROWTYPE;
- resolve_attempt boolean; expected_active jsonb;
+ resolve_attempt boolean; expected_active jsonb; cloud_old jsonb; link jsonb; linked v3_cas_audit.runtime_rebind_v1%ROWTYPE;
  seq bigint; affected integer; k text;
 BEGIN
  -- Only the existing local signed operator may dispatch under the existing
@@ -149,7 +151,32 @@ BEGIN
                WHERE approval_sha256=p_approval_sha OR stop_receipt_sha256=p_stop_sha) THEN
   RAISE EXCEPTION 'V3_SAME_SERIES_ATTEMPT_BINDING_HOLD';
  END IF;
- expected_active:=CASE WHEN attempt.outcome='COMMITTED' THEN new_id ELSE old_id END;
+ -- A corrective successor retains the real physical predecessor.
+ -- The Cloud predecessor is the exact previously committed, unstarted
+ -- transition independently witnessed and signed at the native boundary.
+ cloud_old:=old_id;
+ IF t ? 'committed_predecessor' THEN
+  link:=t->'committed_predecessor';
+  IF jsonb_typeof(link) IS DISTINCT FROM 'object'
+     OR (SELECT count(*) FROM jsonb_object_keys(link))<>5
+     OR NOT (link ?& ARRAY['transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256','identity'])
+  THEN RAISE EXCEPTION 'V3_SAME_SERIES_CORRECTION_LINK_HOLD'; END IF;
+  SELECT * INTO linked FROM v3_cas_audit.runtime_rebind_v1
+   WHERE epoch_id=p_epoch AND outcome='COMMITTED'
+     AND transition_sha256=link->>'transition_sha256'
+     AND approval_sha256=link->>'approval_sha256'
+     AND stop_receipt_sha256=link->>'stop_receipt_sha256'
+     AND release_packet_sha256=link->>'release_packet_sha256';
+  IF NOT FOUND OR linked.series_id IS DISTINCT FROM t->>'series_id'
+     OR linked.historical_cas_commit IS DISTINCT FROM e.paper_release_commit
+     OR linked.transition->'previous' IS DISTINCT FROM old_id
+     OR linked.transition->>'previous_release_packet_sha256' IS DISTINCT FROM t->>'previous_release_packet_sha256'
+     OR linked.transition->'next' IS DISTINCT FROM link->'identity'
+     OR linked.transition->'next'=new_id
+  THEN RAISE EXCEPTION 'V3_SAME_SERIES_CORRECTION_LINK_HOLD'; END IF;
+  cloud_old:=linked.transition->'next';
+ END IF;
+ expected_active:=CASE WHEN attempt.outcome='COMMITTED' THEN new_id ELSE cloud_old END;
  SELECT config INTO cfg FROM public.paper_series WHERE status='active' AND series_id=t->>'series_id' FOR UPDATE;
  IF NOT FOUND OR (SELECT count(*) FROM public.paper_series WHERE status='active')<>1
     OR cfg->>'series_id' IS DISTINCT FROM t->>'series_id'
@@ -173,11 +200,12 @@ BEGIN
  ELSIF FOUND THEN
   IF last_binding.series_id IS DISTINCT FROM t->>'series_id'
      OR last_binding.historical_cas_commit IS DISTINCT FROM e.paper_release_commit
-     OR last_binding.transition->'next' IS DISTINCT FROM old_id
-     OR last_binding.release_packet_sha256 IS DISTINCT FROM t->>'previous_release_packet_sha256'
+     OR last_binding.transition->'next' IS DISTINCT FROM cloud_old
+     OR (CASE WHEN t ? 'committed_predecessor' THEN last_binding.ordinal IS DISTINCT FROM linked.ordinal
+              ELSE last_binding.release_packet_sha256 IS DISTINCT FROM t->>'previous_release_packet_sha256' END)
   THEN RAISE EXCEPTION 'V3_SAME_SERIES_CHAIN_HOLD'; END IF;
  ELSE
-  IF old_id->>'repo_sha' IS DISTINCT FROM e.paper_release_commit
+  IF t ? 'committed_predecessor' OR old_id->>'repo_sha' IS DISTINCT FROM e.paper_release_commit
   THEN RAISE EXCEPTION 'V3_SAME_SERIES_HISTORICAL_ANCHOR_HOLD'; END IF;
  END IF;
  IF attempt.ordinal IS NULL THEN

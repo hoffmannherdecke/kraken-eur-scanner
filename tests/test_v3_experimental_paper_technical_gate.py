@@ -2328,3 +2328,34 @@ class R7RoutinePreparationTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+class R7CommittedUnstartedCloudBindingTests(unittest.TestCase):
+    def test_exact_committed_link_is_required(self):
+        def identity(c):
+            return dict(repo_sha=c*40, bundle_sha256=c*64,
+                        strategy_sha256=c*64, manifest_sha256=c*64)
+        pins = dict(transition_sha256="1"*64, approval_sha256="2"*64,
+                    stop_receipt_sha256="3"*64, release_packet_sha256="4"*64)
+        old, cloud, new = map(identity, "abc")
+        prior = dict(previous=old, next=cloud, series_id="PAPER-V3-20261124T140152Z",
+                     previous_release_packet_sha256="5"*64)
+        link = dict(pins, identity=cloud)
+        transition = dict(prior, next=new, committed_predecessor=link)
+        native = dict(writer_state="Disabled", previous_stop_reuse=dict(pins, release_id="V3-ONETIME-"+"a"*32),
+                      committed_predecessor=link)
+        reader = dict(same_series_runtime_transition=prior, rebind_resolution=dict(pins, outcome="COMMITTED"))
+        check = technical_gate._r7_current_cloud_predecessor
+        self.assertEqual(check(transition, native, reader), cloud)
+        for field, bad in (("outcome", "NOT_EXECUTED"), ("release_packet_sha256", "9"*64)):
+            altered = copy.deepcopy(reader)
+            altered["rebind_resolution"][field] = bad
+            with self.assertRaises(ValueError):
+                check(transition, native, altered)
+        altered = copy.deepcopy(reader)
+        altered["same_series_runtime_transition"]["previous"] = new
+        with self.assertRaises(ValueError):
+            check(transition, native, altered)
+        with self.assertRaises(ValueError):
+            check(transition, dict(native, writer_state="Running"), reader)
+        with self.assertRaises(ValueError):
+            check(dict(prior, next=new), native, reader)
