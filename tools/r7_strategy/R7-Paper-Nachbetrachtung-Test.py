@@ -180,6 +180,50 @@ def main():
         assert windows["60"]["status"] == "INCOMPLETE" and windows["60"]["close_to_close_pct"] is None
         assert unfilled_report["actual_case_economics"] == {}
 
+        # Two valid hash-bound originals for the same closed minute disagree.
+        # Keep both originals, exclude that minute permanently (even if a third
+        # copy agrees), and still publish actual economics and unrelated cases.
+        disputed_start = start + timedelta(minutes=10)
+        snapshots = scenario.snapshots
+        original_path = next(p for p in snapshots.glob("*.json") if any(
+            row["start_at_utc"] == disputed_start.isoformat()
+            for row in json.loads(p.read_bytes()).get("closed_bars", [])))
+        original_bytes = original_path.read_bytes()
+        conflicting = json.loads(original_bytes)
+        next(row for row in conflicting["closed_bars"]
+             if row["start_at_utc"] == disputed_start.isoformat())["close"] = 100.1
+        conflict_bytes = adapter["encode"](conflicting)
+        conflict_path = snapshots/(hashlib.sha256(conflict_bytes).hexdigest()+".json")
+        conflict_path.write_bytes(conflict_bytes)
+        duplicate = json.loads(original_bytes)
+        duplicate["captured_at_utc"] = (start+timedelta(minutes=15, seconds=1)).isoformat()
+        duplicate_bytes = adapter["encode"](duplicate)
+        duplicate_path = snapshots/(hashlib.sha256(duplicate_bytes).hexdigest()+".json")
+        duplicate_path.write_bytes(duplicate_bytes)
+        conflict_report = json.loads(hook["evaluate_aftercare"](*report_args,latest_only=True).read_bytes())
+        assert conflict_report["conflicting_original_candles"] == {"CCC/EUR":[disputed_start.isoformat()]}
+        assert conflict_report["economic_report"]["complete_cases"] == 0
+        assert conflict_report["observations"]["cases"][0]["exclusion"] == "CONFLICTING_ORIGINAL_CANDLES"
+        assert conflict_report["actual_case_economics"][case["case_id"]]["status"] == "ACKED_OPEN"
+        unfilled_conflict = json.loads(hook["evaluate_aftercare"](
+            native,trial,unfilled_archive,observed,snapshots,root,30,latest_only=True).read_bytes())
+        window = unfilled_conflict["candidate_price_windows"]["not-filled"]["windows"]["30"]
+        assert window["status"] == "INCOMPLETE" and window["conflicting_minutes"] == 1
+        assert window["original_minutes"] == 29 and window["close_to_close_pct"] is None
+        probe = root/"conflict-probe.zip"
+        adapter["augment"](archive,snapshots,probe)
+        try:
+            compare["read_evidence"](probe,trial)
+        except ValueError as exc:
+            assert str(exc) == "Conflicting original candles"
+        else:
+            raise AssertionError("Strict original reader accepted conflict")
+        assert original_path.read_bytes() == original_bytes
+        assert conflict_path.read_bytes() == conflict_bytes
+        assert duplicate_path.read_bytes() == duplicate_bytes
+        conflict_path.unlink()
+        duplicate_path.unlink()
+
         gap = next(path for path in observed.glob("*.json")
                    if json.loads(path.read_bytes())["at_utc"] == (start+timedelta(minutes=4)).isoformat())
         gap.unlink()
