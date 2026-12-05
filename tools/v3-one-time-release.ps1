@@ -725,6 +725,7 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook')){
    $repairCommit=$ExpectedReleaseCommit
    $recovery=$null
    $preCasRefresh=$false
+   $preCasRestore=$false
    if(-not $RoutineReleaseId){
     $handoff=Find-V3RoutineNotebookReleaseId $ExpectedReleaseCommit $ChainWaitSeconds -InstalledOperator:($installedOperator -or $FixedNotebookEntry) -IncludeRebindRecovery:$central
     if($central -or $installedOperator){
@@ -732,13 +733,20 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook')){
      $ExpectedReleaseCommit=$handoff.commit
      if($handoff.PSObject.Properties['resolution']){$recovery=$handoff.resolution}
      if($handoff.PSObject.Properties['precas_refresh']){$preCasRefresh=$handoff.precas_refresh -eq $true}
+     if($handoff.PSObject.Properties['precas_restore']){$preCasRestore=$handoff.precas_restore -eq $true}
     }else{$RoutineReleaseId=$handoff}
    }
    $share=Get-V3RoutineHandoffDirectory 'Notebook' $RoutineReleaseId
-   if($null -ne $recovery -or $preCasRefresh){
+   if($null -ne $recovery -or $preCasRefresh -or $preCasRestore){
     if(-not $central -or
        ($null -ne $recovery -and [string]$recovery.repair_commit -cne $repairCommit)){
      throw 'V3_ROUTINE_NOTEBOOK_RECOVERY_SOURCE_HOLD'
+    }
+    if($preCasRestore -and -not (Get-V3RoutineRestoreRequestStem $share)){
+     # The selected Restore response already exists; never fall through to
+     # the forward sequence or repeat a signature.
+     Write-Host 'NOTEBOOK: Restore-Uebergabe bereits vorhanden.'
+     return
     }
     if($preCasRefresh){
      $stem=Get-V3RoutineRestoreRequestStem $share 'PaperSameSeriesRebind' $ExpectedReleaseCommit

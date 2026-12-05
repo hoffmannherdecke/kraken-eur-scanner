@@ -1087,6 +1087,15 @@ if($routes.ContainsKey($Mode)){
   $local=$recovery[0].Local
   $paths=$recovery[0].Paths
   $nativeMode=$recovery[0].NativeMode
+   if($nativeMode -ceq 'PaperSameSeriesRestore' -and -not $installed){
+    # Authenticate the protected repair operator before asking for a fresh
+    # independent reader. The signed original PackageRoot remains unchanged.
+    $head=Get-V3EntryProtectedMerge
+    Need ([string]$head.sha -ceq $repairCommit) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+    $tree=@(& git -C $source rev-parse 'HEAD^{tree}')
+    Need ($LASTEXITCODE -eq 0 -and $tree.Count -eq 1 -and $tree[0] -ceq [string]$head.tree) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+    Assert-V3EntryGitSourcePins (Join-Path $trading 'Repos/kraken-eur-scanner') $repairCommit $source @('tools/v3-paper-operation.ps1','tools/v3-one-time-release-authorization.psm1','tools/v3-one-time-paper-release.ps1','tools/v3-one-time-paper-same-series.ps1','tools/v3-one-time-release.ps1','tools/v3-one-time-originalhost-release.psm1')
+   }
    if($nativeMode -cin @('PaperSameSeriesRestore','PaperRollback')){
     # Keep the exact local operation identity across a transport timeout.
     $planPin=if($nativeMode -ceq 'PaperSameSeriesRestore'){
@@ -1192,6 +1201,10 @@ if($routes.ContainsKey($Mode)){
       Where-Object {Test-Path -LiteralPath ($stateBase+'.'+$_+'.json')})
      Need ((Test-Path -LiteralPath ($stateBase+'.same-series.stop.completed.json') -PathType Leaf) -and
       $blocked.Count -eq 0) 'V3_ENTRY_RESTORE_STATE_UNCONFIRMED'
+     $bound=Read-V3RoutineBoundStopContext $state $id $WaitSeconds
+     Need ($bound.context.commit -ceq $ReleaseCommit -and $bound.context.prepin -ceq $planPin -and
+      $bound.context.admissionpin -ceq $paths.AdmissionSha256 -and
+      -not (Test-V3RoutineNoRestartStop $bound.stop.value)) 'V3_ENTRY_RESTORE_STATE_UNCONFIRMED'
      $precommit=Join-Path $local 'precommit.json'
      Need ((Test-Path -LiteralPath $precommit -PathType Leaf) -and
       (Test-Path -LiteralPath (Join-Path $share 'handoff.ready.json') -PathType Leaf)) 'V3_ENTRY_RECOVERY_HANDOFF_NOT_READY'
@@ -1207,7 +1220,23 @@ if($routes.ContainsKey($Mode)){
      }
      }
      Write-Host 'NOTEBOOK: vorhandenen Operator einmal im Notebook-Modus starten.'
-     $marker=Wait-V3RoutineMarker $share $leaf $WaitSeconds
+     if($nativeMode -ceq 'PaperSameSeriesRestore'){
+      $request=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share ($stem+'.request.json') 16384)
+      Need ([string]$request.release_id -ceq $id -and [string]$request.release_commit -ceq $ReleaseCommit -and
+       [string]$request.mode -ceq $nativeMode -and [string]$request.plan_sha256 -ceq $planPin -and
+       -not $request.PSObject.Properties['rebind_resolution']) 'V3_ENTRY_RECOVERY_HANDOFF_IDENTITY_HOLD'
+      # Reuse the existing verified pre-CAS waiter. Preserve old HOLD bytes;
+      # a new/changed HOLD still aborts. Only receive the exact Restore response.
+      $holdPins=[ordered]@{}
+      foreach($hold in @('minipc.hold.json','notebook.hold.json')){
+       if(Test-Path -LiteralPath (Join-Path $share $hold)){
+        $holdPins[$hold]=Get-V3ReleaseSha256 (Read-V3RoutineSharedBytes $share $hold 16384)
+       }
+      }
+      $verifiedPreCasResume=[pscustomobject]@{share=$share;ready_leaf=$leaf;release_id=$id;
+       predecessor_verified=$true;hold_pins=[pscustomobject]$holdPins}
+      $marker=Wait-V3RoutineMarker $share $leaf $WaitSeconds $null $verifiedPreCasResume
+     }else{$marker=Wait-V3RoutineMarker $share $leaf $WaitSeconds}
     }else{
      . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
      $marker=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share $leaf 16384)
@@ -1261,6 +1290,8 @@ if($routes.ContainsKey($Mode)){
   $operator=Join-Path $source 'tools/v3-one-time-release.ps1'
   Need ((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $operator 1048576)) -ceq
    $pins['tools/v3-one-time-release.ps1']) 'V3_ENTRY_NATIVE_SOURCE_PIN_HOLD'
+ }elseif($nativeMode -ceq 'PaperSameSeriesRestore'){
+  $operator=Join-Path $source 'tools/v3-one-time-release.ps1'
  }elseif($confirmedResume){
   # The clean repair checkout runs the native phase. The original signed
   # Writer package remains the PackageRoot and is checked by the native phase.
