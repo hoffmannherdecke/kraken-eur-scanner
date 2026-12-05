@@ -9,10 +9,9 @@ function Get-V3ReleaseSha256([byte[]]$Bytes) {
  finally {$hash.Dispose()}
 }
 
-# Explicitly scoped JSON for the nested same-series evidence format only.
-# Keep the historical global-key admission for the personal CMS claims:
-# their original literal timestamp validation relies on global uniqueness.
-function Assert-V3ReleaseObjectScopedKeys([string]$Wire) {
+# One strict JSON grammar for all release evidence and signed claims.
+# Capture original root value tokens when the signed timestamp contract needs them.
+function Assert-V3ReleaseObjectScopedKeys([string]$Wire,[hashtable]$RootValueTokens) {
  $pattern='\G[ \t\r\n]*(?<token>"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4}))*"|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|[{}\[\]:,])'
  $lexer=[regex]::new($pattern,[Text.RegularExpressions.RegexOptions]::CultureInvariant,[timespan]::FromSeconds(5))
  $tokens=$lexer.Matches($Wire)
@@ -40,6 +39,9 @@ function Assert-V3ReleaseObjectScopedKeys([string]$Wire) {
     if($key -cnotmatch '\A"[A-Za-z0-9_./-]+"\z'){throw 'V3_RELEASE_JSON_KEY_HOLD'}
     if(-not $keys.Add($key.Substring(1,$key.Length-2))){throw 'V3_RELEASE_DUPLICATE_KEY_HOLD'}
     if((Take-V3ReleaseScopedToken) -cne ':'){throw 'V3_RELEASE_JSON_SYNTAX_HOLD'}
+    if($Depth -eq 0 -and $null -ne $RootValueTokens){
+     $RootValueTokens[$key.Substring(1,$key.Length-2)]=Peek-V3ReleaseScopedToken
+    }
     Read-V3ReleaseScopedValue ($Depth+1)
     $delimiter=Take-V3ReleaseScopedToken
     if($delimiter -ceq '}'){return}
@@ -62,19 +64,11 @@ function Assert-V3ReleaseObjectScopedKeys([string]$Wire) {
  Read-V3ReleaseScopedValue 0
  if($cursor.index -ne $tokens.Count){throw 'V3_RELEASE_JSON_SYNTAX_HOLD'}
 }
-function Read-V3ReleaseJson([byte[]]$Bytes,[switch]$ObjectScopedKeys) {
+function Read-V3ReleaseJson([byte[]]$Bytes,[switch]$ObjectScopedKeys,[hashtable]$RootValueTokens) {
  if($null -eq $Bytes -or $Bytes.Length -lt 2 -or $Bytes.Length -gt 65536){throw 'V3_RELEASE_JSON_SIZE_HOLD'}
  $wire=[Text.UTF8Encoding]::new($false,$true).GetString($Bytes)
- if($ObjectScopedKeys){Assert-V3ReleaseObjectScopedKeys $wire}
- else{
- # Restrict field names to literal ASCII. This disallows escaped-key aliases
- # as well as duplicate properties at any nesting level before deserialization.
- $keys=[regex]::Matches($wire,'"(?<key>(?:[^"\\]|\\.)*)"\s*:')
- foreach($key in $keys){
-  if($key.Groups['key'].Value -cnotmatch '^[A-Za-z0-9_./-]+$'){throw 'V3_RELEASE_JSON_KEY_HOLD'}
- }
- if(@($keys|Group-Object {$_.Groups['key'].Value}|Where-Object Count -gt 1).Count){throw 'V3_RELEASE_DUPLICATE_KEY_HOLD'}
- }
+ # Retain the named switch for existing callers; it no longer selects a parser.
+ Assert-V3ReleaseObjectScopedKeys $wire $RootValueTokens
  # The wire contract uses strings for timestamps, including explicit offsets.
  # PowerShell versions offering DateKind must preserve those JSON strings,
  # just as the original Windows PowerShell 5.1 parser does. In particular,
@@ -117,7 +111,8 @@ function Assert-V3OneTimeReleaseAuthorization {
        [string]$ExpectedReleaseCommit,[hashtable]$ExpectedArtifacts,
        [datetimeoffset]$Now=[datetimeoffset]::UtcNow)
  Assert-V3ReleaseCms $Payload $Cms $ReviewedAuthorityCertificateSha256
- $a=Read-V3ReleaseJson $Payload
+ $rootTokens=@{}
+ $a=Read-V3ReleaseJson $Payload -RootValueTokens $rootTokens
  $fields=@('kind','release_id','scope','base_commit','release_commit','not_before_utc',
            'expires_at_utc','project_ref','computer_name','trading_root','artifacts','bindings')
  $actual=@($a.PSObject.Properties.Name)
@@ -148,11 +143,13 @@ function Assert-V3OneTimeReleaseAuthorization {
   if($null -ne $a.expires_at_utc){throw 'V3_RELEASE_APPROVAL_TIME_FORMAT_HOLD'}
   $timeFields=@('not_before_utc')
  }
- # Read the original JSON literals: PowerShell 7 can coerce ISO dates.
+ # Validate the exact literal of each signed ROOT field, never a nested
+ # lookalike or a value normalized by a PowerShell date conversion.
  foreach($field in $timeFields){
-  $m=[regex]::Match([Text.Encoding]::UTF8.GetString($Payload),'"'+$field+'"\s*:\s*"(?<t>[^"\\]*)"')
+  $literal=[string]$rootTokens[$field]
   $at=[datetimeoffset]::MinValue
-  if(-not $m.Success -or -not [datetimeoffset]::TryParseExact($m.Groups['t'].Value,
+  if($literal -cnotmatch '\A"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"\z' -or
+     -not [datetimeoffset]::TryParseExact($literal.Substring(1,$literal.Length-2),
      "yyyy-MM-dd'T'HH:mm:ss'Z'",[Globalization.CultureInfo]::InvariantCulture,
      [Globalization.DateTimeStyles]::AssumeUniversal,[ref]$at)){throw 'V3_RELEASE_APPROVAL_TIME_FORMAT_HOLD'}
   $times[$field]=$at
