@@ -2013,6 +2013,46 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         self.assert_cloud_500_read_and_ack_recovery()
         self.assert_work_progress_and_freshness()
 
+    def test_cloud_original_transport_exception_evidence(self):
+        import errno
+        import socket
+        import ssl
+        from urllib.error import HTTPError, URLError
+        from paper_evaluator import v3_paper_cloud_receipt_sync_v1 as relay
+        sid = "PAPER-V3-20261124T140152Z"
+        site = {"file": "v3_paper_cloud_receipt_sync_v1.py",
+                "function": "read_active_paper_series", "line": 94}
+        cases = (
+            (URLError(socket.gaierror(socket.EAI_AGAIN, "secret fixture")), True,
+             {"exception_class": "URLError", "reason_class": "gaierror", "errno": socket.EAI_AGAIN}),
+            (URLError(TimeoutError(errno.ETIMEDOUT, "secret fixture")), True,
+             {"exception_class": "URLError", "reason_class": "TimeoutError", "errno": errno.ETIMEDOUT}),
+            (URLError(ssl.SSLCertVerificationError(1, "secret fixture")), False,
+             {"exception_class": "URLError", "reason_class": "SSLCertVerificationError", "errno": 1}),
+            (HTTPError("https://secret.invalid", 403, "secret fixture", {}, None), False,
+             {"exception_class": "HTTPError", "http_status": 403}),
+            (OSError(errno.EINVAL, "secret fixture"), False,
+             {"exception_class": "OSError", "reason_class": "OSError", "errno": errno.EINVAL}),
+        )
+        for original, transient, expected in cases:
+            with self.subTest(original=type(original).__name__), patch.object(relay.time, "sleep"):
+                with patch.object(relay, "_post_to_existing_relay", side_effect=original) as post:
+                    with self.assertRaises(ValueError) as caught:
+                        relay.read_active_paper_series(series_id=sid, token="x"*24)
+                    exc = caught.exception
+                    self.assertIs(exc.__cause__, original)
+                    self.assertEqual(isinstance(exc, relay.TransientCloudReadUnavailable), transient)
+                    self.assertEqual(post.call_count, 2 if transient else 1)
+                    evidence = relay.cloud_transport_exception_detail(exc)
+                    self.assertEqual(evidence, expected)
+                    self.assertNotIn("secret", json.dumps(evidence))
+                    if not transient:
+                        detail = launcher._terminal_writer_failure_detail(exc, "FOLLOWUP_6H24H72H", site, "VALUEERROR")
+                        self.assertEqual(detail["transport_exception"], expected)
+                        self.assertFalse(detail["recovery_authorized"])
+                        self.assertFalse(detail["automatic_replay"])
+        self.assertIsNone(relay.cloud_transport_exception_detail(ValueError("identity mismatch")))
+
     def assert_cloud_500_read_and_ack_recovery(self):
         from paper_evaluator import v3_paper_cloud_receipt_sync_v1 as relay
         from urllib.error import HTTPError
