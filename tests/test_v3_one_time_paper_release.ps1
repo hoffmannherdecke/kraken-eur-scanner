@@ -1442,8 +1442,11 @@ try{
   $operator=('f'*40)
   $channel=[pscustomobject]@{directory=$dir;active=$null;next=$null;tail_version=7;tail_sha256=('e'*64)}
   $request=[pscustomobject][ordered]@{kind='V3_POSITION_EXECUTION_CONTRACT_V1';series_id=$ctx.plan.series_id;
-   strategy_fingerprint_sha256=$ctx.plan.strategy_sha256;effective_from_utc='AUTO';stage2_policy=$null;
-   exit_policy=[pscustomobject]@{break_even_r=0.25}}
+   strategy_fingerprint_sha256=$ctx.plan.strategy_sha256;initial_budget_eur=800;effective_from_utc='AUTO';
+   existing_positions_policy='APPROVED_EXIT_RULES_FROM_CUTOVER';stage2_policy=$null;
+   exit_policy=[pscustomobject][ordered]@{break_even_r=0.25;atr_period=20;momentum_period=15;momentum_band_atr=1.5;
+    atr_multiples=[pscustomobject][ordered]@{RISING=3;RANGE=2;FALLING=1.5};time_review_minutes=60;
+    partial_r=1;partial_fraction=0.3;min_partial_eur=15}}
   $inputBytes=ConvertTo-V3RoutineBytes $request
   $before=[datetimeoffset]::UtcNow.AddSeconds(-1)
   $first=Resolve-V3PaperAutoParameterContract (Read-V3ReleaseJson -ObjectScopedKeys $inputBytes) $channel $ctx $operator
@@ -1463,6 +1466,7 @@ try{
   $again=Resolve-V3PaperAutoParameterContract (Read-V3ReleaseJson -ObjectScopedKeys $inputBytes) $channel $ctx $operator
   Need (-not $again.already -and $again.payloadPin -ceq $digest -and
    (Get-V3ReleaseSha256 (ConvertTo-V3RoutineBytes $again.contract)) -ceq $contractPin) 'AUTO_RESUME_BYTES_DRIFT'
+  Reject {Resolve-V3PaperAutoParameterContract (Read-V3ReleaseJson -ObjectScopedKeys $inputBytes) $channel $ctx ('7'*40)} 'V3_PARAMETER_CONFIRMED_PAYLOAD_DRIFT_HOLD'
   $channel.tail_sha256=('9'*64)
   Reject {Resolve-V3PaperAutoParameterContract (Read-V3ReleaseJson -ObjectScopedKeys $inputBytes) $channel $ctx $operator} 'V3_PARAMETER_CONFIRMED_PAYLOAD_DRIFT_HOLD'
   $channel.tail_sha256=$digest;$channel.tail_version=8
