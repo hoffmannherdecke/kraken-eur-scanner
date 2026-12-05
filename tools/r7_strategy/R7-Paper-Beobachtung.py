@@ -130,7 +130,8 @@ def augment(old, source, out):
         for name in original.namelist():
             if name.replace(chr(92),"/").startswith("journal/") and name.endswith(".json"):
                 row = json.loads(original.read(name))
-                if row["phase"] == "PAPER_FILL" and row["result"] == "PAPER_FILLED":
+                if ((row["phase"] == "PAPER_FILL" and row["result"] == "PAPER_FILLED")
+                        or (row["phase"] == "SCANNER_CAPTURE" and row["result"] == "SEEN")):
                     pairs.add(row["pair"])
         additions = []
         for path in sorted(source.glob("*.json")):
