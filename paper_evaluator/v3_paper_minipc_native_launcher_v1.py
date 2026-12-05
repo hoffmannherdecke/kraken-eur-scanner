@@ -2650,7 +2650,7 @@ def _paper_economics_mistral(sources):
     return target
 
 
-def _paper_economics_aftercare(*, sources, spec, params):
+def _paper_economics_aftercare(*, sources, spec, params, runtime_identity=None, status=None):
     """Run offline research on retained release bytes, outside trade decisions."""
     prefix = "tools/r7_strategy/"
     loaded = {}
@@ -2670,20 +2670,22 @@ def _paper_economics_aftercare(*, sources, spec, params):
         trial = json.loads(sources[prefix + "R7-Parametervergleich-P1-P2-v1.json"])
         native = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
         if native is None:
-            return
+            raise RuntimeError("Native economics source unavailable")
         trial["source_commit"] = spec["repo_sha"]
         trial.setdefault("observation_retention", {"minimum_hours": 72, "maximum_case_reports": 2048})
         # The staged bootstrap already verified the full source bytes.
         raw = sources["paper_evaluator/v3_paper_position_protection_v1.py"]
         trial["native_position_module_git_blob"] = hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()
         api["evaluate_native_aftercare"](native, trial,
-            {"repo_sha":spec["repo_sha"],"series_id":spec["series_id"]},
+            runtime_identity or {"repo_sha":spec["repo_sha"],"series_id":spec["series_id"]},
             params["journal"],params["ack_file"],params["capture_dir"],
             params["capture_dir"],output,120,latest_only=True)
-    except Exception:
-        # Filesystem races, incomplete evidence and replay errors are isolated
-        # from the authenticated owner, its heartbeat and protective decisions.
-        return
+    except Exception as error:
+        if status is not None:
+            status.update(status="UNAVAILABLE", failure_class=type(error).__name__)
+    else:
+        if status is not None:
+            status.update(status="COMPLETE", last_success_at_utc=_originalhost_wall_clock_utc().isoformat(), failure_class=None)
 
 
 def _publish_optional_position_report(state, sweep, replace_json):
@@ -2765,6 +2767,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     next_retry = None
     economics_worker = None
     economics_due = 0.0
+    economics_status = {"status":"NOT_YET_RUN"}
     if not unbounded and (type(max_days) is not int or not 1 <= max_days <= 21):
         raise ValueError("repeated V3 Paper requires a signed finite observation scope")
     heartbeat = state / "v3-paper-single-writer-heartbeat.json"
@@ -2896,6 +2899,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 "position_parameter_version": parameter_selection["version"],
                 "position_parameter_update_sha256": parameter_selection["update_sha256"]}
                if parameter_selection is not None else {}),
+            "paper_economics": dict(economics_status),
             "paper_only": True, "orders": False, "real_money_actions": False,
         })
 
@@ -3045,11 +3049,18 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         economics_due = time.monotonic() + 1800
                         try:
                             from threading import Thread
+                            economics_status.update(status="RUNNING",last_attempt_at_utc=_originalhost_wall_clock_utc().isoformat(),failure_class=None)
+                            identity = {"repo_sha":spec["repo_sha"],"series_id":spec["series_id"],
+                                        "strategy_sha256":spec["strategy_sha256"],
+                                        "sampled_at_utc":economics_status["last_attempt_at_utc"],
+                                        "parameter_selection":parameter_selection}
                             economics_worker = Thread(target=_paper_economics_aftercare,
-                                kwargs={"sources":sources,"spec":spec,"params":params},
+                                kwargs={"sources":sources,"spec":spec,"params":params,
+                                        "runtime_identity":identity,"status":economics_status},
                                 name="v3-paper-economics",daemon=True)
                             economics_worker.start()
-                        except Exception:
+                        except Exception as error:
+                            economics_status.update(status="UNAVAILABLE",failure_class=type(error).__name__)
                             economics_worker = None
                     quotes_expired = protection_ok and not sweep_quotes_fresh(sweep)
                     protection_ok = protection_ok and not quotes_expired
