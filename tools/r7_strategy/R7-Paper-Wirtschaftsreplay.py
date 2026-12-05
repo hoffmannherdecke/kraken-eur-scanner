@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ARMS = ("A", "P1", "P2")
+SENSITIVITIES = ("P1_EARLY", "P2_EARLY")
 MINUTE = timedelta(minutes=1)
 QUOTE_AGE_SECONDS = 60
 
@@ -43,6 +44,77 @@ def check_quotes(native, tape, start, horizon, pair):
         previous = at
     return path, "MATURE_DECISION_QUOTE_PATH_MISSING"
 
+def quote_quality(native, tape, start, horizon, pair, records=()):
+    """Diagnostic only: never turns a gap into a replay-eligible observation.
+
+    A missing quote is not evidence that a sweep never occurred. The existing
+    journal proves only committed transitions, not every HOLD decision.
+    """
+    previous = start
+    end = start + horizon
+    counts = {"at_most_60s": 0, "over_60_to_65s": 0,
+              "over_65_to_120s": 0, "over_120s": 0}
+    gaps = []
+    invalid = []
+    covered_to = start
+    for row in tape:
+        try:
+            at = native.clock(row["at_utc"])
+            observed = native.clock(row["observed_at_utc"])
+            # Never mistake a fresh observation for a continuous decision tape.
+            native._quote(row, at.isoformat(), at.isoformat(), pair, QUOTE_AGE_SECONDS)
+            if at <= previous:
+                raise ValueError("non-increasing decision time")
+        except (KeyError, ValueError, TypeError, OverflowError) as exc:
+            invalid.append(type(exc).__name__)
+            break
+        seconds = (at - previous).total_seconds()
+        band = ("at_most_60s" if seconds <= 60 else
+                "over_60_to_65s" if seconds <= 65 else
+                "over_65_to_120s" if seconds <= 120 else "over_120s")
+        counts[band] += 1
+        if seconds > 60:
+            transitions = sorted({r["phase"] for _, r in records
+                                  if r.get("phase") in ("PAPER_STOP_UPDATE", "PAPER_PARTIAL_EXIT", "PAPER_EXIT", "PAPER_STAGE2")
+                                  and previous < native.clock(r["known_at_utc"]) < at})
+            gaps.append({"from_utc": previous.isoformat(), "to_utc": at.isoformat(),
+                         "seconds": seconds, "band": band,
+                         "committed_transitions_inside_gap": transitions,
+                         "decision_coverage": "MISSING_RECORDED_TRADE_QUOTE" if transitions
+                         else "UNVERIFIED_NO_SWEEP_TIMELINE"})
+        previous = at
+        covered_to = at
+        if at >= end:
+            break
+    return {"kind": "R7_DECISION_QUOTE_DIAGNOSTIC_V1", "counts": counts,
+            "gaps": gaps, "invalid_quotes": invalid,
+            "quote_decision_freshness_checked": True,
+            "coverage_to_utc": covered_to.isoformat(),
+            "horizon_reached": covered_to >= end,
+            "storage_complete": "UNPROVEN_WITHOUT_SWEEP_TIMELINE",
+            "writer_interruption": "UNPROVEN_WITHOUT_HOST_PROGRESS",
+            "strict_replay_max_gap_seconds": QUOTE_AGE_SECONDS}
+
+
+def early_cost_floor(native, state, quote, at, break_even_r):
+    """Isolated counterfactual; never emits a production receipt or approval.
+
+    Hard stop must have already been checked. Uses real observed Bid, current
+    remaining cost, quantity and initial risk; stop may tighten only, below Bid.
+    """
+    if state["qty"] <= 0 or at <= state["last_transition_at"]:
+        return False
+    factor = (1-native.SLIPPAGE)*(1-native.FEE)
+    risk = state["cost"]-state["qty"]*state.get("initial_stop", state["stop"])*factor
+    net = state["qty"]*quote["bid"]*factor-state["cost"]
+    floor = state["cost"]/(state["qty"]*factor)
+    if risk <= 0 or net < break_even_r*risk or not state["stop"] < floor < quote["bid"]:
+        return False
+    state["stop"] = floor
+    state["protection_sequence"] = state.get("protection_sequence", 0)+1
+    state["last_transition_at"] = at
+    return True
+
 
 def candle_evidence(native, index, start, at, size):
     closed = [(minute, row) for minute, (captured, row) in index.items()
@@ -57,7 +129,7 @@ def candle_evidence(native, index, start, at, size):
     return [row for _,row in tail]
 
 
-def replay(native, api, fill, index, frames, profile):
+def replay(native, api, fill, index, frames, profile, *, early_floor=False):
     state = api["position"](fill, native)
     entry_at = state["last_transition_at"]
     prior = entry_at
@@ -100,6 +172,11 @@ def replay(native, api, fill, index, frames, profile):
                 if regime is None:
                     regime = result.get("evidence",{}).get("regime")
                 receipt = result.get("receipt")
+        if receipt is None and early_floor and early_cost_floor(
+                native, state, quote, at, policy["break_even_r"]):
+            # This counterfactual stop is not a genuine committed event. It
+            # changes only the isolated shadow position for the next quote.
+            stops += 1
         if receipt is None:
             continue
         data = receipt["data"]
@@ -152,6 +229,7 @@ def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon):
             continue
         try:
             tape = tapes.get(cid, [])
+            case["quote_quality"] = quote_quality(native,tape,start,horizon,fill["pair"],records)
             if not tape:
                 case["exclusion"] = "COMPLETE_ORIGINAL_DECISION_QUOTE_TAPE_NOT_SUPPLIED"
                 continue
@@ -181,6 +259,19 @@ def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon):
                 case["exclusion"] = coverage_error
                 continue
             case["coverage"] = "COMPLETE_TO_ALL_TERMINALS" if coverage_error else "COMPLETE_TO_HORIZON"
+            # Do not change the strict A/P1/P2 scorer contract. Sensitivities
+            # share the exact same verified quote path and use a separate field.
+            sensitivity = {}
+            for name in SENSITIVITIES:
+                base = name.split("_")[0]
+                outcome, error = replay(native,api,fill,indexes,frames,
+                                        trial["exit_policies"][base],early_floor=True)
+                if error:
+                    sensitivity = {"status": "INCOMPLETE", "reason": error}
+                    break
+                sensitivity[name] = {**outcome,"quote_path_sha256":path_binding}
+            if not sensitivity.get("status"):
+                case["early_floor_sensitivity"] = sensitivity
             # Regime is descriptive, determined from the first shared eligible policy decision.
             case.update(complete=True,pair=fill["pair"],fill_at_utc=fill["known_at_utc"],
                         regime=arms["P1"]["first_regime"] or arms["P2"]["first_regime"] or "UNOBSERVED",
@@ -190,6 +281,57 @@ def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon):
             "ack_model":"IMMEDIATE_FOR_COUNTERFACTUAL_RECEIPTS",
             "cohort":"UNCHANGED_SCOUT_ENTRY_WITHOUT_STAGE2",
             "exposure_scope":"PER_POSITION_NO_REINVESTMENT","cases":cases}
+
+def sensitivity_report(matched, scorer):
+    """Score paired shadow variants separately from the authorized A/P1/P2 schema."""
+    complete = [case for case in matched["cases"] if case["complete"] is True
+                and isinstance(case.get("early_floor_sensitivity"), dict)
+                and all(name in case["early_floor_sensitivity"] for name in SENSITIVITIES)]
+    comparisons = {}
+    for name in SENSITIVITIES:
+        baseline = name.split("_")[0]
+        deltas = [row["early_floor_sensitivity"][name]["net_eur"] - row["arms"][baseline]["net_eur"]
+                  for row in complete]
+        givebacks = [max(0, row["early_floor_sensitivity"][name]["peak_net_eur"] -
+                            row["early_floor_sensitivity"][name]["net_eur"]) -
+                     max(0, row["arms"][baseline]["peak_net_eur"] - row["arms"][baseline]["net_eur"])
+                     for row in complete]
+        bindings = [row["early_floor_sensitivity"][name]["capital_eur_minutes"] -
+                    row["arms"][baseline]["capital_eur_minutes"] for row in complete]
+        comparisons[f"{name}_versus_{baseline}"] = {
+            "paired_cases":len(complete),"net_delta_eur":scorer["summary"](deltas),
+            "gain_giveback_delta_eur":scorer["summary"](givebacks),
+            "capital_binding_delta_eur_minutes":scorer["summary"](bindings),
+            "better":sum(x>1e-9 for x in deltas),
+            "worse":sum(x < -1e-9 for x in deltas),
+            "equal":sum(abs(x)<=1e-9 for x in deltas)}
+    return {"kind":"R7_EARLY_COST_FLOOR_SENSITIVITY_V1",
+            "status":"PAIRED_DIAGNOSTIC_ONLY" if complete else "INSUFFICIENT_COMPLETE_OBSERVATIONS",
+            "productive_policy_changed":False,
+            "comparisons":comparisons}
+
+
+def quality_report(matched):
+    """Aggregate evidence quality without declaring undocumented writer downtime."""
+    counts = {"at_most_60s":0,"over_60_to_65s":0,"over_65_to_120s":0,"over_120s":0}
+    gap_case_ids = []
+    trade_without_quote = []
+    for case in matched["cases"]:
+        quality = case.get("quote_quality")
+        if not quality:
+            continue
+        for key in counts:
+            counts[key] += quality["counts"][key]
+        if quality["gaps"]:
+            gap_case_ids.append(case["case_id"])
+        if any(g["decision_coverage"]=="MISSING_RECORDED_TRADE_QUOTE" for g in quality["gaps"]):
+            trade_without_quote.append(case["case_id"])
+    return {"kind":"R7_DECISION_QUOTE_QUALITY_SUMMARY_V1", "counts":counts,
+            "cases_with_gaps":gap_case_ids,
+            "cases_with_transition_not_in_quote_tape":trade_without_quote,
+            "storage_complete":"NOT_PROVEN_FROM_TAPE_ALONE",
+            "writer_interruption":"REQUIRES_ORIGINAL_HOST_PROGRESS_EVIDENCE",
+            "strict_pairwise_eligibility_unchanged":True}
 
 
 def main():
@@ -230,6 +372,8 @@ def main():
         quote_hash = hashlib.sha256(raw).hexdigest()
     matched = observations(native,api,grouped,bars,acked,tapes,trial,timedelta(minutes=args.horizon_minutes))
     result = {"observations":matched,"economic_report":scorer["evaluate"](matched),
+              "quote_quality_report":quality_report(matched),
+              "early_cost_floor_sensitivity":sensitivity_report(matched,scorer),
               "source_commit":trial["source_commit"],"native_source_blob":blob,
               "archive_sha256":hashlib.sha256(args.archive.read_bytes()).hexdigest(),
               "input_quote_tape_sha256":quote_hash}
