@@ -460,7 +460,7 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
   $heartbeatPath=Join-Path $state 'v3-paper-single-writer-heartbeat.json'
   $errorPath=Join-Path $state 'v3-paper-originalhost-readback-error.json'
   $heartbeatRaw=Read-V3ReleaseLocalBytes $heartbeatPath
-  $heartbeat=Read-V3ReleaseJson $heartbeatRaw
+  $heartbeat=Read-V3ReleaseJson -ObjectScopedKeys $heartbeatRaw
   $info=Get-ScheduledTaskInfo -TaskName $task.TaskName -TaskPath '\' -ErrorAction Stop
   if($Stop){
    Assert-V3PaperDeadline $ctx

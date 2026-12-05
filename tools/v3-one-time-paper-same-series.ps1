@@ -815,7 +815,7 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
    $disabled=Assert-V3SameSeriesHost $ctx $plan -Stopped
    if($null -ne $anchor){
     $finalInfo=Get-ScheduledTaskInfo -TaskName $disabled.TaskName -TaskPath '\' -ErrorAction Stop
-    $final=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
+    $final=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
     Assert-V3PaperStopCompletion $disabled $finalInfo $final $old $plan.previous_runtime_approval_sha256 (Split-Path $ctx.fence -Parent) $anchor
    }
    $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'))

@@ -1525,7 +1525,9 @@ try{
    cycle_status='POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD';checked_at_utc=$now.ToString('o');pid=123;
    series_id=$plan.series_id;release_repo_sha=$plan.repo_sha;runtime_bundle_sha256=$plan.bundle_sha256;
    strategy_sha256=$plan.strategy_sha256;runtime_approval_sha256=$approval;runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';
-   expires_at_utc=$null;paper_only=$true;orders=$false;real_money_actions=$false}
+   expires_at_utc=$null;paper_only=$true;orders=$false;real_money_actions=$false;
+   position_parameter_status='ACTIVE';position_parameter_version=1;position_parameter_update_sha256=('e'*64);
+   paper_economics=[pscustomobject]@{status='UNAVAILABLE';failure_class='ValueError';last_attempt_at_utc=$now.ToString('o')}}
   $fixture=@{terminal=$true;workerAbsent=$true;requestSeen=$false;expectedRequestSha=$null}
   function Get-V3PaperNativeWriterIdentity {return [pscustomobject]@{worker_pid=123;launcher_pid=122;worker_started_at_utc=$now.AddMinutes(-2).ToString('o')}}
   function Get-V3PaperNativeWriterProcesses {if(-not $fixture.workerAbsent){return @{ProcessId=123}}}
@@ -1544,7 +1546,7 @@ try{
    $final=$hb.PSObject.Copy();$final.status='STOPPED_BY_OPERATOR';$final.operating_level=0
    $final.cycle_status=if($fixture.terminal){'ROUTINE_STOP_JOURNAL_ACK_DRAINED'}else{'PENDING_TRADE_ACK'}
    $final.checked_at_utc=[datetimeoffset]::UtcNow.ToString('o')
-   [IO.File]::WriteAllText((Join-Path $dir 'v3-paper-single-writer-heartbeat.json'),($final|ConvertTo-Json -Compress))
+   [IO.File]::WriteAllText((Join-Path $dir 'v3-paper-single-writer-heartbeat.json'),($final|ConvertTo-Json -Depth 8 -Compress))
    Remove-Item -LiteralPath $req
    return [pscustomobject]@{TaskName=$task.TaskName;State='Ready';Actions=@($action)}
   }
@@ -1563,7 +1565,9 @@ try{
   $r=Invoke-V3PaperControlledStop $task $info $hb $plan $approval $dir $anchor
   $fixture.expectedRequestSha=$null
   Need ($r.journal_ack_drained -and -not (Test-Path -LiteralPath $req)) 'ORIGINAL_STOP_RESUME_REJECTED'
-  $final=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes (Join-Path $dir 'v3-paper-single-writer-heartbeat.json'))
+  $final=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes (Join-Path $dir 'v3-paper-single-writer-heartbeat.json'))
+  Need ($final.position_parameter_version -eq 1 -and $final.position_parameter_update_sha256 -ceq ('e'*64) -and
+   $final.paper_economics.status -ceq 'UNAVAILABLE' -and $final.status -ceq 'STOPPED_BY_OPERATOR') 'NESTED_STOP_HEARTBEAT_PARAMETER_BINDING_LOST'
   $ready=[pscustomobject]@{TaskName=$task.TaskName;State='Ready';Actions=@($action)}
   $null=Invoke-V3PaperControlledStop $ready $info $final $plan $approval $dir $anchor
   Reject {Assert-V3PaperStopCompletion $task $info $final $plan $approval $dir $anchor} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
