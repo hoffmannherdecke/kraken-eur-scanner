@@ -7,31 +7,30 @@
 }
 .receipt-metric-button{color:var(--fg);text-align:left;white-space:normal;min-width:0;cursor:pointer;font:inherit}.receipt-metric-button[aria-expanded=true]{outline:2px solid var(--blue);outline-offset:-2px}.receipt-metric-button:focus-visible{outline:2px solid var(--blue)}#receipt-detail-panel,#capital-availability-panel{grid-column:1/-1;min-width:0}#receipt-detail-panel{scroll-margin-top:160px}#receipt-detail-panel[hidden]{display:none}.receipt-detail-header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}@media(max-width:759px),(hover:none) and (pointer:coarse){#receipt-detail-panel{scroll-margin-top:12px}}
 
-/* Paper finance presentation. Existing KRYPTO panel and metric design; presentation only. */
+/* Paper finance presentation. Approved PR826 desktop/iPhone composition, using KRYPTO colors. */
 .paper-finance{min-width:0;grid-column:1/-1}
-.paper-finance.panel{color:var(--fg)}
-.paper-finance-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.paper-finance.panel{color:var(--fg);padding:clamp(14px,2.4vw,25px)}
+.paper-finance-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:4px}
 .paper-finance-head h3{margin:3px 0 0;font-size:1.15rem;line-height:1.35}
 .paper-finance-eyebrow{display:block;letter-spacing:.08em;font-size:.72rem;font-weight:650}
 .paper-finance-state{display:inline-block;font-size:.75rem;font-weight:650;padding:5px 9px;border:1px solid currentColor;border-radius:20px;max-width:100%;overflow-wrap:anywhere}
-.paper-finance-result{display:flex;flex-direction:column;align-items:center;gap:7px;text-align:center;padding:clamp(19px,3vw,30px) 12px;margin-bottom:12px;border:1px solid #304764;border-radius:var(--radius,16px);background:linear-gradient(155deg,#1b2d44,#111c2c)}
-.paper-finance-result-number{font-variant-numeric:tabular-nums;font-size:clamp(2rem,5vw,3rem);font-weight:760;letter-spacing:-.035em;line-height:1.15;overflow-wrap:anywhere;max-width:100%}
-.paper-finance-return{font-weight:650;font-size:clamp(.95rem,2vw,1.15rem)}
+.paper-finance-result{display:flex;flex-direction:column;align-items:center;gap:7px;text-align:center;padding:clamp(18px,3vw,26px) 4px 24px;margin-bottom:14px;border-bottom:1px solid var(--line)}
+.paper-finance-result-number{font-variant-numeric:tabular-nums;font-size:clamp(1.7rem,5vw,2.6rem);font-weight:760;letter-spacing:-.025em;line-height:1.15;overflow-wrap:anywhere;max-width:100%}
+.paper-finance-return{font-weight:650;font-size:clamp(.9rem,2vw,1rem)}
 .paper-finance .finance-profit{color:var(--green)}
 .paper-finance .finance-loss{color:#ff858c}
 .paper-finance .finance-unavailable{color:var(--muted)}
 .paper-finance-result-number.finance-unavailable{font-size:clamp(1.15rem,3vw,1.65rem)}
 .paper-finance-kpis,.paper-finance-unknown{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
-.paper-finance-kpi,.paper-finance-unknown-item{min-width:0;min-height:82px;padding:13px;border:1px solid #304764;border-radius:12px;background:linear-gradient(155deg,#1b2d44,#111c2c);display:flex;flex-direction:column;justify-content:space-between;gap:6px;overflow-wrap:anywhere}
+.paper-finance-kpi,.paper-finance-unknown-item{min-width:0;padding:10px 11px;border-radius:10px;background:rgba(142,189,255,.045);display:flex;flex-direction:column;justify-content:flex-start;gap:6px;overflow-wrap:anywhere}
 .paper-finance-kpi small,.paper-finance-unknown-item small{display:block;color:var(--muted);font-size:.8rem;line-height:1.4}
-.paper-finance-number,.paper-finance-unknown-item strong{display:block;color:var(--fg);font-size:clamp(1.05rem,2.3vw,1.4rem);font-weight:750;line-height:1.2;font-variant-numeric:tabular-nums;letter-spacing:-.025em;overflow-wrap:anywhere}
-.paper-finance-primary{border-color:var(--blue)}
-.paper-finance-primary .paper-finance-number{color:var(--blue)}
+.paper-finance-number,.paper-finance-unknown-item strong{display:block;color:var(--fg);font-size:clamp(.98rem,2.4vw,1.15rem);font-weight:750;line-height:1.35;font-variant-numeric:tabular-nums;letter-spacing:-.025em;overflow-wrap:anywhere}
+.paper-finance-primary .paper-finance-number{color:var(--fg)}
 .paper-finance-missing{font-size:.95rem;letter-spacing:normal}
 .paper-finance-budget{margin-bottom:10px}
 .paper-finance-secondary h4,.paper-finance-additional h4{font-size:.95rem;font-weight:650;color:var(--fg);margin:0 0 10px}
 /* Exact six primary fields, then actual history; extra metrics below. */
-.paper-finance .paper-finance-summary-grid{grid-template-columns:repeat(2,minmax(0,1fr));margin-bottom:14px}
+.paper-finance .paper-finance-summary-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px clamp(12px,4vw,36px);margin-bottom:14px}
 .paper-finance-history{padding:16px 0 12px;border-top:1px solid var(--line)}
 .paper-finance-chart-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,max-content);gap:10px;align-items:stretch;margin:15px 0 8px;min-width:0}
 .paper-finance-chart-plot{min-width:0;aspect-ratio:3/1;min-height:110px}
@@ -47,6 +46,7 @@
 .paper-finance-empty-chart{min-height:64px;display:grid;place-items:center;text-align:center;color:var(--muted);border-bottom:1px dashed var(--line);font-size:.88rem}
 .paper-finance-additional{border-top:1px solid var(--line);padding-top:12px;margin-top:8px}
 .paper-finance-additional .paper-finance-summary-grid{margin-bottom:3px}
+.paper-finance-additional .paper-finance-unknown-item{background:transparent;padding:6px 0}
 .paper-finance-info{display:flex;flex-wrap:wrap;gap:5px 15px;margin-top:12px;padding:10px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 .paper-finance-info small{display:block;min-width:0}
 .paper-finance-details{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
@@ -58,9 +58,10 @@
 .paper-finance-note{display:block;margin-top:12px;line-height:1.45}
 .paper-receipt-meta{display:block;margin:6px 0;overflow-wrap:anywhere}
 @media(max-width:480px){
- .paper-finance-kpis,.paper-finance .paper-finance-summary-grid{gap:8px}
- .paper-finance-kpi,.paper-finance-unknown-item{padding:10px;min-height:78px}
- .paper-finance-number,.paper-finance-unknown-item strong{font-size:1.05rem}
+ .paper-finance-result{padding:18px 0 20px}
+ .paper-finance-kpis,.paper-finance .paper-finance-summary-grid{gap:7px 12px}
+ .paper-finance-kpi,.paper-finance-unknown-item{padding:8px}
+ .paper-finance-number,.paper-finance-unknown-item strong{font-size:.98rem}
  .paper-finance-chart-layout{gap:7px}
  .paper-finance-chart-plot{aspect-ratio:2.25/1;min-height:112px}
  .paper-finance-chart-axis,.paper-finance-chart-dates{font-size:.78rem}
