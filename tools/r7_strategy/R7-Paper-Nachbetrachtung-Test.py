@@ -91,6 +91,11 @@ def main():
         assert automatic["runtime_identity_at_report"] == manifest["runtime"]
         assert automatic["original_case_events"][case["case_id"]]
         assert automatic["journal_phase_counts"]["PAPER_FILL:PAPER_FILLED"]["acked"] == 1
+        actual = automatic["actual_case_economics"][case["case_id"]]
+        assert actual["status"] == "ACKED_OPEN",actual
+        assert actual["remaining_cost_eur"] > 0 and actual["observed_mark_count"] == 30
+        assert actual["capital_eur_minutes"] > 0 and actual["observed_peak_net_eur"] > 0
+        assert actual["peak_completeness"] == "NOT_ASSUMED_FROM_OBSERVED_QUOTES"
 
         # Use the exact archive/quote fixture bytes and an acknowledged terminal
         # receipt. Failed archive publication must leave original quotes intact.
@@ -108,7 +113,17 @@ def main():
         terminal = {**fill_row,"phase":"PAPER_EXIT","result":"CLOSED",
                     "event_key":"TERMINAL","known_at_utc":(start+timedelta(minutes=30)).isoformat()}
         terminal_id = hashlib.sha256("|".join(terminal[k] for k in ("series_id","candidate_id","phase","event_key")).encode()).hexdigest()
+        fill_cost = fill_row["data"]["paper_entry_qty"]*fill_row["data"]["paper_entry_ask_eur"]+fill_row["data"]["paper_entry_fee_eur"]
+        terminal["data"] = {"position_net_pnl_eur":2.0}
         records.append((terminal_id,terminal))
+        quote_rows = [json.loads(path.read_bytes()) for path in observed.glob("*.json")]
+        quote_rows.sort(key=lambda row:row["at_utc"])
+        actual = hook["actual_case_economics"](native,adapter,records,{eid for eid,_ in records},quote_rows)
+        assert actual["status"] == "ACKED_CLOSED" and actual["realized_net_eur"] == 2.0
+        assert abs(actual["capital_eur_minutes"] - fill_cost*30) < 1e-8
+        assert actual["observed_peak_giveback_lower_bound_eur"] > 0
+        assert all(value is None for value in actual["post_exit_quotes"].values())
+        assert hook["actual_case_economics"](native,adapter,records,set(),quote_rows)["status"] == "PENDING_TRADE_ACK"
         with zipfile.ZipFile(augmented,"w") as z:
             z.writestr("manifest.json",json.dumps(manifest))
             z.writestr("ack.json",ack_bytes)
@@ -211,7 +226,7 @@ def main():
                           "complete_synthetic_cases":doc["economic_report"]["complete_cases"],
                           "native_observations_to_replay":"PASS",
                           "aftercare_idempotent":"PASS","native_aftercare_without_manual_export":"PASS","gap_excluded":"PASS","native_parameter_contract":"PASS",
-                          "profile_mismatch_rejected":"PASS","automatic_six_horizons":"PASS","archive_before_retirement":"PASS"},indent=2))
+                          "profile_mismatch_rejected":"PASS","automatic_six_horizons":"PASS","archive_before_retirement":"PASS","actual_economics_ack_and_capital":"PASS"},indent=2))
 
 
 if __name__ == "__main__":
