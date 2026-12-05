@@ -1315,6 +1315,43 @@ function Assert-V3PaperParameterPayload($p,$Context) {
   }
  }
 }
+# AUTO is an input-only request: the existing confirmed payload pins the
+# one generated UTC time. Never put AUTO into a signed execution contract.
+function Get-V3PaperAutoContractPin($Contract) {
+ if($null -eq $Contract -or -not $Contract.PSObject.Properties['effective_from_utc']){return ''}
+ $copy=Read-V3ReleaseJson -ObjectScopedKeys (ConvertTo-V3RoutineBytes $Contract)
+ $copy.effective_from_utc='AUTO'
+ return (Get-V3ReleaseSha256 (ConvertTo-V3RoutineBytes $copy))
+}
+function Resolve-V3PaperAutoParameterContract($Contract,$Channel,$Context,[string]$OperatorCommit) {
+ $intent=Get-V3PaperAutoContractPin $Contract
+ $tail=if($null -ne $Channel.next){$Channel.next}else{$Channel.active}
+ if($null -ne $tail -and (Get-V3PaperAutoContractPin $tail.payload.contract) -ceq $intent){
+  return [pscustomobject]@{contract=$tail.payload.contract;already=$true;payloadPin=$tail.update_sha256}
+ }
+ $candidates=@(foreach($entry in @(Get-ChildItem -LiteralPath $Channel.directory -File -Filter '*.parameter-payload.json')){
+  Assert-V3PaperParameterAcl $entry.FullName
+  $bytes=Read-V3ReleaseLocalBytes $entry.FullName 18000
+  $saved=Read-V3ReleaseJson -ObjectScopedKeys $bytes
+  if((Get-V3PaperAutoContractPin $saved.contract) -cne $intent){continue}
+  Assert-V3PaperParameterPayload $saved $Context
+  $contractPin=Get-V3ReleaseSha256 (ConvertTo-V3RoutineBytes $saved.contract)
+  $payloadPin=Get-V3ReleaseSha256 $bytes
+  $id='V3-ONETIME-'+(Get-V3ReleaseSha256 (ConvertTo-V3RoutineBytes @($OperatorCommit,$contractPin,$payloadPin))).Substring(0,32)
+  if($entry.Name -cne ($id+'.parameter-payload.json') -or
+     $saved.version -ne ($Channel.tail_version+1) -or
+     [string]$saved.previous_update_sha256 -cne [string]$Channel.tail_sha256 -or
+     ($saved.contract.effective_from_utc -isnot [datetime] -and
+      [string]$saved.contract.effective_from_utc -cnotmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')){
+   throw 'V3_PARAMETER_CONFIRMED_PAYLOAD_DRIFT_HOLD'
+  }
+  [pscustomobject]@{contract=$saved.contract;already=$false;payloadPin=$payloadPin}
+ })
+ if($candidates.Count -gt 1){throw 'V3_PARAMETER_CONFIRMED_PAYLOAD_DRIFT_HOLD'}
+ if($candidates.Count -eq 1){return $candidates[0]}
+ $Contract.effective_from_utc=[datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ',[Globalization.CultureInfo]::InvariantCulture)
+ return [pscustomobject]@{contract=$Contract;already=$false;payloadPin=$null}
+}
 function Read-V3PaperParameterEnvelope([byte[]]$Raw,$Context,[string]$Pin) {
  $wire=Read-V3ReleaseJson -ObjectScopedKeys $Raw
  if(((@($wire.PSObject.Properties.Name)|Sort-Object)-join '|') -cne 'cms_base64|kind|payload_base64' -or
@@ -1609,7 +1646,24 @@ function Invoke-V3OneTimePaperRelease {
       if(-not $contract.PSObject.Properties[$key]){$contract|Add-Member NoteProperty $key $value}
      }
     }
+    $autoTime=$null -ne $contract -and $contract.PSObject.Properties['effective_from_utc'] -and
+       [string]$contract.effective_from_utc -ceq 'AUTO'
+    # Serialize time selection and confirmation using the existing cutover
+    # mutex; release it before waiting for the independent Notebook signer.
+    if($autoTime){
+     $mutex=[Threading.Mutex]::new($false,'Global\V3Pr661OriginalhostOneShotOperator')
+     try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true;throw 'V3_PARAMETER_ABANDONED_OPERATOR_HOLD'}
+     if(-not $held){throw 'V3_PARAMETER_CONCURRENT_OPERATOR_HOLD'}
+    }
     $channel=Read-V3PaperParameterHead $ctx $pin
+    $autoAlready=$false;$autoPayloadPin=$null
+    if($autoTime){
+     $resolved=Resolve-V3PaperAutoParameterContract $contract $channel $ctx $ParameterOperatorCommit
+     $contract=$resolved.contract
+     $autoAlready=$resolved.already;$autoPayloadPin=$resolved.payloadPin
+     $contractBytes=ConvertTo-V3RoutineBytes $contract
+     $contractText=[Text.UTF8Encoding]::new($false,$true).GetString($contractBytes)
+    }
     $contractPin=Get-V3ReleaseSha256 $contractBytes
     # If publishing succeeded before cleanup, the signed channel already
     # holds this exact operation. Report that result instead of appending it.
@@ -1626,6 +1680,10 @@ function Invoke-V3OneTimePaperRelease {
       return @{kind=$kind;version=$channel.tail_version;update_sha256=$channel.tail_sha256;runtime_restarted=$false}
      }
     }
+    if($autoAlready){
+     $kind=if($channel.head.version -eq $channel.tail_version){'V3_PAPER_PARAMETER_ALREADY_ACCEPTED_V1'}else{'V3_PAPER_PARAMETER_STAGED_FOR_WRITER_V1'}
+     return @{kind=$kind;version=$channel.tail_version;update_sha256=$channel.tail_sha256;runtime_restarted=$false}
+    }
     if($channel.tail_version -ge 99999999 -or ($channel.tail_version-$channel.head.version) -ge 16){
      throw 'V3_PARAMETER_NEXT_VERSION_REQUIRED'
     }
@@ -1637,6 +1695,7 @@ function Invoke-V3OneTimePaperRelease {
     if($payloadBytes.Length -gt 18000){throw 'V3_PARAMETER_PAYLOAD_SIZE_HOLD'}
     Assert-V3PaperParameterPayload (Read-V3ReleaseJson -ObjectScopedKeys $payloadBytes) $ctx
     $payloadPin=Get-V3ReleaseSha256 $payloadBytes
+    if($autoPayloadPin -and $payloadPin -cne $autoPayloadPin){throw 'V3_PARAMETER_CONFIRMED_PAYLOAD_DRIFT_HOLD'}
     $id='V3-ONETIME-'+(Get-V3ReleaseSha256 (ConvertTo-V3RoutineBytes @($ParameterOperatorCommit,$contractPin,$payloadPin))).Substring(0,32)
     $phase='PaperStagePositionParameters'
     $share=Get-V3RoutineHandoffDirectory 'MiniPC' $id
@@ -1652,6 +1711,7 @@ function Invoke-V3OneTimePaperRelease {
      Write-V3RoutineNewBytes $confirmed $payloadBytes
      Set-V3PaperParameterFileOwner $confirmed
     }
+    if($autoTime){$mutex.ReleaseMutex();$held=$false;$mutex.Dispose();$mutex=$null}
     if(-not (Test-Path -LiteralPath $share)){
      [void](New-Item -ItemType Directory -Path $share -ErrorAction Stop)
     }

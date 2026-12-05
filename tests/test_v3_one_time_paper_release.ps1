@@ -1424,6 +1424,67 @@ try{
  Write-Output 'V3_PAPER_PARAMETER_PAYLOAD_OFFLINE_PASS'
 }
 
+# Automatic request time uses only the native confirmation and signed tail.
+& {
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ function Assert-V3PaperParameterAcl([string]$Path){Need (Test-Path -LiteralPath $Path -PathType Leaf) 'TEST_MARKER_MISSING'}
+ # Earlier fault-injection mocks return {} for every read; use real fixture bytes here.
+ function Read-V3ReleaseLocalBytes([string]$Path,[int]$MaxBytes=65536){
+  $raw=[IO.File]::ReadAllBytes($Path)
+  Need ($raw.Length -le $MaxBytes) 'TEST_MARKER_SIZE'
+  return ,$raw
+ }
+ $dir=Join-Path ([IO.Path]::GetTempPath()) ('v3-param-auto-'+[guid]::NewGuid().ToString('N'))
+ [void][IO.Directory]::CreateDirectory($dir)
+ try{
+  $ctx=[pscustomobject]@{commit=('a'*40);plan=[pscustomobject]@{series_id='PAPER-V3-20261124T140152Z';strategy_sha256=('b'*64)};
+   authorization=[pscustomobject]@{approval_sha256=('c'*64);claims=[pscustomobject]@{release_id=('V3-ONETIME-'+('d'*32));scope='V3_PAPER_RUNTIME_UNTIL_REVOKED'}}}
+  $operator=('f'*40)
+  $channel=[pscustomobject]@{directory=$dir;active=$null;next=$null;tail_version=7;tail_sha256=('e'*64)}
+  $request=[pscustomobject][ordered]@{kind='V3_POSITION_EXECUTION_CONTRACT_V1';series_id=$ctx.plan.series_id;
+   strategy_fingerprint_sha256=$ctx.plan.strategy_sha256;initial_budget_eur=800;effective_from_utc='AUTO';
+   existing_positions_policy='APPROVED_EXIT_RULES_FROM_CUTOVER';stage2_policy=$null;
+   exit_policy=[pscustomobject][ordered]@{break_even_r=0.25;atr_period=20;momentum_period=15;momentum_band_atr=1.5;
+    atr_multiples=[pscustomobject][ordered]@{RISING=3;RANGE=2;FALLING=1.5};time_review_minutes=60;
+    partial_r=1;partial_fraction=0.3;min_partial_eur=15}}
+  $inputBytes=ConvertTo-V3RoutineBytes $request
+  $before=[datetimeoffset]::UtcNow.AddSeconds(-1)
+  $first=Resolve-V3PaperAutoParameterContract (Read-V3ReleaseJson -ObjectScopedKeys $inputBytes) $channel $ctx $operator
+  Need (-not $first.already -and [datetimeoffset]$first.contract.effective_from_utc -ge $before -and
+   [datetimeoffset]$first.contract.effective_from_utc -le [datetimeoffset]::UtcNow) 'AUTO_TIME_NOT_CURRENT'
+  # Use an earlier confirmed UTC value to prove that a later invocation does not regenerate it.
+  $first.contract.effective_from_utc='2026-12-05T08:00:00Z'
+  $payload=[ordered]@{kind='V3_PAPER_POSITION_PARAMETER_UPDATE_V1';release_id=$ctx.authorization.claims.release_id;
+   runtime_approval_sha256=$ctx.authorization.approval_sha256;release_commit=$ctx.commit;series_id=$ctx.plan.series_id;
+   strategy_fingerprint_sha256=$ctx.plan.strategy_sha256;version=8;previous_update_sha256=$channel.tail_sha256;contract=$first.contract}
+  $bytes=ConvertTo-V3RoutineBytes $payload
+  $digest=Get-V3ReleaseSha256 $bytes
+  $contractPin=Get-V3ReleaseSha256 (ConvertTo-V3RoutineBytes $first.contract)
+  $id='V3-ONETIME-'+(Get-V3ReleaseSha256 (ConvertTo-V3RoutineBytes @($operator,$contractPin,$digest))).Substring(0,32)
+  $marker=Join-Path $dir ($id+'.parameter-payload.json')
+  Write-V3RoutineNewBytes $marker $bytes
+  $again=Resolve-V3PaperAutoParameterContract (Read-V3ReleaseJson -ObjectScopedKeys $inputBytes) $channel $ctx $operator
+  Need (-not $again.already -and $again.payloadPin -ceq $digest -and
+   (Get-V3ReleaseSha256 (ConvertTo-V3RoutineBytes $again.contract)) -ceq $contractPin) 'AUTO_RESUME_BYTES_DRIFT'
+  Reject {Resolve-V3PaperAutoParameterContract (Read-V3ReleaseJson -ObjectScopedKeys $inputBytes) $channel $ctx ('7'*40)} 'V3_PARAMETER_CONFIRMED_PAYLOAD_DRIFT_HOLD'
+  $channel.tail_sha256=('9'*64)
+  Reject {Resolve-V3PaperAutoParameterContract (Read-V3ReleaseJson -ObjectScopedKeys $inputBytes) $channel $ctx $operator} 'V3_PARAMETER_CONFIRMED_PAYLOAD_DRIFT_HOLD'
+  $channel.tail_sha256=$digest;$channel.tail_version=8
+  $channel.next=[pscustomobject]@{payload=(Read-V3ReleaseJson -ObjectScopedKeys $bytes);update_sha256=$digest}
+  $staged=Resolve-V3PaperAutoParameterContract (Read-V3ReleaseJson -ObjectScopedKeys $inputBytes) $channel $ctx $operator
+  Need ($staged.already -and $staged.payloadPin -ceq $digest) 'AUTO_STAGED_REPLAY'
+  Remove-Item -LiteralPath $marker -Force
+  $channel.active=$channel.next;$channel.next=$null
+  $active=Resolve-V3PaperAutoParameterContract (Read-V3ReleaseJson -ObjectScopedKeys $inputBytes) $channel $ctx $operator
+  Need ($active.already -and $active.payloadPin -ceq $digest) 'AUTO_ACTIVE_REPLAY'
+  $changed=Read-V3ReleaseJson -ObjectScopedKeys $inputBytes
+  $changed.exit_policy.break_even_r=0.5
+  $later=Resolve-V3PaperAutoParameterContract $changed $channel $ctx $operator
+  Need (-not $later.already -and $null -eq $later.payloadPin) 'AUTO_FUTURE_PROFILE_BLOCKED'
+  Write-Output 'V3_PAPER_AUTO_PARAMETER_RESUME_OFFLINE_PASS'
+ }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
+}
+
 # Shared STOP must retain terminal journal/ACK evidence, not just absence.
 & {
  . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
