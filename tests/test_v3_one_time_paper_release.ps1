@@ -1428,6 +1428,12 @@ try{
 & {
  . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
  function Assert-V3PaperParameterAcl([string]$Path){Need (Test-Path -LiteralPath $Path -PathType Leaf) 'TEST_MARKER_MISSING'}
+ # Earlier fault-injection mocks return {} for every read; use real fixture bytes here.
+ function Read-V3ReleaseLocalBytes([string]$Path,[int]$MaxBytes=65536){
+  $raw=[IO.File]::ReadAllBytes($Path)
+  Need ($raw.Length -le $MaxBytes) 'TEST_MARKER_SIZE'
+  return ,$raw
+ }
  $dir=Join-Path ([IO.Path]::GetTempPath()) ('v3-param-auto-'+[guid]::NewGuid().ToString('N'))
  [void][IO.Directory]::CreateDirectory($dir)
  try{
