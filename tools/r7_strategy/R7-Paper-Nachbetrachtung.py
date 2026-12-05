@@ -215,7 +215,7 @@ def publish_report(path, raw):
         temp.unlink(missing_ok=True)
 
 
-def candidate_windows(adapter, rows, bars):
+def candidate_windows(adapter, rows, bars, conflicts=None):
     """Candidate-source price progression, not an executable or simulated fill."""
     seen = [row for _,row in rows if row["phase"] == "SCANNER_CAPTURE" and row["result"] == "SEEN"]
     if not seen:
@@ -227,6 +227,7 @@ def candidate_windows(adapter, rows, bars):
     if start < known:
         start += minute
     index = bars.get(origin["pair"],{})
+    disputed = (conflicts or {}).get(origin["pair"], ())
     windows = {}
     for h in HORIZONS:
         records = [index.get(start+i*minute) for i in range(h)]
@@ -235,6 +236,7 @@ def candidate_windows(adapter, rows, bars):
         # Only original closed-trade candle prices; no bid/ask or fill claim.
         windows[str(h)] = {"status":"COMPLETE" if complete else "INCOMPLETE",
                            "original_minutes":count,"expected_minutes":h,
+                           "conflicting_minutes":sum(start <= at < start+h*minute for at in disputed),
                            "first_close_eur":records[0][1]["close"] if records[0] else None,
                            "last_close_eur":records[-1][1]["close"] if records[-1] else None,
                            "close_to_close_pct":100*(records[-1][1]["close"]/records[0][1]["close"]-1)
@@ -326,7 +328,10 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
     with tempfile.TemporaryDirectory(prefix="r7-aftercare-") as directory:
         augmented = Path(directory)/"verified.zip"
         adapter["augment"](archive,snapshot_dir,augmented)
-        manifest, grouped, bars, acked, _ = api["read_evidence"](augmented,trial)
+        manifest, grouped, bars, acked, _ = api["read_evidence"](
+            augmented, trial, isolate_candle_conflicts=True)
+        conflicts = {pair: {adapter["instant"](at) for at in minutes}
+                     for pair, minutes in manifest["conflicting_original_candles"].items()}
         series = manifest["runtime"]["series_id"]
         if observation_dir.resolve() == snapshot_dir.resolve():
             tape = adapter["archived_quote_tape"](augmented,series)
@@ -334,7 +339,7 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
             tape = adapter["quote_tape"](observation_dir,series)
         tapes = tape["candidates"]
         def compare(horizon):
-            matched = replay["observations"](native,api,grouped,bars,acked,tapes,trial,timedelta(minutes=horizon))
+            matched = replay["observations"](native,api,grouped,bars,acked,tapes,trial,timedelta(minutes=horizon), candle_conflicts=conflicts)
             return {"observations":matched,"economic_report":scorer["evaluate"](matched),
                     "quote_quality_report":replay["quality_report"](matched),
                     "early_cost_floor_sensitivity":replay["sensitivity_report"](matched,scorer),
@@ -348,6 +353,7 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
                   "ack_evidence_sha256":manifest["original_sha256"]["ack"],
                   "decision_quotes_sha256":api["fingerprint"](tapes),
                   "verified_supplemental_snapshots":manifest["byte_verified_supplemental_snapshots"],
+                  "conflicting_original_candles":manifest["conflicting_original_candles"],
                   **primary}
         horizon_results = {}
         if latest_only:
@@ -367,7 +373,7 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
                                    "known_at_utc":row["known_at_utc"],"acked":eid in acked,
                                    "pair":row["pair"],"data":data})
                 result["original_case_events"][cid] = events
-                candidate = candidate_windows(adapter,rows,bars)
+                candidate = candidate_windows(adapter,rows,bars,conflicts)
                 if candidate is not None:
                     result["candidate_price_windows"][cid] = candidate
                 try:

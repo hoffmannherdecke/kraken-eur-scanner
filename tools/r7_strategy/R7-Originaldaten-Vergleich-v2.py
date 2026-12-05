@@ -53,9 +53,10 @@ def read_trial(path):
     return trial
 
 
-def read_evidence(path, trial):
+def read_evidence(path, trial, *, isolate_candle_conflicts=False):
     rows = collections.defaultdict(list)
     bars = collections.defaultdict(dict)
+    conflicts = collections.defaultdict(set)
     with zipfile.ZipFile(path) as archive:
         manifest = json.loads(archive.read("manifest.json"))
         if manifest["runtime"]["repo_sha"] != trial["source_commit"]:
@@ -105,13 +106,26 @@ def read_evidence(path, trial):
                         raise ValueError("Unclosed candle in snapshot")
                     if observed - (start + MINUTE) > 15 * MINUTE:
                         continue
+                    if start in conflicts[row["pair"]]:
+                        continue
                     old = index.get(start)
                     if old is not None and old[1] != bar:
-                        raise ValueError("Conflicting original candles")
+                        if not isolate_candle_conflicts:
+                            raise ValueError("Conflicting original candles")
+                        # Two individually verified originals disagree. Neither
+                        # is authoritative for research; never re-admit this
+                        # minute even when a third snapshot agrees with one.
+                        del index[start]
+                        conflicts[row["pair"]].add(start)
+                        continue
                     if old is None or captured < old[0]:
                         index[start] = (captured, bar)
         if count["journal"] != manifest["journal_count"] or count["capture_dir"] != manifest["capture_count"]:
             raise ValueError("Archive inventory mismatch")
+    if isolate_candle_conflicts:
+        manifest["conflicting_original_candles"] = {
+            pair: [at.isoformat() for at in sorted(minutes)]
+            for pair, minutes in sorted(conflicts.items()) if minutes}
     return manifest, rows, bars, set(ack["acked"]), contracts
 
 

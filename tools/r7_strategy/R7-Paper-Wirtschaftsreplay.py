@@ -229,7 +229,7 @@ def replay(native, api, fill, index, frames, profile, *, early_floor=False):
             "structure_price_diagnostic":structure_basis},None
 
 
-def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon):
+def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon, *, candle_conflicts=None):
     cases = []
     for cid, records in sorted(grouped.items()):
         entries = [(eid,row) for eid,row in records if row["phase"] == "PAPER_FILL" and row["result"] == "PAPER_FILLED"]
@@ -259,6 +259,13 @@ def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon):
         if not frames or (coverage_error and coverage_error not in {
                 "QUOTE_COVERAGE_GAP_OVER_60_SECONDS","MATURE_DECISION_QUOTE_PATH_MISSING"}):
             case["exclusion"] = coverage_error
+            continue
+        # A disputed candle cannot be used in a complete paired comparison.
+        # Even if some terminating paths might not need it, do not infer an
+        # outcome from alternate or missing price evidence.
+        if any(start <= minute and minute+MINUTE <= frames[-1][0]
+               for minute in (candle_conflicts or {}).get(fill["pair"], ())):
+            case["exclusion"] = "CONFLICTING_ORIGINAL_CANDLES"
             continue
         arms = {}
         # The digest binds both decision quotes and causal candle evidence.
