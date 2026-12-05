@@ -203,7 +203,10 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
                   "ack_evidence_sha256":manifest["original_sha256"]["ack"],
                   "decision_quotes_sha256":api["fingerprint"](tapes),
                   "verified_supplemental_snapshots":manifest["byte_verified_supplemental_snapshots"],
-                  "observations":matched,"economic_report":scorer["evaluate"](matched)}
+                  "observations":matched,"economic_report":scorer["evaluate"](matched),
+                  "quote_quality_report":replay["quality_report"](matched),
+                  "early_cost_floor_sensitivity":replay["sensitivity_report"](matched,scorer),
+                  "structure_price_diagnostic":replay["structure_price_report"](matched)}
         raw = adapter["encode"](result)
         path = output/("R7-Wirkung-aktuell.json" if latest_only else
                        "R7-Wirkung-"+hashlib.sha256(raw).hexdigest()+".json")

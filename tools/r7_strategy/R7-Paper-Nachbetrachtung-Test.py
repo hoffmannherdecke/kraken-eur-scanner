@@ -72,6 +72,13 @@ def main():
         doc = json.loads(report.read_bytes())
         assert doc["verified_supplemental_snapshots"] > 0
         assert doc["economic_report"]["complete_cases"] == 1,doc["observations"]
+        case = doc["observations"]["cases"][0]
+        assert case["quote_quality"]["counts"]["over_120s"] == 0
+        assert case["quote_quality"]["storage_complete"] == "UNPROVEN_WITHOUT_SWEEP_TIMELINE"
+        assert set(case["early_floor_sensitivity"]) == {"P1_EARLY", "P2_EARLY"}
+        assert doc["structure_price_diagnostic"]["productive_execution_bid_unchanged"] is True
+        assert all(v["quote_path_sha256"] == case["quote_path_sha256"]
+                   for v in case["early_floor_sensitivity"].values())
         arms = doc["observations"]["cases"][0]["arms"]
         assert arms["A"]["exit_reason"] == "HORIZON_MARK"
         assert arms["P1"]["partial_count"] == 1
@@ -84,6 +91,48 @@ def main():
         incomplete = json.loads(hook["evaluate_aftercare"](*report_args).read_bytes())
         assert incomplete["economic_report"]["complete_cases"] == 0
         assert incomplete["observations"]["cases"][0]["exclusion"] == "QUOTE_COVERAGE_GAP_OVER_60_SECONDS"
+        quality = incomplete["observations"]["cases"][0]["quote_quality"]
+        assert quality["counts"]["over_60_to_65s"] == 0
+        assert quality["counts"]["over_65_to_120s"] == 1
+        assert quality["gaps"][0]["decision_coverage"] == "UNVERIFIED_NO_SWEEP_TIMELINE"
+
+        # Quality diagnostics never convert an unverified missing decision into
+        # continuous coverage, nor relax production quote freshness.
+        replay_api = runpy.run_path(str(HERE/"R7-Paper-Wirtschaftsreplay.py"))
+        def qr(seconds, observed_age=1):
+            at = start + timedelta(seconds=seconds)
+            return {"at_utc":at.isoformat(),
+                    "observed_at_utc":(at-timedelta(seconds=observed_age)).isoformat(),
+                    "bid":100.0,"ask":100.1,"pair":"CCC/EUR"}
+        tape = [qr(20), qr(82), qr(212)]
+        transitions = [("receipt",{"phase":"PAPER_STOP_UPDATE",
+                                   "known_at_utc":(start+timedelta(seconds=150)).isoformat()})]
+        diagnosis = replay_api["quote_quality"](native,tape,start,timedelta(minutes=4),
+                                                  "CCC/EUR",transitions)
+        assert diagnosis["counts"]["over_60_to_65s"] == 1
+        assert diagnosis["counts"]["over_120s"] == 1
+        assert diagnosis["gaps"][1]["decision_coverage"] == "MISSING_RECORDED_TRADE_QUOTE"
+        assert diagnosis["writer_interruption"] == "UNPROVEN_WITHOUT_HOST_PROGRESS"
+        assert replay_api["check_quotes"](native,tape,start,timedelta(minutes=4),"CCC/EUR")[1] == "QUOTE_COVERAGE_GAP_OVER_60_SECONDS"
+        stale = replay_api["quote_quality"](native,[qr(20,61)],start,
+                                              timedelta(minutes=4),"CCC/EUR")
+        assert stale["invalid_quotes"] == ["ValueError"]
+        shadow_state = {"qty":50.0,"cost":50.3,"initial_stop":0.98,"stop":0.98,
+                        "last_transition_at":start,"protection_sequence":0}
+        early_at = start + timedelta(minutes=5)
+        assert replay_api["early_cost_floor"](native,shadow_state,{"bid":1.04},early_at,0.25)
+        assert abs(shadow_state["stop"] - 50.3/(50*(1-native.SLIPPAGE)*(1-native.FEE))) < 1e-10
+        assert shadow_state["stop"] > 0.98 and shadow_state["stop"] < 1.04
+        assert not replay_api["early_cost_floor"](native,shadow_state,{"bid":1.10},early_at+timedelta(seconds=1),0.25)
+
+        # A Bid-only structure break can be caused by spread alone; the
+        # Mid comparison is a non-trading diagnostic and never weakens stops.
+        basis = replay_api["structure_bid_mid_diagnostic"]({"bid":99.9,"ask":100.1},[100])
+        assert basis == {"bid_below_trade_low":True,"mid_below_trade_low":False,
+                         "bid_only_possible_spread_exit":True}
+        basis2 = replay_api["structure_bid_mid_diagnostic"]({"bid":99.7,"ask":99.9},[100])
+        assert basis2["mid_below_trade_low"] is True
+        assert basis2["bid_only_possible_spread_exit"] is False
 
         # A synthetic contract tests the exact native field schema only.
         contract = dict(kind="V3_POSITION_EXECUTION_CONTRACT_V1",series_id=series,
