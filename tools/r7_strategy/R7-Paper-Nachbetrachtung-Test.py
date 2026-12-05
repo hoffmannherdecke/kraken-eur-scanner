@@ -166,6 +166,20 @@ def main():
             raise AssertionError("Archive capacity failure not reported")
         assert quote_path.read_bytes() == quote
 
+        # A candidate with no fill still has witnessed original candle evidence.
+        unfilled = {**fill_row,"candidate_id":"not-filled","phase":"SCANNER_CAPTURE","result":"SEEN","event_key":"FIRST"}
+        unfilled_id = hashlib.sha256("|".join(unfilled[k] for k in ("series_id","candidate_id","phase","event_key")).encode()).hexdigest()
+        unfilled_archive = root/"unfilled.zip"
+        with zipfile.ZipFile(unfilled_archive,"w") as z:
+            z.writestr("manifest.json",json.dumps(manifest))
+            z.writestr("ack.json",ack_bytes)
+            z.writestr("journal/"+unfilled_id+".json",adapter["encode"](unfilled))
+        unfilled_report = json.loads(hook["evaluate_aftercare"](native,trial,unfilled_archive,observed,scenario.snapshots,root,30,latest_only=True).read_bytes())
+        windows = unfilled_report["candidate_price_windows"]["not-filled"]["windows"]
+        assert windows["30"]["status"] == "COMPLETE" and windows["30"]["close_to_close_pct"] == 0
+        assert windows["60"]["status"] == "INCOMPLETE" and windows["60"]["close_to_close_pct"] is None
+        assert unfilled_report["actual_case_economics"] == {}
+
         gap = next(path for path in observed.glob("*.json")
                    if json.loads(path.read_bytes())["at_utc"] == (start+timedelta(minutes=4)).isoformat())
         gap.unlink()
@@ -235,7 +249,7 @@ def main():
                           "complete_synthetic_cases":doc["economic_report"]["complete_cases"],
                           "native_observations_to_replay":"PASS",
                           "aftercare_idempotent":"PASS","native_aftercare_without_manual_export":"PASS","gap_excluded":"PASS","native_parameter_contract":"PASS",
-                          "profile_mismatch_rejected":"PASS","automatic_six_horizons":"PASS","archive_before_retirement":"PASS","actual_economics_ack_and_capital":"PASS"},indent=2))
+                          "profile_mismatch_rejected":"PASS","automatic_six_horizons":"PASS","archive_before_retirement":"PASS","actual_economics_ack_and_capital":"PASS","unfilled_candidate_original_windows":"PASS"},indent=2))
 
 
 if __name__ == "__main__":
