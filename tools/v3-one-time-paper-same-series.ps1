@@ -646,6 +646,21 @@ function Get-V3SameSeriesRecordedCas([string]$Base,$Binding,$Transition,[string]
  return [pscustomobject]@{outcome=$outcome;result=$result;path=$path}
 }
 
+function Assert-V3SameSeriesParameterContinuity($Plan,$Transition,[string]$PackageRoot,$Heartbeat) {
+ # Legacy predecessors without any parameter channel remain supported.
+ # A declared channel or parameter-aware heartbeat requires the original
+ # authenticated head and entire pending chain; never reset either to zero.
+ $oldRoot=Join-Path (Split-Path $PackageRoot -Parent) ('V3Paper-INACTIVE-'+([string]$Transition.previous.repo_sha).Substring(0,12))
+ $prior=Get-V3RoutineOriginalPredecessor $Plan $Transition $oldRoot
+ $directory=Get-V3PaperParameterDirectory $prior.context
+ if(-not [IO.Directory]::Exists($directory) -and -not $Heartbeat.PSObject.Properties['position_parameter_version']){return}
+ $channel=Read-V3PaperParameterHead $prior.context $prior.pin
+ if($channel.head.version -ne 0 -or $channel.tail_version -ne 0 -or
+    ($Heartbeat.PSObject.Properties['position_parameter_version'] -and $Heartbeat.position_parameter_version -ne 0)){
+  throw 'V3_PARAMETER_RUNTIME_CONTINUITY_REQUIRED_BEFORE_REBIND'
+ }
+}
+
 function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[string]$PlanJson,
  [string]$HostReceiptJson,[string]$HostReceiptCms,[hashtable]$Inventory,
  [Security.SecureString]$PostgresPassword,[string]$CaFile) {
@@ -793,6 +808,10 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
    Assert-V3PaperDeadline $ctx
    $info=Get-ScheduledTaskInfo -TaskName $writer.TaskName -TaskPath '\' -ErrorAction Stop
    if(-not $continuing){
+    # A same-series successor currently initializes its own version-zero
+    # channel. Do not stop a predecessor whose signed parameter history
+    # would be silently lost. Original STOP completion/Restore stay legal.
+    Assert-V3SameSeriesParameterContinuity $plan $t $PackageRoot $hb
     if(-not (Test-V3SameSeriesReaderCurrent $reader)){throw 'V3_REBIND_READER_STALE_BEFORE_STOP_HOLD'}
     if(-not $failedActivation -and -not $failedMode){
      if($null -eq $identity -or [datetimeoffset]$identity.worker_started_at_utc -lt ([datetimeoffset]$info.LastRunTime).AddSeconds(-2)){throw 'V3_ROUTINE_STOP_WRITER_IDENTITY_HOLD'}
@@ -815,7 +834,7 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
    $disabled=Assert-V3SameSeriesHost $ctx $plan -Stopped
    if($null -ne $anchor){
     $finalInfo=Get-ScheduledTaskInfo -TaskName $disabled.TaskName -TaskPath '\' -ErrorAction Stop
-    $final=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
+    $final=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
     Assert-V3PaperStopCompletion $disabled $finalInfo $final $old $plan.previous_runtime_approval_sha256 (Split-Path $ctx.fence -Parent) $anchor
    }
    $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'))
@@ -872,6 +891,8 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
   if($Mode -ceq 'PaperSameSeriesRestore'){
    return Invoke-V3SameSeriesPrecommitRestore $ctx $plan $t $reader $PackageRoot $base $stopSha
   }
+  $priorHeartbeat=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
+  Assert-V3SameSeriesParameterContinuity $plan $t $PackageRoot $priorHeartbeat
   if($plan.cloud_install_required){
    $sqlRel='supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql'
    $sqlBytes=Read-V3ReleaseLocalBytes (Join-Path $PackageRoot $sqlRel) 1048576

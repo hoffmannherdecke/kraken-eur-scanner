@@ -444,7 +444,7 @@ function Invoke-V3PaperControlledStop($Task,$Info,$Heartbeat,$Plan,[string]$Appr
    }
    if($current.State -ceq 'Ready'){
     $finalInfo=Get-ScheduledTaskInfo -TaskName $Task.TaskName -TaskPath '\' -ErrorAction Stop
-    $final=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes (Join-Path $State 'v3-paper-single-writer-heartbeat.json'))
+    $final=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes (Join-Path $State 'v3-paper-single-writer-heartbeat.json'))
     Assert-V3PaperStopCompletion $current $finalInfo $final $Plan $ApprovalSha $State $Anchor
     break
    }

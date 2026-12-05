@@ -1525,7 +1525,9 @@ try{
    cycle_status='POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD';checked_at_utc=$now.ToString('o');pid=123;
    series_id=$plan.series_id;release_repo_sha=$plan.repo_sha;runtime_bundle_sha256=$plan.bundle_sha256;
    strategy_sha256=$plan.strategy_sha256;runtime_approval_sha256=$approval;runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';
-   expires_at_utc=$null;paper_only=$true;orders=$false;real_money_actions=$false}
+   expires_at_utc=$null;paper_only=$true;orders=$false;real_money_actions=$false;
+   position_parameter_status='ACTIVE';position_parameter_version=1;position_parameter_update_sha256=('e'*64);
+   paper_economics=[pscustomobject]@{status='UNAVAILABLE';failure_class='ValueError';last_attempt_at_utc=$now.ToString('o')}}
   $fixture=@{terminal=$true;workerAbsent=$true;requestSeen=$false;expectedRequestSha=$null}
   function Get-V3PaperNativeWriterIdentity {return [pscustomobject]@{worker_pid=123;launcher_pid=122;worker_started_at_utc=$now.AddMinutes(-2).ToString('o')}}
   function Get-V3PaperNativeWriterProcesses {if(-not $fixture.workerAbsent){return @{ProcessId=123}}}
@@ -1544,7 +1546,7 @@ try{
    $final=$hb.PSObject.Copy();$final.status='STOPPED_BY_OPERATOR';$final.operating_level=0
    $final.cycle_status=if($fixture.terminal){'ROUTINE_STOP_JOURNAL_ACK_DRAINED'}else{'PENDING_TRADE_ACK'}
    $final.checked_at_utc=[datetimeoffset]::UtcNow.ToString('o')
-   [IO.File]::WriteAllText((Join-Path $dir 'v3-paper-single-writer-heartbeat.json'),($final|ConvertTo-Json -Compress))
+   [IO.File]::WriteAllText((Join-Path $dir 'v3-paper-single-writer-heartbeat.json'),($final|ConvertTo-Json -Depth 8 -Compress))
    Remove-Item -LiteralPath $req
    return [pscustomobject]@{TaskName=$task.TaskName;State='Ready';Actions=@($action)}
   }
@@ -1563,7 +1565,9 @@ try{
   $r=Invoke-V3PaperControlledStop $task $info $hb $plan $approval $dir $anchor
   $fixture.expectedRequestSha=$null
   Need ($r.journal_ack_drained -and -not (Test-Path -LiteralPath $req)) 'ORIGINAL_STOP_RESUME_REJECTED'
-  $final=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes (Join-Path $dir 'v3-paper-single-writer-heartbeat.json'))
+  $final=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes (Join-Path $dir 'v3-paper-single-writer-heartbeat.json'))
+  Need ($final.position_parameter_version -eq 1 -and $final.position_parameter_update_sha256 -ceq ('e'*64) -and
+   $final.paper_economics.status -ceq 'UNAVAILABLE' -and $final.status -ceq 'STOPPED_BY_OPERATOR') 'NESTED_STOP_HEARTBEAT_PARAMETER_BINDING_LOST'
   $ready=[pscustomobject]@{TaskName=$task.TaskName;State='Ready';Actions=@($action)}
   $null=Invoke-V3PaperControlledStop $ready $info $final $plan $approval $dir $anchor
   Reject {Assert-V3PaperStopCompletion $task $info $final $plan $approval $dir $anchor} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
@@ -1579,6 +1583,39 @@ try{
   Reject {Assert-V3PaperStopCompletion $ready $changed $final $plan $approval $dir $anchor} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
   Write-Output 'V3_ORIGINAL_STOP_RESUME_AND_TERMINAL_NEGATIVES_PASS'
   Write-Output 'V3_SHARED_CONTROLLED_STOP_DRAIN_AND_PROCESS_ABSENCE_PASS'
+ }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
+}
+
+# The existing same-series path cannot erase an authenticated parameter
+# channel. Baseline remains eligible; active and pending versions do not.
+& {
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ $dir=Join-Path ([IO.Path]::GetTempPath()) ('r7-parameter-continuity-'+[guid]::NewGuid().ToString('N'))
+ [void][IO.Directory]::CreateDirectory($dir)
+ try{
+  $fixture=@{version=0;tail=0;bad=$false;reads=0}
+  $context=[pscustomobject]@{approval='original'}
+  function Get-V3RoutineOriginalPredecessor {return @{context=$context;pin=('a'*64)}}
+  function Get-V3PaperParameterDirectory {return $dir}
+  function Read-V3PaperParameterHead($Context,$Pin){
+   Need ($Context.approval -ceq 'original' -and $Pin -ceq ('a'*64)) 'WRONG_PARAMETER_PREDECESSOR'
+   $fixture.reads++
+   if($fixture.bad){throw 'V3_PARAMETER_ACTIVE_HEAD_DRIFT_HOLD'}
+   return @{head=@{version=$fixture.version};tail_version=$fixture.tail}
+  }
+  $transition=[pscustomobject]@{previous=[pscustomobject]@{repo_sha=('b'*40)}}
+  $heartbeat=[pscustomobject]@{position_parameter_version=0}
+  Assert-V3SameSeriesParameterContinuity $null $transition (Join-Path $dir 'next') $heartbeat
+  $fixture.version=1;$fixture.tail=1;$heartbeat.position_parameter_version=1
+  Reject {Assert-V3SameSeriesParameterContinuity $null $transition (Join-Path $dir 'next') $heartbeat} 'V3_PARAMETER_RUNTIME_CONTINUITY_REQUIRED_BEFORE_REBIND'
+  $fixture.version=0;$heartbeat.position_parameter_version=0
+  Reject {Assert-V3SameSeriesParameterContinuity $null $transition (Join-Path $dir 'next') $heartbeat} 'V3_PARAMETER_RUNTIME_CONTINUITY_REQUIRED_BEFORE_REBIND'
+  $fixture.tail=0;$heartbeat.position_parameter_version=1
+  Reject {Assert-V3SameSeriesParameterContinuity $null $transition (Join-Path $dir 'next') $heartbeat} 'V3_PARAMETER_RUNTIME_CONTINUITY_REQUIRED_BEFORE_REBIND'
+  $fixture.bad=$true
+  Reject {Assert-V3SameSeriesParameterContinuity $null $transition (Join-Path $dir 'next') $heartbeat} 'V3_PARAMETER_ACTIVE_HEAD_DRIFT_HOLD'
+  Need ($fixture.reads -eq 5) 'PARAMETER_CONTINUITY_EVIDENCE_NOT_READ'
+  Write-Output 'V3_SAME_SERIES_PARAMETER_CONTINUITY_FAIL_CLOSED_PASS'
  }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
 }
 
