@@ -14,32 +14,39 @@ $venvPython = Join-Path $TradingRoot "Runtime\kraken-eur-scanner-venv\Scripts\py
 # The later original task/fence/heartbeat check must still admit its projection.
 # Keep all input bytes private to this process; never create a second journal.
 $paperPositionReportCapture=$null
+$accountingDiagnostic="ACCOUNTING_CAPTURE_IO"
 try {
   $source=Join-Path $stateDir "v3-paper-position-protection.json"
   $before=Get-Item -LiteralPath $source -ErrorAction Stop
   $limit=2000000
-  if($before.PSIsContainer -or $before.Length -le 0 -or $before.Length -gt $limit){throw "Accounting read bound"}
+  if($before.PSIsContainer -or $before.Length -le 0 -or $before.Length -gt $limit){throw "ACCOUNTING_CAPTURE_SIZE"}
   for($item=$before; $null -ne $item; $item=$(if($item -is [IO.FileInfo]){$item.Directory}else{$item.Parent})){
-    if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw "Accounting path bound"}
+    if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw "ACCOUNTING_CAPTURE_PATH"}
   }
   $size=$before.Length
   $ticks=$before.LastWriteTimeUtc.Ticks
   $stream=[IO.File]::Open($source,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
   try {
-    if($stream.Length -ne $size){throw "Accounting changed"}
+    if($stream.Length -ne $size){throw "ACCOUNTING_CAPTURE_CHANGED"}
     $raw=New-Object byte[] ([int]$size)
     $offset=0
     while($offset -lt $raw.Length){
       $n=$stream.Read($raw,$offset,$raw.Length-$offset)
-      if($n -le 0){throw "Accounting changed"}
+      if($n -le 0){throw "ACCOUNTING_CAPTURE_CHANGED"}
       $offset+=$n
     }
-    if($stream.ReadByte() -ne -1){throw "Accounting changed"}
+    if($stream.ReadByte() -ne -1){throw "ACCOUNTING_CAPTURE_CHANGED"}
   } finally {$stream.Dispose()}
   $after=Get-Item -LiteralPath $source -ErrorAction Stop
-  if($after.Length -ne $size -or $after.LastWriteTimeUtc.Ticks -ne $ticks){throw "Accounting changed"}
+  if($after.Length -ne $size -or $after.LastWriteTimeUtc.Ticks -ne $ticks){throw "ACCOUNTING_CAPTURE_CHANGED"}
   $paperPositionReportCapture=[Convert]::ToBase64String($raw)
-} catch {$paperPositionReportCapture=$null}
+  $accountingDiagnostic="ACCOUNTING_CAPTURE_OK"
+} catch {
+  $paperPositionReportCapture=$null
+  if($_.Exception.Message -cin @("ACCOUNTING_CAPTURE_SIZE","ACCOUNTING_CAPTURE_PATH","ACCOUNTING_CAPTURE_CHANGED")){
+    $accountingDiagnostic=$_.Exception.Message
+  }
+}
 
 New-Item -ItemType Directory -Force -Path $stateDir,$logDir | Out-Null
 
@@ -425,8 +432,10 @@ try {
       if($unbounded){$paperSuccessorObservation.runtime_scope="V3_PAPER_RUNTIME_UNTIL_REVOKED"}
       # Accounting only: reuse the already verified active writer binding.
       # An absent/old/unreconciled report does not affect health or trade state.
+      if(-not $writerBound -or -not $unbounded){$accountingDiagnostic="ACCOUNTING_WRITER_NOT_BOUND"}
       if($writerBound -and $unbounded -and $null -ne $paperPositionReportCapture){
         $readerProcess=$null
+        $accountingDiagnostic="ACCOUNTING_READER_FAILED"
         try {
           $readerPath=Join-Path $PSScriptRoot "minipc_native_accounting_status.py"
           if(-not (Test-Path -LiteralPath $readerPath -PathType Leaf)){throw "Accounting reader absent"}
@@ -452,14 +461,19 @@ try {
           $stderr=$readerProcess.StandardError.ReadToEndAsync()
           # Async bounded transport: the only child is the read-only reader.
           $send=$readerProcess.StandardInput.WriteLineAsync($paperPositionReportCapture)
-          if(-not $send.Wait(3000)){throw "Accounting reader input timeout"}
+          if(-not $send.Wait(3000)){$accountingDiagnostic="ACCOUNTING_INPUT_TIMEOUT";throw "Accounting reader input timeout"}
           $readerProcess.StandardInput.Close()
-          if(-not $readerProcess.WaitForExit(5000)){throw "Accounting reader timeout"}
+          if(-not $readerProcess.WaitForExit(5000)){$accountingDiagnostic="ACCOUNTING_READER_TIMEOUT";throw "Accounting reader timeout"}
           $rawProjection=$stdout.GetAwaiter().GetResult()
+          $rawDiagnostic=$stderr.GetAwaiter().GetResult().Trim()
+          if($readerProcess.ExitCode -eq 2 -and $rawDiagnostic.Length -le 100 -and $rawDiagnostic -cmatch '^ACCOUNTING_(ARGUMENT|REPORT_READ|HEARTBEAT_READ|PROJECT)_[A-Z0-9_]+$'){
+            $accountingDiagnostic=$rawDiagnostic
+          }
           if($readerProcess.ExitCode -eq 0 -and $rawProjection.Length -le 2000000){
             $candidateProjection=$rawProjection | ConvertFrom-Json -ErrorAction Stop
             if($candidateProjection.verified -eq $true -and $candidateProjection.series_id -ceq [string]$h.series_id){
               $paperPositionAccounting=$candidateProjection
+              $accountingDiagnostic="ACCOUNTING_VERIFIED"
             }
           }
         } catch {$paperPositionAccounting=$null}
@@ -1331,6 +1345,8 @@ if ($critical -gt 0) {
     $stateReasonCodes = @("core_runtime_not_installed")
   }
 }
+
+$checks["v3_paper_accounting_projection"]=[ordered]@{ok=$null;detail=$accountingDiagnostic}
 
 $report = [ordered]@{
   schema_version = 1
