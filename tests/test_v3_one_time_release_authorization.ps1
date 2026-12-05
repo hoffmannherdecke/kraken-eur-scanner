@@ -14,9 +14,8 @@ function Test-V3SameSeriesScopedJson {
  if($value.previous.repo_sha -cne 'old' -or $value.next.repo_sha -cne 'new' -or
     @($value.tasks).Count -ne 2 -or $value.tasks[0].enabled -ne $false -or
     $value.tasks[1].enabled -ne $true){throw 'V3_SAME_SERIES_SCOPED_JSON_POSITIVE_HOLD'}
- $legacyDenied=$false
- try{$null=Read-V3ReleaseJson $bytes}catch{if($_.Exception.Message -like '*V3_RELEASE_DUPLICATE_KEY_HOLD*'){$legacyDenied=$true}else{throw}}
- if(-not $legacyDenied){throw 'V3_SAME_SERIES_LEGACY_AUTHORITY_GLOBAL_KEY_GUARD_LOST'}
+ $value=Read-V3ReleaseJson $bytes
+ if($value.previous.repo_sha -cne 'old' -or $value.next.repo_sha -cne 'new'){throw 'V3_RELEASE_DEFAULT_OBJECT_SCOPED_HOLD'}
  $cases=@(
   @{wire='{"previous":{"repo_sha":"a","repo_sha":"b"}}';error='V3_RELEASE_DUPLICATE_KEY_HOLD'},
   @{wire='{"next":{"repo_sha":"a","REPO_SHA":"b"}}';error='V3_RELEASE_DUPLICATE_KEY_HOLD'},
@@ -30,12 +29,14 @@ function Test-V3SameSeriesScopedJson {
   @{wire=('{"x":'+('['*66)+'0'+(']'*66)+'}');error='V3_RELEASE_JSON_DEPTH_HOLD'}
  )
  foreach($case in $cases){
-  $denied=$false
-  try{$null=Read-V3ReleaseJson -ObjectScopedKeys ([Text.Encoding]::UTF8.GetBytes($case.wire))}
-  catch{if($_.Exception.Message -like ('*'+$case.error+'*')){$denied=$true}else{throw}}
-  if(-not $denied){throw ('V3_SAME_SERIES_SCOPED_JSON_NEGATIVE_ACCEPTED: '+$case.error)}
+  foreach($scoped in @($false,$true)){
+   $denied=$false
+   try{$null=Read-V3ReleaseJson -ObjectScopedKeys:$scoped ([Text.Encoding]::UTF8.GetBytes($case.wire))}
+   catch{if($_.Exception.Message -like ('*'+$case.error+'*')){$denied=$true}else{throw}}
+   if(-not $denied){throw ('V3_SAME_SERIES_SCOPED_JSON_NEGATIVE_ACCEPTED: '+$case.error)}
+  }
  }
- Write-Output 'V3_SAME_SERIES_OBJECT_SCOPED_JSON_AND_LEGACY_AUTHORITY_PASS'
+ Write-Output 'V3_SAME_SERIES_OBJECT_SCOPED_JSON_AND_AUTHORITY_PASS'
 }
 Test-V3SameSeriesScopedJson
 if($FrameworkChild){
@@ -48,6 +49,12 @@ if($FrameworkChild){
   -Cms ([IO.File]::ReadAllBytes((Join-Path $FixtureDirectory 'approval.cms'))) `
   -ReviewedAuthorityCertificateSha256 ([string]$fixture.pin) -Scope CLOUD_ABORT_INSTALL `
   -ExpectedReleaseCommit ('1'*40) -ExpectedArtifacts $hashes
+ $nested=Assert-V3OneTimeReleaseAuthorization -Payload ([IO.File]::ReadAllBytes((Join-Path $FixtureDirectory 'nested.json'))) `
+  -Cms ([IO.File]::ReadAllBytes((Join-Path $FixtureDirectory 'nested.cms'))) `
+  -ReviewedAuthorityCertificateSha256 ([string]$fixture.pin) -Scope V3_PAPER_RUNTIME_UNTIL_REVOKED `
+  -ExpectedReleaseCommit ('1'*40) -ExpectedArtifacts $hashes
+ if($nested.claims.bindings.position_parameter_channel_binding.release_commit -cne ('2'*40) -or
+    $null -ne $nested.expires_at){throw 'RELEASE_PS51_NESTED_AUTHORITY'}
  $inventory=& (Join-Path $root 'tools/v3-one-time-release.ps1')
  if((($inventory -join "`n")|ConvertFrom-Json).production_authorized -ne $false){throw 'RELEASE_PS51_DEFAULT_AUTHORITY'}
  Write-Output 'V3_ONE_TIME_RELEASE_WINDOWS_POWERSHELL51_REAL_CMS_AND_INVENTORY_PASS'
@@ -77,7 +84,8 @@ $claim=[ordered]@{
  artifacts=$hashes;bindings=@{source_sha256='86dfebe688eda78ba14000a63f534e3295af63dcf19c48e07aab26d75e76fbd6'}
 }
 function Sign-Claims($Claims){
- $bytes=[Text.Encoding]::UTF8.GetBytes(($Claims|ConvertTo-Json -Depth 10 -Compress))
+ $wire=if($Claims -is [string]){$Claims}else{$Claims|ConvertTo-Json -Depth 10 -Compress}
+ $bytes=[Text.Encoding]::UTF8.GetBytes($wire)
  $signed=[Security.Cryptography.Pkcs.SignedCms]::new([Security.Cryptography.Pkcs.ContentInfo]::new($bytes),$true)
  $signer=[Security.Cryptography.Pkcs.CmsSigner]::new($cert)
  $signer.DigestAlgorithm=[Security.Cryptography.Oid]::new('2.16.840.1.101.3.4.2.1')
@@ -99,6 +107,46 @@ try {
   throw 'RELEASE_VALID_APPROVAL_REJECTED'
  }
  $checks++
+ # The production PrepareStart/Activate/runtime shape carries an original
+ # parameter-channel identity and the new release identity in separate objects.
+ $nested=[ordered]@{bindings=[ordered]@{
+  same_series_package_binding_sha256=('c'*64)
+  position_parameter_channel_binding=[ordered]@{
+   release_id=('V3-ONETIME-'+('b'*32));release_commit=('2'*40)
+   runtime_approval_sha256=('d'*64);series_id='PAPER-V3-20261124T140152Z'
+   strategy_fingerprint_sha256=('e'*64)
+  }
+  not_before_utc=$now.AddDays(1).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+  expires_at_utc=$now.AddDays(-1).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+ }}
+ foreach($key in $claim.Keys){if($key -cne 'bindings'){$nested[$key]=$claim[$key]}}
+ $finite=Sign-Claims $nested
+ $verified=Assert-V3OneTimeReleaseAuthorization @finite
+ if($verified.not_before -ge $now -or $verified.expires_at -le $now){throw 'RELEASE_NESTED_TIME_SELECTED'}
+ foreach($scope in @('V3_PAPER_SAME_SERIES_PREPARE_START','V3_PAPER_ACTIVATE','V3_PAPER_RUNTIME_UNTIL_REVOKED')){
+  $nested.scope=$scope;$nested.expires_at_utc=$null
+  $phase=Sign-Claims $nested;$phase.Scope=$scope
+  $verified=Assert-V3OneTimeReleaseAuthorization @phase
+  if($verified.claims.bindings.position_parameter_channel_binding.release_commit -cne ('2'*40) -or
+     $null -ne $verified.expires_at){throw 'RELEASE_PARAMETER_CHANNEL_CMS_HOLD'}
+  $checks++
+ }
+ $nested.scope='CLOUD_ABORT_INSTALL'
+ $nested.not_before_utc=$now.AddDays(1).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+ $nested.bindings.not_before_utc=$claim.not_before_utc
+ $nested.expires_at_utc=$claim.expires_at_utc
+ Deny (Sign-Claims $nested)
+ $nested.not_before_utc=$claim.not_before_utc
+ $nested.expires_at_utc=$now.AddSeconds(-1).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+ $nested.bindings.expires_at_utc=$claim.expires_at_utc
+ Deny (Sign-Claims $nested)
+ $nested.expires_at_utc=$claim.expires_at_utc
+ $nested.not_before_utc='2026-02-30T12:00:00Z'
+ Deny (Sign-Claims $nested)
+ $nested.not_before_utc=$claim.not_before_utc
+ $wire=$nested|ConvertTo-Json -Depth 10 -Compress
+ Deny (Sign-Claims ($wire.Substring(0,$wire.Length-1)+',"not_before_utc":"'+$claim.not_before_utc+'"}'))
+ Deny (Sign-Claims ($wire.Replace($claim.not_before_utc,($claim.not_before_utc.Replace('T','\u0054')))))
  $bad=$valid.Clone();$bad.Scope='ORIGINALHOST_ABORT_RESTORE';Deny $bad
  $bad=$valid.Clone();$bad.ReviewedAuthorityCertificateSha256=('0'*64);Deny $bad
  $bad=$valid.Clone();$bad.Cms=[byte[]](1,2,3);Deny $bad
@@ -152,6 +200,8 @@ try {
   try {
    [IO.File]::WriteAllBytes((Join-Path $fixture 'approval.json'),$valid.Payload)
    [IO.File]::WriteAllBytes((Join-Path $fixture 'approval.cms'),$valid.Cms)
+   [IO.File]::WriteAllBytes((Join-Path $fixture 'nested.json'),$phase.Payload)
+   [IO.File]::WriteAllBytes((Join-Path $fixture 'nested.cms'),$phase.Cms)
    [IO.File]::WriteAllText((Join-Path $fixture 'context.json'),(@{pin=$pin}|ConvertTo-Json -Compress))
    & (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -File $PSCommandPath -FrameworkChild -FixtureDirectory $fixture
    if($LASTEXITCODE -ne 0){throw 'RELEASE_WINDOWS_POWERSHELL51_FAILED'}
