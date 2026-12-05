@@ -611,6 +611,17 @@ function Get-V3PaperAftercareRestartDiagnostic($Observed,$Lifecycle,$CloudSync,[
  }
  return [pscustomobject]$out
 }
+# Already committed, signed unbounded runtime only: the old tasks have their
+# own historical state/relay and cannot authorize a V3 phase. Their verified
+# restart is not loss of the current Writer's fenced ownership. The caller
+# must still check all task/source pins, the committed fence, Cloud authority
+# and competing processes. Never turn an unknown or identity HOLD into PASS.
+function Test-V3PaperIsolatedHistoricalRestart($Diagnostic) {
+ if($null -eq $Diagnostic -or @($Diagnostic.PSObject.Properties).Count -ne 2){return $false}
+ $states=@([string]$Diagnostic.lifecycle,[string]$Diagnostic.cloudsync)
+ return (@($states|Where-Object {$_ -cnotin @('READY','HISTORICAL_DELAY','RESTART_WAIT','RESTART_EVIDENCE_EXPIRED')}).Count -eq 0 -and
+         @($states|Where-Object {$_ -cin @('RESTART_WAIT','RESTART_EVIDENCE_EXPIRED')}).Count -gt 0)
+}
 function Get-V3PaperAftercareRestartDiagnosticOnHost($Observed,[string]$Successor,[datetimeoffset]$NotBefore=[datetimeoffset]::MinValue) {
  $life=$null;$sync=$null
  try{$life=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v2r4-paper-lifecycle-heartbeat.json' 131072)}catch{}
@@ -1783,6 +1794,7 @@ function Invoke-V3OneTimePaperRelease {
    $local=$observed.physical_v3_postcas_local_inventory
    $aftercareReady=($local.protected_old_aftercare_running -eq $true)
    $aftercareDiagnostic=$null
+   $isolatedHistoricalRestart=$false
    if($repeated){
     # All signed task XML pins were checked above. A pre-restart heartbeat
     # cannot authorize a phase, even if it is still within the old age limit.
@@ -1799,6 +1811,12 @@ function Invoke-V3OneTimePaperRelease {
      $aftercareReady=Test-V3PaperHistoricalAftercareDelayOnHost $observed ([string]$plan.series_id)
     }
    }
+   if($repeated -and -not $RequireFreshAftercare -and -not $aftercareReady -and
+      [string]$auth.claims.scope -ceq 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -and
+      [string]$local.status -ceq 'NOT_INDEPENDENT_RELEASE_EVIDENCE' -and
+      (Test-V3PaperIsolatedHistoricalRestart $aftercareDiagnostic)){
+    $isolatedHistoricalRestart=$true
+   }
    # Preserve the original predicates; disclose only fixed failed check names.
    $failed=@()
    if([string]$local.native_task_state -cne 'Running'){$failed+='TASK_RUNNING'}
@@ -1807,7 +1825,7 @@ function Invoke-V3OneTimePaperRelease {
    if($local.native_python_parent_matches_task_action_hint -ne $true){$failed+='PARENT_PROCESS'}
    if($local.native_powershell_process_token_is_system -ne $true){$failed+='SYSTEM_TOKEN'}
    if($local.old_intake_tasks_disabled -ne $true){$failed+='OLD_INTAKE_DISABLED'}
-   if(-not $aftercareReady){$failed+='AFTERCARE_READY'}
+   if(-not $aftercareReady -and -not $isolatedHistoricalRestart){$failed+='AFTERCARE_READY'}
    if([string]$local.native_task_action_sha256 -cne [string]$receipt.native_task_action_sha256){$failed+='TASK_ACTION_PIN'}
    if([string]$local.native_task_launcher_file_sha256 -cne [string]$receipt.native_task_launcher_file_sha256){$failed+='LAUNCHER_PIN'}
    if($failed.Count){
@@ -1857,6 +1875,13 @@ function Invoke-V3OneTimePaperRelease {
      independent_cloud_cas_committed=$true;series_id=$plan.series_id;release_repo_sha=$ctx.commit
      release_bundle_sha256=$plan.bundle_sha256;release_strategy_sha256=$plan.strategy_sha256
      runtime_lease=$runtimeLease
+    }
+    if($isolatedHistoricalRestart){
+     # Do not misreport historical readiness or the actual scheduler state.
+     $roles=@($observed.physical_v2r4_paper_task_readback)
+     $live.old_lifecycle_task_running=(@($roles|Where-Object {$_.task_name -ceq 'CryptoMiniPC-V2R4PaperLifecycle' -and $_.state -ceq 'Running'}).Count -eq 1)
+     $live.old_cloudsync_task_running=(@($roles|Where-Object {$_.task_name -ceq 'CryptoMiniPC-V2R4PaperCloudSync' -and $_.state -ceq 'Running'}).Count -eq 1)
+     $live.historical_aftercare_restart=$aftercareDiagnostic
     }
     foreach($field in $live.Keys){$receipt|Add-Member -NotePropertyName $field -NotePropertyValue $live[$field] -Force}
    }

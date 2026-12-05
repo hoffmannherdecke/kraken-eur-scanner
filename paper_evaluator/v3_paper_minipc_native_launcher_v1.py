@@ -511,6 +511,25 @@ def dispatch_one_owned_paper_phase(*, phase: str,
 
 
 
+def _historical_aftercare_admissible(report, unbounded_packet):
+    """Historical restart evidence is not live phase authority by itself."""
+    running = {role: report.get(field) for role, field in (
+        ("lifecycle", "old_lifecycle_task_running"),
+        ("cloudsync", "old_cloudsync_task_running"))}
+    if any(type(value) is not bool for value in running.values()):
+        return False
+    if "historical_aftercare_restart" not in report:
+        return all(running.values())
+    diag = report["historical_aftercare_restart"]
+    restarting = ("RESTART_WAIT", "RESTART_EVIDENCE_EXPIRED")
+    return (unbounded_packet and isinstance(diag, dict)
+            and set(diag) == set(running)
+            and all(value in ("READY", "HISTORICAL_DELAY", *restarting)
+                    for value in diag.values())
+            and any(value in restarting for value in diag.values())
+            and all(running[role] or diag[role] in restarting for role in running))
+
+
 def dispatch_after_native_release_readback(*,
         originalhost_readback: Callable[[], dict[str, Any]] | None = None,
         release_root: Path | None = None,
@@ -674,14 +693,13 @@ def dispatch_after_native_release_readback(*,
         "native_writer_owner_singleton_verified": True,
         "original_no_rearm_fence": "CLOUD_COMMITTED",
         "original_supervisor_no_rearm_ack": True,
-        "old_lifecycle_task_running": True,
-        "old_cloudsync_task_running": True,
         "independent_cloud_cas_committed": True,
         "paper_only": True,
         "real_money_actions": False,
     }
-    if any(report.get(key) != value or type(report.get(key)) is not type(value)
-           for key, value in expected.items()):
+    if (any(report.get(key) != value or type(report.get(key)) is not type(value)
+            for key, value in expected.items())
+            or not _historical_aftercare_admissible(report, unbounded_packet)):
         raise ValueError("native V3 Paper task, fence, aftercare or release gate unverified")
     if not same_series_transition:
         if report.get("six_external_original_e2e_proofs_approved") is not True:

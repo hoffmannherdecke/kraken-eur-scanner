@@ -1103,10 +1103,12 @@ try{
  $observed=[pscustomobject]@{physical_v2r4_paper_task_readback=@($l,$c)}
  $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 125) (R7Sync 40) $series $now
  Need ($d.lifecycle -ceq 'RESTART_WAIT' -and $d.cloudsync -ceq 'READY') 'R7_LIFECYCLE_RESTART_NOT_ISOLATED'
+ Need (Test-V3PaperIsolatedHistoricalRestart $d) 'R7_EXISTING_HISTORICAL_RESTART_BLOCKS_WRITER'
  $l.state='Running';$l.heartbeat_fresh_for_role=$true
  $c.last_run_utc=$now.AddSeconds(-45).ToString('o');$c.heartbeat_fresh_for_role=$false
  $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 10) (R7Sync 60) $series $now
  Need ($d.lifecycle -ceq 'READY' -and $d.cloudsync -ceq 'RESTART_WAIT') 'R7_STAGGERED_CLOUDSYNC_RESTART_NOT_ISOLATED'
+ Need (Test-V3PaperIsolatedHistoricalRestart $d) 'R7_CLOSED_RELAY_RESTART_BLOCKS_WRITER'
  $c.heartbeat_fresh_for_role=$true
  $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 10) (R7Sync 20) $series $now
  Need ($d.lifecycle -ceq 'READY' -and $d.cloudsync -ceq 'READY') 'R7_FRESH_AFTERCARE_NOT_RECOGNIZED'
@@ -1123,6 +1125,11 @@ try{
  $l.last_run_utc=$now.AddSeconds(-181).ToString('o');$l.heartbeat_fresh_for_role=$false
  $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 200) (R7Sync 20) $series $now
  Need ($d.lifecycle -ceq 'RESTART_EVIDENCE_EXPIRED') 'R7_UNBOUNDED_RESTART_ACCEPTED'
+ Need (Test-V3PaperIsolatedHistoricalRestart $d) 'R7_HISTORICAL_RESTART_TIMEOUT_BLOCKS_WRITER'
+ foreach($blocked in @('UNKNOWN','IDENTITY_HOLD','TASK_STATE_HOLD','HEARTBEAT_HOLD','TIME_HOLD','HEARTBEAT_WAIT')){
+  Need (-not (Test-V3PaperIsolatedHistoricalRestart ([pscustomobject]@{lifecycle='RESTART_WAIT';cloudsync=$blocked}))) ('R7_UNSAFE_OTHER_ROLE_ACCEPTED_'+$blocked)
+ }
+ Need (-not (Test-V3PaperIsolatedHistoricalRestart ([pscustomobject]@{lifecycle='READY';cloudsync='READY'}))) 'R7_NO_RESTART_NOT_EXCEPTION'
  $l.last_run_utc=$now.AddSeconds(-900).ToString('o')
  $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 200) (R7Sync 20) $series $now
  Need ($d.lifecycle -ceq 'HISTORICAL_DELAY') 'R7_HISTORICAL_CURRENT_EXECUTION_CLASSIFICATION_LOST'
@@ -1161,6 +1168,9 @@ try{
        $release.Contains('-not $RequireFreshAftercare') -and
        $release.Contains('V3_NATIVE_AFTERCARE_DIAGNOSTIC_V1') -and
        $release.Contains('Assert-V3PaperFence $ctx')) 'R7_RECOVERY_FULL_GUARD_SEAM_MISSING'
+ Need ($release.Contains('Test-V3PaperIsolatedHistoricalRestart $aftercareDiagnostic') -and
+       $release.Contains('if(-not $aftercareReady -and -not $isolatedHistoricalRestart)') -and
+       $release.Contains('$live.historical_aftercare_restart=$aftercareDiagnostic')) 'R7_HISTORICAL_RESTART_PHASE_SEAM_MISSING'
  Write-Output 'V3_R7_AFTERCARE_RESTART_CLASSIFICATION_OFFLINE_PASS'
 }
 

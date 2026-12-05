@@ -13,6 +13,27 @@ from unittest.mock import patch
 from paper_evaluator import v3_paper_minipc_native_launcher_v1 as launcher
 
 
+class HistoricalAftercareRestartTests(unittest.TestCase):
+    def test_historical_restart_does_not_claim_current_task_readiness(self):
+        for role, other in (("lifecycle", "cloudsync"), ("cloudsync", "lifecycle")):
+            for state in ("RESTART_WAIT", "RESTART_EVIDENCE_EXPIRED"):
+                report = {f"old_{role}_task_running": False,
+                          f"old_{other}_task_running": True,
+                          "historical_aftercare_restart": {role: state, other: "READY"}}
+                self.assertTrue(launcher._historical_aftercare_admissible(report, True))
+                self.assertFalse(launcher._historical_aftercare_admissible(report, False))
+                for blocked in ("UNKNOWN", "IDENTITY_HOLD", "TASK_STATE_HOLD",
+                                "HEARTBEAT_HOLD", "HEARTBEAT_WAIT", "TIME_HOLD"):
+                    bad = dict(report, historical_aftercare_restart={role: state, other: blocked})
+                    self.assertFalse(launcher._historical_aftercare_admissible(bad, True))
+                self.assertFalse(launcher._historical_aftercare_admissible(
+                    dict(report, **{f"old_{other}_task_running": False}), True))
+        self.assertFalse(launcher._historical_aftercare_admissible(
+            {"old_lifecycle_task_running": False, "old_cloudsync_task_running": True}, True))
+        self.assertTrue(launcher._historical_aftercare_admissible(
+            {"old_lifecycle_task_running": True, "old_cloudsync_task_running": True}, False))
+
+
 class SharedCloudClockGuardTests(unittest.TestCase):
     """Deterministic clock-only regressions; no network, task or journal writes."""
 
