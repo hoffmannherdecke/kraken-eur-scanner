@@ -205,6 +205,10 @@ if($null -ne $current -and $Mode -cin @('Update','Start','Restart','Restore','Ro
  if((Test-Path -LiteralPath ($currentBase+'.same-series.stop.attempted.json')) -and
     -not (Test-Path -LiteralPath ($currentBase+'.same-series.stop.completed.json'))){
   if($Mode -ceq 'Update'){Invoke-V3EntryOperation Resume ([string]$current.release_id);return}
+  if($Mode -ceq 'Restore'){
+   Invoke-V3EntryOperation Resume ([string]$current.release_id) -RecoveryIntent Restore
+   return
+  }
   throw 'V3_CURRENT_OPERATION_STOP_RESUME_REQUIRED'
  }
 }
@@ -305,8 +309,25 @@ if($Mode -ceq 'Resume'){
    $stage=Join-Path $staging ('V3Paper-INACTIVE-'+$ReleaseCommit.Substring(0,12))
   }
   if($pending.pending_stop){
-   Need ($pending.commit -ceq $repairCommit) 'V3_ENTRY_RESUME_ORIGINAL_STOP_OPERATOR_REQUIRED'
-   Need (-not $RecoveryIntent) 'V3_CURRENT_OPERATION_STOP_RESUME_REQUIRED'
+   # A reviewed repair checkout may finish the exact already drained STOP
+   # solely to restore the original runtime. No forward CAS or new STOP.
+   Need (-not $RecoveryIntent -or $RecoveryIntent -ceq 'Restore') 'V3_CURRENT_OPERATION_STOP_RESUME_REQUIRED'
+   if($pending.commit -cne $repairCommit){
+    Need ($RecoveryIntent -ceq 'Restore' -and -not $installed) 'V3_ENTRY_RESUME_ORIGINAL_STOP_OPERATOR_REQUIRED'
+    $head=Get-V3EntryProtectedMerge
+    Need ([string]$head.sha -ceq $repairCommit) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+    $tree=@(& git.exe -C $source rev-parse 'HEAD^{tree}')
+    Need ($LASTEXITCODE -eq 0 -and $tree.Count -eq 1 -and $tree[0] -ceq [string]$head.tree) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+    Need ([bool](Get-V3EntryBoundStage $current $trading)) 'V3_ENTRY_RESUME_ORIGINAL_STOP_OPERATOR_REQUIRED'
+    Assert-V3EntryGitSourcePins (Join-Path $trading 'Repos/kraken-eur-scanner') $repairCommit $source @('tools/v3-paper-operation.ps1','tools/v3-one-time-release-authorization.psm1','tools/v3-one-time-paper-release.ps1','tools/v3-one-time-paper-same-series.ps1','tools/v3-one-time-release.ps1','tools/v3-one-time-originalhost-release.psm1')
+   }
+   if($RecoveryIntent -ceq 'Restore'){
+    $writer=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
+    $info=Get-ScheduledTaskInfo -TaskPath '\' -TaskName $writer.TaskName -ErrorAction Stop
+    $hb=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes (Join-Path $state 'v3-paper-single-writer-heartbeat.json'))
+    Need ([string]$writer.State -cin @('Ready','Disabled') -and $info.LastTaskResult -eq 0 -and
+     (Test-V3RoutineCleanStopHeartbeat $hb)) 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
+   }
    Need (-not @(@('cas.attempted','cas.returned','cas.not-executed','same-series.prepare.attempted','same-series.prepare.completed','activate.attempted','same-series.restore.attempted','rollback.attempted') | Where-Object {Test-Path -LiteralPath ($pending.prefix+'.'+$_+'.json')}).Count) 'V3_ENTRY_RESUME_STOP_STATE_CONFLICT_HOLD'
    $ReleaseCommit=$pending.commit
    $stage=Join-Path $staging ('V3Paper-INACTIVE-'+$ReleaseCommit.Substring(0,12))
@@ -332,7 +353,11 @@ if($Mode -ceq 'Resume'){
    Need ([string]$result.kind -ceq 'V3_SAME_SERIES_STOP_RETURNED' -and -not $result.writer_started -and -not $result.cloud_cas_performed) 'V3_CHAIN_STOP_RESULT_HOLD'
    Microsoft.PowerShell.Core\Import-Module -Name $authorizationModulePath -Scope Local -ErrorAction Stop
    Publish-V3RoutineOriginalReceipt $context 'PaperSameSeriesStop' $result
-   Invoke-V3EntryOperation Resume $ReleaseId
+   if($RecoveryIntent -ceq 'Restore'){
+    Invoke-V3EntryOperation Restore $ReleaseId
+   }else{
+    Invoke-V3EntryOperation Resume $ReleaseId
+   }
    return
   }
   if($pending.resolve_rebind){

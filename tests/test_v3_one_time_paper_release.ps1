@@ -1586,6 +1586,39 @@ try{
  }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
 }
 
+# The existing same-series path cannot erase an authenticated parameter
+# channel. Baseline remains eligible; active and pending versions do not.
+& {
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ $dir=Join-Path ([IO.Path]::GetTempPath()) ('r7-parameter-continuity-'+[guid]::NewGuid().ToString('N'))
+ [void][IO.Directory]::CreateDirectory($dir)
+ try{
+  $fixture=@{version=0;tail=0;bad=$false;reads=0}
+  $context=[pscustomobject]@{approval='original'}
+  function Get-V3RoutineOriginalPredecessor {return @{context=$context;pin=('a'*64)}}
+  function Get-V3PaperParameterDirectory {return $dir}
+  function Read-V3PaperParameterHead($Context,$Pin){
+   Need ($Context.approval -ceq 'original' -and $Pin -ceq ('a'*64)) 'WRONG_PARAMETER_PREDECESSOR'
+   $fixture.reads++
+   if($fixture.bad){throw 'V3_PARAMETER_ACTIVE_HEAD_DRIFT_HOLD'}
+   return @{head=@{version=$fixture.version};tail_version=$fixture.tail}
+  }
+  $transition=[pscustomobject]@{previous=[pscustomobject]@{repo_sha=('b'*40)}}
+  $heartbeat=[pscustomobject]@{position_parameter_version=0}
+  Assert-V3SameSeriesParameterContinuity $null $transition (Join-Path $dir 'next') $heartbeat
+  $fixture.version=1;$fixture.tail=1;$heartbeat.position_parameter_version=1
+  Reject {Assert-V3SameSeriesParameterContinuity $null $transition (Join-Path $dir 'next') $heartbeat} 'V3_PARAMETER_RUNTIME_CONTINUITY_REQUIRED_BEFORE_REBIND'
+  $fixture.version=0;$heartbeat.position_parameter_version=0
+  Reject {Assert-V3SameSeriesParameterContinuity $null $transition (Join-Path $dir 'next') $heartbeat} 'V3_PARAMETER_RUNTIME_CONTINUITY_REQUIRED_BEFORE_REBIND'
+  $fixture.tail=0;$heartbeat.position_parameter_version=1
+  Reject {Assert-V3SameSeriesParameterContinuity $null $transition (Join-Path $dir 'next') $heartbeat} 'V3_PARAMETER_RUNTIME_CONTINUITY_REQUIRED_BEFORE_REBIND'
+  $fixture.bad=$true
+  Reject {Assert-V3SameSeriesParameterContinuity $null $transition (Join-Path $dir 'next') $heartbeat} 'V3_PARAMETER_ACTIVE_HEAD_DRIFT_HOLD'
+  Need ($fixture.reads -eq 5) 'PARAMETER_CONTINUITY_EVIDENCE_NOT_READ'
+  Write-Output 'V3_SAME_SERIES_PARAMETER_CONTINUITY_FAIL_CLOSED_PASS'
+ }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
+}
+
 # Derive future plans only from exact original stop/CAS/prepare receipts.
 # The historical CMS validation is isolated in the fixture; no host, key
 # store, GitHub or Cloud is contacted.
