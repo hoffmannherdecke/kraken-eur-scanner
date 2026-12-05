@@ -76,6 +76,7 @@ def main():
         assert case["quote_quality"]["counts"]["over_120s"] == 0
         assert case["quote_quality"]["storage_complete"] == "UNPROVEN_WITHOUT_SWEEP_TIMELINE"
         assert set(case["early_floor_sensitivity"]) == {"P1_EARLY", "P2_EARLY"}
+        assert doc["structure_price_diagnostic"]["productive_execution_bid_unchanged"] is True
         assert all(v["quote_path_sha256"] == case["quote_path_sha256"]
                    for v in case["early_floor_sensitivity"].values())
         arms = doc["observations"]["cases"][0]["arms"]
@@ -123,6 +124,15 @@ def main():
         assert abs(shadow_state["stop"] - 50.3/(50*(1-native.SLIPPAGE)*(1-native.FEE))) < 1e-10
         assert shadow_state["stop"] > 0.98 and shadow_state["stop"] < 1.04
         assert not replay_api["early_cost_floor"](native,shadow_state,{"bid":1.10},early_at+timedelta(seconds=1),0.25)
+
+        # A Bid-only structure break can be caused by spread alone; the
+        # Mid comparison is a non-trading diagnostic and never weakens stops.
+        basis = replay_api["structure_bid_mid_diagnostic"]({"bid":99.9,"ask":100.1},[100])
+        assert basis == {"bid_below_trade_low":True,"mid_below_trade_low":False,
+                         "bid_only_possible_spread_exit":True}
+        basis2 = replay_api["structure_bid_mid_diagnostic"]({"bid":99.7,"ask":99.9},[100])
+        assert basis2["mid_below_trade_low"] is True
+        assert basis2["bid_only_possible_spread_exit"] is False
 
         # A synthetic contract tests the exact native field schema only.
         contract = dict(kind="V3_POSITION_EXECUTION_CONTRACT_V1",series_id=series,
