@@ -24,6 +24,7 @@ param(
  [string]$ParameterContractJson='',
  [string]$RoutineReleaseId='', [string]$ExpectedPrecommitPlanSha256='',
  [switch]$RoutineNotebookStageFromHandoff,
+ [switch]$FixedNotebookEntry,
  [switch]$RollbackReadOnly
 )
 Set-StrictMode -Version Latest
@@ -43,6 +44,7 @@ $requiresOperationCode=$Mode -cin @('InstallCloud','InstallExpiredStage4Abort',
 $caller=@(Get-PSCallStack | Select-Object -Skip 1 -First 1)
 $central=$caller.Count -eq 1 -and $caller[0].ScriptName -and
  [IO.Path]::GetFileName($caller[0].ScriptName) -ceq 'v3-paper-operation.ps1'
+if($FixedNotebookEntry -and (-not $central -or $Mode -cne 'PaperRoutineUpdateNotebook' -or -not $RoutineNotebookStageFromHandoff)){throw 'V3_ROUTINE_NOTEBOOK_INPUT_SCOPE_HOLD'}
 if($requiresOperationCode -and -not $RollbackReadOnly -and $env:OS -ceq 'Windows_NT' -and $env:GITHUB_ACTIONS -ne 'true' -and
    [Environment]::UserInteractive){
  if(-not $central){
@@ -512,6 +514,8 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
    $health=Get-V3PaperRepeatedHealth $ctx $auth $action $started
   }
   if($null -eq $health){throw 'V3_ROUTINE_POST_START_HEALTH_HOLD'}
+  try{Set-V3RoutineFixedEntry $Root $inventory ([string](Read-V3ReleaseJson $admissionBytes).manifest_sha256)}
+  catch{Write-Warning 'V3_ENTRY_INSTALL_READBACK_PENDING_NO_REPLAY' -WarningAction Continue}
   return @{kind='V3_PAPER_ROUTINE_RESTART_READBACK_V1';release_commit=$commit;series_id=$plan.series_id;
    native_health=$health;recovered_read_failure=$recovery;new_personal_signature=$false;cloud_rebind_performed=$false;paper_operational_claimed=$false}
  }catch{
@@ -722,7 +726,7 @@ if($Mode -cin @('PaperRoutineUpdate','PaperRoutineUpdateNotebook')){
    $recovery=$null
    $preCasRefresh=$false
    if(-not $RoutineReleaseId){
-    $handoff=Find-V3RoutineNotebookReleaseId $ExpectedReleaseCommit $ChainWaitSeconds -InstalledOperator:$installedOperator -IncludeRebindRecovery:$central
+    $handoff=Find-V3RoutineNotebookReleaseId $ExpectedReleaseCommit $ChainWaitSeconds -InstalledOperator:($installedOperator -or $FixedNotebookEntry) -IncludeRebindRecovery:$central
     if($central -or $installedOperator){
      $RoutineReleaseId=$handoff.id
      $ExpectedReleaseCommit=$handoff.commit

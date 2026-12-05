@@ -2191,17 +2191,22 @@ function Invoke-V3OneTimePaperRelease {
    $observationSeconds=Get-V3PaperStartObservationSeconds
    do{
     $health=Get-V3PaperRepeatedHealth $ctx $runtime $v3.Actions[0] $startedAt
-    if($null -ne $health){return $health}
+    if($null -ne $health){break}
     Start-Sleep -Seconds 2
    }while($startObservation.Elapsed.TotalSeconds -lt $observationSeconds)
    # Check the final live identity once before fail-closed cleanup.
-   $health=Get-V3PaperRepeatedHealth $ctx $runtime $v3.Actions[0] $startedAt
-   if($null -ne $health){return $health}
-   throw 'V3_PAPER_POST_START_HEALTH_READBACK_HOLD_NO_RETRY'
+   if($null -eq $health){$health=Get-V3PaperRepeatedHealth $ctx $runtime $v3.Actions[0] $startedAt}
+   if($null -eq $health){throw 'V3_PAPER_POST_START_HEALTH_READBACK_HOLD_NO_RETRY'}
    }catch{
     if($sameSeriesStartAttempted){Stop-V3SameSeriesFailedStart}
     throw
    }
+   # Installation convenience is reporting only, outside failed-start cleanup.
+   if($sameSeriesActivation){
+    try{Set-V3RoutineFixedEntry $PackageRoot $inventory ([string]$admission.manifest_sha256)}
+    catch{Write-Warning 'V3_ENTRY_INSTALL_READBACK_PENDING_NO_REPLAY' -WarningAction Continue}
+   }
+   return $health
   }
   if($Mode -eq 'PaperRollback'){
    if([IO.File]::Exists($casLatch) -or [string]$f.phase -ceq 'CLOUD_COMMITTED'){
