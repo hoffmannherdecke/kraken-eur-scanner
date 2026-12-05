@@ -2049,3 +2049,57 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
  Verify-R7Recovered ([ordered]@{kind='ORIGINALHOST_READBACK_FAILURE_V1';category='UNKNOWN'}) @{} ''
  Write-Output 'V3_RECOVERED_RUNTIME_RESTART_OFFLINE_PASS'
 }
+
+# Local proof for a committed but never-prepared successor. The native host
+# and Cloud admission are separate; no scheduler or Cloud write is invoked.
+& {
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ $dir=Join-Path ([IO.Path]::GetTempPath()) ('r7-unstarted-'+[guid]::NewGuid().ToString('N'))
+ [void](New-Item -ItemType Directory -Path $dir)
+ try {
+  $id='V3-ONETIME-'+('a'*32)
+  $prefix=Join-Path $dir $id
+  $fixture=[pscustomobject]@{release_id=$id;release_commit=('b'*40)}
+  function Get-V3RoutineCurrentSelection($State){return $fixture}
+  function Read-V3RoutineBoundStopContext($State,$Id,$Wait){
+   return [pscustomobject]@{base=$prefix;context=[pscustomobject]@{commit=('b'*40)}}
+  }
+  function Read-V3RoutineSelectedRequest($Current,$Base){throw 'UNEXPECTED_REQUEST_READ'}
+  $fixture.release_id='V3-ONETIME-'+('c'*32)
+  Reject {Get-V3RoutineCommittedUnstartedBinding $dir $id} 'V3_ROUTINE_UNSTARTED_CURRENT_OPERATION_HOLD'
+  $fixture.release_id=$id
+  $fixture.release_commit='c'*40
+  Reject {Get-V3RoutineCommittedUnstartedBinding $dir $id} 'V3_ROUTINE_UNSTARTED_CURRENT_OPERATION_HOLD'
+  $fixture.release_commit='b'*40
+  foreach($phase in @('same-series.prepare.attempted','same-series.prepare.completed',
+      'activate.attempted','rollback.attempted','same-series.restore.attempted','same-series.restore.completed')){
+   $marker=$prefix+'.'+$phase+'.json'
+   [IO.File]::WriteAllText($marker,'{}')
+   try{Reject {Get-V3RoutineCommittedUnstartedBinding $dir $id} 'V3_ROUTINE_UNSTARTED_EFFECT_HOLD'}
+   finally{Remove-Item -LiteralPath $marker}
+  }
+  Write-Output 'V3_COMMITTED_UNSTARTED_EFFECT_REJECTION_OFFLINE_PASS'
+ }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
+}
+
+& {
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ $old=[pscustomobject]@{repo_sha=('a'*40);bundle_sha256=('a'*64);strategy_sha256=('b'*64);manifest_sha256=('c'*64)}
+ $cloud=[pscustomobject]@{repo_sha=('d'*40);bundle_sha256=('d'*64);strategy_sha256=('e'*64);manifest_sha256=('f'*64)}
+ $link=[pscustomobject]@{transition_sha256=('1'*64);approval_sha256=('2'*64);stop_receipt_sha256=('3'*64);release_packet_sha256=('4'*64);identity=$cloud}
+ $t=[pscustomobject]@{previous=$old;previous_release_packet_sha256=('5'*64);committed_predecessor=$link}
+ $r=[pscustomobject]@{same_series_runtime_transition=[pscustomobject]@{previous=$old;next=$cloud;previous_release_packet_sha256=('5'*64)};
+  rebind_resolution=[pscustomobject]@{outcome='COMMITTED';transition_sha256=('1'*64);approval_sha256=('2'*64);stop_receipt_sha256=('3'*64);release_packet_sha256=('4'*64)}}
+ Need ((Get-V3RoutineCloudPrevious $t).repo_sha -ceq $cloud.repo_sha) 'CORRECTIVE_CLOUD_IDENTITY'
+ Assert-V3RoutineCommittedReader $r $t
+ $r.rebind_resolution.outcome='NOT_EXECUTED'
+ Reject {Assert-V3RoutineCommittedReader $r $t} 'V3_ROUTINE_COMMITTED_PREDECESSOR_READER_HOLD'
+ $r.rebind_resolution.outcome='COMMITTED'
+ $r.rebind_resolution.release_packet_sha256='9'*64
+ Reject {Assert-V3RoutineCommittedReader $r $t} 'V3_ROUTINE_COMMITTED_PREDECESSOR_READER_HOLD'
+ $r.rebind_resolution.release_packet_sha256='4'*64
+ $r.same_series_runtime_transition.previous=$cloud
+ Reject {Assert-V3RoutineCommittedReader $r $t} 'V3_ROUTINE_COMMITTED_PREDECESSOR_READER_HOLD'
+ Need ((Get-V3RoutineCloudPrevious ([pscustomobject]@{previous=$old})).repo_sha -ceq $old.repo_sha) 'NORMAL_CLOUD_IDENTITY'
+ Write-Output 'V3_COMMITTED_UNSTARTED_CLOUD_BINDING_OFFLINE_PASS'
+}

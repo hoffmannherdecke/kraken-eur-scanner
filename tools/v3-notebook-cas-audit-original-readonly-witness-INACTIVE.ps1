@@ -544,20 +544,38 @@ foreach ($check in $checks) {
             # Only the exact private audit transition may change that identity.
             $expectedCasCommit=[string]$paperPlan.repo_sha
             $rbProperty=$paperPlan.PSObject.Properties['same_series_runtime_transition_binding']
+            $expectedIdentity=$paperPlan
+            $correcting=$false
             if($null -ne $rbProperty){
              $rb=$rbProperty.Value
+             # Only an exact request for the latest COMMITTED audit may
+             # witness a Cloud successor while the physical signed plan
+             # still names the original predecessor.
+             if($PSBoundParameters.ContainsKey('RebindResolution') -and -not $RebindAttemptState -and
+                $null -ne $resolution -and $resolution.Value.outcome -ceq 'COMMITTED' -and
+                [string]$row.repo_sha -cne [string]$paperPlan.repo_sha){
+              $t=$row.same_series_runtime_transition
+              if([string]$t.previous_release_packet_sha256 -cne [string]$rb.release_packet_sha256){
+               throw 'V3_PAPER_READER_COMMITTED_PREDECESSOR_HOLD'
+              }
+              foreach($field in @('repo_sha','bundle_sha256','strategy_sha256')){
+               if([string]$t.previous.$field -cne [string]$paperPlan.$field){throw 'V3_PAPER_READER_COMMITTED_PREDECESSOR_HOLD'}
+              }
+              $expectedIdentity=$t.next
+              $correcting=$true
+             }
              if($null -eq $rb -or [string]$rb.historical_cas_commit -cnotmatch '^[a-f0-9]{40}$' -or
                 [string]$row.state -cne 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' -or
                 [string]$row.same_series_runtime_transition.kind -cne 'V3_SAME_SERIES_RUNTIME_TRANSITION_V1' -or
                 [string]$row.same_series_runtime_transition.series_id -cne [string]$paperPlan.series_id -or
-                [string]$row.same_series_runtime_transition.next.repo_sha -cne [string]$paperPlan.repo_sha -or
-                [string]$row.same_series_runtime_transition.next.bundle_sha256 -cne [string]$paperPlan.bundle_sha256 -or
-                [string]$row.same_series_runtime_transition.next.strategy_sha256 -cne [string]$paperPlan.strategy_sha256){
+                [string]$row.same_series_runtime_transition.next.repo_sha -cne [string]$expectedIdentity.repo_sha -or
+                [string]$row.same_series_runtime_transition.next.bundle_sha256 -cne [string]$expectedIdentity.bundle_sha256 -or
+                [string]$row.same_series_runtime_transition.next.strategy_sha256 -cne [string]$expectedIdentity.strategy_sha256){
               throw 'V3_PAPER_READER_SAME_SERIES_IDENTITY_HOLD'
              }
              foreach($key in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
               $wireKey=if($key -ceq 'transition_sha256'){'runtime_transition_sha256'}else{'runtime_transition_'+$key}
-              if([string]$rb.$key -cnotmatch '^[a-f0-9]{64}$' -or [string]$row.$wireKey -cne [string]$rb.$key){
+              if([string]$rb.$key -cnotmatch '^[a-f0-9]{64}$' -or [string]$row.$wireKey -cne $(if($correcting){[string]$RebindResolution[$key]}else{[string]$rb.$key})){
                throw 'V3_PAPER_READER_SAME_SERIES_AUDIT_BINDING_HOLD'
               }
              }
@@ -578,9 +596,9 @@ foreach ($check in $checks) {
             }
             if($row.state -ceq 'CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE' -and
                ([string]$row.successor_series_id -cne [string]$paperPlan.series_id -or
-                [string]$row.repo_sha -cne [string]$paperPlan.repo_sha -or
-                [string]$row.bundle_sha256 -cne [string]$paperPlan.bundle_sha256 -or
-                [string]$row.strategy_sha256 -cne [string]$paperPlan.strategy_sha256)){
+                [string]$row.repo_sha -cne [string]$expectedIdentity.repo_sha -or
+                [string]$row.bundle_sha256 -cne [string]$expectedIdentity.bundle_sha256 -or
+                [string]$row.strategy_sha256 -cne [string]$expectedIdentity.strategy_sha256)){
              throw 'V3_PAPER_RELEASE_READER_SUCCESSOR_DRIFT'
             }
             if($row.state -cin @('STOP_CONFIRMED_INTENT_COMMITTED','SEALED_INTENT_EXECUTOR_INHIBITED',
