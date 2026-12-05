@@ -156,6 +156,15 @@ def main():
             assert archived.read("quotes/"+quote_name) == quote
             assert archived.read("ack.json") == ack_bytes
             assert json.loads(archived.read("journal/"+terminal_id+".json")) == terminal
+        quote_path.write_bytes(quote)
+        capped = (*args[:-2],{"minimum_hours":72,"maximum_case_reports":1},args[-1])
+        try:
+            hook["retain_completed_quotes"](*capped)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("Archive capacity failure not reported")
+        assert quote_path.read_bytes() == quote
 
         gap = next(path for path in observed.glob("*.json")
                    if json.loads(path.read_bytes())["at_utc"] == (start+timedelta(minutes=4)).isoformat())
