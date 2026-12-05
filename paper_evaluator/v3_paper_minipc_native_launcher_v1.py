@@ -192,10 +192,13 @@ def _runtime_identity_readonly_bootstrap() -> int:
     parser.add_argument("--expected-strategy-sha")
     parser.add_argument("--parameter-envelope")
     parser.add_argument("--expected-update-sha")
+    parser.add_argument("--parameter-origin-source-sha")
+    parser.add_argument("--parameter-origin-strategy-sha")
     args = parser.parse_args()
     parameter_inputs = (args.expected_strategy_sha, args.parameter_envelope, args.expected_update_sha)
-    if (args.position_parameter_contract_readonly and not all(parameter_inputs)
-            or args.runtime_identity_readonly and any(parameter_inputs)):
+    origin_inputs = (args.parameter_origin_source_sha, args.parameter_origin_strategy_sha)
+    if (args.position_parameter_contract_readonly and (not all(parameter_inputs) or any(origin_inputs) and not all(origin_inputs))
+            or args.runtime_identity_readonly and any(parameter_inputs + origin_inputs)):
         parser.error("exact mode-specific read-only inputs required")
     # Measurement process is deliberately incapable of external side effects.
     # Python audit hooks are not an authorization boundary for production.
@@ -216,7 +219,9 @@ def _runtime_identity_readonly_bootstrap() -> int:
             raise ValueError("parameter validator requires exact compiled strategy identity")
         result = native.validate_parameter_contract_readonly(
             Path(args.parameter_envelope), args.expected_update_sha,
-            args.proposed_v3_series, args.expected_strategy_sha, args.expected_source_sha)
+            args.proposed_v3_series, args.parameter_origin_strategy_sha or args.expected_strategy_sha,
+            args.parameter_origin_source_sha or args.expected_source_sha,
+            runtime_strategy_sha=args.expected_strategy_sha)
         print(json.dumps(result, sort_keys=True))
     else:
         print(json.dumps(proposal, sort_keys=True))
@@ -2335,13 +2340,17 @@ def _decode_parameter_payload(encoded, digest, *, series_id, strategy_sha, repo_
     return payload, contract
 
 
-def validate_parameter_contract_readonly(path, digest, series_id, strategy_sha, repo_sha):
+def validate_parameter_contract_readonly(path, digest, series_id, strategy_sha, repo_sha, *, runtime_strategy_sha=None):
     """Existing isolated snapshot/contract validation; no signature or trade authority."""
     envelope = _bounded_release_json(path)
     if set(envelope) != {"kind", "payload_base64", "cms_base64"} or envelope["kind"] != "V3_PAPER_POSITION_PARAMETER_CMS_V1":
         raise ValueError("parameter envelope schema")
-    payload, _ = _decode_parameter_payload(envelope["payload_base64"], digest,
+    payload, contract = _decode_parameter_payload(envelope["payload_base64"], digest,
         series_id=series_id, strategy_sha=strategy_sha, repo_sha=repo_sha)
+    if contract is not None and runtime_strategy_sha is not None:
+        from paper_evaluator.v3_paper_position_protection_v1 import validate_position_execution_contract
+        projected = dict(contract, strategy_fingerprint_sha256=runtime_strategy_sha)
+        validate_position_execution_contract(projected, series_id, runtime_strategy_sha)
     return {"kind": "V3_PAPER_POSITION_PARAMETER_CONTRACT_READONLY_PASS_V1",
             "update_sha256": digest, "version": payload["version"], "paper_authorized": False}
 
@@ -2366,6 +2375,10 @@ def _resolved_parameter_contract(contract, accepted_at, migrations, series_id, s
     if accepted_at < _parameter_utc(contract["effective_from_utc"]):
         raise ValueError("parameter effective time precedes signed request")
     resolved = dict(contract)
+    # The immutable signed bytes were validated against the channel's
+    # strategy identity. Only the runtime-side technical fingerprint is
+    # projected to the current executable; policy values and cutover stay.
+    resolved["strategy_fingerprint_sha256"] = strategy_sha
     resolved["effective_from_utc"] = accepted_at.isoformat()
     signed = resolved.pop("existing_policy_migrations", {})
     if any(cid in signed and signed[cid] != old for cid, old in migrations.items()):
@@ -2417,6 +2430,19 @@ def _runtime_position_parameter_selection(channel, *, spec, params, packet, appr
             return hold()
         binding = dict(series_id=spec["series_id"], strategy_sha=spec["strategy_sha256"],
                        repo_sha=spec["repo_sha"], release_id=release_id, approval_sha=approval_sha)
+        origin = channel.get("channel_binding")
+        if origin is not None:
+            # Only the existing authenticated native provider may emit this
+            # binding, obtained from the exact signed Runtime authorization.
+            if (not isinstance(origin, dict) or set(origin) != {"release_id", "release_commit",
+                    "runtime_approval_sha256", "series_id", "strategy_fingerprint_sha256"}
+                    or origin["release_id"] != release_id or origin["series_id"] != spec["series_id"]
+                    or re.fullmatch(r"[a-f0-9]{40}", str(origin["release_commit"])) is None
+                    or FILE_SHA.fullmatch(str(origin["runtime_approval_sha256"])) is None
+                    or FILE_SHA.fullmatch(str(origin["strategy_fingerprint_sha256"])) is None):
+                return hold()
+            binding.update(repo_sha=origin["release_commit"], approval_sha=origin["runtime_approval_sha256"],
+                           strategy_sha=origin["strategy_fingerprint_sha256"])
         if version == 0:
             if (digest is not None or channel["accepted_at_utc"] is not None
                     or channel["active_payload_base64"] is not None or channel["existing_policy_migrations"] != {}):
@@ -2465,7 +2491,7 @@ def _runtime_position_parameter_selection(channel, *, spec, params, packet, appr
         if (directory / f'{payload["version"]+1:08d}.json').exists():
             return hold("HOLD_PARAMETER_PENDING_SWEEP")
         head_value = {"kind": "V3_PAPER_POSITION_PARAMETER_HEAD_V1",
-                      "runtime_approval_sha256": approval_sha, "version": payload["version"],
+                      "runtime_approval_sha256": binding["approval_sha"], "version": payload["version"],
                       "update_sha256": pending_sha, "accepted_at_utc": now.isoformat(),
                       "existing_policy_migrations": migrations}
         if len(json.dumps(head_value, allow_nan=False).encode()) > 16384:
@@ -3035,9 +3061,12 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # ACK AFTER protective decisions: a POST outage cannot
                     # erase a durable close or make the next cycle close twice.
                     # All existing authority and relay guards remain mandatory.
-                    initial_ack = run_phase("CLOUD_RECEIPT_ACK")
-                    ack_drained = (initial_ack.get("status") == "NO_UNSYNCED_V3_RECEIPTS"
-                                   and type(initial_ack.get("count")) is int and initial_ack["count"] == 0)
+                    run_phase("CLOUD_RECEIPT_ACK")
+                    # A batch may leave backlog. Reconcile it on the next
+                    # protected cycle, not by repeating authorization/ACK
+                    # solely because research is pending. New journal writes
+                    # below still require a subsequent ACK phase.
+                    ack_required_after_phase = False
                     # An original-bound cooperative STOP has priority over all
                     # new optional journal work. Retain the request until the
                     # entire journal (not only trade receipts) is acknowledged.
@@ -3099,6 +3128,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
 
                     prepared = None
                     optional_deferred = False
+                    position_restricted = not intake_ok
                     # Admission reserve for a single public read, not a phase deadline.
                     # Preparation also checks each actual request (including the longer ticker).
                     optional_reserve = PUBLIC_READ_RESERVE_SECONDS
@@ -3110,7 +3140,6 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                                         else "POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD" if not protection_ok
                                         else "POSITION_REPORT_UNAVAILABLE_INTAKE_HELD" if not position_report_ok
                                         else "POSITION_INTAKE_HELD_BUDGET_STRATEGY_OR_ACK")
-                        scanner_ready = False
                     elif not scanner_ready:
                         cycle_status = "HOLD_ORIGINAL_SCANNER_HEARTBEAT"
                     elif max_candidates is not None and len(seen) >= max_candidates:
@@ -3155,9 +3184,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         else:
                             _replace_json(path, candidate)
                         scan = run_phase("FIRST_SCANNER_MODEL_P4", candidate, preflight)
+                        ack_required_after_phase = True
                         if scan.get("status") == "FIRST_SCANNER_POSITION_BUDGET_HOLD":
                             cycle_status = "POSITION_BUDGET_HOLD"
-                            scanner_ready = False
+                            position_restricted = True
                         elif _scanner_expiry_is_durable(scan, candidate, series_id, params["journal"]):
                             # The original is durably seen and expired: never
                             # replay it, never invent a P4 decision or trade.
@@ -3184,12 +3214,13 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                                 position_report_ok = _publish_optional_position_report(state, sweep, _replace_json)
                                 protection_ok = sweep.get("position_checks_complete") is True
                                 if not position_report_ok:
-                                    scanner_ready = False
+                                    position_restricted = True
                                     cycle_status = "POSITION_REPORT_UNAVAILABLE_INTAKE_HELD"
                                 if not protection_ok:
-                                    scanner_ready = False
+                                    position_restricted = True
                                     cycle_status = "NEW_FILL_PROTECTION_INCOMPLETE"
                                 run_phase("CLOUD_RECEIPT_ACK")
+                                ack_required_after_phase = False
 
                     # Bound work to one follow-up per cycle, rotating even across
                     # WAIT candidates. The captured original survives task restart.
@@ -3197,10 +3228,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # after the existing position quote-freshness ceiling.
                     # Preserve the first actual intake restriction before optional
                     # follow-up progress replaces the cycle's display status.
-                    first_cycle_failure = cycle_status if not scanner_ready else None
+                    first_cycle_failure = cycle_status if not scanner_ready or position_restricted else None
                     if pending and protection_ok and not optional_deferred and not sweep_quotes_fresh(sweep, optional_reserve):
                         optional_deferred = True
-                        if scanner_ready:
+                        if scanner_ready and not position_restricted:
                             cycle_status = "POSITION_PRIORITY_FOLLOWUP_DEFERRED"
                     followup_dispatched = bool(pending and protection_ok and not optional_deferred)
                     if followup_dispatched:
@@ -3210,6 +3241,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         if candidate.get("candidate_id") != cid:
                             raise ValueError("V3 Paper follow-up original identity mismatch")
                         followup = run_phase("FOLLOWUP_6H24H72H", candidate)
+                        ack_required_after_phase = True
                         status = str(followup.get("status", ""))
                         deferred = status == (
                             "NONCANARY_FOLLOWUP_HOLD_MODEL_NOT_FINAL_NO_AUTOMATIC_SPEND_OR_FOLLOWUP"
@@ -3225,11 +3257,11 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             cycle_status = status
                         elif deferred:
                             cycle_status = "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL"
-                        elif prepared is None and scanner_ready:
+                        elif prepared is None and scanner_ready and not position_restricted:
                             cycle_status = "FOLLOWUP_CYCLE_COMPLETE"
-                    # No second authorization/ACK round when the first one
-                    # proved an empty queue and no subsequent phase could write.
-                    if prepared is not None or (pending and (followup_dispatched or not ack_drained)):
+                    # Only a phase that could have written after the last
+                    # ACK warrants a second authorization/ACK round.
+                    if ack_required_after_phase:
                         run_phase("CLOUD_RECEIPT_ACK")
                     _check_runtime_deadline(deadline)
                     # Classify freshness once after the last possible work/ACK,
@@ -3238,19 +3270,21 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     if protection_ok and not sweep_quotes_fresh(sweep):
                         quotes_expired = True
                         protection_ok = False
-                        scanner_ready = False
+                        position_restricted = True
                         cycle_status = "POSITION_QUOTES_STALE_RECHECK_REQUIRED"
                         first_cycle_failure = first_cycle_failure or cycle_status
                     if not position_report_ok:
-                        scanner_ready = False
+                        position_restricted = True
                         if protection_ok:
                             cycle_status = "POSITION_REPORT_UNAVAILABLE_INTAKE_HELD"
                     work_progress["authorized_cycle_completed_at_utc"] = _originalhost_wall_clock_utc().isoformat()
-                    publish("DEGRADED_FOLLOWUP_SOURCE" if cycle_status == "FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE" else
+                    # Keep the existing operating levels: a position/followup
+                    # restriction is not evidence of a broken scanner.
+                    publish("DEGRADED_FOLLOWUP_SOURCE" if position_restricted or cycle_status == "FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE" else
                             "HEALTHY" if scanner_ready else "DEGRADED_SCANNER_INPUT", cycle_status,
                             failure_detail={"kind": "V3_CYCLE_RESTRICTION_V1",
                                             "reported_code": first_cycle_failure or cycle_status}
-                            if first_cycle_failure is not None or not scanner_ready else None)
+                            if first_cycle_failure is not None or not scanner_ready or position_restricted else None)
                     # Only a successfully completed, freshly authorized cycle
                     # resets the consecutive temporary-failure backoff.
                     owner_retry_attempt = 0
@@ -3264,6 +3298,13 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # A long cycle has already consumed the ordinary 30s
                     # pacing interval. Do not add another idle wait when
                     # protection is due; every new sweep is reauthorized.
+                    if sweep is not None and any(r.get("remaining_qty", 0) > 0 for r in sweep.get("positions", [])):
+                        # The 30s period is measured from cycle start, not
+                        # added after a slow protection/ACK cycle.
+                        remaining = max(0, 30 - (time.monotonic() - cycle_started))
+                        if remaining:
+                            pause(_originalhost_wall_clock_utc() + timedelta(seconds=remaining))
+                        continue
                     if (quotes_expired or optional_deferred) and time.monotonic() - cycle_started >= 30:
                         continue
                 except TransientCloudReadUnavailable as exc:

@@ -219,6 +219,7 @@ function Get-V3PaperSuccessorReadOnlyObservation(
   [object]$LastTaskInfo
 ) {
   $status='NO_V3_PAPER_CUTOVER_RECORDED'
+  $heartbeatReason=$null;$heartbeatObserved=$null;$heartbeatAge=$null;$heartbeatStatus=$null
   if($FenceMode -eq 'INVALID_FAIL_CLOSED'){$status='HOLD_INVALID_FENCE'}
   elseif($FenceMode -in @('ARMED','QUIESCED')){$status='HOLD_CUTOVER_IN_PROGRESS'}
   elseif($FenceMode -eq 'CLOUD_COMMITTED'){
@@ -258,14 +259,19 @@ function Get-V3PaperSuccessorReadOnlyObservation(
       $stamp=$null
       try{$stamp=([datetimeoffset]::Parse([string]$Heartbeat.checked_at_utc)).UtcDateTime}catch{}
       $age=if($stamp){($ObservedUtc.ToUniversalTime()-$stamp).TotalSeconds}else{[double]::PositiveInfinity}
+      $heartbeatObserved=if($stamp){$stamp.ToString('o')}else{$null}
+      if($stamp){$heartbeatAge=[math]::Round($age,1)}
+      if([string]$Heartbeat.status -cmatch '^[A-Z0-9_]{1,100}$'){$heartbeatStatus=[string]$Heartbeat.status}
       if($Heartbeat.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
          $Heartbeat.series_id -cne [string]$Marker.proposed_successor_series_id -or
          $Heartbeat.release_repo_sha -cne [string]$Marker.proposed_v3_repo_sha -or
          $Heartbeat.runtime_bundle_sha256 -cne [string]$Marker.proposed_v3_bundle_sha256 -or
-         $Heartbeat.strategy_sha256 -cne [string]$Marker.proposed_v3_strategy_sha256 -or
-         $Heartbeat.paper_only -ne $true -or $Heartbeat.orders -ne $false -or
-         $Heartbeat.real_money_actions -ne $false -or $age -lt -30 -or $age -gt 180){
-        $status='HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN'
+         $Heartbeat.strategy_sha256 -cne [string]$Marker.proposed_v3_strategy_sha256){
+        $status='HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN';$heartbeatReason='IDENTITY_MISMATCH'
+      }elseif($Heartbeat.paper_only -ne $true -or $Heartbeat.orders -ne $false -or $Heartbeat.real_money_actions -ne $false){
+        $status='HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN';$heartbeatReason='PAPER_GUARD_MISMATCH'
+      }elseif($null -eq $stamp -or $age -lt -30 -or $age -gt 180){
+        $status='HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN';$heartbeatReason='HEARTBEAT_TIME_INVALID'
       }elseif($null -ne $Heartbeat.PSObject.Properties['operating_level'] -and
           ($Heartbeat.operating_level -is [int] -or $Heartbeat.operating_level -is [long]) -and
           $Heartbeat.operating_level -eq 3 -and [string]$Heartbeat.status -cin @(
@@ -276,12 +282,17 @@ function Get-V3PaperSuccessorReadOnlyObservation(
       }elseif($Heartbeat.status -ceq 'HEALTHY' -and
           $null -ne $Heartbeat.PSObject.Properties['operating_level'] -and $Heartbeat.operating_level -in @(1,2)){
         $status='LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'
-      }else{$status='HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN'}
+      }else{$status='HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN';$heartbeatReason='WRITER_STATUS_OR_LEVEL_MISMATCH'}
     }
   } elseif($FenceMode -ne 'NONE'){$status='HOLD_UNKNOWN_FENCE_MODE'}
   return [pscustomobject]@{
     kind='V3_PAPER_SUCCESSOR_SUPERVISOR_READONLY_OBSERVATION_V1'
     status=$status
+    observed_at_utc=$ObservedUtc.ToUniversalTime().ToString('o')
+    heartbeat_reason=$heartbeatReason
+    heartbeat_checked_at_utc=$heartbeatObserved
+    heartbeat_age_sec=$heartbeatAge
+    heartbeat_status=$heartbeatStatus
     v3_auto_restart_authorized=$false
     native_v3_task_action_invoked=$false
     independent_cloud_or_host_proof_verified=$false
@@ -360,21 +371,6 @@ if($v3FenceMode -ne "NONE" -and $maintenanceMode -ne "NONE"){
   $v3FenceMode="INVALID_FAIL_CLOSED"
 }
 
-# Only after a committed marker: one read-only successor Task/heartbeat peek.
-# NEVER append the future task to the restart-capable $specs list.
-$v3SuccessorTask=$null
-$v3SuccessorHeartbeat=$null
-$v3SuccessorTaskInfo=$null
-if($v3FenceMode -eq 'CLOUD_COMMITTED' -and
-   [string]$v3FenceReceipt.successor_task_name -ceq 'CryptoMiniPC-V3PaperSingleWriter'){
-  $v3SuccessorTask=Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction SilentlyContinue
-  $v3SuccessorHeartbeat=Read-Heartbeat (Join-Path $stateDir 'v3-paper-single-writer-heartbeat.json')
-  if($null -ne $v3SuccessorTask -and [string]$v3SuccessorTask.State -ceq 'Ready' -and
-     $null -ne $v3SuccessorHeartbeat -and [string]$v3SuccessorHeartbeat.status -ceq 'STOPPED_BY_OPERATOR'){
-   $v3SuccessorTaskInfo=Get-ScheduledTaskInfo -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction SilentlyContinue
-  }
-}
-$v3SuccessorObservation=Get-V3PaperSuccessorReadOnlyObservation -FenceMode $v3FenceMode -Marker $v3FenceReceipt -NativeTask $v3SuccessorTask -Heartbeat $v3SuccessorHeartbeat -ObservedUtc (Get-Date).ToUniversalTime() -LastTaskInfo $v3SuccessorTaskInfo
 
 # Post-cutover V3-H3-001 is permanently frozen on its ORIGINAL baseline.
 # A committed, fully verified local record only prevents restarting that
@@ -615,6 +611,25 @@ try {
   $status = "CRITICAL"
   $topError = $_.Exception.Message
 }
+
+# Observe just before publication, not before the potentially slow historical
+# task checks/restart waits. The same original fence and one read-only peek
+# remain binding; no new Task action or authority.
+# NEVER append the future task to the restart-capable $specs list.
+$v3SuccessorTask=$null
+$v3SuccessorHeartbeat=$null
+$v3SuccessorTaskInfo=$null
+if($v3FenceMode -eq 'CLOUD_COMMITTED' -and
+   [string]$v3FenceReceipt.successor_task_name -ceq 'CryptoMiniPC-V3PaperSingleWriter'){
+  $v3SuccessorTask=Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction SilentlyContinue
+  $v3SuccessorHeartbeat=Read-Heartbeat (Join-Path $stateDir 'v3-paper-single-writer-heartbeat.json')
+  if($null -ne $v3SuccessorTask -and [string]$v3SuccessorTask.State -ceq 'Ready' -and
+     $null -ne $v3SuccessorHeartbeat -and [string]$v3SuccessorHeartbeat.status -ceq 'STOPPED_BY_OPERATOR'){
+   $v3SuccessorTaskInfo=Get-ScheduledTaskInfo -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction SilentlyContinue
+  }
+}
+$v3SuccessorObservation=Get-V3PaperSuccessorReadOnlyObservation -FenceMode $v3FenceMode -Marker $v3FenceReceipt -NativeTask $v3SuccessorTask -Heartbeat $v3SuccessorHeartbeat -ObservedUtc (Get-Date).ToUniversalTime() -LastTaskInfo $v3SuccessorTaskInfo
+
 
 $report = [pscustomobject]@{
   schema_version=1

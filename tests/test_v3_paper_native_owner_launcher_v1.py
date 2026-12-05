@@ -2398,7 +2398,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             if cycle_case:
                 self.assertEqual(len(cycle_rows), 2)
                 first, recovered = cycle_rows
-                self.assertEqual(first["status"], "DEGRADED_SCANNER_INPUT" if cycle_case in ("scanner_failure", "position_quote_stale", "position_quote_stale_after_scan", "position_quote_stale_without_candidate") else "HEALTHY")
+                self.assertEqual(first["status"], "DEGRADED_SCANNER_INPUT" if cycle_case == "scanner_failure" else "DEGRADED_FOLLOWUP_SOURCE" if cycle_case in ("position_quote_stale", "position_quote_stale_after_scan", "position_quote_stale_without_candidate") else "HEALTHY")
                 if cycle_case in ("position_quote_stale", "position_quote_stale_without_candidate"):
                     self.assertEqual(first["failure_detail"]["reported_code"], "POSITION_QUOTES_STALE_RECHECK_REQUIRED")
                     self.assertEqual(phase_calls, ["FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK", "FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK", "FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK"])
@@ -2409,8 +2409,6 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                     self.assertEqual(first["cycle_status"], "POSITION_PRIORITY_FOLLOWUP_DEFERRED" if cycle_case == "position_priority_followup" else "POSITION_PRIORITY_CANDIDATE_DEFERRED")
                     self.assertNotIn("failure_detail", first)
                     expected = ["FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK", "FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK", "FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK"]
-                    if cycle_case == "position_priority_ack_pending":
-                        expected.insert(2, "CLOUD_RECEIPT_ACK")
                     self.assertEqual(phase_calls, expected)
                     self.assertEqual(clock[0], 32 if cycle_case == "position_priority_during_prepare" else 52)
                 elif cycle_case == "scanner_failure":

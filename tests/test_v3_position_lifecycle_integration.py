@@ -199,6 +199,29 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertFalse(r["new_intake_allowed_before_recheck"]); self.assertEqual(calls,["ALGO/EUR"])
         self.quotes["ALGOEUR"]={"bid":A[5]*.99,"ask":A[5]}; self.assertEqual(self.sweep(exit_policies=p)["open_positions_after"],0)
 
+    def test_equal_pair_windows_reuse_authenticated_bars_within_sweep(self):
+        from unittest.mock import patch
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capture
+        other=("test-algo-second",*A[1:])
+        self.fill(A); self.fill(other); self.ack_all()
+        self.witnessed_fixture(A,[A[4]*k for k in (1.12,1.13,1.14,1.15)])
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.151,"ask":A[4]*1.152}
+        # A second identical source scan would spend 12s and violate the
+        # unchanged 10s strategy budget. Keep the same authenticated minute
+        # window and original decision times, rather than extending the budget.
+        elapsed = [0.0]
+        assemble = capture.assemble
+        def slow_assemble(**kw):
+            elapsed[0] += 6.0
+            return assemble(**kw)
+        with patch.object(capture,"assemble",side_effect=slow_assemble) as read:
+            r=self.sweep(exit_policies={A[0]:self.exit_policy(A),other[0]:self.exit_policy(other)},
+                         monotonic=lambda: elapsed[0])
+        self.assertEqual(read.call_count,1)
+        self.assertTrue(r["position_checks_complete"])
+        self.assertTrue(r["strategy_checks_complete"])
+        self.assertEqual([row["strategy_status"] for row in r["positions"]],["TIGHTEN","TIGHTEN"])
+
     def test_duration_is_not_a_standalone_exit(self):
         self.fill(A); self.ack_all(); p={A[0]:self.exit_policy(A)}
         self.witnessed_fixture(A,[A[4]*k for k in (1.008,1.007,1.006,1.005)])
