@@ -53,7 +53,7 @@ test('invalid purchase remainder stays unknown',()=>{for(const x of [null,undefi
 test('no canonical adapter means all position results remain unknown',()=>{const s=snapshot();s.ledger=base().ledger;s.valuation=base().valuation;s.paper_positions={verified:true};assert.ok(Object.values(ui.paperFinancePositionView(s,true)).every(x=>x===null));const view=ui.paperFinanceSummary(s,true,purchases);const cells=flatten(view).filter(x=>x.className==='paper-finance-unknown-item');assert.equal(cells.length,11);assert.ok(cells.slice(1).every(x=>x.children[1].txt===unknownText));});
 test('stale Cloud snapshot cannot produce current positions',()=>{assert.equal(ui.paperFinancePositionView(snapshot(),false),null);assert.ok(uiText(snapshot(),false).some(t=>t.includes('nicht aktuell')));});
 test('existing purchase display survives missing budget',()=>{const s=snapshot();delete s.paper_budget;const t=uiText(s);assert.ok(t.some(v=>v.includes('251,50')));assert.ok(t.includes('Budgetkonfiguration fehlt oder ist ungültig'));});
-test('production loads calculator before trade view and never test file',()=>{const a=htmlSource.indexOf('src="./paper-finance-calculator.js?v=0.18.28"'),b=htmlSource.indexOf('src="./trade-view.js?v=0.18.27"');assert.ok(a>=0&&b>a);assert.ok(htmlSource.includes('Version 0.18.29'));assert.ok(!/<script[^>]+(?:test\.cjs|fixture)/i.test(htmlSource));});
+test('production loads calculator before trade view and never test file',()=>{const a=htmlSource.indexOf('src="./paper-finance-calculator.js?v=0.18.28"'),b=htmlSource.indexOf('src="./trade-view.js?v=0.18.30"');assert.ok(a>=0&&b>a);assert.ok(htmlSource.includes('Version 0.18.30'));assert.ok(!/<script[^>]+(?:test\.cjs|fixture)/i.test(htmlSource));});
 
 const {paperEntryMark}=require('./paper-finance-calculator.js');
 const quoteAt=new Date(100000).toISOString(),entry={pair:'TEST/EUR',qty:100,ask_eur:.5,fee_eur:.3},bid={pair:'TEST/EUR',available:true,bid:.55};
@@ -217,3 +217,51 @@ test('PR826 quote selection over capacity fails explicitly without disrupting ma
 
 
 test('shared adjustable native budget and current App budget must agree',()=>{const s=nativeTransport(),a=s.paper_position_accounting.accounting;Object.assign(a,{initial_budget_eur:null,configured_paper_budget_eur:800,paper_budget:{kind:'PAPER_APP_BUDGET_V1',series_id:sid,read_at:s.paper_position_accounting.observed_at,currency:'EUR',amount_eur:800,source:'OWNER_CONFIGURED_PAPER',real_money:false}});let m=fullFinance(s,nativeCache(),10000,policy);assert.equal(m.result.available,74910);assert.equal(m.spendable,74910);assert.equal(m.total,80869);s.paper_budget.amount_eur=900;m=fullFinance(s,nativeCache(),10000,policy);assert.equal(m.result.available,null);assert.equal(m.total,null);for(const patch of [{series_id:'OTHER'},{amount_eur:801},{real_money:true},{read_at:new Date(10001).toISOString()}]){const old=a.paper_budget;a.paper_budget={...old,...patch};assert.equal(fullFinance(s,nativeCache(),10000,policy),null);a.paper_budget=old;}a.spendable_cash_eur=750;assert.equal(fullFinance(s,nativeCache(),10000,policy),null);});
+
+// Open portfolio is distinct from historical closed rows and remains discoverable when data are absent.
+test('portfolio contains only open verified positions, with current net change',()=>{
+ const p=ui.paperFinanceSummary(nativeTransport(),true,purchases,nativeCache(),10000);
+ const portfolio=flatten(p).find(n=>n.className.includes('paper-finance-portfolio'));
+ const closed=flatten(p).find(n=>n.className.includes('paper-finance-closed'));
+ assert.ok(portfolio&&closed);
+ assert.equal(portfolio.children[0].txt,'Portfolio · Offene Positionen (1)');
+ assert.equal(flatten(portfolio).filter(n=>n.className==='paper-finance-position-row').length,1);
+ assert.ok(texts(portfolio).some(t=>t.includes('TEST/EUR · Offen')));
+ assert.ok(texts(portfolio).some(t=>t.includes('Unrealisiertes Nettoergebnis: +9,29')));
+ assert.ok(!texts(portfolio).some(t=>t.includes('· Geschlossen')));
+ assert.ok(!texts(closed).some(t=>t.includes('· Offen')));
+});
+test('portfolio remains clickable without original inventory, no guessed positions',()=>{
+ for(const current of [true,false]){
+  const p=ui.paperFinanceSummary(snapshot(),current,purchases,nativeCache(),10000);
+  const portfolio=flatten(p).find(n=>n.className.includes('paper-finance-portfolio'));
+  assert.equal(portfolio.tag,'details');assert.equal(portfolio.children[0].txt,'Portfolio · Offene Positionen (nicht belegt)');
+  assert.equal(flatten(portfolio).filter(n=>n.className==='paper-finance-position-row').length,0);
+ }
+});
+test('verified holdings without quotes display inventory but no net development',()=>{
+ const p=ui.paperFinanceSummary(nativeTransport(),true,purchases,null,10000);
+ const portfolio=flatten(p).find(n=>n.className.includes('paper-finance-portfolio'));
+ assert.ok(texts(portfolio).some(t=>t.includes('TEST/EUR · Offen')));
+ assert.ok(texts(portfolio).includes('Unrealisiertes Nettoergebnis: Nicht belegt'));
+});
+test('mixed ledger shows closed rows separately; negative open performance remains red',()=>{
+ const s=nativeTransport(),a=s.paper_position_accounting.accounting;
+ a.positions.closed={pair:'OTHER/EUR',buy_cost_eur:50.3,remaining_cost_eur:0,remaining_qty:0,realized_net_pnl_eur:2,cash_released_eur:52.3,trade_cloud_acked:true,position_status:'CLOSED',partial_filled:true};
+ Object.assign(a,{total_buy_cost_eur:150.9,cash_released_eur:102,realized_net_pnl_eur:1.4,available_cash_eur:751.1,spendable_cash_eur:751.1});
+ const q=nativeCache();q.rows[0].bid=1.8;
+ const p=ui.paperFinanceSummary(s,true,purchases,q,10000);
+ const portfolio=flatten(p).find(n=>n.className.includes('paper-finance-portfolio'));
+ const closed=flatten(p).find(n=>n.className.includes('paper-finance-closed'));
+ assert.ok(!texts(portfolio).some(t=>t.includes('OTHER/EUR')));
+ assert.ok(texts(closed).some(t=>t.includes('OTHER/EUR · Geschlossen')));
+ assert.ok(flatten(portfolio).some(n=>n.className==='finance-loss'&&n.txt.includes('Unrealisiertes Nettoergebnis: -')));
+});
+test('verified empty portfolio is zero, not missing',()=>{
+ const s=nativeTransport(),a=s.paper_position_accounting.accounting;
+ Object.assign(a,{positions:{},open_cost_eur:0,total_buy_cost_eur:0,cash_released_eur:0,realized_net_pnl_eur:0,available_cash_eur:800,spendable_cash_eur:800});
+ const p=ui.paperFinanceSummary(s,true,purchases,null,10000);
+ const portfolio=flatten(p).find(n=>n.className.includes('paper-finance-portfolio'));
+ assert.equal(portfolio.children[0].txt,'Portfolio · Offene Positionen (0)');
+ assert.ok(texts(portfolio).includes('Bestätigter Bestand: keine offenen Positionen.'));
+});
