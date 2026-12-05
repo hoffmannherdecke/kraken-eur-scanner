@@ -115,6 +115,19 @@ def early_cost_floor(native, state, quote, at, break_even_r):
     state["last_transition_at"] = at
     return True
 
+def structure_bid_mid_diagnostic(quote, lows):
+    """Isolated comparison at a validated decision, not an exit-price override."""
+    if not lows:
+        raise ValueError("Missing witnessed structure lows")
+    low = min(lows)
+    bid, ask = quote["bid"], quote["ask"]
+    if not 0 < bid <= ask:
+        raise ValueError("Invalid witnessed Bid/Ask")
+    mid = (bid + ask) / 2
+    return {"bid_below_trade_low": bid < low,
+            "mid_below_trade_low": mid < low,
+            "bid_only_possible_spread_exit": bid < low <= mid}
+
 
 def candle_evidence(native, index, start, at, size):
     closed = [(minute, row) for minute, (captured, row) in index.items()
@@ -145,6 +158,7 @@ def replay(native, api, fill, index, frames, profile, *, early_floor=False):
     policy = {"candidate_id":fill["candidate_id"],**profile} if profile is not None else None
     regime = None
     reason = "HORIZON_MARK"
+    structure_basis = None
     for at, row in frames:
         quote = native._quote(row,at.isoformat(),at.isoformat(),pair,QUOTE_AGE_SECONDS)
         capital += state["cost"] * (at-prior).total_seconds()/60
@@ -172,6 +186,10 @@ def replay(native, api, fill, index, frames, profile, *, early_floor=False):
                 if regime is None:
                     regime = result.get("evidence",{}).get("regime")
                 receipt = result.get("receipt")
+                if (receipt is not None and receipt["phase"] == "PAPER_EXIT"
+                        and receipt["data"].get("paper_exit_reason") == "MOMENTUM_STRUCTURE_TIME_EXIT"):
+                    structure_basis = structure_bid_mid_diagnostic(
+                        quote, [bar["low"] for bar in bars[-policy["momentum_period"]:]])
         if receipt is None and early_floor and early_cost_floor(
                 native, state, quote, at, policy["break_even_r"]):
             # This counterfactual stop is not a genuine committed event. It
@@ -207,7 +225,8 @@ def replay(native, api, fill, index, frames, profile, *, early_floor=False):
             "horizon_at_utc":horizon.isoformat(),"remaining_qty":state["qty"],
             "remaining_cost_eur":state["cost"],"last_stop_eur":state["stop"],
             "entry_cost_eur":entry_cost,"realized_net_eur":realized,"stop_updates":stops,
-            "partial_count":partials,"partial_net_eur":partial_net,"first_regime":regime},None
+            "partial_count":partials,"partial_net_eur":partial_net,"first_regime":regime,
+            "structure_price_diagnostic":structure_basis},None
 
 
 def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon):
@@ -311,6 +330,20 @@ def sensitivity_report(matched, scorer):
             "comparisons":comparisons}
 
 
+def structure_price_report(matched):
+    """Count price-basis sensitivity on real witnessed native time exits only."""
+    counts = {}
+    complete = [case for case in matched["cases"] if case["complete"] is True]
+    for name in ("P1", "P2"):
+        exits = [row["arms"][name]["structure_price_diagnostic"] for row in complete
+                 if row["arms"][name]["structure_price_diagnostic"] is not None]
+        counts[name] = {"native_structure_exits":len(exits),
+                        "possible_bid_only_spread_exits":sum(x["bid_only_possible_spread_exit"] for x in exits),
+                        "mid_confirms_structure_break":sum(x["mid_below_trade_low"] for x in exits)}
+    return {"kind":"R7_STRUCTURE_PRICE_BID_MID_DIAGNOSTIC_V1", "counts":counts,
+            "productive_execution_bid_unchanged":True, "no_mid_proxy_trades_simulated":True}
+
+
 def quality_report(matched):
     """Aggregate evidence quality without declaring undocumented writer downtime."""
     counts = {"at_most_60s":0,"over_60_to_65s":0,"over_65_to_120s":0,"over_120s":0}
@@ -374,6 +407,7 @@ def main():
     result = {"observations":matched,"economic_report":scorer["evaluate"](matched),
               "quote_quality_report":quality_report(matched),
               "early_cost_floor_sensitivity":sensitivity_report(matched,scorer),
+              "structure_price_diagnostic":structure_price_report(matched),
               "source_commit":trial["source_commit"],"native_source_blob":blob,
               "archive_sha256":hashlib.sha256(args.archive.read_bytes()).hexdigest(),
               "input_quote_tape_sha256":quote_hash}
