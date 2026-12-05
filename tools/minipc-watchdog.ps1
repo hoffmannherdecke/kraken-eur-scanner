@@ -463,7 +463,7 @@ try {
           $send=$readerProcess.StandardInput.WriteLineAsync($paperPositionReportCapture)
           if(-not $send.Wait(3000)){$accountingDiagnostic="ACCOUNTING_INPUT_TIMEOUT";throw "Accounting reader input timeout"}
           $readerProcess.StandardInput.Close()
-          if(-not $readerProcess.WaitForExit(5000)){$accountingDiagnostic="ACCOUNTING_READER_TIMEOUT";throw "Accounting reader timeout"}
+          if(-not $readerProcess.WaitForExit(35000)){$accountingDiagnostic="ACCOUNTING_READER_TIMEOUT";throw "Accounting reader timeout"}
           $rawProjection=$stdout.GetAwaiter().GetResult()
           $rawDiagnostic=$stderr.GetAwaiter().GetResult().Trim()
           if($readerProcess.ExitCode -eq 2 -and $rawDiagnostic.Length -le 100 -and $rawDiagnostic -cmatch '^ACCOUNTING_(ARGUMENT|REPORT_READ|HEARTBEAT_READ|PROJECT)_[A-Z0-9_]+$'){
