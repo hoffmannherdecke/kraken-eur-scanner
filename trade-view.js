@@ -80,6 +80,30 @@ function paperFinanceHistoryChart(points,seriesStart){
  if(partial)wrap.append(el('small','Frühere Kapitalstände vor der ersten belegten Beobachtung fehlen. Keine Rückrechnung.','paper-finance-note'));
  return wrap;
 }
+function paperFinancePositionRow(a,mark){
+ const item=el('div',undefined,'paper-finance-position-row');
+ item.append(el('strong',a.pair+' · '+(a.status==='OPEN'?'Offen':'Geschlossen')+(a.stage2Filled?' · Stage2':'')+(a.partialFilled?' · Teilverkauf':'')),el('small','Kaufkosten inkl. Kaufgebühren: '+paperFinanceEur(a.buyCostEur)),el('small','Restmenge: '+new Intl.NumberFormat('de-DE',{maximumFractionDigits:12}).format(a.remainingQty)+' · gebunden: '+paperFinanceEur(a.remainingCostEur)),el('small','Nettoverkaufserlöse nach Verkaufsgebühren: '+paperFinanceEur(a.cashReleasedEur)+' · realisiert: '+paperFinanceEur(a.realizedNetEur)));
+ if(typeof mark?.bid==='number'&&Number.isFinite(mark.bid))item.append(el('small','Aktueller Geldkurs beim Abruf: '+new Intl.NumberFormat('de-DE',{maximumSignificantDigits:9}).format(mark.bid)+' €'));
+ const net=typeof mark?.netEur==='number'&&Number.isFinite(mark.netEur)?mark.netEur:null;
+ item.append(el('small','Netto-Positionswert: '+(a.status==='CLOSED'?paperFinanceEur(0):paperFinanceEur(net))));
+ if(a.status==='OPEN'){
+  const diff=net!==null&&a.remainingCostEur>0?net-a.remainingCostEur:null;
+  const cents=diff===null?null:Math.sign(diff)*Math.round(Math.abs(diff)*100);
+  const pct=Number.isSafeInteger(cents)?diff/a.remainingCostEur*100:null;
+  item.append(el('strong','Unrealisiertes Nettoergebnis: '+paperFinanceSigned(cents)+(Number.isSafeInteger(cents)?' ('+paperFinancePercent(pct)+')':''),paperFinanceTone(cents).trim()));
+ }
+ return item;
+}
+function paperFinancePortfolio(m,current){
+ const positions=el('details',undefined,'paper-finance-details paper-finance-positions paper-finance-portfolio');
+ positions.append(el('summary','Portfolio · Offene Positionen ('+(m?m.ledger.openCount:'nicht belegt')+')'));
+ if(!m){positions.append(el('p',current?'Aktueller Originalbestand noch nicht belegt. Keine Ableitung aus Kauf- oder Verkaufsbelegen.':'Letzter Abruf nicht aktuell. Aktueller Portfolio-Bestand nicht belegt.'));return positions;}
+ if(!m.ledger.openCount){positions.append(el('p','Bestätigter Bestand: keine offenen Positionen.'));return positions;}
+ const marks=new Map(m.marks.map(x=>[x.candidateId,x]));
+ for(const a of m.ledger.positionRows)if(a.status==='OPEN')positions.append(paperFinancePositionRow(a,marks.get(a.candidateId)));
+ positions.append(el('small','Originalbestand: '+time(m.observedAt)+(m.quoteAt?' · Kraken-Geldkurse: '+time(m.quoteAt):' · Aktuelle Nettobewertung nicht belegt'),'paper-finance-note'));
+ return positions;
+}
 function paperFinanceSummary(v,current,finance=paperFinanceModel(v),cache=typeof quotesLast==='undefined'?null:quotesLast,now=Date.now()){
  const m=paperFinancePositionModel(v,current,cache,now),r=m?.result;
  const budget=typeof readPaperBudgetCents==='function'?readPaperBudgetCents(v):null;
@@ -110,7 +134,7 @@ function paperFinanceSummary(v,current,finance=paperFinanceModel(v),cache=typeof
   ['Frei verfügbares Kapital',eur(m?.spendable),null],
   ['Aktueller Positionswert (netto)',eur(m?.netValue),null]
  ]);
- p.append(primary,paperFinanceHistoryChart(m?.history,v?.series?.[0]?.started_at));
+ p.append(primary,paperFinanceHistoryChart(m?.history,v?.series?.[0]?.started_at),paperFinancePortfolio(m,current));
  const extra=el('div',undefined,'paper-finance-additional');
  extra.append(el('h4','Weitere Finanzkennzahlen'),appendRows(el('div',undefined,'paper-finance-unknown paper-finance-summary-grid'),[
   ['Aktuell gebundenes Kapital',eur(r?.bound),null],['Nettoverkaufserlöse',eur(m?.ledger.netProceeds),null],
@@ -125,18 +149,12 @@ function paperFinanceSummary(v,current,finance=paperFinanceModel(v),cache=typeof
  if(m)info.append(el('small','Originalbestand: '+time(m.observedAt)),el('small',m.quoteAt?'Kraken-Geldkurse beim Abruf: '+time(m.quoteAt):m.ledger.openCount===0?'Keine offenen Positionen':'Vollständige aktuelle Geldkurse fehlen'));
  p.append(info);
  if(m){
-  const positions=el('details',undefined,'paper-finance-details paper-finance-positions');
-  positions.append(el('summary','Positionen · Restmengen und abgeschlossene Vorgänge'));
-  if(!m.ledger.positionRows.length)positions.append(el('p','Bestätigter leerer Positionsbestand.'));
-  const marks=new Map(m.marks.map(x=>[x.candidateId,x]));
-  for(const a of m.ledger.positionRows){
-   const item=el('div',undefined,'paper-finance-position-row'),mark=marks.get(a.candidateId);
-   item.append(el('strong',a.pair+' · '+(a.status==='OPEN'?'Offen':'Geschlossen')+(a.stage2Filled?' · Stage2':'')+(a.partialFilled?' · Teilverkauf':'')),el('small','Kaufkosten inkl. Kaufgebühren: '+paperFinanceEur(a.buyCostEur)),el('small','Restmenge: '+new Intl.NumberFormat('de-DE',{maximumFractionDigits:12}).format(a.remainingQty)+' · gebunden: '+paperFinanceEur(a.remainingCostEur)),el('small','Nettoverkaufserlöse nach Verkaufsgebühren: '+paperFinanceEur(a.cashReleasedEur)+' · realisiert: '+paperFinanceEur(a.realizedNetEur)));
-   if(typeof mark?.bid==='number'&&Number.isFinite(mark.bid))item.append(el('small','Aktueller Geldkurs beim Abruf: '+new Intl.NumberFormat('de-DE',{maximumSignificantDigits:9}).format(mark.bid)+' €'));
-   item.append(el('small','Netto-Positionswert: '+(a.status==='CLOSED'?paperFinanceEur(0):typeof mark?.netEur==='number'?paperFinanceEur(mark.netEur):'Nicht belegt')));
-   positions.append(item);
-  }
-  p.append(positions,el('small','Positionsbewertung zum Kraken-Geldkurs; Ausstiegsgebühr und Slippage nur aus belegter Paper-Kostenregel. Keine echten Orders.','paper-finance-note'));
+  const dateNote=el('small','Positionsbewertung zum Kraken-Geldkurs; Ausstiegsgebühr und Slippage nur aus belegter Paper-Kostenregel. Keine echten Orders.','paper-finance-note');
+  const closed=el('details',undefined,'paper-finance-details paper-finance-closed');
+  closed.append(el('summary','Abgeschlossene Positionen · Detailnachweise ('+m.ledger.closedCount+')'));
+  if(!m.ledger.closedCount)closed.append(el('p','Keine abgeschlossenen Positionen im bestätigten Bestand.'));
+  for(const a of m.ledger.positionRows)if(a.status==='CLOSED')closed.append(paperFinancePositionRow(a,null));
+  p.append(closed,dateNote);
  }else p.append(el('small','Kauf-/Verkaufsbelege allein belegen keinen vollständigen Originalbestand. Fehlende Werte sind keine Nullwerte.','paper-finance-note'));
  const detailBox=el('details',undefined,'paper-finance-details paper-finance-purchases');detailBox.append(el('summary','Kaufbelege und Budgetgrundlage'));
  if(budget===null)detailBox.append(el('small','Budgetkonfiguration fehlt oder ist ungültig'));
@@ -168,7 +186,7 @@ function paperFinanceRefreshVisible(){
   const signature=JSON.stringify([m?.observedAt,m?.quoteAt,m?.result,m?.netValue,m?.total,current]);
   if(signature===s.signature)continue;
   const replacement=paperFinanceSummary(s.v,current,s.finance);replacement.id=n.id;
-  const detailKind=d=>d.classList.contains('paper-finance-positions')?'positions':'purchases';
+  const detailKind=d=>d.classList.contains('paper-finance-positions')?'positions':d.classList.contains('paper-finance-closed')?'closed':'purchases';
   const open=new Map([...n.querySelectorAll('.paper-finance-details')].map(d=>[detailKind(d),d.open]));
   for(const d of replacement.querySelectorAll('.paper-finance-details'))d.open=!!open.get(detailKind(d));
   n.replaceWith(replacement);
@@ -185,10 +203,13 @@ function paperTradeReceiptCard(d,finance=null,current=true){
 }
 function renderTrade(v,current=true){
  const m=tradeViewModel(v,current),finance=paperFinanceModel(v);
- if(!m.available){put('trade-info',panel(el('h3','Historische Handelsbelege nicht verfügbar','warn'),el('p','Keine vollständige Datenbasis für 180 Tage und Seriengesamtzahlen. Keine Null-Aussage.')),paperFinanceSummary(v,current,finance),...economicPanels(v,current),...opportunityPanels(v,current));return;}
+ const portfolioOpen=!!document.querySelector('#trade-info .paper-finance-positions[open]');
+ const summary=paperFinanceSummary(v,current,finance);
+ if(portfolioOpen)summary.querySelector('.paper-finance-positions').open=true;
+ if(!m.available){put('trade-info',panel(el('h3','Historische Handelsbelege nicht verfügbar','warn'),el('p','Keine vollständige Datenbasis für 180 Tage und Seriengesamtzahlen. Keine Null-Aussage.')),summary,...economicPanels(v,current),...opportunityPanels(v,current));return;}
  const metrics=el('div',undefined,'metrics');
  metrics.append(metric(m.fillCount,'Paper-Einstiege · 180 Tage'),metric(m.exitCount,'Paper-Abschlüsse · 180 Tage'),metric(m.entryTotal,'Einstiege seit Serienbeginn'),metric(m.exitTotal,'Abschlüsse seit Serienbeginn'));
- const cards=[panel(el('h3',m.current?'Handelsbelege der aktiven Serie':'Letzter erfolgreicher Abruf',m.current?'blue':'warn'),el('p','Zeitraum: letzte 180 Tage · '+time(m.windowStart)+' bis '+time(m.readAt)),el('small','Serie: '+m.series),el('small','Alle Werte betreffen simulierten Handel.')),metrics,paperFinanceSummary(v,current,finance)];
+ const cards=[panel(el('h3',m.current?'Handelsbelege der aktiven Serie':'Letzter erfolgreicher Abruf',m.current?'blue':'warn'),el('p','Zeitraum: letzte 180 Tage · '+time(m.windowStart)+' bis '+time(m.readAt)),el('small','Serie: '+m.series),el('small','Alle Werte betreffen simulierten Handel.')),metrics,summary];
  cards.push(el('h2','Handelsereignisse · letzte 180 Tage'));
  if(m.events.length)cards.push(...m.events.map(d=>paperTradeReceiptCard(d,finance,current)));else cards.push(panel(el('p','Keine entsprechenden Cloud-Belege in den letzten 180 Tagen.','muted')));
  cards.push(panel(el('small','Eigenständige Handelsereignisse der aktiven Serie; nicht auf 30 Kandidaten begrenzt. Noch nicht synchronisierte Vorgänge fehlen.')));
