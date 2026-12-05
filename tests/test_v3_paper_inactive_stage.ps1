@@ -390,6 +390,20 @@ if($HandoffTimeoutOnly){
   if((Wait-V3RoutineMarker $share $resumeReady 1 $null $verifiedResume).release_id -cne $id){
    throw 'Bound pre-CAS wait failed'
   }
+  # The same verified waiter also receives the exact Restore response
+  # without relaxing the forward/no-replay checks or editing original HOLDs.
+  $verifiedResume.ready_leaf=$restoreReady
+  if((Wait-V3RoutineMarker $share $restoreReady 1 $null $verifiedResume).release_id -cne $id -or
+     [IO.File]::ReadAllText($holdPath) -cne $legacyBytes){throw 'Bound Restore wait failed'}
+  $hold=''
+  try{$null=Wait-V3RoutineMarker $share $restoreReady 1}catch{$hold=$_.Exception.Message}
+  if($hold -cne 'V3_ROUTINE_PEER_HOLD_NO_REPLAY'){throw 'Unverified Restore accepted a HOLD'}
+  [IO.File]::WriteAllText($holdPath,($legacyBytes+' '))
+  $hold=''
+  try{$null=Wait-V3RoutineMarker $share $restoreReady 1 $null $verifiedResume}catch{$hold=$_.Exception.Message}
+  if($hold -cne 'V3_ROUTINE_PEER_HOLD_NO_REPLAY'){throw 'Changed Restore HOLD accepted'}
+  [IO.File]::WriteAllText($holdPath,$legacyBytes)
+  $verifiedResume.ready_leaf=$resumeReady
   $requestLeaf=$resumeReady -creplace '[.]ready[.]json$','.request.json'
   $requestBytes=[Text.Encoding]::UTF8.GetBytes('{"kind":"PRECAS_NOTEBOOK_REQUEST_FIXTURE"}')
   [IO.File]::WriteAllBytes((Join-Path $share $requestLeaf),$requestBytes)
@@ -447,6 +461,20 @@ if($HandoffTimeoutOnly){
   $hold=''
   try{$null=Wait-V3RoutineMarker $share $restoreReady 1 $resolution}catch{$hold=$_.Exception.Message}
   if($hold -cne 'V3_ROUTINE_PEER_HOLD_NO_REPLAY'){throw 'Different STOP receipt bypassed the HOLD'}
+  # A selected plain Restore request can be processed by reviewed repair
+  # code, with the original commit still binding the CMS and artifact set.
+  $restoreRequest=$restoreReady -creplace '[.]ready[.]json$','.request.json'
+  $rawRequest=ConvertTo-V3RoutineBytes @{release_id=$id;release_commit=$commit;mode='PaperSameSeriesRestore';plan_sha256=('a'*64)}
+  [IO.File]::WriteAllBytes((Join-Path $share $restoreRequest),$rawRequest)
+  $current.request_leaf=$restoreRequest
+  $current.request_sha256=Get-V3ReleaseSha256 $rawRequest
+  $selected=Get-V3RoutineSelectedNotebookRelease ([pscustomobject]$current) $fixture ('e'*40) -IncludeRebindRecovery
+  if(-not $selected.precas_restore -or $selected.id -cne $id -or $selected.commit -cne $commit){
+   throw 'Restore repair lost original operation identity'
+  }
+  $hold=''
+  try{$null=Get-V3RoutineSelectedNotebookRelease ([pscustomobject]$current) $fixture ('e'*40)}catch{$hold=$_.Exception.Message}
+  if($hold -cne 'V3_CURRENT_OPERATION_NOTEBOOK_COMMIT_HOLD'){throw 'Unreviewed Restore source accepted'}
   'R7_HANDOFF_TIMEOUT_PENDING_REQUEST_PASS'
  }finally{Remove-Item -LiteralPath $fixture -Recurse -Force}
  return
