@@ -113,8 +113,6 @@ def retain_completed_quotes(adapter, augmented, grouped, acked, matched, output,
         raise ValueError("Incomplete observation retention outside bounds")
     if type(minimum) is not int or not 72 <= minimum <= 720 or type(maximum) is not int or not 1 <= maximum <= 4096:
         raise ValueError("Paper research retention outside bounds")
-    if len(list(output.glob("R7-Wirkungsfall-*.json"))) >= maximum:
-        return
     eligible = {}
     for case in matched["cases"]:
         cid = case["case_id"]
@@ -142,8 +140,10 @@ def retain_completed_quotes(adapter, augmented, grouped, acked, matched, output,
                 evidence[cid].append((Path(member.filename).name, raw))
     available = maximum - len(list(output.glob("R7-Wirkungsfall-*.json")))
     for cid, files in evidence.items():
-        if not files or available <= 0:
+        if not files:
             continue
+        if available <= 0:
+            raise OSError("Economic archive case capacity reached; originals retained")
         case = eligible[cid]
         # Preserve the verified original bytes before releasing local capture space.
         # Keep journal identities and the exact ACK and relevant native candles.
@@ -174,7 +174,7 @@ def retain_completed_quotes(adapter, augmented, grouped, acked, matched, output,
             saved.writestr(zipfile.ZipInfo("manifest.json"),adapter["encode"](manifest),compress_type=zipfile.ZIP_DEFLATED)
         original_bytes = buffer.getvalue()
         if len(original_bytes) > 32 * 1024 * 1024:
-            continue  # never discard originals on a capacity failure
+            raise OSError("Economic original archive capacity reached; originals retained")
         original_digest = hashlib.sha256(original_bytes).hexdigest()
         original_path = output / f"R7-Originalfall-{original_digest}.zip"
         compact = adapter["encode"]({"kind":"R7_PAPER_WIRKUNGSFALL_V1","series_id":series,
@@ -184,7 +184,7 @@ def retain_completed_quotes(adapter, augmented, grouped, acked, matched, output,
                     "horizon_cases": {str(h): next((c for c in r["observations"]["cases"] if c["case_id"] == cid),None)
                                       for h,r in (horizon_results or {}).items()}})
         if len(compact) > 524288:
-            continue
+            raise OSError("Economic compact report capacity reached; originals retained")
         key = hashlib.sha256(compact).hexdigest()
         path = output / f"R7-Wirkungsfall-{key}.json"
         publish_report(original_path,original_bytes)
@@ -223,6 +223,9 @@ def actual_case_economics(native, adapter, rows, acked, quotes):
                     key=lambda item:(adapter["instant"](item[1]["known_at_utc"]),order[item[1]["phase"]]))
     if not trades or trades[0][1]["phase"] != "PAPER_FILL":
         return None
+    phases = [row["phase"] for _,row in trades]
+    if len(set(phases)) != len(phases) or phases != sorted(phases,key=order.get):
+        return {"status":"INCOMPLETE_ORIGINAL_TRADE_EVIDENCE"}
     if any(eid not in acked for eid,_ in trades):
         return {"status":"PENDING_TRADE_ACK"}
     at = adapter["instant"](trades[0][1]["known_at_utc"])
