@@ -22,7 +22,7 @@ from paper_evaluator.v3_paper_minipc_one_candidate_v1 import (
 )
 from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence
 from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import (
-    capture_public_1m,assemble,early_path_coverage,PublicOHLCDeferred,
+    capture_public_1m,assemble,early_path_coverage,PublicOHLCDeferred,CaptureReadBudgetExceeded,
 )
 from paper_evaluator.v3_paper_minipc_followup_v1 import record_horizon
 from paper_evaluator.v3_paper_missed_opportunity_followup_v1 import followup_no_buy
@@ -288,9 +288,10 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
                             candidate_id=cid,snapshot=evidence,now_at_utc=now_at)
     # Build verified archive ONCE for both original lifecycle and the later
     # P1 structural base. A new bar cannot be inferred from a late download.
+    assembly_deadline=time.monotonic()+10.0
     capture_path=assemble(snapshots=capture_dir,pair=pair,
         entry_at_utc=origin["event_time_utc"],observed_at_utc=clock_now(),
-        max_live_capture_lag_minutes=15)
+        max_live_capture_lag_minutes=15,deadline=assembly_deadline)
     # Existing original MODEL_RESPONSE is authoritative for setup lane.
     # Neither caller-created candidate.setup_lane nor keyword reason codes
     # are acceptable evidence that the original model decided EXTENDED.
@@ -348,7 +349,7 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
             research_path=assemble(
                 snapshots=capture_dir,pair=pair,
                 entry_at_utc=history_start,observed_at_utc=observed,
-                max_live_capture_lag_minutes=15)
+                max_live_capture_lag_minutes=15,deadline=assembly_deadline)
             witnessed=witnessed_15m_from_existing_1m_path(
                 research_path,pair=pair,observed_at_utc=observed)
             prior_closed=[bar for bar in witnessed
@@ -1336,7 +1337,7 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
                 capture_dir=capture_dir,clock_now=clock_now,capture=effective_capture,
                 fetch=fetch,ticker=ticker,
                 _released_tick_capability=_RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK)
-        except RecentCaptureCapacityExceeded:
+        except (RecentCaptureCapacityExceeded, CaptureReadBudgetExceeded):
             return {"status":"FOLLOWUP_RECENT_CAPTURE_CAPACITY_DEFERRED",
                     "candidate_id":candidate["candidate_id"],"paper_only":True,
                     "orders":False,"real_money_actions":False,"model_http_calls":0}
