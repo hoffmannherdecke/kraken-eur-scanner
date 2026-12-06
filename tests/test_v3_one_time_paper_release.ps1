@@ -2026,6 +2026,9 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
 
 # Recovered transient readback exit: exact terminal bytes, no actual host task.
 & {
+ # Match the real routine operator: load the existing signed same-series helpers
+ # in this isolated scope before extracting the restart guards.
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
  $tokens=$null;$errors=$null
  $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'tools/v3-one-time-release.ps1'),[ref]$tokens,[ref]$errors)
  Need ($errors.Count -eq 0) 'RECOVERED_RESTART_PARSE_FAILURE'
