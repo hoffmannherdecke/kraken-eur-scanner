@@ -108,6 +108,19 @@ class LedgerLifecycle(unittest.TestCase):
             self.assertEqual(len(calls), 1)
         self.assertEqual(len(list(self.c.glob("*.json"))), 4)
 
+    def test_recent_capture_deadline_applies_even_to_historical_files(self):
+        import os
+        for i in range(3):
+            p = self.c / (str(i)+".json")
+            p.write_text("old")
+            old=(self.when-timedelta(days=2)).timestamp()
+            os.utime(p,(old,old))
+        elapsed=iter([0,1,2,3])
+        with self.assertRaisesRegex(pos.RecentCaptureCapacityExceeded, "time budget"):
+            pos._recent_capture_index(self.c,self.clock(),deadline=1,
+                                      monotonic=lambda:next(elapsed))
+        self.assertEqual(len(list(self.c.glob("*.json"))),3)
+
     def test_recent_capture_capacity_remains_enforced(self):
         import os
         from unittest.mock import patch
