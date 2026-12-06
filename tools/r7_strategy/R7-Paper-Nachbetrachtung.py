@@ -14,6 +14,7 @@ import tempfile
 import zipfile
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+from itertools import chain
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -215,6 +216,151 @@ def publish_report(path, raw):
         temp.unlink(missing_ok=True)
 
 
+def _original_files(journal, ack_file, capture):
+    files = {"ack.json": ack_file}
+    for group, directory in (("journal", journal), ("capture_dir", capture)):
+        if not directory.is_dir() or directory.is_symlink():
+            raise ValueError(f"Invalid original directory: {group}")
+        files.update((f"{group}/{path.name}", path) for path in sorted(directory.iterdir()))
+    if any(path.is_symlink() or not path.is_file() for path in files.values()):
+        raise ValueError("Regular original files required")
+    return files
+
+
+def _original_digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _original_partition(output, entries):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, raw in entries.items():
+            archive.writestr(zipfile.ZipInfo(name), raw, compress_type=zipfile.ZIP_DEFLATED)
+    raw = buffer.getvalue()
+    digest = _original_digest(raw)
+    path = output / f"R7-Originalbestand-{digest}.zip"
+    if path.exists():
+        if path.is_symlink() or path.read_bytes() != raw:
+            raise ValueError("Existing original partition differs from expected bytes")
+    else:
+        publish_report(path, raw)
+    return {"sha256": digest, "files": {name: _original_digest(raw) for name, raw in entries.items()}}
+
+
+def archive_original_inventory(journal, ack_file, capture, output):
+    """Publish a byte-exact, partitioned checkpoint on the existing archive target."""
+    files = _original_files(journal, ack_file, capture)
+    target = output.resolve(strict=True)
+    if not target.is_dir() or any(target == p or p in target.parents or target in p.parents
+                                  for p in (journal.resolve(), capture.resolve(), ack_file.resolve())):
+        raise ValueError("Separate archive directory required")
+    parts, entries, size = [], {}, 0
+    limit = 16 * 1024 * 1024
+    for name, path in files.items():
+        with path.open("rb") as handle:
+            raw = handle.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError(f"Original exceeds archive member limit: {name}")
+        if entries and (size + len(raw) > limit or len(entries) == 128):
+            parts.append(_original_partition(target, entries))
+            entries, size = {}, 0
+        entries[name] = raw
+        size += len(raw)
+    parts.append(_original_partition(target, entries))
+    if _original_files(journal, ack_file, capture) != files or any(
+        _original_digest(files[name].read_bytes()) != digest
+        for part in parts for name, digest in part["files"].items()
+    ):
+        raise RuntimeError("Original inventory changed while archiving")
+    manifest = components("R7-Paper-Beobachtung.py")["encode"]({
+        "kind": "R7_ORIGINALBESTAND_V1", "parts": parts,
+    })
+    path = target / f"R7-Originalbestand-{_original_digest(manifest)}.json"
+    publish_report(path, manifest)
+    return path
+
+
+def restore_original_inventory(manifest, destination):
+    """Verify every original before publishing an isolated restored directory."""
+    raw = manifest.read_bytes()
+    if manifest.name != f"R7-Originalbestand-{_original_digest(raw)}.json":
+        raise ValueError("Original inventory manifest digest mismatch")
+    inventory = json.loads(raw)
+    if inventory["kind"] != "R7_ORIGINALBESTAND_V1":
+        raise ValueError("Unsupported original inventory manifest")
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(destination)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
+        stage = Path(temp) / "restored"
+        (stage / "journal").mkdir(parents=True)
+        (stage / "capture_dir").mkdir()
+        names = set()
+        for part in inventory["parts"]:
+            digest = part["sha256"]
+            if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+                raise ValueError("Invalid original partition digest")
+            path = manifest.with_name(f"R7-Originalbestand-{digest}.zip")
+            if path.is_symlink() or path.stat().st_size > 32 * 1024 * 1024:
+                raise ValueError("Invalid original partition file")
+            raw = path.read_bytes()
+            if _original_digest(raw) != digest:
+                raise ValueError("Original partition digest mismatch")
+            expected = part["files"]
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                if len(expected) > 128 or sorted(archive.namelist()) != sorted(expected):
+                    raise ValueError("Original partition inventory mismatch")
+                for name, checksum in expected.items():
+                    group, separator, leaf = name.partition("/")
+                    member = archive.getinfo(name)
+                    if (name in names or member.file_size > 16 * 1024 * 1024 or
+                            (name != "ack.json" and (group not in {"journal", "capture_dir"}
+                             or not separator or not leaf or leaf.endswith((".", " "))
+                             or any(ch in leaf for ch in "/\\:")))):
+                        raise ValueError("Invalid original inventory member")
+                    data = archive.read(member)
+                    if _original_digest(data) != checksum:
+                        raise ValueError("Original member digest mismatch")
+                    with (stage / name).open("xb") as handle:
+                        handle.write(data)
+                    names.add(name)
+        if "ack.json" not in names:
+            raise ValueError("Original ACK missing")
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(destination)
+        stage.rename(destination)
+
+
+def retained_quote_blobs(adapter, output, series, candidates):
+    """Recover original quotes through the existing Mistral case reports."""
+    for index, report in enumerate(sorted(output.glob("R7-Wirkungsfall-*.json")), 1):
+        if index > 4096 or report.is_symlink() or report.stat().st_size > 524288:
+            raise ValueError("Invalid retained case report inventory")
+        raw = report.read_bytes()
+        if report.name != f"R7-Wirkungsfall-{hashlib.sha256(raw).hexdigest()}.json":
+            raise ValueError("Retained case report digest mismatch")
+        case = json.loads(raw)
+        if case["kind"] != "R7_PAPER_WIRKUNGSFALL_V1":
+            raise ValueError("Invalid retained case report kind")
+        cid = case["case"]["case_id"]
+        if case["series_id"] != series or cid not in candidates:
+            continue
+        digest = case["original_archive_sha256"]
+        if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+            raise ValueError("Invalid retained archive digest")
+        path = output / f"R7-Originalfall-{digest}.zip"
+        if path.is_symlink() or path.stat().st_size > 32 * 1024 * 1024:
+            raise ValueError("Invalid retained archive file")
+        original = path.read_bytes()
+        if hashlib.sha256(original).hexdigest() != digest:
+            raise ValueError("Retained archive digest mismatch")
+        blobs = list(adapter["archived_quote_blobs"](io.BytesIO(original)))
+        if sorted(key for key, _ in blobs) != sorted(case["retired_quote_sha256"]):
+            raise ValueError("Retained quote inventory mismatch")
+        if any(json.loads(raw)["candidate_id"] != cid for _, raw in blobs):
+            raise ValueError("Retained quote candidate mismatch")
+        yield from blobs
+
+
 def candidate_windows(adapter, rows, bars, conflicts=None):
     """Candidate-source price progression, not an executable or simulated fill."""
     seen = [row for _,row in rows if row["phase"] == "SCANNER_CAPTURE" and row["result"] == "SEEN"]
@@ -334,7 +480,10 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
                      for pair, minutes in manifest["conflicting_original_candles"].items()}
         series = manifest["runtime"]["series_id"]
         if observation_dir.resolve() == snapshot_dir.resolve():
-            tape = adapter["archived_quote_tape"](augmented,series)
+            tape = adapter["_quote_records"](chain(
+                adapter["archived_quote_blobs"](augmented),
+                retained_quote_blobs(adapter, output, series, grouped),
+            ), series)
         else:
             tape = adapter["quote_tape"](observation_dir,series)
         tapes = tape["candidates"]
@@ -414,6 +563,22 @@ def native_from(root,trial):
 
 
 def main():
+    if sys.argv[1:2] == ["inventory"]:
+        parser = argparse.ArgumentParser(description="Archive or restore an isolated R7 original inventory")
+        commands = parser.add_subparsers(dest="action", required=True)
+        archive = commands.add_parser("archive")
+        for name in ("journal", "ack", "capture", "archive_dir"):
+            archive.add_argument(name, type=Path)
+        restore = commands.add_parser("restore")
+        restore.add_argument("manifest", type=Path)
+        restore.add_argument("destination", type=Path)
+        args = parser.parse_args(sys.argv[2:])
+        if args.action == "archive":
+            print(archive_original_inventory(args.journal, args.ack, args.capture, args.archive_dir))
+        else:
+            restore_original_inventory(args.manifest, args.destination)
+            print(args.destination)
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive",type=Path)
     parser.add_argument("observations",type=Path)

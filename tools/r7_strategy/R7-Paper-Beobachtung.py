@@ -110,7 +110,7 @@ def quote_tape(directory, series_id, *, native_capture=False):
     return _quote_records(((p.stem,p.read_bytes()) for p in sorted(directory.glob(pattern))),series_id)
 
 
-def archived_quote_tape(archive, series_id):
+def archived_quote_blobs(archive):
     with zipfile.ZipFile(archive) as original:
         members = [m for m in original.infolist() if m.filename.replace(chr(92),"/").startswith("quotes/")]
         manifest = json.loads(original.read("manifest.json"))
@@ -119,7 +119,12 @@ def archived_quote_tape(archive, series_id):
                 or any(m.file_size > 4096 or
                        re.fullmatch(r"quotes/[a-f0-9]{64}\.quote",m.filename) is None for m in members)):
             raise ValueError("Archived quote inventory or capacity invalid")
-        return _quote_records(((Path(m.filename).stem,original.read(m)) for m in members),series_id)
+        for member in members:
+            yield Path(member.filename).stem, original.read(member)
+
+
+def archived_quote_tape(archive, series_id):
+    return _quote_records(archived_quote_blobs(archive), series_id)
 
 
 def augment(old, source, out):

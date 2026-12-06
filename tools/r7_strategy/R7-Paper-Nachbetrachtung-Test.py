@@ -69,6 +69,54 @@ def main():
                        observed,scenario.snapshots,root,30)
         direct = hook["evaluate_native_aftercare"](*direct_args)
         assert direct == report
+        inventory_archive = root / "inventory-archive"
+        inventory_archive.mkdir()
+        source = (scenario.journal, scenario.ack, scenario.snapshots)
+        original_files = {name: path.read_bytes() for name, path in hook["_original_files"](*source).items()}
+        namespace = hook["archive_original_inventory"].__globals__
+        publish = namespace["publish_report"]
+
+        def fail_manifest(path, raw):
+            if path.suffix == ".json":
+                raise OSError("simulated manifest publication failure")
+            publish(path, raw)
+
+        namespace["publish_report"] = fail_manifest
+        try:
+            hook["archive_original_inventory"](*source, inventory_archive)
+        except OSError as exc:
+            assert str(exc) == "simulated manifest publication failure"
+        else:
+            raise AssertionError("Incomplete inventory publication accepted")
+        finally:
+            namespace["publish_report"] = publish
+        assert not list(inventory_archive.glob("*.json"))
+        assert original_files == {name: path.read_bytes() for name, path in hook["_original_files"](*source).items()}
+        inventory_manifest = hook["archive_original_inventory"](*source, inventory_archive)
+        assert hook["archive_original_inventory"](*source, inventory_archive) == inventory_manifest
+        restored = root / "restored"
+        hook["restore_original_inventory"](inventory_manifest, restored)
+        recovered = (restored / "journal", restored / "ack.json", restored / "capture_dir")
+        originals = hook["_original_files"](*source)
+        restored_files = hook["_original_files"](*recovered)
+        assert originals.keys() == restored_files.keys()
+        assert all(path.read_bytes() == restored_files[name].read_bytes() for name, path in originals.items())
+        baseline = native.position_inventory(source[0], series, source[1])
+        recovered_inventory = native.position_inventory(recovered[0], series, recovered[1])
+        assert recovered_inventory == baseline
+        assert native.financial_snapshot(recovered_inventory, 500) == native.financial_snapshot(baseline, 500)
+        recovered_args = (native, trial, manifest["runtime"], *recovered[:2], observed, recovered[2], root, 30)
+        assert hook["evaluate_native_aftercare"](*recovered_args) == report
+        partition = next(inventory_archive.glob("*.zip"))
+        partition.write_bytes(partition.read_bytes() + b"corrupt")
+        refused = root / "refused"
+        try:
+            hook["restore_original_inventory"](inventory_manifest, refused)
+        except ValueError as exc:
+            assert str(exc) == "Original partition digest mismatch"
+        else:
+            raise AssertionError("Restore accepted corrupted inventory partition")
+        assert not refused.exists()
         doc = json.loads(report.read_bytes())
         assert doc["verified_supplemental_snapshots"] > 0
         assert doc["economic_report"]["complete_cases"] == 1,doc["observations"]
@@ -147,6 +195,8 @@ def main():
         finally:
             namespace["publish_report"] = original_publish
         assert quote_path.read_bytes() == quote
+        replay_args = (native, trial, archive, capture_dir, capture_dir, root, 30)
+        before_retirement = json.loads(hook["evaluate_aftercare"](*replay_args).read_bytes())
         hook["retain_completed_quotes"](*args)
         assert not quote_path.exists()
         case_report = json.loads(next(root.glob("R7-Wirkungsfall-*.json")).read_bytes())
@@ -156,6 +206,18 @@ def main():
             assert archived.read("quotes/"+quote_name) == quote
             assert archived.read("ack.json") == ack_bytes
             assert json.loads(archived.read("journal/"+terminal_id+".json")) == terminal
+        after_retirement = json.loads(hook["evaluate_aftercare"](*replay_args).read_bytes())
+        assert after_retirement == before_retirement
+        saved = original_path.read_bytes()
+        original_path.write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
+        try:
+            hook["evaluate_aftercare"](*replay_args)
+        except ValueError as exc:
+            assert str(exc) == "Retained archive digest mismatch"
+        else:
+            raise AssertionError("Replay accepted corrupted original archive")
+        finally:
+            original_path.write_bytes(saved)
         quote_path.write_bytes(quote)
         capped = (*args[:-2],{"minimum_hours":72,"maximum_case_reports":1},args[-1])
         try:
