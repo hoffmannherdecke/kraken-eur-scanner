@@ -3267,7 +3267,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         # Rotate past an unfinished candidate without replaying its
                         # model or changing its immutable journal.
                         checked[cid] = time.monotonic()
-                        if status == "FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE":
+                        if status in ("FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE", "FOLLOWUP_RECENT_CAPTURE_CAPACITY_DEFERRED"):
                             first_cycle_failure = first_cycle_failure or status
                             cycle_status = status
                         elif deferred:
@@ -3295,7 +3295,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     work_progress["authorized_cycle_completed_at_utc"] = _originalhost_wall_clock_utc().isoformat()
                     # Keep the existing operating levels: a position/followup
                     # restriction is not evidence of a broken scanner.
-                    publish("DEGRADED_FOLLOWUP_SOURCE" if position_restricted or cycle_status == "FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE" else
+                    publish("DEGRADED_FOLLOWUP_SOURCE" if position_restricted or cycle_status in ("FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE", "FOLLOWUP_RECENT_CAPTURE_CAPACITY_DEFERRED") else
                             "HEALTHY" if scanner_ready else "DEGRADED_SCANNER_INPUT", cycle_status,
                             failure_detail={"kind": "V3_CYCLE_RESTRICTION_V1",
                                             "reported_code": first_cycle_failure or cycle_status}
