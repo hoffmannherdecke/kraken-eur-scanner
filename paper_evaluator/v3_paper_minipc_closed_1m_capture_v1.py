@@ -5,7 +5,7 @@ only closed 1m bars in a compact, append-only snapshot. Not a new scanner, not
 a full market archive, not a scheduler. V2R4 and H3/H6 unchanged.
 """
 from __future__ import annotations
-import hashlib,json,os,urllib.parse,urllib.request
+import hashlib,json,os,time,urllib.parse,urllib.request
 from datetime import datetime,timezone,timedelta
 from pathlib import Path
 from typing import Any
@@ -16,6 +16,10 @@ import urllib.error,socket
 
 class PublicOHLCDeferred(RuntimeError):
     """Only a transient public source outage or unavailable recent bars, never disk/identity."""
+
+
+class CaptureReadBudgetExceeded(RuntimeError):
+    """Optional evidence scan exhausted its time budget; no partial proof."""
 
 
 def timestamp(x:str)->datetime:
@@ -125,7 +129,8 @@ def capture_public_1m(*,pair:str,altname:str,outdir:Path,
             "observed_at_utc":started.isoformat(),"captured_at_utc":received.isoformat()}
 
 def assemble(*,snapshots:Path,pair:str,entry_at_utc:str,
-             observed_at_utc:str,max_live_capture_lag_minutes:int=15)->dict[str,Any]:
+             observed_at_utc:str,max_live_capture_lag_minutes:int=15,
+             deadline:float|None=None,monotonic=time.monotonic)->dict[str,Any]:
     if not snapshots.is_dir() or snapshots.is_symlink():
         raise ValueError("capture folder missing or symlink")
     if type(max_live_capture_lag_minutes) is not int or not 1<=max_live_capture_lag_minutes<=60:
@@ -134,7 +139,18 @@ def assemble(*,snapshots:Path,pair:str,entry_at_utc:str,
     # actually archived capture: only witnessed snapshots count.
     entry=timestamp(entry_at_utc);now_at=timestamp(observed_at_utc)
     all_rows={}
-    for p in snapshots.glob("*.json"):
+    def check_budget():
+        if deadline is not None and monotonic() >= deadline:
+            raise CaptureReadBudgetExceeded("capture assembly time budget exhausted")
+    check_budget()
+    def files():
+        with os.scandir(snapshots) as entries:
+            for item in entries:
+                check_budget()
+                if item.name.endswith(".json"):
+                    yield Path(item.path)
+    for p in files():
+        check_budget()
         raw=p.read_bytes()
         if hashlib.sha256(raw).hexdigest()!=p.stem:raise ValueError("corrupt capture SHA")
         snap=json.loads(raw)
@@ -144,6 +160,7 @@ def assemble(*,snapshots:Path,pair:str,entry_at_utc:str,
         captured=timestamp(snap["captured_at_utc"])
         if observed>captured or captured>now_at:continue
         for b in snap["closed_bars"]:
+            check_budget()
             at=timestamp(b["start_at_utc"])
             if at+timedelta(minutes=1)>observed:raise ValueError("open candle found in capture")
             if at<entry:continue
@@ -155,6 +172,7 @@ def assemble(*,snapshots:Path,pair:str,entry_at_utc:str,
             if key in all_rows and all_rows[key]!=b:
                 raise ValueError("different captured prices for same closed 1m")
             all_rows[key]=b
+    check_budget()
     return {"kind":"KRAKEN_CLOSED_1M_PATH_CAPTURE_V1",
             "source":"KRAKEN_SPOT_EUR_PUBLIC","pair":pair,
             "captured_at_utc":observed_at_utc,
