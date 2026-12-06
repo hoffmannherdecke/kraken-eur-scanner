@@ -14,6 +14,7 @@ import tempfile
 import zipfile
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+from itertools import chain
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -215,6 +216,37 @@ def publish_report(path, raw):
         temp.unlink(missing_ok=True)
 
 
+def retained_quote_blobs(adapter, output, series, candidates):
+    """Recover original quotes through the existing Mistral case reports."""
+    for index, report in enumerate(sorted(output.glob("R7-Wirkungsfall-*.json")), 1):
+        if index > 4096 or report.is_symlink() or report.stat().st_size > 524288:
+            raise ValueError("Invalid retained case report inventory")
+        raw = report.read_bytes()
+        if report.name != f"R7-Wirkungsfall-{hashlib.sha256(raw).hexdigest()}.json":
+            raise ValueError("Retained case report digest mismatch")
+        case = json.loads(raw)
+        if case["kind"] != "R7_PAPER_WIRKUNGSFALL_V1":
+            raise ValueError("Invalid retained case report kind")
+        cid = case["case"]["case_id"]
+        if case["series_id"] != series or cid not in candidates:
+            continue
+        digest = case["original_archive_sha256"]
+        if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+            raise ValueError("Invalid retained archive digest")
+        path = output / f"R7-Originalfall-{digest}.zip"
+        if path.is_symlink() or path.stat().st_size > 32 * 1024 * 1024:
+            raise ValueError("Invalid retained archive file")
+        original = path.read_bytes()
+        if hashlib.sha256(original).hexdigest() != digest:
+            raise ValueError("Retained archive digest mismatch")
+        blobs = list(adapter["archived_quote_blobs"](io.BytesIO(original)))
+        if sorted(key for key, _ in blobs) != sorted(case["retired_quote_sha256"]):
+            raise ValueError("Retained quote inventory mismatch")
+        if any(json.loads(raw)["candidate_id"] != cid for _, raw in blobs):
+            raise ValueError("Retained quote candidate mismatch")
+        yield from blobs
+
+
 def candidate_windows(adapter, rows, bars, conflicts=None):
     """Candidate-source price progression, not an executable or simulated fill."""
     seen = [row for _,row in rows if row["phase"] == "SCANNER_CAPTURE" and row["result"] == "SEEN"]
@@ -334,7 +366,10 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
                      for pair, minutes in manifest["conflicting_original_candles"].items()}
         series = manifest["runtime"]["series_id"]
         if observation_dir.resolve() == snapshot_dir.resolve():
-            tape = adapter["archived_quote_tape"](augmented,series)
+            tape = adapter["_quote_records"](chain(
+                adapter["archived_quote_blobs"](augmented),
+                retained_quote_blobs(adapter, output, series, grouped),
+            ), series)
         else:
             tape = adapter["quote_tape"](observation_dir,series)
         tapes = tape["candidates"]

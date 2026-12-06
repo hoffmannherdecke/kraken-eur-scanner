@@ -147,6 +147,8 @@ def main():
         finally:
             namespace["publish_report"] = original_publish
         assert quote_path.read_bytes() == quote
+        replay_args = (native, trial, archive, capture_dir, capture_dir, root, 30)
+        before_retirement = json.loads(hook["evaluate_aftercare"](*replay_args).read_bytes())
         hook["retain_completed_quotes"](*args)
         assert not quote_path.exists()
         case_report = json.loads(next(root.glob("R7-Wirkungsfall-*.json")).read_bytes())
@@ -156,6 +158,18 @@ def main():
             assert archived.read("quotes/"+quote_name) == quote
             assert archived.read("ack.json") == ack_bytes
             assert json.loads(archived.read("journal/"+terminal_id+".json")) == terminal
+        after_retirement = json.loads(hook["evaluate_aftercare"](*replay_args).read_bytes())
+        assert after_retirement == before_retirement
+        saved = original_path.read_bytes()
+        original_path.write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
+        try:
+            hook["evaluate_aftercare"](*replay_args)
+        except ValueError as exc:
+            assert str(exc) == "Retained archive digest mismatch"
+        else:
+            raise AssertionError("Replay accepted corrupted original archive")
+        finally:
+            original_path.write_bytes(saved)
         quote_path.write_bytes(quote)
         capped = (*args[:-2],{"minimum_hours":72,"maximum_case_reports":1},args[-1])
         try:
