@@ -1930,3 +1930,34 @@ $h=$heartV3.PSObject.Copy();$h.checked_at_utc='2026-10-17T14:11:00Z'
 ExpectV3 'HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN' (ObserveV3 'CLOUD_COMMITTED' $markerV3 $nativeV3 $h) 'future timestamp'
 ExpectV3 'LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF' (ObserveV3 'CLOUD_COMMITTED' $markerV3 $nativeV3 $heartV3) 'source-only compatible not physical proof'
 Write-Output 'V3_SUPERVISOR_READONLY_POST_CAS_13_CASES_PASS'
+
+
+# Native automatic recovery only dispatches the guarded operator for an
+# exact stopped successor; never the generic supervisor restart path.
+$autoFn=@($ast.FindAll({param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+ $a.Name -ceq 'Test-V3PaperAutomaticRecoveryCandidate'},$true))
+if($autoFn.Count -ne 1){throw 'AUTO_RECOVERY_POLICY_NOT_UNIQUE'}
+. ([scriptblock]::Create($autoFn[0].Extent.Text))
+$parseFn=@($ast.FindAll({param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq 'Parse-Utc'},$true))
+if($parseFn.Count -ne 1){throw 'AUTO_RECOVERY_CLOCK_POLICY_NOT_UNIQUE'}
+. ([scriptblock]::Create($parseFn[0].Extent.Text))
+& {
+ $h=$heartV3.PSObject.Copy();$h.status='HEALTHY';$h.checked_at_utc=$nowV3.AddMinutes(-4).ToString('o')
+ $t=[pscustomobject]@{TaskName='CryptoMiniPC-V3PaperSingleWriter';State='Ready';Settings=[pscustomobject]@{Enabled=$true}}
+ $i=[pscustomobject]@{LastTaskResult=1}
+ $o=[pscustomobject]@{status='HOLD_NATIVE_SUCCESSOR_TASK_NOT_RUNNING'}
+ function Candidate($maint='NONE',$fence='CLOUD_COMMITTED'){
+  Test-V3PaperAutomaticRecoveryCandidate $o $maint $fence $markerV3 $t $h $i $nowV3
+ }
+ if(-not (Candidate)){throw 'AUTO_RECOVERY_ELIGIBLE_EXIT_REJECTED'}
+ $t.State='Running';if(Candidate){throw 'AUTO_RECOVERY_RESTARTED_LIVE_WRITER'}
+ $t.State='Ready';$t.Settings.Enabled=$false;if(Candidate){throw 'AUTO_RECOVERY_REARMED_DISABLED_WRITER'}
+ $t.Settings.Enabled=$true;$h.status='STOPPED_BY_OPERATOR';if(Candidate){throw 'AUTO_RECOVERY_IGNORED_OPERATOR_STOP'}
+ $h.status='HEALTHY';$i.LastTaskResult=0;if(Candidate){throw 'AUTO_RECOVERY_CLEAN_EXIT'}
+ $i.LastTaskResult=1;if(Candidate 'ACTIVE'){throw 'AUTO_RECOVERY_MAINTENANCE'}
+ if(Candidate 'NONE' 'QUIESCED'){throw 'AUTO_RECOVERY_DURING_CUTOVER'}
+ $h.checked_at_utc=$nowV3.AddSeconds(-60).ToString('o');if(Candidate){throw 'AUTO_RECOVERY_STILL_FRESH'}
+ $h.checked_at_utc=$nowV3.AddMinutes(-4).ToString('o');$h.release_repo_sha='f'*40
+ if(Candidate){throw 'AUTO_RECOVERY_FOREIGN_HEARTBEAT'}
+}
+Write-Output 'V3_SUPERVISOR_AUTOMATIC_RECOVERY_CANDIDATE_OFFLINE_PASS'

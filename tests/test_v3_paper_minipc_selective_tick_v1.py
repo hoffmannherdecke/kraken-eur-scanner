@@ -1,5 +1,5 @@
 """One Mini-PC CANARY tick: no model, real-time WAIT, later censored maturity."""
-import json,tempfile,unittest
+import hashlib,json,tempfile,unittest
 from datetime import datetime,timedelta,timezone
 from pathlib import Path
 from paper_evaluator.v3_paper_minipc_selective_tick_v1 import tick_once
@@ -127,6 +127,20 @@ class HostTickTests(unittest.TestCase):
             self.assertEqual(len(strict["closed_bars"]),16)
             self.assertFalse(any(b["start_at_utc"]==
                 t(base) for b in disk["closed_bars"]))
+
+    def test_assembly_budget_never_returns_partial_evidence(self):
+        from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import CaptureReadBudgetExceeded
+        with tempfile.TemporaryDirectory() as tmp:
+            at=datetime(2026,10,13,8,0,0,tzinfo=timezone.utc)
+            cap=Path(tmp)
+            for i in range(3):
+                raw=json.dumps({"kind":"OTHER","i":i}).encode()
+                (cap/(hashlib.sha256(raw).hexdigest()+".json")).write_bytes(raw)
+            elapsed=iter([0,0,0,1,2,3,4,5])
+            with self.assertRaises(CaptureReadBudgetExceeded):
+                assemble(snapshots=cap,pair="ZRO/EUR",entry_at_utc=t(at),
+                         observed_at_utc=t(at),deadline=2,monotonic=lambda:next(elapsed))
+            self.assertEqual(len(list(cap.glob("*.json"))),3)
 
     def test_stale_only_ohlc_is_not_healthy_source_capture(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -212,7 +212,7 @@ function Test-V3PaperIntakeFence([bool]$Present,[object]$Marker) {
 }
 
 
-# Original Supervisor only: observe a future Paper successor, never auto-restart.
+# Observe the successor independently from the guarded native recovery dispatch.
 # A local marker or heartbeat is not independent Cloud/host release proof.
 function Get-V3PaperSuccessorReadOnlyObservation(
   [string]$FenceMode,[object]$Marker,[object]$NativeTask,[object]$Heartbeat,[datetime]$ObservedUtc,
@@ -300,6 +300,26 @@ function Get-V3PaperSuccessorReadOnlyObservation(
     historical_v2r4_aftercare_modified=$false
     real_money_actions=$false
   }
+}
+
+# Read-only candidate selection; the signed operator independently rechecks
+# all of this under the existing cross-operator mutex before dispatch.
+function Test-V3PaperAutomaticRecoveryCandidate($Observation,[string]$MaintenanceMode,[string]$FenceMode,$Marker,$Task,$Heartbeat,$Info,[datetime]$Now) {
+ if($Observation.status -cne 'HOLD_NATIVE_SUCCESSOR_TASK_NOT_RUNNING' -or
+    $MaintenanceMode -cne 'NONE' -or $FenceMode -cne 'CLOUD_COMMITTED' -or
+    $null -eq $Task -or [string]$Task.TaskName -cne 'CryptoMiniPC-V3PaperSingleWriter' -or
+    [string]$Task.State -cne 'Ready' -or $Task.Settings.Enabled -ne $true -or
+    $null -eq $Info -or $null -eq $Heartbeat -or
+    [string]$Heartbeat.status -ceq 'STOPPED_BY_OPERATOR' -or
+    [string]$Heartbeat.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
+    [string]$Heartbeat.series_id -cne [string]$Marker.proposed_successor_series_id -or
+    [string]$Heartbeat.release_repo_sha -cne [string]$Marker.proposed_v3_repo_sha -or
+    [string]$Heartbeat.runtime_bundle_sha256 -cne [string]$Marker.proposed_v3_bundle_sha256 -or
+    [string]$Heartbeat.strategy_sha256 -cne [string]$Marker.proposed_v3_strategy_sha256 -or
+    $Heartbeat.paper_only -ne $true -or $Heartbeat.orders -ne $false -or $Heartbeat.real_money_actions -ne $false){return $false}
+ $code=[int64]$Info.LastTaskResult -band 4294967295L
+ $at=Parse-Utc $Heartbeat.checked_at_utc
+ return ($code -in @(1,3221225477L,3221225501L,3221226505L) -and $null -ne $at -and ($Now.ToUniversalTime()-$at).TotalSeconds -ge 180)
 }
 
 $specs = @(
@@ -612,10 +632,9 @@ try {
   $topError = $_.Exception.Message
 }
 
-# Observe just before publication, not before the potentially slow historical
-# task checks/restart waits. The same original fence and one read-only peek
-# remain binding; no new Task action or authority.
-# NEVER append the future task to the restart-capable $specs list.
+# Observe just before publication, not before potentially slow historical checks.
+# Never append the writer to generic stop/start recovery in $specs. Its only
+# recovery path is the existing signed same-runtime operator.
 $v3SuccessorTask=$null
 $v3SuccessorHeartbeat=$null
 $v3SuccessorTaskInfo=$null
@@ -624,11 +643,34 @@ if($v3FenceMode -eq 'CLOUD_COMMITTED' -and
   $v3SuccessorTask=Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction SilentlyContinue
   $v3SuccessorHeartbeat=Read-Heartbeat (Join-Path $stateDir 'v3-paper-single-writer-heartbeat.json')
   if($null -ne $v3SuccessorTask -and [string]$v3SuccessorTask.State -ceq 'Ready' -and
-     $null -ne $v3SuccessorHeartbeat -and [string]$v3SuccessorHeartbeat.status -ceq 'STOPPED_BY_OPERATOR'){
+     $null -ne $v3SuccessorHeartbeat){
    $v3SuccessorTaskInfo=Get-ScheduledTaskInfo -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction SilentlyContinue
   }
 }
 $v3SuccessorObservation=Get-V3PaperSuccessorReadOnlyObservation -FenceMode $v3FenceMode -Marker $v3FenceReceipt -NativeTask $v3SuccessorTask -Heartbeat $v3SuccessorHeartbeat -ObservedUtc (Get-Date).ToUniversalTime() -LastTaskInfo $v3SuccessorTaskInfo
+
+# The read-only observation retains its meaning for existing consumers.
+# Recovery is separately reported and never credited as runtime health.
+$v3Recovery=[ordered]@{status='NOT_ELIGIBLE';dispatch_confirmed=$false;error=$null}
+if((Test-V3PaperAutomaticRecoveryCandidate $v3SuccessorObservation $maintenanceMode $v3FenceMode $v3FenceReceipt $v3SuccessorTask $v3SuccessorHeartbeat $v3SuccessorTaskInfo (Get-Date)) -and
+   $TradingRoot -ceq 'C:\Users\ADMIN\Trading' -and $env:COMPUTERNAME -ceq 'MINI-PC' -and
+   [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ceq 'S-1-5-18'){
+  try{
+    $commit=[string]$v3FenceReceipt.proposed_v3_repo_sha
+    $root=Join-Path $TradingRoot ('Staging\V3Paper-INACTIVE-'+$commit.Substring(0,12))
+    $wire= & (Join-Path $PSScriptRoot 'v3-one-time-release.ps1') -Mode PaperRoutineAutoRestart -PackageRoot $root -ExpectedReleaseCommit $commit
+    $result=($wire -join "`n")|ConvertFrom-Json -ErrorAction Stop
+    if($result.kind -cne 'V3_PAPER_AUTOMATIC_RESTART_DISPATCH_V1' -or $result.release_commit -cne $commit){
+      throw 'V3_AUTO_RESTART_DISPATCH_READBACK_HOLD'
+    }
+    $v3Recovery.status='DISPATCHED_AWAITING_NATIVE_HEALTH'
+    $v3Recovery.dispatch_confirmed=$true
+  }catch{
+    $v3Recovery.status='RECOVERY_HOLD'
+    $v3Recovery.error=$_.Exception.Message
+  }
+}
+
 
 
 $report = [pscustomobject]@{
@@ -657,6 +699,7 @@ $report = [pscustomobject]@{
     v3_cloud_cas_or_release_authorized=$false
   }
   v3_paper_successor_readonly=$v3SuccessorObservation
+  v3_paper_automatic_recovery=$v3Recovery
   kraken_upstream_healthy=$krakenSourceHealthy
   error=$topError
   tasks=@($rows)

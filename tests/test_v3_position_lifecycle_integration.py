@@ -90,6 +90,49 @@ class LedgerLifecycle(unittest.TestCase):
             return {"ok":True,"series_id":SERIES,"accepted_receipts":len(payload["receipts"])}
         return post, accepted, sent
 
+    def test_historical_capture_count_does_not_consume_live_index_capacity(self):
+        import os
+        from unittest.mock import patch
+        for i in range(4):
+            path = self.c / (str(i) + ".json")
+            path.write_text("historical original retained")
+            old = (self.when - timedelta(days=2)).timestamp()
+            os.utime(path, (old, old))
+        with patch.object(pos, "MAX_CAPTURE_FILES", 2):
+            self.assertEqual(pos._recent_capture_index(self.c, self.clock()), {})
+            calls = []
+            result = pos.reuse_or_capture(pair="ALGO/EUR", altname="ALGOEUR",
+                outdir=self.c, capture=lambda **kw: calls.append(kw) or {"status":"CAPTURED"},
+                clock_now=self.clock)
+            self.assertEqual(result["status"], "CAPTURED")
+            self.assertEqual(len(calls), 1)
+        self.assertEqual(len(list(self.c.glob("*.json"))), 4)
+
+    def test_recent_capture_deadline_applies_even_to_historical_files(self):
+        import os
+        for i in range(3):
+            p = self.c / (str(i)+".json")
+            p.write_text("old")
+            old=(self.when-timedelta(days=2)).timestamp()
+            os.utime(p,(old,old))
+        elapsed=iter([0,1,2,3])
+        with self.assertRaisesRegex(pos.RecentCaptureCapacityExceeded, "time budget"):
+            pos._recent_capture_index(self.c,self.clock(),deadline=1,
+                                      monotonic=lambda:next(elapsed))
+        self.assertEqual(len(list(self.c.glob("*.json"))),3)
+
+    def test_recent_capture_capacity_remains_enforced(self):
+        import os
+        from unittest.mock import patch
+        for i in range(3):
+            raw = json.dumps({"kind":"OTHER", "i":i}).encode()
+            path = self.c / (hashlib.sha256(raw).hexdigest() + ".json")
+            path.write_bytes(raw)
+            os.utime(path, (self.when.timestamp(), self.when.timestamp()))
+        with patch.object(pos, "MAX_CAPTURE_FILES", 2):
+            with self.assertRaisesRegex(ValueError, "recent capture index capacity"):
+                pos._recent_capture_index(self.c, self.clock())
+
     def test_partial_lifecycle_with_stage2_gap_and_lost_ack(self):
         self.fill(A); self.fill(B); self.ack_all()
         self.when=journal.clock(B[3])+timedelta(minutes=5)

@@ -723,16 +723,35 @@ def strategic_protection(p, q, now, policy, assembled):
     return {"status":"HOLD","evidence":evidence}
 
 
-def _recent_capture_index(capture_dir: Path, now: str) -> dict[str, dict]:
+class RecentCaptureCapacityExceeded(ValueError):
+    """Bounded optional evidence lookup exhausted, not a trade-integrity violation."""
+
+
+def _recent_capture_files(capture_dir: Path, since, *, deadline=None, monotonic=time.monotonic):
+    """Select local recent files only; timestamps never prove market evidence.
+
+    Originals are immutable, created at capture time. Historical files remain
+    available to the full-history research reader, without consuming live
+    index capacity. Every selected file still requires its original hash.
+    """
+    if not capture_dir.is_dir() or capture_dir.is_symlink():
+        raise ValueError("unsafe capture directory")
+    cutoff = since.timestamp()
+    with os.scandir(capture_dir) as entries:
+        for entry in entries:
+            if deadline is not None and monotonic() >= deadline:
+                raise RecentCaptureCapacityExceeded("recent capture scan time budget exhausted")
+            if entry.name.endswith(".json") and entry.stat(follow_symlinks=False).st_mtime >= cutoff:
+                yield Path(entry.path)
+
+
+def _recent_capture_index(capture_dir: Path, now: str, *, deadline=None, monotonic=time.monotonic) -> dict[str, dict]:
     """Bounded reuse of existing immutable witnessed snapshots, no synthetic bars."""
     at = clock(now)
     found = {}
-    for i, p in enumerate(capture_dir.glob("*.json"), 1):
+    for i, p in enumerate(_recent_capture_files(capture_dir, at - timedelta(minutes=CAPTURE_LAG_MINUTES + 2), deadline=deadline, monotonic=monotonic), 1):
         if i > MAX_CAPTURE_FILES:
-            raise ValueError("capture index capacity exceeded")
-        # Mtime only reduces candidate reads; never serves as market provenance.
-        if at.timestamp() - p.stat().st_mtime > CAPTURE_LAG_MINUTES * 60 + 120:
-            continue
+            raise RecentCaptureCapacityExceeded("recent capture index capacity exceeded")
         raw = _regular(p, 1_000_000)
         if hashlib.sha256(raw).hexdigest() != p.stem:
             raise ValueError("capture SHA mismatch")
@@ -761,7 +780,7 @@ def _recent_capture_index(capture_dir: Path, now: str) -> dict[str, dict]:
 
 def reuse_or_capture(*, pair, altname, outdir, capture, clock_now):
     now = clock_now()
-    row = _recent_capture_index(outdir, now).get(pair)
+    row = _recent_capture_index(outdir, now, deadline=time.monotonic()+10).get(pair)
     if (row and row["altname"] == altname
             and (clock(now) - row["captured"]).total_seconds() < CAPTURE_CADENCE_MINUTES * 60
             and (clock(now) - row["last_closed"]).total_seconds() < CAPTURE_CADENCE_MINUTES * 60):
@@ -793,7 +812,7 @@ def _research_capture(*, inv, series_id, capture_dir, capture, clock_now, budget
                 raise ValueError("ambiguous pair mapping")
         except (OSError, ValueError, KeyError, TypeError):
             source_unknown += 1
-    index = _recent_capture_index(capture_dir, now)
+    index = _recent_capture_index(capture_dir, now, deadline=started+budget_seconds, monotonic=monotonic)
     at = clock(now)
     due = [(pair, alias) for pair, alias in pairs.items() if pair not in index
            or index[pair]["altname"] != alias
@@ -1047,8 +1066,8 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             if strategy is not None:
                 if monotonic()-analysis_started>=10.0: raise ValueError("bounded optional analysis budget")
                 from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import assemble
-                # Bounded by existing capture-file capacity; use only the recent
-                # required window, with genuine witnessed original snapshots.
+                # Enforce the existing analysis time budget inside the full
+                # integrity-checked scan; never use incomplete evidence.
                 n=max(strategy["atr_period"],strategy["momentum_period"])+CAPTURE_CADENCE_MINUTES+3
                 begin=max(clock(p["fill"]["known_at_utc"]),clock(decision_at)-timedelta(minutes=n))
                 # Only whole closed minutes at or after begin are eligible.
@@ -1057,9 +1076,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                     minute += timedelta(minutes=1)
                 key=(p["fill"]["pair"],minute)
                 if key not in assembled_paths:
-                    if sum(1 for _ in capture_dir.glob("*.json"))>MAX_CAPTURE_FILES:
-                        raise ValueError("capture capacity exceeded")
-                    assembled_paths[key]=assemble(snapshots=capture_dir,pair=p["fill"]["pair"],entry_at_utc=minute.isoformat(),observed_at_utc=decision_at,max_live_capture_lag_minutes=CAPTURE_LAG_MINUTES)
+                    assembled_paths[key]=assemble(snapshots=capture_dir,pair=p["fill"]["pair"],entry_at_utc=minute.isoformat(),observed_at_utc=decision_at,max_live_capture_lag_minutes=CAPTURE_LAG_MINUTES,deadline=analysis_started+10.0,monotonic=monotonic)
                 path=assembled_paths[key]
                 decision_at=clock_now()
                 if monotonic()-analysis_started>=10.0 or not fresh(q,decision_at): raise ValueError("optional analysis budget or quote age exceeded")

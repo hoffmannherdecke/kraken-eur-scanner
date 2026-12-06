@@ -916,7 +916,7 @@ class SingleNativeOwnerLauncherTests(unittest.TestCase):
                     parameters["read_active_series"](self.SID)
                     self.fail("stale host would have reached the Paper phase")
                 phase.side_effect = locked_phase
-                with self.assertRaisesRegex(ValueError, "stale after Cloud relay"):
+                with self.assertRaises(launcher.CloudReleaseClockDeferred):
                     launcher.dispatch_after_originalhost_and_cloud_readback(
                         originalhost_readback=lambda: host,
                         release_root=Path(root), release_packet=packet,
@@ -1112,6 +1112,22 @@ class SingleNativeOwnerLauncherTests(unittest.TestCase):
     def test_originalhost_physical_probe_unavailable_off_windows(self):
         with patch.object(launcher.sys, "platform", "linux"):
             with self.assertRaisesRegex(ValueError, "physical Windows host"):
+                launcher.read_originalhost_readonly()
+
+    def test_originalhost_readonly_timeout_is_typed_but_os_failure_is_not(self):
+        with patch.object(launcher.sys, "platform", "win32"), \
+                patch.object(launcher.Path, "is_file", return_value=True), \
+                patch.object(launcher.Path, "is_symlink", return_value=False), \
+                patch.object(launcher.subprocess, "run",
+                             side_effect=launcher.subprocess.TimeoutExpired("probe", 90)):
+            with self.assertRaises(launcher._OriginalhostReadbackHold) as caught:
+                launcher.read_originalhost_readonly()
+            self.assertEqual(caught.exception.detail["category"], "POWERSHELL_TIMEOUT")
+        with patch.object(launcher.sys, "platform", "win32"), \
+                patch.object(launcher.Path, "is_file", return_value=True), \
+                patch.object(launcher.Path, "is_symlink", return_value=False), \
+                patch.object(launcher.subprocess, "run", side_effect=OSError()):
+            with self.assertRaisesRegex(ValueError, "inventory unavailable"):
                 launcher.read_originalhost_readonly()
 
     def test_originalhost_readonly_runs_only_existing_fixed_windows_script(self):
