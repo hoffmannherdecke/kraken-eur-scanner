@@ -45,6 +45,7 @@ from paper_evaluator.v3_paper_cloud_receipt_sync_v1 import (
 
 from paper_evaluator.v3_paper_position_protection_v1 import (
     run_position_sweep, reuse_or_capture, preserve_candidate_capture, _LOCKED_SWEEP_CAPABILITY,
+    RecentCaptureCapacityExceeded,
 )
 
 
@@ -1335,6 +1336,10 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
                 capture_dir=capture_dir,clock_now=clock_now,capture=effective_capture,
                 fetch=fetch,ticker=ticker,
                 _released_tick_capability=_RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK)
+        except RecentCaptureCapacityExceeded:
+            return {"status":"FOLLOWUP_RECENT_CAPTURE_CAPACITY_DEFERRED",
+                    "candidate_id":candidate["candidate_id"],"paper_only":True,
+                    "orders":False,"real_money_actions":False,"model_http_calls":0}
         except PublicOHLCDeferred:
             # Only the typed public-source exception is deferred. Disk,
             # journal, authorization and malformed-data failures still HOLD.
