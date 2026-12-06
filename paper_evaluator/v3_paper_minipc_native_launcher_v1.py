@@ -2715,6 +2715,12 @@ def _paper_economics_aftercare(*, sources, spec, params, runtime_identity=None, 
         return loaded[name]
 
     try:
+        # Build the complete original-store navigation once on this existing
+        # non-trading worker, even if Mistral is temporarily unavailable.
+        from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import original_capture_catalog
+        catalog = original_capture_catalog(params["capture_dir"])
+        if catalog is not None:
+            catalog.build()
         output = _paper_economics_mistral(sources)
         api = component("R7-Paper-Nachbetrachtung.py")
         trial = json.loads(sources[prefix + "R7-Parametervergleich-P1-P2-v1.json"])
@@ -3029,6 +3035,12 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 if not unbounded or exc.detail["category"] != "POWERSHELL_TIMEOUT" or delay is None:
                     raise
                 time.sleep(delay)
+        # Only authenticated native repeated operation enables the catalog.
+        # Offline fixtures without the signed economics source retain the
+        # independent original-directory reader.
+        if unbounded and globals().get("_PAPER_ECONOMICS_SOURCES"):
+            from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import enable_original_capture_catalog
+            enable_original_capture_catalog(capture_dir)
         publish("STARTING")
         try:
             while True:

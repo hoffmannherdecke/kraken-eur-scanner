@@ -796,7 +796,7 @@ class RecentCaptureCapacityExceeded(ValueError):
     """Bounded optional evidence lookup exhausted, not a trade-integrity violation."""
 
 
-def _recent_capture_files(capture_dir: Path, since, *, deadline=None, monotonic=time.monotonic):
+def _recent_capture_files(capture_dir: Path, since, *, until=None, pair=None, deadline=None, monotonic=time.monotonic):
     """Select local recent files only; timestamps never prove market evidence.
 
     Originals are immutable, created at capture time. Historical files remain
@@ -805,6 +805,16 @@ def _recent_capture_files(capture_dir: Path, since, *, deadline=None, monotonic=
     """
     if not capture_dir.is_dir() or capture_dir.is_symlink():
         raise ValueError("unsafe capture directory")
+    from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import (
+        original_capture_catalog, CaptureReadBudgetExceeded,
+    )
+    catalog = original_capture_catalog(capture_dir)
+    if catalog is not None:
+        try:
+            yield from catalog.paths(since, until or clock("9999-12-31T00:00:00Z"), pair, maximum=MAX_CAPTURE_FILES)
+        except CaptureReadBudgetExceeded as exc:
+            raise RecentCaptureCapacityExceeded(str(exc)) from exc
+        return
     cutoff = since.timestamp()
     with os.scandir(capture_dir) as entries:
         for entry in entries:
@@ -814,11 +824,13 @@ def _recent_capture_files(capture_dir: Path, since, *, deadline=None, monotonic=
                 yield Path(entry.path)
 
 
-def _recent_capture_index(capture_dir: Path, now: str, *, deadline=None, monotonic=time.monotonic) -> dict[str, dict]:
+def _recent_capture_index(capture_dir: Path, now: str, *, pair=None, deadline=None, monotonic=time.monotonic) -> dict[str, dict]:
     """Bounded reuse of existing immutable witnessed snapshots, no synthetic bars."""
     at = clock(now)
     found = {}
-    for i, p in enumerate(_recent_capture_files(capture_dir, at - timedelta(minutes=CAPTURE_LAG_MINUTES + 2), deadline=deadline, monotonic=monotonic), 1):
+    for i, p in enumerate(_recent_capture_files(capture_dir, at - timedelta(minutes=CAPTURE_LAG_MINUTES + 2), until=at, pair=pair, deadline=deadline, monotonic=monotonic), 1):
+        if deadline is not None and monotonic() >= deadline:
+            raise RecentCaptureCapacityExceeded("recent capture index time budget exhausted")
         if i > MAX_CAPTURE_FILES:
             raise RecentCaptureCapacityExceeded("recent capture index capacity exceeded")
         raw = _regular(p, 1_000_000)
@@ -844,12 +856,14 @@ def _recent_capture_index(capture_dir: Path, now: str, *, deadline=None, monoton
         old = found.get(s["pair"])
         if old is None or (captured, last) > (old["captured"], old["last_closed"]):
             found[s["pair"]] = item
+    if deadline is not None and monotonic() >= deadline:
+        raise RecentCaptureCapacityExceeded("recent capture index time budget exhausted")
     return found
 
 
 def reuse_or_capture(*, pair, altname, outdir, capture, clock_now):
     now = clock_now()
-    row = _recent_capture_index(outdir, now, deadline=time.monotonic()+10).get(pair)
+    row = _recent_capture_index(outdir, now, pair=pair, deadline=time.monotonic()+10).get(pair)
     if (row and row["altname"] == altname
             and (clock(now) - row["captured"]).total_seconds() < CAPTURE_CADENCE_MINUTES * 60
             and (clock(now) - row["last_closed"]).total_seconds() < CAPTURE_CADENCE_MINUTES * 60):
