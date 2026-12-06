@@ -39,6 +39,60 @@ class LedgerLifecycle(unittest.TestCase):
         journal.store_receipt_explicitly(self.j, row)
         return row
 
+    def test_historical_no_p4_is_research_only_but_reservation_still_quarantined(self):
+        self.emit(A, "SCANNER_CAPTURE", "SEEN", "FIRST",
+                  {"candidate_origin":"SCANNER",
+                   "source_status":"ORIGINAL_SELECTED_FOR_PRE_MODEL_REVIEW_ONLY"}, A[2])
+        self.emit(A, "FULL_REVIEW_ELIGIBILITY", "PASS", "FIRST", {})
+        self.emit(A, "SOURCE_INPUT", "UNKNOWN", "FRESHRECHECK", {})
+        self.emit(B, "SCANNER_CAPTURE", "SEEN", "FIRST",
+                  {"candidate_origin":"SCANNER",
+                   "source_status":"ORIGINAL_SELECTED_FOR_PRE_MODEL_REVIEW_ONLY"}, B[2])
+        self.emit(B, "FULL_REVIEW_ELIGIBILITY", "PASS", "FIRST", {})
+        self.emit(B, "SOURCE_INPUT", "PASS", "FRESHRECHECK", {})
+        self.emit(B, "FULL_REVIEW_ELIGIBILITY", "SKIP", "FRESHRECHECK",
+                  {"candidate_origin":"SCANNER","review_family":"FIRST_SCANNER_EARLY_REVIEW"})
+        self.ack_all()
+        inventory = pos.position_inventory(self.j, SERIES, self.ack)
+        original = {p.name:p.read_bytes() for p in self.j.iterdir()}
+        self.assertEqual(inventory["research_pending"], {A[0], B[0]})
+        self.assertEqual(pos.active_followup_candidates(inventory, SERIES, self.m, self.clock()), set())
+        self.assertEqual(pos.active_followup_candidates(inventory, SERIES, self.m, self.clock()), set())
+        (self.m/"fixture.reserved.json").write_text(json.dumps({
+            "series_id":SERIES,"candidate_id":A[0],
+            "kind":"V3_PAPER_MODEL_HTTP_RESERVED_BEFORE_NETWORK_V1","no_automatic_retry":True}))
+        self.assertEqual(pos.active_followup_candidates(inventory, SERIES, self.m, self.clock()), {A[0]})
+        self.assertEqual(original, {p.name:p.read_bytes() for p in self.j.iterdir()})
+        self.assertEqual(inventory["research_pending"], {A[0], B[0]})
+
+    def test_historical_ambiguous_or_final_p4_not_filtered(self):
+        self.fill(A)
+        self.emit(B, "SCANNER_CAPTURE", "SEEN", "FIRST",
+                  {"candidate_origin":"SCANNER",
+                   "source_status":"ORIGINAL_SELECTED_FOR_PRE_MODEL_REVIEW_ONLY"}, B[2])
+        self.emit(B, "FULL_REVIEW_ELIGIBILITY", "PASS", "FIRST", {})
+        self.emit(B, "SOURCE_INPUT", "UNKNOWN", "FRESHRECHECK", {})
+        self.emit(B, "MODEL_RESPONSE", "PASS", "FRESHRECHECK", {})
+        self.ack_all()
+        inventory = pos.position_inventory(self.j, SERIES, self.ack)
+        self.assertEqual(pos.active_followup_candidates(inventory, SERIES, self.m, self.clock()), {A[0], B[0]})
+
+    def test_expired_research_window_does_not_scan_or_capture_again(self):
+        self.emit(A, "SCANNER_CAPTURE", "SEEN", "FIRST",
+                  {"candidate_origin":"SCANNER"}, A[2])
+        self.ack_all()
+        inventory = pos.position_inventory(self.j, SERIES, self.ack)
+        # Old candidate remains economically observable from original data,
+        # but fresh snapshots cannot witness its already expired window.
+        self.assertEqual(inventory["research_pending"], {A[0]})
+        from unittest.mock import patch
+        with patch.object(pos, "_recent_capture_index", side_effect=AssertionError("no active pair")):
+            result = pos._research_capture(inv=inventory, series_id=SERIES, capture_dir=self.c,
+                capture=self.no_capture, clock_now=self.clock, budget_seconds=10, monotonic=lambda:0)
+        self.assertEqual(result["tracked_pairs"], 0)
+        self.assertTrue(result["coverage_complete_not_proven"])
+        self.assertEqual(inventory["research_pending"], {A[0]})
+
     def fill(self, record, final=False):
         cid, pair, signal, entry, ask, stop, trigger, cost = record
         self.emit(record, "SCANNER_CAPTURE", "SEEN", "FIRST", {"candidate_origin":"SCANNER"}, signal)

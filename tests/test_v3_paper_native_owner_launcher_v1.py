@@ -2276,7 +2276,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                         repo_sha="a"*40, bundle_sha256="b"*64,
                         strategy_sha256="c"*64, release_root=str(root))
             params = dict(journal=journal, capture_dir=capture,
-                          ack_file=root/"ack.json")
+                          model_reservations=root/"reservations", ack_file=root/"ack.json")
             packet = dict(primary_decision_route=launcher.FREE_RULE_ROUTE,
                           bounded_research_scope=dict(max_observation_days=None,
                                                       max_candidates=None))
@@ -2387,6 +2387,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                     ("_originalhost_wall_clock_utc", lambda: now+timedelta(seconds=clock[0])),
                     ("authenticated_originalhost_release_provider", provider),
                     ("position_inventory", inventory),
+                    ("active_followup_candidates", lambda inv, *a: set(inv["research_pending"])),
                     ("dispatch_from_original_windows_one_shot", dispatch),
                     ("_replace_json", publish)):
                 stack.enter_context(patch.object(launcher, name, value))

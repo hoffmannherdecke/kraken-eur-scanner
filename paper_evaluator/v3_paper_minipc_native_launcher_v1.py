@@ -275,7 +275,7 @@ from tools.v3_experimental_paper_technical_gate import (
     FREE_RULE_ROUTE, assess_v3_native_source_import_closure, validate_experimental_paper_packet,
 )
 from paper_evaluator.v3_paper_minipc_one_candidate_v1 import REVISION
-from paper_evaluator.v3_paper_position_protection_v1 import position_inventory
+from paper_evaluator.v3_paper_position_protection_v1 import position_inventory, active_followup_candidates
 from paper_evaluator.v3_paper_native_scanner_input_v1 import (prepare_next_scanner_input,
                                                              PUBLIC_READ_RESERVE_SECONDS)
 from paper_evaluator.v3_paper_positive_source_entry_v1 import utc
@@ -3058,7 +3058,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # the real sweep below still enters the original native and
                     # freshly authenticated Cloud/journal lock boundary.
                     inventory = position_inventory(params["journal"], series_id, params["ack_file"])
-                    seen, pending = inventory["seen"], inventory["research_pending"]
+                    seen = inventory["seen"]
+                    pending = active_followup_candidates(
+                        inventory, series_id, params["model_reservations"],
+                        _originalhost_wall_clock_utc().isoformat())
                     protection_ok = True
                     intake_ok = True
                     sweep = None
