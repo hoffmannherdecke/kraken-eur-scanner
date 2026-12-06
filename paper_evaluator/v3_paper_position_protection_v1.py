@@ -138,6 +138,75 @@ def _policy_lineage_step(data, current, previous_at, event_at):
     return digest
 
 
+def active_followup_candidates(inventory, series_id, model_reservations, now):
+    """Remove expired scanner-only no-entry histories from executable followups.
+
+    This is a selection rule, not a final P4 decision or a journal mutation.
+    Original research, ACK and accounting inventories remain untouched. Any
+    model reservation, later-phase evidence or ambiguous origin continues
+    through the existing reconciliation/quarantine path.
+    """
+    pending = set(inventory["research_pending"])
+    if not pending:
+        return pending
+    historical = set()
+    for cid in pending:
+        rows = inventory["by"][cid]
+        by_key = {(r["phase"], r["event_key"]): r for r in rows}
+        origin = by_key.get(("SCANNER_CAPTURE", "FIRST"))
+        source = by_key.get(("SOURCE_INPUT", "FRESHRECHECK"))
+        review = by_key.get(("FULL_REVIEW_ELIGIBILITY", "FRESHRECHECK"))
+        if (len(by_key) != len(rows) or not origin or not source
+                or origin["result"] != "SEEN"
+                or origin["data"].get("candidate_origin") != "SCANNER"
+                or origin["data"].get("source_status") != "ORIGINAL_SELECTED_FOR_PRE_MODEL_REVIEW_ONLY"
+                or not set(by_key) <= {("SCANNER_CAPTURE", "FIRST"),
+                    ("FULL_REVIEW_ELIGIBILITY", "FIRST"),
+                    ("SOURCE_INPUT", "FRESHRECHECK"),
+                    ("FULL_REVIEW_ELIGIBILITY", "FRESHRECHECK")}
+                or not all(_same_position(origin, r) for r in rows)
+                or (clock(now) - clock(origin["event_time_utc"])).total_seconds() <= 600
+                or not all(clock(r["known_at_utc"]) <= clock(now) for r in rows)):
+            continue
+        admitted = by_key.get(("FULL_REVIEW_ELIGIBILITY", "FIRST"))
+        if (not admitted or admitted["result"] not in {"PASS", "UNKNOWN"}
+                or not clock(origin["known_at_utc"]) <= clock(admitted["known_at_utc"]) <= clock(source["known_at_utc"])):
+            continue
+        # SOURCE_INPUT UNKNOWN with no later review, or a documented
+        # fresh-check SKIP, cannot lawfully enter the P4 follow-up now.
+        if review is None:
+            terminal = source["result"] == "UNKNOWN"
+        else:
+            terminal = (source["result"] in {"PASS", "UNKNOWN"}
+                        and review["result"] == "SKIP"
+                        and review["data"].get("review_family") == "FIRST_SCANNER_EARLY_REVIEW"
+                        and review["data"].get("candidate_origin") == "SCANNER"
+                        and clock(source["known_at_utc"]) <= clock(review["known_at_utc"]))
+        if terminal:
+            # Do not use a malformed receipt as evidence of a harmless
+            # incomplete candidate. Preserve the original validation path.
+            try:
+                if all(r == make_receipt(**{k: r[k] for k in (
+                        "series_id", "revision", "candidate_id", "pair", "event_time_utc",
+                        "known_at_utc", "phase", "event_key", "result", "data")}) for r in rows):
+                    historical.add(cid)
+            except (ValueError, TypeError, KeyError, OverflowError):
+                continue
+    if not historical:
+        return pending
+    if not model_reservations.is_dir() or model_reservations.is_symlink():
+        raise ValueError("isolated model reservation directory required")
+    for path in model_reservations.glob("*.reserved.json"):
+        item = _json(path, 4096)
+        if item.get("series_id") == series_id:
+            if (item.get("kind") != "V3_PAPER_MODEL_HTTP_RESERVED_BEFORE_NETWORK_V1"
+                    or item.get("no_automatic_retry") is not True
+                    or not isinstance(item.get("candidate_id"), str)):
+                raise ValueError("model reservation provenance conflict")
+            historical.discard(item["candidate_id"])
+    return pending - historical
+
+
 def position_inventory(journal: Path, series_id: str, ack_file: Path) -> dict:
     """Extend the AP2 inventory: a complete journal fold, not a follow-up list.
 
@@ -727,7 +796,7 @@ class RecentCaptureCapacityExceeded(ValueError):
     """Bounded optional evidence lookup exhausted, not a trade-integrity violation."""
 
 
-def _recent_capture_files(capture_dir: Path, since, *, deadline=None, monotonic=time.monotonic):
+def _recent_capture_files(capture_dir: Path, since, *, until=None, pair=None, deadline=None, monotonic=time.monotonic):
     """Select local recent files only; timestamps never prove market evidence.
 
     Originals are immutable, created at capture time. Historical files remain
@@ -736,6 +805,16 @@ def _recent_capture_files(capture_dir: Path, since, *, deadline=None, monotonic=
     """
     if not capture_dir.is_dir() or capture_dir.is_symlink():
         raise ValueError("unsafe capture directory")
+    from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import (
+        original_capture_catalog, CaptureReadBudgetExceeded,
+    )
+    catalog = original_capture_catalog(capture_dir)
+    if catalog is not None:
+        try:
+            yield from catalog.paths(since, until or clock("9999-12-31T00:00:00Z"), pair, maximum=MAX_CAPTURE_FILES)
+        except CaptureReadBudgetExceeded as exc:
+            raise RecentCaptureCapacityExceeded(str(exc)) from exc
+        return
     cutoff = since.timestamp()
     with os.scandir(capture_dir) as entries:
         for entry in entries:
@@ -745,11 +824,13 @@ def _recent_capture_files(capture_dir: Path, since, *, deadline=None, monotonic=
                 yield Path(entry.path)
 
 
-def _recent_capture_index(capture_dir: Path, now: str, *, deadline=None, monotonic=time.monotonic) -> dict[str, dict]:
+def _recent_capture_index(capture_dir: Path, now: str, *, pair=None, deadline=None, monotonic=time.monotonic) -> dict[str, dict]:
     """Bounded reuse of existing immutable witnessed snapshots, no synthetic bars."""
     at = clock(now)
     found = {}
-    for i, p in enumerate(_recent_capture_files(capture_dir, at - timedelta(minutes=CAPTURE_LAG_MINUTES + 2), deadline=deadline, monotonic=monotonic), 1):
+    for i, p in enumerate(_recent_capture_files(capture_dir, at - timedelta(minutes=CAPTURE_LAG_MINUTES + 2), until=at, pair=pair, deadline=deadline, monotonic=monotonic), 1):
+        if deadline is not None and monotonic() >= deadline:
+            raise RecentCaptureCapacityExceeded("recent capture index time budget exhausted")
         if i > MAX_CAPTURE_FILES:
             raise RecentCaptureCapacityExceeded("recent capture index capacity exceeded")
         raw = _regular(p, 1_000_000)
@@ -775,12 +856,14 @@ def _recent_capture_index(capture_dir: Path, now: str, *, deadline=None, monoton
         old = found.get(s["pair"])
         if old is None or (captured, last) > (old["captured"], old["last_closed"]):
             found[s["pair"]] = item
+    if deadline is not None and monotonic() >= deadline:
+        raise RecentCaptureCapacityExceeded("recent capture index time budget exhausted")
     return found
 
 
 def reuse_or_capture(*, pair, altname, outdir, capture, clock_now):
     now = clock_now()
-    row = _recent_capture_index(outdir, now, deadline=time.monotonic()+10).get(pair)
+    row = _recent_capture_index(outdir, now, pair=pair, deadline=time.monotonic()+10).get(pair)
     if (row and row["altname"] == altname
             and (clock(now) - row["captured"]).total_seconds() < CAPTURE_CADENCE_MINUTES * 60
             and (clock(now) - row["last_closed"]).total_seconds() < CAPTURE_CADENCE_MINUTES * 60):
@@ -805,6 +888,11 @@ def _research_capture(*, inv, series_id, capture_dir, capture, clock_now, budget
         origin = next((r for r in rows if r["phase"] in ORIGINS), None)
         if origin is None:
             source_unknown += 1; continue
+        horizon_origin = max([clock(origin["event_time_utc"])] +
+                             [clock(r["known_at_utc"]) for r in rows if r["phase"] == "PAPER_FILL"])
+        if (cid not in open_ids and clock(now) >
+                horizon_origin + timedelta(hours=72, minutes=CAPTURE_LAG_MINUTES)):
+            continue
         try:
             c = candidate_capture(capture_dir, series_id, cid, origin["pair"], origin["event_time_utc"])
             old = pairs.setdefault(c["pair"], c["altname"])
@@ -812,7 +900,8 @@ def _research_capture(*, inv, series_id, capture_dir, capture, clock_now, budget
                 raise ValueError("ambiguous pair mapping")
         except (OSError, ValueError, KeyError, TypeError):
             source_unknown += 1
-    index = _recent_capture_index(capture_dir, now, deadline=started+budget_seconds, monotonic=monotonic)
+    index = (_recent_capture_index(capture_dir, now, deadline=started+budget_seconds, monotonic=monotonic)
+             if pairs else {})
     at = clock(now)
     due = [(pair, alias) for pair, alias in pairs.items() if pair not in index
            or index[pair]["altname"] != alias

@@ -199,6 +199,7 @@ class WriterControlFlow(unittest.TestCase):
                 _runtime_position_parameter_selection=lambda *args, **kwargs: dict(status='BASELINE',contract=None,hold_intake=False,version=0,update_sha256=None),
                 _one_canary_owner=lambda state: contextlib.nullcontext(),
                 dispatch_from_original_windows_one_shot=dispatch,
+                active_followup_candidates=lambda inv, *a: set(inv["research_pending"]),
                 position_inventory=lambda *a: {"seen": {"existing-paper-candidate"}, "research_pending": set(pending),
                     "positions": {}, "conflicts": {}, "pending_trade_event_ids": [],
                     "pending_event_ids": ["research-receipt"] if ack_backlog and len(actions) < 4 else [],
@@ -210,7 +211,7 @@ class WriterControlFlow(unittest.TestCase):
             expectation = contextlib.nullcontext() if stop_requested else self.assertRaises(ReadbackHold)
             with expectation:
                 env["_run_repeated_paper"](args=None, spec=spec,
-                    params=dict(journal=journal, capture_dir=capture, ack_file=root/"ack.json", series_id=series,
+                    params=dict(journal=journal, capture_dir=capture, model_reservations=root/"reservations", ack_file=root/"ack.json", series_id=series,
                                 repo_sha=spec["repo_sha"], bundle_sha256=spec["bundle_sha256"],
                                 strategy_sha256=spec["strategy_sha256"], phase="CLOUD_RECEIPT_ACK"),
                     packet=dict(primary_decision_route="FREE",

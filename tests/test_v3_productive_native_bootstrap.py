@@ -109,6 +109,8 @@ class RepeatedPaperTests(unittest.TestCase):
         self.deadline = self.now + timedelta(seconds=65)
         self.capture_dir = self.root / "capture"
         self.capture_dir.mkdir()
+        self.model_reservations = self.root / "reservations"
+        self.model_reservations.mkdir()
         self.scanner_heartbeat = self.state / "v2r4-ws-shadow-heartbeat.json"
         self.write_scanner_heartbeat()
         self.spec = dict(kind=native.REPEATED_SPEC, series_id="PAPER-V3-20260101T000000Z",
@@ -128,7 +130,8 @@ class RepeatedPaperTests(unittest.TestCase):
 
     def run_writer(self):
         return native._run_repeated_paper(args=None, spec=self.spec,
-            params={"journal": self.journal, "capture_dir": self.capture_dir, "ack_file": self.ack_file}, packet={"primary_decision_route": native.FREE_RULE_ROUTE,
+            params={"journal": self.journal, "capture_dir": self.capture_dir,
+                    "model_reservations": self.model_reservations, "ack_file": self.ack_file}, packet={"primary_decision_route": native.FREE_RULE_ROUTE,
                     "bounded_research_scope":{"max_observation_days":1, "max_candidates":4}},
             token="offline")
 
@@ -168,7 +171,8 @@ class RepeatedPaperTests(unittest.TestCase):
              patch.object(native.time, "sleep", side_effect=pause):
             with self.assertRaisesRegex(ValueError, "signed approval unavailable"):
                 native._run_repeated_paper(args=None, spec=self.spec,
-                    params={"journal": self.journal, "capture_dir": self.capture_dir, "ack_file": self.ack_file},
+                    params={"journal": self.journal, "capture_dir": self.capture_dir,
+                    "model_reservations": self.model_reservations, "ack_file": self.ack_file},
                     packet={"primary_decision_route": native.FREE_RULE_ROUTE,
                             "bounded_research_scope": {"max_observation_days": None,
                                                        "max_candidates": None}},
@@ -214,7 +218,8 @@ class RepeatedPaperTests(unittest.TestCase):
              patch.object(native.time, "sleep", side_effect=pause):
             with self.assertRaises(native._OriginalhostReadbackHold):
                 native._run_repeated_paper(args=None, spec=self.spec,
-                    params={"journal": self.journal, "capture_dir": self.capture_dir, "ack_file": self.ack_file},
+                    params={"journal": self.journal, "capture_dir": self.capture_dir,
+                    "model_reservations": self.model_reservations, "ack_file": self.ack_file},
                     packet={"primary_decision_route": native.FREE_RULE_ROUTE,
                             "bounded_research_scope": {"max_observation_days": None, "max_candidates": None}},
                     token="offline")

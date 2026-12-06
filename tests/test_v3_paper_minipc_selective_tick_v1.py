@@ -128,6 +128,108 @@ class HostTickTests(unittest.TestCase):
             self.assertFalse(any(b["start_at_utc"]==
                 t(base) for b in disk["closed_bars"]))
 
+    def test_native_catalog_reads_only_relevant_originals_after_complete_build(self):
+        from unittest.mock import patch
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capmod
+        from paper_evaluator import v3_paper_position_protection_v1 as pos
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(capmod._capture_catalogs, clear=True):
+            root = Path(tmp)
+            current = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+            for i in range(512):
+                tick_capture(current-timedelta(days=2, minutes=i))(pair="ZRO/EUR", altname="ZROEUR", outdir=root)
+            tick_capture(current)(pair="XBT/EUR", altname="XBTEUR", outdir=root)
+            live = tick_capture(current)(pair="ZRO/EUR", altname="ZROEUR", outdir=root)
+            kw = dict(snapshots=root, pair="ZRO/EUR", entry_at_utc=t(current-timedelta(minutes=15)),
+                      observed_at_utc=t(current))
+            expected = assemble(**kw)
+            catalog = capmod.enable_original_capture_catalog(root)
+            with self.assertRaises(capmod.CaptureReadBudgetExceeded):
+                assemble(**kw)
+            with self.assertRaises(pos.RecentCaptureCapacityExceeded):
+                pos._recent_capture_index(root, t(current))
+            catalog.build()
+            with patch.object(capmod.os, "scandir", side_effect=AssertionError("historical traversal")), \
+                 patch.object(capmod, "_snapshot_bytes", wraps=capmod._snapshot_bytes) as verify:
+                self.assertEqual(assemble(**kw), expected)
+                self.assertEqual(verify.call_count, 1)
+                actual = pos._recent_capture_index(root, t(current))
+                self.assertEqual(set(actual), {"ZRO/EUR", "XBT/EUR"})
+                catalog.build()  # subsequent economics run must not rescan
+                newer = current + timedelta(minutes=5)
+                tick_capture(newer)(pair="ZRO/EUR", altname="ZROEUR", outdir=root)
+                self.assertEqual(pos._recent_capture_index(root, t(newer))["ZRO/EUR"]["captured"], newer)
+                self.assertEqual(len(assemble(**{**kw, "observed_at_utc":t(newer)})["closed_bars"]),20)
+                Path(live["file"]).write_text("changed")
+                with self.assertRaises(ValueError):
+                    assemble(**kw)
+            self.assertEqual(len(list(root.glob("*.json"))), 515)
+
+    def test_catalog_initial_scan_merges_concurrent_native_publication(self):
+        from unittest.mock import patch
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capmod
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(capmod._capture_catalogs, clear=True):
+            root = Path(tmp)
+            at = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+            tick_capture(at)(pair="ZRO/EUR", altname="ZROEUR", outdir=root)
+            catalog = capmod.enable_original_capture_catalog(root)
+            actual = capmod._snapshot_bytes
+            wrote = []
+            def read(path):
+                if not wrote:
+                    wrote.append(tick_capture(at+timedelta(minutes=5))(
+                        pair="ZRO/EUR", altname="ZROEUR", outdir=root))
+                return actual(path)
+            with patch.object(capmod, "_snapshot_bytes", side_effect=read):
+                catalog.build()
+            self.assertEqual(len(list(catalog.paths(at,at+timedelta(minutes=5),"ZRO/EUR"))),2)
+            # Every restart rebuilds from the unchanged complete originals.
+            capmod._capture_catalogs.clear()
+            again = capmod.enable_original_capture_catalog(root)
+            again.build()
+            self.assertEqual(list(again.paths(at,at+timedelta(minutes=5),"ZRO/EUR")),
+                             list(catalog.paths(at,at+timedelta(minutes=5),"ZRO/EUR")))
+
+    def test_catalog_failure_or_interrupted_publication_never_proves_partial_path(self):
+        from unittest.mock import patch
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capmod
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(capmod._capture_catalogs, clear=True):
+            root=Path(tmp); at=datetime(2026,12,6,12,0,tzinfo=timezone.utc)
+            tick_capture(at)(pair="ZRO/EUR", altname="ZROEUR", outdir=root)
+            catalog=capmod.enable_original_capture_catalog(root)
+            bad=root/("0"*64+".json"); bad.write_text("bad")
+            with self.assertRaises(ValueError):
+                catalog.build()
+            with self.assertRaises(ValueError):
+                list(catalog.paths(at-timedelta(minutes=15),at,"ZRO/EUR"))
+            # Failure in a write cannot leave a catalog that silently ignores an
+            # incomplete original. No files are removed by this mechanism.
+            bad.unlink()
+            capmod._capture_catalogs.clear()
+            catalog=capmod.enable_original_capture_catalog(root); catalog.build()
+            pending=root/("1"*64+".json")
+            catalog.before_write(pending)
+            with self.assertRaises(capmod.CaptureReadBudgetExceeded):
+                list(catalog.paths(at-timedelta(minutes=15),at,"ZRO/EUR"))
+            catalog.after_write(pending,{},False)
+            with self.assertRaises(ValueError):
+                list(catalog.paths(at-timedelta(minutes=15),at,"ZRO/EUR"))
+
+    def test_catalog_historical_followup_horizon_excludes_later_captures(self):
+        from unittest.mock import patch
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capmod
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(capmod._capture_catalogs, clear=True):
+            root=Path(tmp); at=datetime(2026,12,6,12,0,tzinfo=timezone.utc)
+            tick_capture(at)(pair="ZRO/EUR", altname="ZROEUR", outdir=root)
+            tick_capture(at+timedelta(days=7))(pair="ZRO/EUR", altname="ZROEUR", outdir=root)
+            catalog=capmod.enable_original_capture_catalog(root); catalog.build()
+            with patch.object(capmod,"_snapshot_bytes",wraps=capmod._snapshot_bytes) as verify:
+                result=assemble(snapshots=root,pair="ZRO/EUR",
+                    entry_at_utc=t(at-timedelta(minutes=15)),observed_at_utc=t(at+timedelta(days=8)),
+                    last_bar_before_utc=t(at+timedelta(hours=72)))
+                self.assertEqual(verify.call_count,1)
+                self.assertEqual(len(result["closed_bars"]),15)
+                self.assertEqual(result["captured_at_utc"],t(at+timedelta(days=8)))
+
     def test_assembly_budget_never_returns_partial_evidence(self):
         from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import CaptureReadBudgetExceeded
         with tempfile.TemporaryDirectory() as tmp:

@@ -275,7 +275,7 @@ from tools.v3_experimental_paper_technical_gate import (
     FREE_RULE_ROUTE, assess_v3_native_source_import_closure, validate_experimental_paper_packet,
 )
 from paper_evaluator.v3_paper_minipc_one_candidate_v1 import REVISION
-from paper_evaluator.v3_paper_position_protection_v1 import position_inventory
+from paper_evaluator.v3_paper_position_protection_v1 import position_inventory, active_followup_candidates
 from paper_evaluator.v3_paper_native_scanner_input_v1 import (prepare_next_scanner_input,
                                                              PUBLIC_READ_RESERVE_SECONDS)
 from paper_evaluator.v3_paper_positive_source_entry_v1 import utc
@@ -2715,6 +2715,12 @@ def _paper_economics_aftercare(*, sources, spec, params, runtime_identity=None, 
         return loaded[name]
 
     try:
+        # Build the complete original-store navigation once on this existing
+        # non-trading worker, even if Mistral is temporarily unavailable.
+        from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import original_capture_catalog
+        catalog = original_capture_catalog(params["capture_dir"])
+        if catalog is not None:
+            catalog.build()
         output = _paper_economics_mistral(sources)
         api = component("R7-Paper-Nachbetrachtung.py")
         trial = json.loads(sources[prefix + "R7-Parametervergleich-P1-P2-v1.json"])
@@ -3029,6 +3035,12 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 if not unbounded or exc.detail["category"] != "POWERSHELL_TIMEOUT" or delay is None:
                     raise
                 time.sleep(delay)
+        # Only authenticated native repeated operation enables the catalog.
+        # Offline fixtures without the signed economics source retain the
+        # independent original-directory reader.
+        if unbounded and globals().get("_PAPER_ECONOMICS_SOURCES"):
+            from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import enable_original_capture_catalog
+            enable_original_capture_catalog(capture_dir)
         publish("STARTING")
         try:
             while True:
@@ -3058,7 +3070,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # the real sweep below still enters the original native and
                     # freshly authenticated Cloud/journal lock boundary.
                     inventory = position_inventory(params["journal"], series_id, params["ack_file"])
-                    seen, pending = inventory["seen"], inventory["research_pending"]
+                    seen = inventory["seen"]
+                    pending = active_followup_candidates(
+                        inventory, series_id, params["model_reservations"],
+                        _originalhost_wall_clock_utc().isoformat())
                     protection_ok = True
                     intake_ok = True
                     sweep = None

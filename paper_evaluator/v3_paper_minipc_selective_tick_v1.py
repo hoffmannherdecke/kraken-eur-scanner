@@ -288,10 +288,25 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
                             candidate_id=cid,snapshot=evidence,now_at_utc=now_at)
     # Build verified archive ONCE for both original lifecycle and the later
     # P1 structural base. A new bar cannot be inferred from a late download.
+    # Never mature a child position 6h after the original scanner clock.
+    fills=[r for r in rows if r["phase"]=="PAPER_FILL" and
+           r["result"]=="PAPER_FILLED"]
+    if len(fills)>1:
+        raise ValueError("multiple independent Paper fills on one child episode")
+    buys=len(fills)==1
+    horizon_start=clock(fills[0]["known_at_utc"]) if buys else source_time
+    # Existing six/24/72h evidence ends at the last whole prospective
+    # minute. Later originals remain available to offline research, but
+    # cannot affect these immutable horizons.
+    horizon_base = horizon_start.replace(second=0, microsecond=0)
+    if horizon_base < horizon_start:
+        horizon_base += timedelta(minutes=1)
+    horizon_end = horizon_base + timedelta(hours=72)
     assembly_deadline=time.monotonic()+10.0
     capture_path=assemble(snapshots=capture_dir,pair=pair,
         entry_at_utc=origin["event_time_utc"],observed_at_utc=clock_now(),
-        max_live_capture_lag_minutes=15,deadline=assembly_deadline)
+        max_live_capture_lag_minutes=15,deadline=assembly_deadline,
+        last_bar_before_utc=horizon_end.isoformat())
     # Existing original MODEL_RESPONSE is authoritative for setup lane.
     # Neither caller-created candidate.setup_lane nor keyword reason codes
     # are acceptable evidence that the original model decided EXTENDED.
@@ -445,13 +460,6 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
     now=clock(clock_now())
     # The P1 child uses its new signal time for no-BUY opportunities, but a
     # positive Paper position starts each horizon at its ACTUAL durable fill.
-    # Never mature a child position 6h after the original scanner clock.
-    fills=[r for r in rows if r["phase"]=="PAPER_FILL" and
-           r["result"]=="PAPER_FILLED"]
-    if len(fills)>1:
-        raise ValueError("multiple independent Paper fills on one child episode")
-    buys=len(fills)==1
-    horizon_start=clock(fills[0]["known_at_utc"]) if buys else source_time
     # The candidate archive may begin before its actual fill. Keep the
     # original research path unchanged; derive the economic view from the
     # same already verified snapshots without fabricating or fetching bars.

@@ -6,6 +6,9 @@ a full market archive, not a scheduler. V2R4 and H3/H6 unchanged.
 """
 from __future__ import annotations
 import hashlib,json,os,time,urllib.parse,urllib.request
+from bisect import bisect_left, bisect_right, insort
+from collections import defaultdict
+from threading import Lock
 from datetime import datetime,timezone,timedelta
 from pathlib import Path
 from typing import Any
@@ -20,6 +23,157 @@ class PublicOHLCDeferred(RuntimeError):
 
 class CaptureReadBudgetExceeded(RuntimeError):
     """Optional evidence scan exhausted its time budget; no partial proof."""
+
+
+# Process-local navigation of the existing immutable original store. Nothing
+# is written to a second data store, and offline archive/export readers continue
+# to see every original at the identical path. Only the signed native owner
+# enables this catalog; standalone/restore readers still read originals.
+_capture_catalogs = {}
+
+
+def _snapshot_bytes(path):
+    if (path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+            or not path.is_file() or not 0 < path.stat().st_size <= 1_000_000):
+        raise ValueError("unsafe capture original")
+    raw = path.read_bytes()
+    if len(raw) > 1_000_000 or hashlib.sha256(raw).hexdigest() != path.stem:
+        raise ValueError("corrupt capture SHA")
+    return json.loads(raw)
+
+
+def _snapshot_key(path, snap):
+    if snap.get("kind") != "KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1":
+        return None
+    captured = timestamp(snap["captured_at_utc"])
+    observed = timestamp(snap["observed_at_utc"])
+    if observed > captured:
+        return None  # same exclusion as assemble
+    if (not isinstance(snap.get("pair"), str) or not snap["pair"].endswith("/EUR")
+            or snap.get("source") != "KRAKEN_SPOT_EUR_PUBLIC"
+            or snap.get("orders") is not False or snap.get("real_money_actions") is not False):
+        raise ValueError("invalid original capture source")
+    bars = snap["closed_bars"]
+    if not isinstance(bars, list) or not bars or len(bars) > 720:
+        raise ValueError("invalid original capture bars")
+    if any(timestamp(bar["start_at_utc"])+timedelta(minutes=1)>observed for bar in bars):
+        raise ValueError("open candle found in capture")
+    return captured, path.stem, snap["pair"]
+
+
+class OriginalCaptureCatalog:
+    """One complete original-byte pass off the time-critical writer path.
+
+    The native owner's existing lifetime lock excludes other capture writers
+    and restoration. Every native publication enters this catalog. During the
+    initial pass new files are registered separately, then merged atomically.
+    No incomplete inventory is readable; a lookup always reopens and hashes
+    the selected originals, never trusts cached prices or filesystem mtime.
+    """
+    def __init__(self, root):
+        self.root = root
+        self.lock = Lock()
+        self.writing = set()
+        self.added = {}
+        self.by_pair = None
+        self.failure = None
+        self.building = False
+
+    def before_write(self, path):
+        with self.lock:
+            self.writing.add(path.stem)
+
+    def after_write(self, path, snapshot, succeeded):
+        with self.lock:
+            self.writing.discard(path.stem)
+            if not succeeded:
+                self.failure = ValueError("capture publication incomplete")
+                return
+            key = _snapshot_key(path, snapshot)
+            if key is None:
+                self.failure = ValueError("invalid newly published capture")
+                return
+            at, digest, pair = key
+            if self.by_pair is None:
+                self.added[digest] = key
+                return
+            row = (at, digest)
+            entries = self.by_pair[pair]
+            i = bisect_left(entries, row)
+            if i == len(entries) or entries[i] != row:
+                entries.insert(i, row)
+
+    def build(self):
+        with self.lock:
+            if self.by_pair is not None or self.building:
+                return
+            if isinstance(self.failure, ValueError):
+                raise self.failure
+            self.building = True
+        records = {}
+        try:
+            with os.scandir(self.root) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(".json"):
+                        continue
+                    path = Path(entry.path)
+                    with self.lock:
+                        if path.stem in self.writing or path.stem in self.added:
+                            continue  # publisher merges its verified bytes
+                    key = _snapshot_key(path, _snapshot_bytes(path))
+                    if key is not None:
+                        records[path.stem] = key
+            # Sorting all originals is a once-per-process background task.
+            # Do not hold the writer lock over disk reads or a full sort.
+            by_pair = defaultdict(list)
+            for a,d,p in records.values():
+                by_pair[p].append((a,d))
+            for items in by_pair.values():
+                items.sort()
+            with self.lock:
+                if isinstance(self.failure, ValueError):
+                    raise self.failure
+                for digest, (at, _, pair) in self.added.items():
+                    if digest not in records:
+                        insort(by_pair[pair], (at,digest))
+                self.by_pair = by_pair
+                self.added.clear()
+                self.failure = None
+        except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+            with self.lock:
+                self.failure = exc
+            raise
+        finally:
+            with self.lock:
+                self.building = False
+
+    def paths(self, since, until, pair=None, *, maximum=None):
+        with self.lock:
+            if self.failure is not None:
+                if isinstance(self.failure, OSError):
+                    raise CaptureReadBudgetExceeded("capture inventory read unavailable")
+                raise ValueError("capture inventory integrity failure") from self.failure
+            if self.by_pair is None or self.writing:
+                raise CaptureReadBudgetExceeded("complete capture inventory pending")
+            groups = self.by_pair.values() if pair is None else (self.by_pair.get(pair, ()),)
+            selected = []
+            for entries in groups:
+                lo = bisect_left(entries, (since, ""))
+                hi = bisect_right(entries, (until, "z"))
+                if maximum is not None and len(selected)+hi-lo > maximum:
+                    raise CaptureReadBudgetExceeded("recent capture index capacity exceeded")
+                selected.extend(entries[lo:hi])
+        return (self.root/(digest+".json") for _,digest in selected)
+
+
+def enable_original_capture_catalog(root):
+    """Called only from the existing signed, lifetime-locked native owner."""
+    root = Path(root).resolve(strict=True)
+    return _capture_catalogs.setdefault(root, OriginalCaptureCatalog(root))
+
+
+def original_capture_catalog(root):
+    return _capture_catalogs.get(Path(root).resolve())
 
 
 def timestamp(x:str)->datetime:
@@ -117,11 +271,21 @@ def capture_public_1m(*,pair:str,altname:str,outdir:Path,
     data=(json.dumps(report,separators=(",",":"),sort_keys=True)+"\n").encode()
     digest=hashlib.sha256(data).hexdigest()
     p=outdir/(digest+".json")
+    catalog = original_capture_catalog(outdir)
+    if catalog is not None:
+        catalog.before_write(p)
+    succeeded = False
     try:
-        with p.open("xb") as f:
-            f.write(data);f.flush();os.fsync(f.fileno())
-    except FileExistsError:
-        if p.read_bytes()!=data:raise ValueError("capture digest collision")
+        try:
+            with p.open("xb") as f:
+                f.write(data);f.flush();os.fsync(f.fileno())
+        except FileExistsError:
+            if _snapshot_bytes(p) != report:
+                raise ValueError("capture digest collision")
+        succeeded = True
+    finally:
+        if catalog is not None:
+            catalog.after_write(p, report, succeeded)
     return {"status":"CLOSED_KRAKEN_1M_SNAPSHOT_SAVED",
             "count":len(rows),
             "historical_closed_rows_not_archived":returned_closed_count-len(rows),
@@ -130,7 +294,8 @@ def capture_public_1m(*,pair:str,altname:str,outdir:Path,
 
 def assemble(*,snapshots:Path,pair:str,entry_at_utc:str,
              observed_at_utc:str,max_live_capture_lag_minutes:int=15,
-             deadline:float|None=None,monotonic=time.monotonic)->dict[str,Any]:
+             deadline:float|None=None,monotonic=time.monotonic,
+             last_bar_before_utc:str|None=None)->dict[str,Any]:
     if not snapshots.is_dir() or snapshots.is_symlink():
         raise ValueError("capture folder missing or symlink")
     if type(max_live_capture_lag_minutes) is not int or not 1<=max_live_capture_lag_minutes<=60:
@@ -138,12 +303,22 @@ def assemble(*,snapshots:Path,pair:str,entry_at_utc:str,
     # No historical backfill from next day's OHLC may masquerade as
     # actually archived capture: only witnessed snapshots count.
     entry=timestamp(entry_at_utc);now_at=timestamp(observed_at_utc)
+    end = timestamp(last_bar_before_utc) if last_bar_before_utc is not None else None
+    if end is not None and end <= entry:
+        raise ValueError("invalid capture evidence interval")
+    # A valid prospective candle before end cannot be captured later than
+    # its close plus the unchanged capture lag (one extra minute is inclusive).
+    last_capture = min(now_at, end+timedelta(minutes=1+max_live_capture_lag_minutes)) if end else now_at
+    catalog = original_capture_catalog(snapshots)
     all_rows={}
     def check_budget():
         if deadline is not None and monotonic() >= deadline:
             raise CaptureReadBudgetExceeded("capture assembly time budget exhausted")
     check_budget()
     def files():
+        if catalog is not None:
+            yield from catalog.paths(entry, last_capture, pair)
+            return
         with os.scandir(snapshots) as entries:
             for item in entries:
                 check_budget()
@@ -151,19 +326,20 @@ def assemble(*,snapshots:Path,pair:str,entry_at_utc:str,
                     yield Path(item.path)
     for p in files():
         check_budget()
-        raw=p.read_bytes()
-        if hashlib.sha256(raw).hexdigest()!=p.stem:raise ValueError("corrupt capture SHA")
-        snap=json.loads(raw)
+        snap=_snapshot_bytes(p)
         if snap.get("kind")!="KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1" or snap.get("pair")!=pair:
             continue
         observed=timestamp(snap["observed_at_utc"])
         captured=timestamp(snap["captured_at_utc"])
         if observed>captured or captured>now_at:continue
+        if (snap.get("source") != "KRAKEN_SPOT_EUR_PUBLIC"
+                or snap.get("orders") is not False or snap.get("real_money_actions") is not False):
+            raise ValueError("invalid original capture source")
         for b in snap["closed_bars"]:
             check_budget()
             at=timestamp(b["start_at_utc"])
             if at+timedelta(minutes=1)>observed:raise ValueError("open candle found in capture")
-            if at<entry:continue
+            if at<entry or (end is not None and at>=end):continue
             # Archive provenance: downloading older OHLC now is NOT proof
             # that a live Paper collector witnessed it when it happened.
             if captured-(at+timedelta(minutes=1))>timedelta(minutes=max_live_capture_lag_minutes):
