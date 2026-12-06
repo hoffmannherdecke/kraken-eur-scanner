@@ -2,7 +2,7 @@
 # Default is local inventory only. No implicit installation, STOP, CAS or Paper.
 [CmdletBinding()]
 param(
- [ValidateSet('Inventory','PaperInventory','InstallCloud','InstallExpiredStage4Abort','ReadbackCloud','OriginalhostAbortRestore','OriginalhostReconcile','Stage4Epoch','PaperOpenEpoch','PaperSealEpoch','GateAAbort','GateAReadback','PaperPrepare','PaperStop','PaperCas','InstallPaperCas','PaperActivate','PaperRollback','PaperPostStopFenceArchive','PaperPostArchiveRestore','PaperHostReadback','PaperRuntimeBootstrap','PaperResume','PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperSameSeriesRestore','PaperSameSeriesChain','PaperRoutineRestart','PaperRoutineStop','PaperStagePositionParameters','PaperRoutineUpdate','PaperRoutineUpdateNotebook')][string]$Mode='Inventory',
+ [ValidateSet('Inventory','PaperInventory','InstallCloud','InstallExpiredStage4Abort','ReadbackCloud','OriginalhostAbortRestore','OriginalhostReconcile','Stage4Epoch','PaperOpenEpoch','PaperSealEpoch','GateAAbort','GateAReadback','PaperPrepare','PaperStop','PaperCas','InstallPaperCas','PaperActivate','PaperRollback','PaperPostStopFenceArchive','PaperPostArchiveRestore','PaperHostReadback','PaperRuntimeBootstrap','PaperResume','PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesPrepareStart','PaperSameSeriesRestore','PaperSameSeriesChain','PaperRoutineRestart','PaperRoutineAutoRestart','PaperRoutineStop','PaperStagePositionParameters','PaperRoutineUpdate','PaperRoutineUpdateNotebook')][string]$Mode='Inventory',
  [string]$PackageRoot=(Split-Path $PSScriptRoot -Parent),
  [string]$ApprovalJson='', [string]$ApprovalCms='', [string]$ExpectedReleaseCommit='',
  [string]$AuthorityAdmissionJson='', [string]$ExpectedAuthorityAdmissionSha256='',
@@ -317,7 +317,9 @@ function Get-V3PaperRoutineRecoveredReadFailure($Heartbeat,[byte[]]$HeartbeatRaw
     $null -ne $e.retry_at_utc -or $errorAt -lt $checked -or $errorAt -gt $Now -or
     ($errorAt-$checked).TotalSeconds -gt 30 -or
     [string]$h.failure_site.file -cne 'v3_paper_minipc_native_launcher_v1.py' -or
-    [string]$h.failure_site.function -cne 'authenticated_originalhost_release_provider' -or
+    ([string]$h.failure_site.function -cne 'authenticated_originalhost_release_provider' -and
+     -not ([string]$h.failure_site.function -ceq 'read_originalhost_readonly' -and
+           [string]$failure.category -ceq 'POWERSHELL_TIMEOUT')) -or
     [string]$e.phase -cnotmatch '^[A-Z0-9_]{1,80}$' -or
     [string]$h.cycle_status -cne ('HOLD_'+[string]$e.phase+'_VALUEERROR') -or
     [string]$failure.kind -cne 'ORIGINALHOST_READBACK_FAILURE_V1' -or
@@ -394,19 +396,86 @@ function Assert-V3PaperRoutinePriorHealth($Heartbeat,$TaskInfo,$Context,[datetim
  }
  return $recovery
 }
-function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[switch]$Stop,[switch]$InstalledOperator) {
- Assert-V3OriginalInteractiveOwner
+# Automatic restart is narrower than the interactive operator: never a clean
+# stop, never an unexplained terminal HOLD, never a live-task recovery.
+function Get-V3PaperAutomaticExitClass($Heartbeat,$Info,$Context,[datetimeoffset]$Now,[byte[]]$HeartbeatRaw,[byte[]]$ErrorRaw) {
+ if($null -eq $Info -or $null -eq $Info.LastTaskResult -or $null -eq $Info.LastRunTime -or
+    $null -eq $Heartbeat -or (Test-V3RoutineCleanStopHeartbeat $Heartbeat) -or
+    -not (Test-V3PaperHeartbeatBinding $Heartbeat $Context.plan $Context.commit $Context.authorization.approval_sha256 $null)){
+  throw 'V3_AUTO_RESTART_EXIT_IDENTITY_HOLD'
+ }
+ $at=[datetimeoffset]$Heartbeat.checked_at_utc
+ $last=[datetimeoffset]$Info.LastRunTime
+ if($last -lt $Context.authorization.not_before -or $at -lt $last -or $at -gt $Now -or
+    ($Now-$at).TotalSeconds -lt 180){throw 'V3_AUTO_RESTART_EXIT_TIME_HOLD'}
+ if($Info.LastTaskResult -eq 1){
+  if(Test-V3PaperActiveHeartbeatState $Heartbeat){
+   # A nonzero exit after proved active progress, without a terminal
+   # record from this run, is an abrupt process loss. A current or
+   # malformed terminal record must never be silently ignored.
+   if($ErrorRaw){
+    $prior=Read-V3ReleaseJson -ObjectScopedKeys $ErrorRaw
+    if([string]$prior.kind -cne 'V3_ORIGINALHOST_LOCAL_ERROR_V2' -or
+       [datetimeoffset]$prior.checked_at_utc -ge $last){throw 'V3_AUTO_RESTART_TERMINAL_RECORD_HOLD'}
+   }
+   return 'UNEXPECTED_ACTIVE_PROCESS_EXIT'
+  }
+  return Assert-V3PaperRoutinePriorHealth $Heartbeat $Info $Context $Now $HeartbeatRaw $ErrorRaw
+ }
+ # Explicit Windows process-crash NTSTATUS values, not a scheduler
+ # cancellation, operator termination or clean exit.
+ $code=[int64]$Info.LastTaskResult -band 4294967295L
+ if($code -notin @(3221225477L,3221225501L,3221226505L) -or
+    -not (Test-V3PaperActiveHeartbeatState $Heartbeat)){
+  throw 'V3_AUTO_RESTART_UNEXPLAINED_EXIT_HOLD'
+ }
+ return 'NATIVE_PROCESS_CRASH'
+}
+function Get-V3PaperAutomaticAttemptNumber([object]$Previous,[datetimeoffset]$LastRun,[datetimeoffset]$HeartbeatAt,[datetimeoffset]$Now) {
+ if($null -eq $Previous){return 1}
+ if($Previous.automatic_attempt -isnot [int] -and $Previous.automatic_attempt -isnot [long]){throw 'V3_AUTO_RESTART_HISTORY_HOLD'}
+ $n=[int]$Previous.automatic_attempt
+ $priorAt=[datetimeoffset]$Previous.observed_at_utc
+ if($n -lt 1 -or $n -gt 3 -or $priorAt -gt $Now){throw 'V3_AUTO_RESTART_HISTORY_HOLD'}
+ if(($Now-$priorAt).TotalMinutes -lt 5){throw 'V3_AUTO_RESTART_BACKOFF_HOLD'}
+ # A distinct run that lasted at least 30 minutes resets the outage budget.
+ if($LastRun -ge $priorAt -and ($HeartbeatAt-$LastRun).TotalMinutes -ge 30){return 1}
+ if($n -ge 3){throw 'V3_AUTO_RESTART_BUDGET_EXHAUSTED_HOLD'}
+ return ($n+1)
+}
+# Same durable operation-completion record used by the existing transition
+# selector. No Mistral, Notebook or new state is required for recovery.
+function Assert-V3PaperAutomaticTransitionComplete($Current,$Observation,[string]$ReleaseId,[string]$Commit,[string]$ApprovalSha,[string]$Series,[bool]$StopPending,[bool]$RollbackPending) {
+ if($StopPending -or $RollbackPending -or $null -eq $Current -or $null -eq $Observation -or
+    [string]$Current.release_id -cne $ReleaseId -or [string]$Current.release_commit -cne $Commit -or
+    [string]$Current.request_leaf -cne 'PaperActivate.request.json' -or
+    [string]$Observation.kind -cne 'V3_ROUTINE_ORIGINALHOST_OPERATION_OBSERVATION_V1' -or
+    [string]$Observation.release_id -cne $ReleaseId -or [string]$Observation.release_commit -cne $Commit -or
+    [string]$Observation.series_id -cne $Series -or
+    [string]$Observation.status -cne 'NATIVE_START_AND_CURRENT_HEARTBEAT_OBSERVED' -or
+    [string]$Observation.native_start_readback.runtime_approval_sha256 -cne $ApprovalSha){
+  throw 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'
+ }
+}
+function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[switch]$Stop,[switch]$InstalledOperator,[switch]$Automatic) {
+ if($Automatic){
+  if($Stop -or -not $InstalledOperator -or $env:OS -cne 'Windows_NT' -or $env:COMPUTERNAME -cne 'MINI-PC' -or
+     $env:GITHUB_ACTIONS -eq 'true' -or [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne 'S-1-5-18'){
+   throw 'V3_AUTO_RESTART_ORIGINAL_SYSTEM_REQUIRED'
+  }
+ }else{Assert-V3OriginalInteractiveOwner}
  $mutex=[Threading.Mutex]::new($false,'Global\V3Pr661OriginalhostOneShotOperator')
  $held=$false;$leases=$null;$attempted=$false
  try{
-  try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{throw 'V3_ROUTINE_ABANDONED_OPERATOR_HOLD'}
+  try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true;throw 'V3_ROUTINE_ABANDONED_OPERATOR_HOLD'}
   if(-not $held){throw 'V3_ROUTINE_CONCURRENT_OPERATOR_HOLD'}
   $task=Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop
   $requiredState=if($Stop -and $task.State -ceq 'Running'){'Running'}else{'Ready'}
   $inputs=Get-V3PaperRoutineTaskInputs $task $Root $requiredState
   $commit=$inputs['expected-source-sha']
   if($ExpectedCommit -and $ExpectedCommit -cne $commit){throw 'V3_ROUTINE_EXPECTED_SOURCE_HOLD'}
-  Assert-V3PaperOriginalHost 'PaperSameSeriesRebind' $Root $commit
+  $hostMode=if($Automatic){'PaperRuntimeBootstrap'}else{'PaperSameSeriesRebind'}
+  Assert-V3PaperOriginalHost $hostMode $Root $commit
   if(-not $InstalledOperator -and [IO.Path]::GetFullPath($PSScriptRoot) -cne (Join-Path $Root 'tools')){throw 'V3_ROUTINE_OPERATOR_PACKAGE_HOLD'}
   $inventory=Get-V3PaperReleaseInventory $Root
   if(-not $inventory.ContainsKey('tools/v3-one-time-paper-same-series.ps1')){throw 'V3_ROUTINE_SIGNED_ARTIFACTS_REQUIRED'}
@@ -467,8 +536,22 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
    return Invoke-V3PaperControlledStop $task $info $heartbeat $plan $auth.approval_sha256 $state
   }
   $errorRaw=$null
-  if($info.LastTaskResult -eq 1){$errorRaw=Read-V3ReleaseLocalBytes $errorPath}
-  $recovery=Assert-V3PaperRoutinePriorHealth $heartbeat $info $ctx ([datetimeoffset]::UtcNow) $heartbeatRaw $errorRaw
+  if($info.LastTaskResult -eq 1 -and (-not $Automatic -or (Test-Path -LiteralPath $errorPath))){$errorRaw=Read-V3ReleaseLocalBytes $errorPath}
+  if($Automatic){
+   $current=Get-V3RoutineCurrentSelection $state
+   $local=Join-Path (Split-Path $state -Parent) ('Staging\V3Routine-'+[string]$auth.claims.release_id)
+   $observationPath=Join-Path $local 'operation-observation.json'
+   $observation=$null
+   if(Test-Path -LiteralPath $observationPath -PathType Leaf){
+    $observation=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $observationPath)
+   }
+   Assert-V3PaperAutomaticTransitionComplete $current $observation ([string]$auth.claims.release_id) $commit $auth.approval_sha256 ([string]$plan.series_id) `
+    (Test-Path -LiteralPath (Join-Path $state ('v3-paper-routine-stop-'+[int]$heartbeat.pid+'.json'))) `
+    (Test-Path -LiteralPath ((Get-V3PaperStateBase $auth.claims.release_id)+'.rollback.attempted.json'))
+   $recovery=Get-V3PaperAutomaticExitClass $heartbeat $info $ctx ([datetimeoffset]::UtcNow) $heartbeatRaw $errorRaw
+  }else{
+   $recovery=Assert-V3PaperRoutinePriorHealth $heartbeat $info $ctx ([datetimeoffset]::UtcNow) $heartbeatRaw $errorRaw
+  }
   $observed=(@(& (Join-Path $Root 'tools/check-minipc-v3-physical-writer-readiness.ps1') -TradingRoot 'C:\Users\ADMIN\Trading') -join "`n")|ConvertFrom-Json -ErrorAction Stop
   $aftercareNotBefore=[datetimeoffset]::MinValue
   if($recovery -ceq 'AFTERCARE_HEARTBEAT_RECOVERED'){
@@ -486,21 +569,44 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
   if($recovery){
    # One attempt per terminal heartbeat, using the existing immutable latch.
    $currentInfo=Get-ScheduledTaskInfo -TaskName $task.TaskName -TaskPath '\' -ErrorAction Stop
-   if($currentInfo.LastRunTime -ne $info.LastRunTime -or $currentInfo.LastTaskResult -ne 1 -or
+   if($currentInfo.LastRunTime -ne $info.LastRunTime -or $currentInfo.LastTaskResult -ne $info.LastTaskResult -or
       (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $heartbeatPath)) -cne (Get-V3ReleaseSha256 $heartbeatRaw) -or
-      (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $errorPath)) -cne (Get-V3ReleaseSha256 $errorRaw)){
+      ($null -ne $errorRaw -and (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $errorPath)) -cne (Get-V3ReleaseSha256 $errorRaw)) -or
+      ($Automatic -and $info.LastTaskResult -eq 1 -and $null -eq $errorRaw -and (Test-Path -LiteralPath $errorPath))){
     throw 'V3_ROUTINE_RECOVERY_ORIGINAL_DRIFT_HOLD'
    }
    $failurePin=Get-V3ReleaseSha256 $heartbeatRaw
    $latch=(Get-V3PaperStateBase $auth.claims.release_id)+'.restart-'+$failurePin+'.attempted.json'
+   $attemptNumber=$null
+   if($Automatic){
+    # The same immutable attempt latch prevents replay, including across a
+    # supervisor crash. Count only actual automatically dispatched attempts.
+    $previous=$null
+    foreach($file in @(Get-ChildItem -LiteralPath $state -Filter ($auth.claims.release_id+'.restart-*.attempted.json') -File -ErrorAction Stop)){
+     $record=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $file.FullName)
+     if($record.PSObject.Properties['automatic_attempt'] -and $null -ne $record.automatic_attempt){
+      if([string]$record.runtime_approval_sha256 -cne $auth.approval_sha256){throw 'V3_AUTO_RESTART_HISTORY_HOLD'}
+      if($null -eq $previous -or [datetimeoffset]$record.observed_at_utc -gt [datetimeoffset]$previous.observed_at_utc){$previous=$record}
+     }
+    }
+    $attemptNumber=Get-V3PaperAutomaticAttemptNumber $previous ([datetimeoffset]$info.LastRunTime) ([datetimeoffset]$heartbeat.checked_at_utc) ([datetimeoffset]::UtcNow)
+   }
    Write-V3PaperReceipt $latch @{kind='V3_PAPER_RECOVERED_READ_RESTART_ATTEMPT_V1';release_commit=$commit;
     series_id=$plan.series_id;runtime_approval_sha256=$auth.approval_sha256;heartbeat_sha256=$failurePin;
-    readback_error_sha256=(Get-V3ReleaseSha256 $errorRaw);recovery_class=$recovery;
+    readback_error_sha256=$(if($null -ne $errorRaw){Get-V3ReleaseSha256 $errorRaw}else{$null});recovery_class=$recovery;automatic_attempt=$attemptNumber;
     observed_at_utc=[datetimeoffset]::UtcNow.ToString('o');real_money_actions=$false}
   }
   $started=[datetimeoffset]::UtcNow
   $attempted=$true
   Start-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop
+  if($Automatic){
+   # The existing two-minute Supervisor observes subsequent native health.
+   # Its dispatch is not release proof; the native launcher revalidates
+   # current Cloud authority and all journal/parameter guards before work.
+   return @{kind='V3_PAPER_AUTOMATIC_RESTART_DISPATCH_V1';release_commit=$commit;
+    series_id=$plan.series_id;recovered_read_failure=$recovery;automatic_attempt=$attemptNumber;
+    new_personal_signature=$false;cloud_rebind_performed=$false;paper_operational_claimed=$false}
+  }
   $startObservation=[Diagnostics.Stopwatch]::StartNew()
   $observationSeconds=Get-V3PaperStartObservationSeconds
   do{
@@ -519,7 +625,7 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
   return @{kind='V3_PAPER_ROUTINE_RESTART_READBACK_V1';release_commit=$commit;series_id=$plan.series_id;
    native_health=$health;recovered_read_failure=$recovery;new_personal_signature=$false;cloud_rebind_performed=$false;paper_operational_claimed=$false}
  }catch{
-  if($attempted){
+  if($attempted -and -not $Automatic){
    # Preserve HOLD and never re-enable or replay a failed start. Do not
    # operate on a task whose definition changed outside the existing mutex.
    $current=Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop
@@ -615,6 +721,17 @@ if($Mode -ceq 'PaperStagePositionParameters'){
 }
 if($ParameterContractJson){throw 'V3_PARAMETER_INPUTS_OUTSIDE_MODE'}
 
+if($Mode -ceq 'PaperRoutineAutoRestart'){
+ if($central -or $ApprovalJson -or $ApprovalCms -or $PaperPlanJson -or $RuntimeSpecJson -or $HostReceiptJson -or $HostReceiptCms -or
+    $AuthorityAdmissionJson -or $ExpectedAuthorityAdmissionSha256 -or $ChainPlanJson -or $ExpectedChainPlanSha256 -or
+    $PostgresPassword -or $CaFile -or $ReplaceExistingCas -or $RequireFreshAftercare -or
+    $caller.Count -ne 1 -or $caller[0].ScriptName -cne (Join-Path $PSScriptRoot 'minipc-runtime-supervisor.ps1')){
+  throw 'V3_AUTO_RESTART_EXISTING_SUPERVISOR_ONLY'
+ }
+ . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
+ Invoke-V3PaperRoutineRestart $PackageRoot $ExpectedReleaseCommit -InstalledOperator -Automatic | ConvertTo-Json -Depth 24 -Compress
+ return
+}
 if($Mode -cin @('PaperRoutineRestart','PaperRoutineStop')){
  if($ApprovalJson -or $ApprovalCms -or $PaperPlanJson -or $RuntimeSpecJson -or $HostReceiptJson -or $HostReceiptCms -or
     $AuthorityAdmissionJson -or $ExpectedAuthorityAdmissionSha256 -or $ChainPlanJson -or $ExpectedChainPlanSha256 -or
