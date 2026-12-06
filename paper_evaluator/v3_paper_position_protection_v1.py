@@ -723,16 +723,33 @@ def strategic_protection(p, q, now, policy, assembled):
     return {"status":"HOLD","evidence":evidence}
 
 
+class RecentCaptureCapacityExceeded(ValueError):
+    """Bounded optional evidence lookup exhausted, not a trade-integrity violation."""
+
+
+def _recent_capture_files(capture_dir: Path, since):
+    """Select local recent files only; timestamps never prove market evidence.
+
+    Originals are immutable, created at capture time. Historical files remain
+    available to the full-history research reader, without consuming live
+    index capacity. Every selected file still requires its original hash.
+    """
+    if not capture_dir.is_dir() or capture_dir.is_symlink():
+        raise ValueError("unsafe capture directory")
+    cutoff = since.timestamp()
+    with os.scandir(capture_dir) as entries:
+        for entry in entries:
+            if entry.name.endswith(".json") and entry.stat(follow_symlinks=False).st_mtime >= cutoff:
+                yield Path(entry.path)
+
+
 def _recent_capture_index(capture_dir: Path, now: str) -> dict[str, dict]:
     """Bounded reuse of existing immutable witnessed snapshots, no synthetic bars."""
     at = clock(now)
     found = {}
-    for i, p in enumerate(capture_dir.glob("*.json"), 1):
+    for i, p in enumerate(_recent_capture_files(capture_dir, at - timedelta(minutes=CAPTURE_LAG_MINUTES + 2)), 1):
         if i > MAX_CAPTURE_FILES:
-            raise ValueError("capture index capacity exceeded")
-        # Mtime only reduces candidate reads; never serves as market provenance.
-        if at.timestamp() - p.stat().st_mtime > CAPTURE_LAG_MINUTES * 60 + 120:
-            continue
+            raise RecentCaptureCapacityExceeded("recent capture index capacity exceeded")
         raw = _regular(p, 1_000_000)
         if hashlib.sha256(raw).hexdigest() != p.stem:
             raise ValueError("capture SHA mismatch")
@@ -1057,8 +1074,8 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                     minute += timedelta(minutes=1)
                 key=(p["fill"]["pair"],minute)
                 if key not in assembled_paths:
-                    if sum(1 for _ in capture_dir.glob("*.json"))>MAX_CAPTURE_FILES:
-                        raise ValueError("capture capacity exceeded")
+                    if sum(1 for _ in _recent_capture_files(capture_dir, minute-timedelta(minutes=2)))>MAX_CAPTURE_FILES:
+                        raise ValueError("recent capture capacity exceeded")
                     assembled_paths[key]=assemble(snapshots=capture_dir,pair=p["fill"]["pair"],entry_at_utc=minute.isoformat(),observed_at_utc=decision_at,max_live_capture_lag_minutes=CAPTURE_LAG_MINUTES)
                 path=assembled_paths[key]
                 decision_at=clock_now()
