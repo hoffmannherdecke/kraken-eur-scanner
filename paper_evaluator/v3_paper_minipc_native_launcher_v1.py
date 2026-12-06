@@ -936,9 +936,13 @@ def dispatch_after_originalhost_and_cloud_readback(*,
         # where a slow response could otherwise outlive the prior 90s host
         # approval while leaving the worker Cloud sample fresh.
         now = _originalhost_wall_clock_utc()
-        if (now.tzinfo is None or now.utcoffset() is None
-                or not 0 <= (now - observed_host_stamp).total_seconds() <= 90):
-            raise ValueError("native release originalhost stale after Cloud relay")
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise CloudReleaseGuardError("ORIGINALHOST_TIMESTAMP_INVALID")
+        age = (now - observed_host_stamp).total_seconds()
+        if age < 0:
+            raise CloudReleaseGuardError("ORIGINALHOST_TIMESTAMP_FUTURE")
+        if age > 90:
+            raise CloudReleaseClockDeferred("ORIGINALHOST_TIMESTAMP_STALE_RECHECK_REQUIRED")
         return reply
 
     def original_cloud_clock() -> str:
@@ -1072,7 +1076,9 @@ def read_originalhost_readonly() -> dict[str, Any]:
             "-ExecutionPolicy", "Bypass",
             "-File", str(script), "-TradingRoot", ORIGINALHOST_TRADING_ROOT,
         ], capture_output=True, text=True, timeout=90, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
+        raise _OriginalhostReadbackHold("POWERSHELL_TIMEOUT") from exc
+    except OSError as exc:
         raise ValueError("originalhost readonly inventory unavailable") from exc
     if (result.returncode != 0 or len(result.stdout) > 262144
             or not result.stdout.strip()):
@@ -3013,7 +3019,16 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         writer_started_at = _originalhost_wall_clock_utc()
         # Authentication precedes a status write. A previous process cannot
         # keep publishing once this process holds the same lifetime lock.
-        authorize(bootstrap=True)
+        # A timed-out read-only child has not granted startup authority.
+        # Retry only that explicit transient condition under the lifetime lock.
+        for delay in (5, 15, 30, None):
+            try:
+                authorize(bootstrap=True)
+                break
+            except _OriginalhostReadbackHold as exc:
+                if not unbounded or exc.detail["category"] != "POWERSHELL_TIMEOUT" or delay is None:
+                    raise
+                time.sleep(delay)
         publish("STARTING")
         try:
             while True:
