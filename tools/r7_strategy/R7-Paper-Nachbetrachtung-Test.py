@@ -69,6 +69,54 @@ def main():
                        observed,scenario.snapshots,root,30)
         direct = hook["evaluate_native_aftercare"](*direct_args)
         assert direct == report
+        inventory_archive = root / "inventory-archive"
+        inventory_archive.mkdir()
+        source = (scenario.journal, scenario.ack, scenario.snapshots)
+        original_files = {name: path.read_bytes() for name, path in hook["_original_files"](*source).items()}
+        namespace = hook["archive_original_inventory"].__globals__
+        publish = namespace["publish_report"]
+
+        def fail_manifest(path, raw):
+            if path.suffix == ".json":
+                raise OSError("simulated manifest publication failure")
+            publish(path, raw)
+
+        namespace["publish_report"] = fail_manifest
+        try:
+            hook["archive_original_inventory"](*source, inventory_archive)
+        except OSError as exc:
+            assert str(exc) == "simulated manifest publication failure"
+        else:
+            raise AssertionError("Incomplete inventory publication accepted")
+        finally:
+            namespace["publish_report"] = publish
+        assert not list(inventory_archive.glob("*.json"))
+        assert original_files == {name: path.read_bytes() for name, path in hook["_original_files"](*source).items()}
+        inventory_manifest = hook["archive_original_inventory"](*source, inventory_archive)
+        assert hook["archive_original_inventory"](*source, inventory_archive) == inventory_manifest
+        restored = root / "restored"
+        hook["restore_original_inventory"](inventory_manifest, restored)
+        recovered = (restored / "journal", restored / "ack.json", restored / "capture_dir")
+        originals = hook["_original_files"](*source)
+        restored_files = hook["_original_files"](*recovered)
+        assert originals.keys() == restored_files.keys()
+        assert all(path.read_bytes() == restored_files[name].read_bytes() for name, path in originals.items())
+        baseline = native.position_inventory(source[0], series, source[1])
+        recovered_inventory = native.position_inventory(recovered[0], series, recovered[1])
+        assert recovered_inventory == baseline
+        assert native.financial_snapshot(recovered_inventory, 500) == native.financial_snapshot(baseline, 500)
+        recovered_args = (native, trial, manifest["runtime"], *recovered[:2], observed, recovered[2], root, 30)
+        assert hook["evaluate_native_aftercare"](*recovered_args) == report
+        partition = next(inventory_archive.glob("*.zip"))
+        partition.write_bytes(partition.read_bytes() + b"corrupt")
+        refused = root / "refused"
+        try:
+            hook["restore_original_inventory"](inventory_manifest, refused)
+        except ValueError as exc:
+            assert str(exc) == "Original partition digest mismatch"
+        else:
+            raise AssertionError("Restore accepted corrupted inventory partition")
+        assert not refused.exists()
         doc = json.loads(report.read_bytes())
         assert doc["verified_supplemental_snapshots"] > 0
         assert doc["economic_report"]["complete_cases"] == 1,doc["observations"]
