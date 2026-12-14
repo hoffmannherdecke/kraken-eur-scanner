@@ -275,7 +275,9 @@ from tools.v3_experimental_paper_technical_gate import (
     FREE_RULE_ROUTE, assess_v3_native_source_import_closure, validate_experimental_paper_packet,
 )
 from paper_evaluator.v3_paper_minipc_one_candidate_v1 import REVISION
-from paper_evaluator.v3_paper_position_protection_v1 import position_inventory, active_followup_candidates
+from paper_evaluator.v3_paper_position_protection_v1 import (
+    position_inventory, active_followup_candidates, configure_original_inventory_archive,
+)
 from paper_evaluator.v3_paper_native_scanner_input_v1 import (prepare_next_scanner_input,
                                                              PUBLIC_READ_RESERVE_SECONDS)
 from paper_evaluator.v3_paper_positive_source_entry_v1 import utc
@@ -2700,6 +2702,51 @@ def _paper_economics_mistral(sources):
     return target
 
 
+def _paper_original_inventory_archive(sources, state):
+    """Resolve the already approved Mistral economics share and retain its path across outages."""
+    marker = state / "r7-original-inventory-retention.json"
+    remembered = None
+    try:
+        if marker.is_symlink() or marker.stat().st_size > 4096:
+            raise ValueError("invalid local original retention marker")
+        value = json.loads(marker.read_bytes())
+        if value.get("kind") == "R7_ORIGINAL_INVENTORY_RETENTION_V1":
+            expected = Path("D:/R7-Wirtschaft/R7-Originalbestand").resolve(strict=False)
+            candidate = Path(value["archive_directory"]).resolve(strict=False)
+            if candidate != expected:
+                raise ValueError("retention marker points outside existing Mini-PC Mistral path")
+            remembered = candidate
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        directory = _paper_economics_mistral(sources) / "R7-Originalbestand"
+        directory.mkdir(exist_ok=True)
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError("unsafe Mistral original inventory directory")
+        return directory.resolve(strict=True), marker
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if remembered is not None:
+            return remembered, marker
+        raise
+
+
+def _paper_original_inventory_maintenance(*, sources, params, state, native, series_id):
+    """Use existing verified archive/restore hooks; every failure leaves originals in place."""
+    import runpy
+    archive_dir, marker = _paper_original_inventory_archive(sources, state)
+    configure_original_inventory_archive(archive_dir)
+    path = Path(__file__).resolve().parents[1] / "tools/r7_strategy/R7-Paper-Nachbetrachtung.py"
+    api = runpy.run_path(str(path))
+    result = api["maintain_original_inventory"](
+        native, params["journal"], params["ack_file"], params["capture_dir"], archive_dir,
+        retention_days=365)
+    _replace_json(marker, {"kind": "R7_ORIGINAL_INVENTORY_RETENTION_V1",
+                           "archive_directory": str(archive_dir),
+                           "manifest": Path(result["manifest"]).name,
+                           "verified_at_utc": _originalhost_wall_clock_utc().isoformat()})
+    return result
+
+
 def _paper_economics_aftercare(*, sources, spec, params, runtime_identity=None, status=None):
     """Run offline research on retained release bytes, outside trade decisions."""
     prefix = "tools/r7_strategy/"
@@ -2732,10 +2779,12 @@ def _paper_economics_aftercare(*, sources, spec, params, runtime_identity=None, 
         # The staged bootstrap already verified the full source bytes.
         raw = sources["paper_evaluator/v3_paper_position_protection_v1.py"]
         trial["native_position_module_git_blob"] = hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()
+        original_inventory = output / "R7-Originalbestand"
         api["evaluate_native_aftercare"](native, trial,
             runtime_identity or {"repo_sha":spec["repo_sha"],"series_id":spec["series_id"]},
             params["journal"],params["ack_file"],params["capture_dir"],
-            params["capture_dir"],output,120,latest_only=True)
+            params["capture_dir"],output,120,latest_only=True,
+            original_inventory=original_inventory if original_inventory.is_dir() else None)
     except Exception as error:
         if status is not None:
             status.update(status="UNAVAILABLE", failure_class=type(error).__name__)
@@ -2823,6 +2872,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     next_retry = None
     economics_worker = None
     economics_due = 0.0
+    original_retention_due = 0.0
     economics_status = {"status":"NOT_YET_RUN"}
     if not unbounded and (type(max_days) is not int or not 1 <= max_days <= 21):
         raise ValueError("repeated V3 Paper requires a signed finite observation scope")
@@ -3029,6 +3079,15 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         if unbounded and globals().get("_PAPER_ECONOMICS_SOURCES"):
             from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import enable_original_capture_catalog
             enable_original_capture_catalog(capture_dir)
+            try:
+                archive_dir, retention_marker = _paper_original_inventory_archive(
+                    globals()["_PAPER_ECONOMICS_SOURCES"], state)
+                has_retention = retention_marker.is_file() or any(
+                    archive_dir.glob("R7-Originalbestand-*.json"))
+                configure_original_inventory_archive(archive_dir if has_retention else None)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                # First-time Mistral outages leave the complete local originals authoritative.
+                configure_original_inventory_archive(None)
         publish("STARTING")
         try:
             while True:
@@ -3076,6 +3135,20 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # erase a durable close or make the next cycle close twice.
                     # All existing authority and relay guards remain mandatory.
                     run_phase("CLOUD_RECEIPT_ACK")
+                    sources = globals().get("_PAPER_ECONOMICS_SOURCES", {})
+                    if (unbounded and sources and time.monotonic() >= original_retention_due):
+                        try:
+                            native_module = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
+                            if native_module is None:
+                                raise RuntimeError("Native position inventory unavailable")
+                            _paper_original_inventory_maintenance(
+                                sources=sources, params=params, state=state,
+                                native=native_module, series_id=series_id)
+                            original_retention_due = time.monotonic() + 86400
+                        except (OSError, ValueError, KeyError, TypeError, AttributeError,
+                                OverflowError, RuntimeError, subprocess.SubprocessError):
+                            # Archive/readback failures are isolated before any source retirement.
+                            original_retention_due = time.monotonic() + 3600
                     # A batch may leave backlog. Reconcile it on the next
                     # protected cycle, not by repeating authorization/ACK
                     # solely because research is pending. New journal writes
@@ -3104,7 +3177,6 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             publish("DEGRADED_CLOUD_ACK", "WAITING_TO_RECONCILE_PAPER_RECEIPTS")
                             time.sleep(30)
                             continue
-                    sources = globals().get("_PAPER_ECONOMICS_SOURCES", {})
                     if (unbounded and sources and time.monotonic() >= economics_due
                             and (economics_worker is None or not economics_worker.is_alive())):
                         economics_due = time.monotonic() + 1800

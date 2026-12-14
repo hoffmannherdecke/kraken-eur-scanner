@@ -60,35 +60,48 @@ def evaluate_native_aftercare(native, trial, runtime_identity, journal, ack_file
         raise ValueError("Trial does not match the deployed source identity")
     series = runtime_identity["series_id"]
     ack = ack_file.read_bytes()
-    if json.loads(ack)["series_id"] != series:
+    active_ack = ack
+    current_ack_value = json.loads(ack)
+    if current_ack_value["series_id"] != series:
         raise ValueError("ACK series mismatch")
     initial_files = sorted(journal.glob("*.json"))
     with tempfile.TemporaryDirectory(prefix="r7-native-aftercare-") as directory:
         archive = Path(directory)/"native.zip"
         counts = {"journal": 0, "capture_dir": 0, "quotes": 0}
         archived = {}
+        archived_ack = set()
         with zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED) as z:
             if original_inventory is not None:
-                for name, raw in verified_original_inventory(original_inventory):
-                    if name == "ack.json":
-                        previous, current = json.loads(raw), json.loads(ack)
-                        if (previous["series_id"] != series or previous["revision"] != current["revision"]
-                                or not set(previous["acked"]) <= set(current["acked"])):
-                            raise ValueError("Archive acknowledgements are absent from current ACK")
-                        continue
-                    group, leaf = name.split("/", 1)
-                    if group == "journal":
-                        if not leaf.endswith(".json") or json.loads(raw)["series_id"] != series:
+                inventories = ([original_inventory] if Path(original_inventory).is_file() else
+                               sorted(Path(original_inventory).glob("R7-Originalbestand-*.json")))
+                for inventory_manifest in inventories:
+                    for name, raw in verified_original_inventory(inventory_manifest):
+                        if name == "ack.json":
+                            previous = json.loads(raw)
+                            current = json.loads(ack)
+                            if (previous["series_id"] != series or previous["revision"] != current["revision"]
+                                    or not isinstance(previous.get("acked"), list)):
+                                raise ValueError("Archive acknowledgement identity mismatch")
+                            archived_ack.update(previous["acked"])
                             continue
-                    elif leaf.endswith(".quote"):
-                        if json.loads(raw)["series_id"] != series:
+                        group, leaf = name.split("/", 1)
+                        if group == "journal":
+                            if not leaf.endswith(".json") or json.loads(raw)["series_id"] != series:
+                                continue
+                        elif leaf.endswith(".quote"):
+                            if json.loads(raw)["series_id"] != series:
+                                continue
+                            group, name = "quotes", f"quotes/{leaf}"
+                        elif not leaf.endswith(".json") or json.loads(raw).get("kind") != "KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1":
                             continue
-                        group, name = "quotes", f"quotes/{leaf}"
-                    elif not leaf.endswith(".json") or json.loads(raw).get("kind") != "KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1":
-                        continue
-                    archived[name] = _original_digest(raw)
-                    z.writestr(name, raw)
-                    counts[group] += 1
+                        digest = _original_digest(raw)
+                        if name in archived:
+                            if archived[name] != digest:
+                                raise ValueError("Conflicting original bytes across archived inventories")
+                            continue
+                        archived[name] = digest
+                        z.writestr(name, raw)
+                        counts[group] += 1
             for path in initial_files:
                 raw = path.read_bytes()
                 if json.loads(raw)["series_id"] == series:
@@ -99,8 +112,16 @@ def evaluate_native_aftercare(native, trial, runtime_identity, journal, ack_file
                         continue
                     z.writestr(name, raw)
                     counts["journal"] += 1
-            if ack_file.read_bytes() != ack or sorted(journal.glob("*.json")) != initial_files:
+            if ack_file.read_bytes() != active_ack or sorted(journal.glob("*.json")) != initial_files:
                 raise RuntimeError("Journal or ACK changed during aftercare read")
+            ack_value = json.loads(ack)
+            if (ack_value.get("series_id") != series or ack_value.get("revision") != current_ack_value.get("revision")
+                    or not isinstance(ack_value.get("acked"), list)):
+                raise ValueError("Active acknowledgement identity mismatch")
+            merged_ack = sorted(set(ack_value["acked"]) | archived_ack)
+            if merged_ack != sorted(set(ack_value["acked"])):
+                ack_value["acked"] = merged_ack
+                ack = components("R7-Paper-Beobachtung.py")["encode"](ack_value)
             z.writestr("ack.json",ack)
             z.writestr("manifest.json",json.dumps({
                 "runtime":runtime_identity,"packet_position_execution_contract_count":0,
@@ -277,30 +298,64 @@ def _original_partition(output, entries):
 
 
 def archive_original_inventory(journal, ack_file, capture, output):
-    """Publish a byte-exact, partitioned checkpoint on the existing archive target."""
+    """Append only new immutable originals to the existing partitioned Mistral inventory."""
     files = _original_files(journal, ack_file, capture)
     target = output.resolve(strict=True)
     if not target.is_dir() or any(target == p or p in target.parents or target in p.parents
                                   for p in (journal.resolve(), capture.resolve(), ack_file.resolve())):
         raise ValueError("Separate archive directory required")
+    prior = {}
+    prior_ack_digests = set()
+    current_ack = json.loads(files["ack.json"].read_bytes())
+    manifests = sorted(target.glob("R7-Originalbestand-*.json"))
+    for existing in manifests:
+        for name, raw in verified_original_inventory(existing):
+            if name == "ack.json":
+                previous = json.loads(raw)
+                ids = previous.get("acked")
+                if (previous.get("series_id") != current_ack.get("series_id")
+                        or previous.get("revision") != current_ack.get("revision")
+                        or not isinstance(ids, list)
+                        or any(not isinstance(x, str) or len(x) != 64
+                               or any(c not in "0123456789abcdef" for c in x) for x in ids)
+                        or len(ids) != len(set(ids))):
+                    raise ValueError("Archived ACK identity mismatch")
+                prior_ack_digests.add(_original_digest(raw))
+                continue
+            old = prior.get(name)
+            if old is not None and old != raw:
+                raise ValueError("Archived original conflict across checkpoints")
+            prior[name] = raw
     parts, entries, size = [], {}, 0
+    new_originals = False
     limit = 16 * 1024 * 1024
     for name, path in files.items():
         with path.open("rb") as handle:
             raw = handle.read(limit + 1)
         if len(raw) > limit:
             raise ValueError(f"Original exceeds archive member limit: {name}")
+        if name != "ack.json" and name in prior:
+            if prior[name] != raw:
+                raise ValueError(f"Archived original differs from active bytes: {name}")
+            continue
+        if name != "ack.json":
+            new_originals = True
         if entries and (size + len(raw) > limit or len(entries) == 128):
             parts.append(_original_partition(target, entries))
             entries, size = {}, 0
         entries[name] = raw
         size += len(raw)
-    parts.append(_original_partition(target, entries))
+    if entries:
+        parts.append(_original_partition(target, entries))
     if _original_files(journal, ack_file, capture) != files or any(
         _original_digest(files[name].read_bytes()) != digest
         for part in parts for name, digest in part["files"].items()
     ):
         raise RuntimeError("Original inventory changed while archiving")
+    if not new_originals and _original_digest(files["ack.json"].read_bytes()) in prior_ack_digests:
+        if not manifests:
+            raise ValueError("Original inventory has no verifiable ACK checkpoint")
+        return manifests[-1]
     manifest = components("R7-Paper-Beobachtung.py")["encode"]({
         "kind": "R7_ORIGINALBESTAND_V1", "parts": parts,
     })
@@ -311,6 +366,13 @@ def archive_original_inventory(journal, ack_file, capture, output):
 
 def verified_original_inventory(manifest):
     """Read original bytes one verified partition at a time."""
+    if manifest.is_dir():
+        inventories = sorted(manifest.glob("R7-Originalbestand-*.json"))
+        if not inventories:
+            raise ValueError("Verified original inventory manifests required")
+        for item in inventories:
+            yield from verified_original_inventory(item)
+        return
     if manifest.is_symlink() or not manifest.is_file():
         raise ValueError("Regular original inventory manifest required")
     raw = manifest.read_bytes()
@@ -355,6 +417,58 @@ def restore_original_inventory(manifest, destination):
     """Verify every original before publishing an isolated restored directory."""
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(destination)
+    if manifest.is_dir():
+        inventories = sorted(manifest.glob("R7-Originalbestand-*.json"))
+        if not inventories:
+            raise ValueError("Verified original inventory manifests required")
+        with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
+            stage = Path(temp) / "restored"
+            (stage / "journal").mkdir(parents=True)
+            (stage / "capture_dir").mkdir()
+            ack_ids, ack_raws, identity, names = set(), {}, None, {}
+            for item in inventories:
+                for name, data in verified_original_inventory(item):
+                    if name == "ack.json":
+                        current = json.loads(data)
+                        key = (current.get("series_id"), current.get("revision"), current.get("schema"))
+                        ids = current.get("acked")
+                        if (not key[0] or not isinstance(key[1], str) or not isinstance(ids, list)
+                                or any(not isinstance(x, str) or len(x) != 64
+                                       or any(c not in "0123456789abcdef" for c in x) for x in ids)
+                                or len(ids) != len(set(ids))):
+                            raise ValueError("Invalid archived ACK checkpoint")
+                        if identity is not None and key != identity:
+                            raise ValueError("Archived ACK checkpoint identity conflict")
+                        identity = key
+                        ack_ids.update(ids)
+                        ack_raws[_original_digest(data)] = data
+                        continue
+                    previous = names.get(name)
+                    if previous is not None:
+                        if previous != data:
+                            raise ValueError("Archived original conflict during restore")
+                        continue
+                    names[name] = data
+                    group, leaf = name.split("/", 1)
+                    with (stage / group / leaf).open("xb") as handle:
+                        handle.write(data)
+            if len(ack_raws) == 1:
+                ack_data = next(iter(ack_raws.values()))
+            else:
+                ack_data = components("R7-Paper-Beobachtung.py")["encode"]({
+                    "schema": identity[2], "series_id": identity[0],
+                    "revision": identity[1], "acked": sorted(ack_ids),
+                })
+                history = stage / "ack_history"
+                history.mkdir()
+                for digest, data in ack_raws.items():
+                    (history / f"{digest}.json").write_bytes(data)
+            with (stage / "ack.json").open("xb") as handle:
+                handle.write(ack_data)
+            if destination.exists() or destination.is_symlink():
+                raise FileExistsError(destination)
+            stage.rename(destination)
+        return
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         stage = Path(temp) / "restored"
         (stage / "journal").mkdir(parents=True)
@@ -365,6 +479,90 @@ def restore_original_inventory(manifest, destination):
         if destination.exists() or destination.is_symlink():
             raise FileExistsError(destination)
         stage.rename(destination)
+
+
+def maintain_original_inventory(native, journal, ack_file, capture, archive_dir, *,
+                                now=None, retention_days=365):
+    """Checkpoint to the existing Mistral store, prove readback, then retire old closed originals."""
+    if type(retention_days) is not int or retention_days < 90:
+        raise ValueError("Paper original retention must be at least 90 days")
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        raise ValueError("timezone-aware retention clock required")
+    archive_dir = Path(archive_dir).resolve(strict=True)
+    series_id = json.loads(ack_file.read_bytes())["series_id"]
+    has_prior_archive = any(archive_dir.glob("R7-Originalbestand-*.json"))
+    native.configure_original_inventory_archive(archive_dir if has_prior_archive else None)
+    before = native.position_inventory(journal, series_id, ack_file)
+    manifest = archive_original_inventory(journal, ack_file, capture, archive_dir)
+    # Complete isolated restore is the release condition for local retirement.
+    try:
+        with tempfile.TemporaryDirectory(prefix="r7-retention-restore-") as temp:
+            restored = Path(temp) / "restored"
+            restore_original_inventory(archive_dir, restored)
+            original = _original_files(journal, ack_file, capture)
+            recovered = _original_files(restored / "journal", restored / "ack.json", restored / "capture_dir")
+            archived_acks = {data for name, data in verified_original_inventory(archive_dir) if name == "ack.json"}
+            if (original["ack.json"].read_bytes() not in archived_acks
+                    or any(name != "ack.json" and (name not in recovered
+                       or original[name].read_bytes() != recovered[name].read_bytes()) for name in original)):
+                raise RuntimeError("retention restore differs from active originals")
+            native.configure_original_inventory_archive(archive_dir)
+            if native.position_inventory(restored / "journal", series_id, restored / "ack.json") != before:
+                raise RuntimeError("retention restore changes position inventory")
+    except BaseException:
+        native.configure_original_inventory_archive(archive_dir)
+        raise
+    native.configure_original_inventory_archive(archive_dir)
+    archived_view = native.position_inventory(journal, series_id, ack_file)
+    if archived_view != before:
+        raise RuntimeError("verified Mistral archive changes active position inventory")
+
+    cutoff = now - timedelta(days=retention_days)
+    removable_candidates = set()
+    for candidate_id, rows in before["by"].items():
+        ids = {native.event_id(row) for row in rows}
+        last = max(native.clock(row["known_at_utc"]) for row in rows)
+        if (candidate_id not in before["positions"]
+                and candidate_id not in before["research_pending"]
+                and ids <= before["acked"] and last < cutoff):
+            removable_candidates.add(candidate_id)
+    archived_bytes = dict(verified_original_inventory(archive_dir))
+    retired = 0
+    for path in sorted(journal.glob("*.json")):
+        raw = path.read_bytes()
+        row = json.loads(raw)
+        if row.get("candidate_id") in removable_candidates:
+            if archived_bytes.get("journal/" + path.name) != raw:
+                raise RuntimeError("journal original not present byte-for-byte in verified archive")
+            path.unlink()
+            retired += 1
+    for path in sorted(capture.glob("*.json")):
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != path.stem:
+            raise ValueError("capture original digest mismatch during retirement")
+        item = json.loads(raw)
+        captured = components("R7-Paper-Beobachtung.py")["instant"](item["captured_at_utc"])
+        if captured < cutoff:
+            if archived_bytes.get("capture_dir/" + path.name) != raw:
+                raise RuntimeError("capture original not present byte-for-byte in verified archive")
+            path.unlink()
+            retired += 1
+    # Keep only ACKs needed to skip the still-active local journal. Older ACKs
+    # remain recoverable from the verified Mistral checkpoints above.
+    active_ids = set()
+    for path in journal.glob("*.json"):
+        row = json.loads(path.read_bytes())
+        active_ids.add(native.event_id(row))
+    ack = json.loads(ack_file.read_bytes())
+    ack["acked"] = sorted(set(ack["acked"]) & active_ids)
+    publish_report(ack_file, components("R7-Paper-Beobachtung.py")["encode"](ack))
+    final = native.position_inventory(journal, series_id, ack_file)
+    if final != before:
+        raise RuntimeError("local retirement changed the archive-backed position inventory")
+    return {"status": "VERIFIED_ORIGINALS_RETIRED", "manifest": str(manifest),
+            "retired_files": retired, "active_journal_files": len(list(journal.glob("*.json"))),
+            "active_ack_ids": len(ack["acked"])}
 
 
 def retained_quote_blobs(adapter, output, series, candidates):

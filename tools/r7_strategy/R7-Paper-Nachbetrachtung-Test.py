@@ -63,12 +63,28 @@ def main():
                 z.write(path,"journal/"+path.name)
 
         report_args = (native,trial,archive,observed,scenario.snapshots,root,30)
+        adapter = runpy.run_path(str(HERE/"R7-Paper-Beobachtung.py"))
+        replay_probe_values = []
+        evaluate_aftercare = hook["evaluate_aftercare"]
+        def replay_probe(*args, **kwargs):
+            augmented = root/"retention-probe-augmented.zip"
+            augmented.unlink(missing_ok=True)
+            adapter["augment"](args[2],args[4],augmented)
+            evidence_manifest,grouped,bars,acks,_ = compare["read_evidence"](
+                augmented,trial,isolate_candle_conflicts=True)
+            series_id = evidence_manifest["runtime"]["series_id"]
+            tape = adapter["quote_tape"](args[3],series_id)
+            replay_probe_values.append((grouped,bars,acks,evidence_manifest.get("conflicting_original_candles"),tape))
+            return evaluate_aftercare(*args, **kwargs)
+        hook["evaluate_native_aftercare"].__globals__["evaluate_aftercare"] = replay_probe
         report = hook["evaluate_aftercare"](*report_args)
         assert hook["evaluate_aftercare"](*report_args) == report
         direct_args = (native,trial,manifest["runtime"],scenario.journal,scenario.ack,
                        observed,scenario.snapshots,root,30)
         direct = hook["evaluate_native_aftercare"](*direct_args)
         assert direct == report
+        original_replay_value = json.loads(report.read_bytes())
+        baseline_grouped, baseline_bars, baseline_acks, baseline_conflicts, baseline_tape = replay_probe_values[-1]
         inventory_archive = root / "inventory-archive"
         inventory_archive.mkdir()
         source = (scenario.journal, scenario.ack, scenario.snapshots)
@@ -102,8 +118,23 @@ def main():
         assert originals.keys() == restored_files.keys()
         assert all(path.read_bytes() == restored_files[name].read_bytes() for name, path in originals.items())
         baseline = native.position_inventory(source[0], series, source[1])
+        native.configure_original_inventory_archive(root/"missing-mistral-originals")
+        unavailable = native.position_inventory(source[0], series, source[1])
+        assert unavailable["positions"] == baseline["positions"]
+        assert unavailable["original_history_available"] is False
+        assert native.financial_snapshot(unavailable, 500)["complete"] is False
+        native.configure_original_inventory_archive(None)
         recovered_inventory = native.position_inventory(recovered[0], series, recovered[1])
         assert recovered_inventory == baseline
+        archived_only_journal = root / "archived-only-journal"
+        archived_only_journal.mkdir()
+        native.configure_original_inventory_archive(inventory_archive)
+        try:
+            archive_backed_inventory = native.position_inventory(
+                archived_only_journal, series, root / "archived-only-ack.json")
+            assert archive_backed_inventory == baseline
+        finally:
+            native.configure_original_inventory_archive(None)
         assert native.financial_snapshot(recovered_inventory, 500) == native.financial_snapshot(baseline, 500)
         recovered_args = (native, trial, manifest["runtime"], *recovered[:2], observed, recovered[2], root, 30)
         assert hook["evaluate_native_aftercare"](*recovered_args) == report
@@ -375,11 +406,81 @@ def main():
             pass
         else:
             raise AssertionError("Mismatched profile accepted")
+        retention_archive = root / "retention-archive"
+        retention_archive.mkdir()
+        failed_retention_archive = root / "failed-retention-archive"
+        failed_retention_archive.mkdir()
+        before_failed_retention = {name:path.read_bytes() for name,path in hook["_original_files"](*source).items()}
+        namespace = hook["maintain_original_inventory"].__globals__
+        publish = namespace["publish_report"]
+        def fail_retention_manifest(path,raw):
+            if path.suffix == ".json":
+                raise OSError("simulated Mistral publication outage")
+            publish(path,raw)
+        namespace["publish_report"] = fail_retention_manifest
+        try:
+            hook["maintain_original_inventory"](native,*source,failed_retention_archive,
+                now=start+timedelta(days=1000),retention_days=365)
+        except OSError as exc:
+            assert str(exc) == "simulated Mistral publication outage"
+        else:
+            raise AssertionError("Retirement proceeded without a published manifest")
+        finally:
+            namespace["publish_report"] = publish
+        assert before_failed_retention == {name:path.read_bytes() for name,path in hook["_original_files"](*source).items()}
+        latest_local_replay = hook["evaluate_native_aftercare"](
+            native, trial, manifest["runtime"], source[0], source[1], observed,
+            source[2], root, 30)
+        latest_local_value = json.loads(latest_local_replay.read_bytes())
+        baseline_grouped, baseline_bars, baseline_acks, baseline_conflicts, baseline_tape = replay_probe_values[-1]
+        before_retirement = {name: path.read_bytes() for name, path in hook["_original_files"](*source).items()}
+        retired = hook["maintain_original_inventory"](
+            native, *source, retention_archive,
+            now=start+timedelta(days=1000), retention_days=365)
+        assert retired["status"] == "VERIFIED_ORIGINALS_RETIRED"
+        retained_originals = dict(hook["verified_original_inventory"](retention_archive / Path(retired["manifest"]).name))
+        assert sum(name.startswith("capture_dir/") for name in retained_originals) == sum(
+            name.startswith("capture_dir/") for name in before_retirement)
+        after_retirement = hook["_original_files"](*source)
+        assert len(after_retirement) < len(before_retirement)
+        native.configure_original_inventory_archive(retention_archive)
+        assert native.position_inventory(source[0], series, source[1]) == baseline
+        native.configure_original_inventory_archive(None)
+        probe_count = len(replay_probe_values)
+        retained_replay = hook["evaluate_native_aftercare"](
+            native, trial, manifest["runtime"], source[0], source[1], observed,
+            source[2], root, 30, original_inventory=retention_archive)
+        assert len(replay_probe_values) == probe_count + 1
+        assert replay_probe_values[-1] == (baseline_grouped,baseline_bars,baseline_acks,baseline_conflicts,baseline_tape), {
+            "grouped":replay_probe_values[-1][0] == baseline_grouped,
+            "bars":replay_probe_values[-1][1] == baseline_bars,
+            "acks":replay_probe_values[-1][2] == baseline_acks,
+            "conflicts":replay_probe_values[-1][3] == baseline_conflicts,
+            "tape":replay_probe_values[-1][4] == baseline_tape}
+        retained_value, original_value = json.loads(retained_replay.read_bytes()), latest_local_value
+        assert retained_value["journal_evidence_sha256"] == original_value["journal_evidence_sha256"]
+        assert retained_value["economic_report"] == original_value["economic_report"]
+        first_manifest_count = len(list(retention_archive.glob("R7-Originalbestand-*.json")))
+        second_retention = hook["maintain_original_inventory"](
+            native, *source, retention_archive,
+            now=start+timedelta(days=1001), retention_days=365)
+        assert second_retention["status"] == "VERIFIED_ORIGINALS_RETIRED"
+        second_manifest_count = len(list(retention_archive.glob("R7-Originalbestand-*.json")))
+        assert second_manifest_count <= first_manifest_count + 1
+        hook["maintain_original_inventory"](
+            native, *source, retention_archive,
+            now=start+timedelta(days=1002), retention_days=365)
+        assert len(list(retention_archive.glob("R7-Originalbestand-*.json"))) == second_manifest_count
+        full_restore = root/"full-retention-restore"
+        hook["restore_original_inventory"](retention_archive,full_restore)
+        native.configure_original_inventory_archive(retention_archive)
+        assert native.position_inventory(full_restore/"journal",series,full_restore/"ack.json") == baseline
+        native.configure_original_inventory_archive(None)
         print(json.dumps({"native_git_blob":trial["native_position_module_git_blob"],
                           "complete_synthetic_cases":doc["economic_report"]["complete_cases"],
                           "native_observations_to_replay":"PASS",
                           "aftercare_idempotent":"PASS","native_aftercare_without_manual_export":"PASS","gap_excluded":"PASS","native_parameter_contract":"PASS",
-                          "profile_mismatch_rejected":"PASS","automatic_six_horizons":"PASS","archive_before_retirement":"PASS","actual_economics_ack_and_capital":"PASS","unfilled_candidate_original_windows":"PASS"},indent=2))
+                          "profile_mismatch_rejected":"PASS","automatic_six_horizons":"PASS","archive_before_retirement":"PASS","active_retention_inventory_equivalence":"PASS","archive_backed_economic_replay":"PASS","incremental_archive_and_repeated_retention":"PASS","actual_economics_ack_and_capital":"PASS","unfilled_candidate_original_windows":"PASS"},indent=2))
 
 
 if __name__ == "__main__":
