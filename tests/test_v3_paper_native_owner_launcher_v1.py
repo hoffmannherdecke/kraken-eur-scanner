@@ -1,6 +1,7 @@
 """Original V3 Paper one native-owner launcher: offline only, never Cloud/model."""
 
 import contextlib
+import ast
 import hashlib
 import io
 import json
@@ -11,6 +12,45 @@ from pathlib import Path
 from unittest.mock import patch
 
 from paper_evaluator import v3_paper_minipc_native_launcher_v1 as launcher
+
+
+class OptionalRetentionDispatchTests(unittest.TestCase):
+    def test_retention_maintenance_runs_only_in_optional_worker(self):
+        tree = ast.parse(Path(launcher.__file__).read_text(encoding="utf-8"))
+        parents = {}
+        for parent in ast.walk(tree):
+            for child in ast.iter_child_nodes(parent):
+                parents[child] = parent
+        maintenance_calls = [node for node in ast.walk(tree)
+                             if isinstance(node, ast.Call)
+                             and isinstance(node.func, ast.Name)
+                             and node.func.id == "_paper_original_inventory_maintenance"]
+        self.assertEqual(len(maintenance_calls), 1)
+        owner = parents[maintenance_calls[0]]
+        while owner is not None and not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = parents.get(owner)
+        self.assertEqual(owner.name, "_paper_economics_aftercare")
+        workers = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                   and isinstance(node.func, ast.Name) and node.func.id == "Thread"
+                   and any(k.arg == "target" and isinstance(k.value, ast.Name)
+                           and k.value.id == "_paper_economics_aftercare" for k in node.keywords)]
+        self.assertEqual(len(workers), 1)
+        kwargs = next(k.value for k in workers[0].keywords if k.arg == "kwargs")
+        self.assertTrue({"run_retention", "run_economics"} <=
+                        {key.value for key in kwargs.keys if isinstance(key, ast.Constant)})
+
+    def test_retention_only_worker_does_not_run_full_economic_aftercare(self):
+        retention_status = {}
+        with patch.object(launcher, "_paper_original_inventory_maintenance",
+                          return_value={"retired_files": 3}) as maintain:
+            launcher._paper_economics_aftercare(
+                sources={}, spec={"series_id":"PAPER-V3-20261124T140152Z"},
+                params={}, state=Path("unused-state"), run_retention=True,
+                run_economics=False, retention_status=retention_status)
+        maintain.assert_called_once()
+        self.assertEqual(retention_status["status"], "COMPLETE")
+        self.assertEqual(retention_status["last_retired_files"], 3)
+        self.assertGreater(retention_status["next_due_monotonic"], 0)
 
 
 class HistoricalAftercareRestartTests(unittest.TestCase):

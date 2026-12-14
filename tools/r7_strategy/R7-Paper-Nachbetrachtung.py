@@ -11,6 +11,7 @@ import os
 import runpy
 import sys
 import tempfile
+import threading
 import zipfile
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -19,6 +20,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 HORIZONS = (30, 60, 120, 360, 1440, 4320)
+_ORIGINAL_PART_CACHE = {}
+_ORIGINAL_PART_CACHE_BYTES = 0
+_ORIGINAL_PART_CACHE_LIMIT = 128 * 1024 * 1024
+_RESTORE_VERIFIED_MANIFESTS = set()
+_ORIGINAL_ARCHIVE_CACHE_LOCK = threading.RLock()
 
 
 @lru_cache(maxsize=4)
@@ -366,6 +372,7 @@ def archive_original_inventory(journal, ack_file, capture, output):
 
 def verified_original_inventory(manifest):
     """Read original bytes one verified partition at a time."""
+    global _ORIGINAL_PART_CACHE_BYTES
     if manifest.is_dir():
         inventories = sorted(manifest.glob("R7-Originalbestand-*.json"))
         if not inventories:
@@ -389,26 +396,46 @@ def verified_original_inventory(manifest):
         path = manifest.with_name(f"R7-Originalbestand-{digest}.zip")
         if path.is_symlink() or path.stat().st_size > 32 * 1024 * 1024:
             raise ValueError("Invalid original partition file")
-        raw = path.read_bytes()
-        if _original_digest(raw) != digest:
-            raise ValueError("Original partition digest mismatch")
+        stat_result = path.stat()
+        cache_key = (str(path.resolve()), digest, stat_result.st_size,
+                     stat_result.st_mtime_ns, stat_result.st_ctime_ns)
         expected = part["files"]
-        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-            if len(expected) > 128 or sorted(archive.namelist()) != sorted(expected):
+        with _ORIGINAL_ARCHIVE_CACHE_LOCK:
+            cached = _ORIGINAL_PART_CACHE.get(cache_key)
+        if cached is not None:
+            if cached[0] != tuple(sorted(expected)):
                 raise ValueError("Original partition inventory mismatch")
-            for name, checksum in expected.items():
-                group, separator, leaf = name.partition("/")
-                member = archive.getinfo(name)
-                if (name in names or member.file_size > 16 * 1024 * 1024 or
-                        (name != "ack.json" and (group not in {"journal", "capture_dir"}
-                         or not separator or not leaf or leaf.endswith((".", " "))
-                         or any(ch in leaf for ch in "/\\:")))):
-                    raise ValueError("Invalid original inventory member")
-                data = archive.read(member)
-                if _original_digest(data) != checksum:
-                    raise ValueError("Original member digest mismatch")
-                names.add(name)
-                yield name, data
+            members = cached[1]
+        else:
+            raw = path.read_bytes()
+            if _original_digest(raw) != digest:
+                raise ValueError("Original partition digest mismatch")
+            members = []
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                if len(expected) > 128 or sorted(archive.namelist()) != sorted(expected):
+                    raise ValueError("Original partition inventory mismatch")
+                for name, checksum in expected.items():
+                    group, separator, leaf = name.partition("/")
+                    member = archive.getinfo(name)
+                    if (name in names or member.file_size > 16 * 1024 * 1024 or
+                            (name != "ack.json" and (group not in {"journal", "capture_dir"}
+                             or not separator or not leaf or leaf.endswith((".", " "))
+                             or any(ch in leaf for ch in "/\\:")))):
+                        raise ValueError("Invalid original inventory member")
+                    data = archive.read(member)
+                    if _original_digest(data) != checksum:
+                        raise ValueError("Original member digest mismatch")
+                    members.append((name, data))
+            member_bytes = sum(len(data) for _, data in members)
+            with _ORIGINAL_ARCHIVE_CACHE_LOCK:
+                if _ORIGINAL_PART_CACHE_BYTES + member_bytes <= _ORIGINAL_PART_CACHE_LIMIT:
+                    _ORIGINAL_PART_CACHE[cache_key] = (tuple(sorted(expected)), tuple(members))
+                    _ORIGINAL_PART_CACHE_BYTES += member_bytes
+        for name, data in members:
+            if name in names:
+                raise ValueError("Invalid original inventory member")
+            names.add(name)
+            yield name, data
     if "ack.json" not in names:
         raise ValueError("Original ACK missing")
 
@@ -481,6 +508,22 @@ def restore_original_inventory(manifest, destination):
         stage.rename(destination)
 
 
+def retention_window_for_inventory(journal, capture, native):
+    """Use the existing local hard bounds to shorten retention before pressure."""
+    journal_count = sum(1 for _ in Path(journal).glob("*.json"))
+    capture_count = sum(1 for _ in Path(capture).glob("*.json"))
+    journal_limit = native.MAX_JOURNAL_FILES
+    capture_limit = native.MAX_CAPTURE_FILES
+    if (type(journal_limit) is not int or type(capture_limit) is not int
+            or journal_limit <= 0 or capture_limit <= 0):
+        raise ValueError("existing bounded inventory capacities required")
+    utilization = max(journal_count / journal_limit, capture_count / capture_limit)
+    days = 90 if utilization >= 0.85 else 180 if utilization >= 0.70 else 365
+    return {"retention_days": days, "journal_files": journal_count,
+            "capture_files": capture_count, "journal_capacity": journal_limit,
+            "capture_capacity": capture_limit, "maximum_utilization": utilization}
+
+
 def maintain_original_inventory(native, journal, ack_file, capture, archive_dir, *,
                                 now=None, retention_days=365):
     """Checkpoint to the existing Mistral store, prove readback, then retire old closed originals."""
@@ -492,28 +535,65 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
     archive_dir = Path(archive_dir).resolve(strict=True)
     series_id = json.loads(ack_file.read_bytes())["series_id"]
     has_prior_archive = any(archive_dir.glob("R7-Originalbestand-*.json"))
-    native.configure_original_inventory_archive(archive_dir if has_prior_archive else None)
+    native.configure_original_inventory_archive(archive_dir if has_prior_archive else None,
+                                                defer_cache_miss=True)
+    if has_prior_archive:
+        native.prepare_original_inventory_archive(archive_dir)
     before = native.position_inventory(journal, series_id, ack_file)
     manifest = archive_original_inventory(journal, ack_file, capture, archive_dir)
+    # Only new immutable parts are fetched after a checkpoint; verified old
+    # partitions are reused by the native per-part and snapshot caches.
+    native.configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
+    native.prepare_original_inventory_archive(archive_dir)
     # Complete isolated restore is the release condition for local retirement.
     try:
-        with tempfile.TemporaryDirectory(prefix="r7-retention-restore-") as temp:
-            restored = Path(temp) / "restored"
-            restore_original_inventory(archive_dir, restored)
-            original = _original_files(journal, ack_file, capture)
-            recovered = _original_files(restored / "journal", restored / "ack.json", restored / "capture_dir")
-            archived_acks = {data for name, data in verified_original_inventory(archive_dir) if name == "ack.json"}
-            if (original["ack.json"].read_bytes() not in archived_acks
-                    or any(name != "ack.json" and (name not in recovered
-                       or original[name].read_bytes() != recovered[name].read_bytes()) for name in original)):
-                raise RuntimeError("retention restore differs from active originals")
-            native.configure_original_inventory_archive(archive_dir)
-            if native.position_inventory(restored / "journal", series_id, restored / "ack.json") != before:
-                raise RuntimeError("retention restore changes position inventory")
+        original = _original_files(journal, ack_file, capture)
+        manifests = sorted(archive_dir.glob("R7-Originalbestand-*.json"))
+        manifest_names = {item.name for item in manifests}
+        verified_before = {name for path, name in _RESTORE_VERIFIED_MANIFESTS
+                           if path == str(archive_dir)}
+        if verified_before - manifest_names:
+            raise RuntimeError("previously verified original archive manifest is missing")
+        new_manifests = [item for item in manifests if item.name not in verified_before]
+        # A cold archive still gets one complete isolated restore. Later
+        # checkpoints restore only their new immutable delta; prior manifests
+        # have already completed this exact check and remain content-addressed.
+        full_restore = not verified_before or not (manifest_names - {item.name for item in new_manifests}) <= verified_before
+        restore_targets = [archive_dir] if full_restore else new_manifests
+        archive_acks = set()
+        for name, data in verified_original_inventory(archive_dir):
+            if name == "ack.json":
+                archive_acks.add(data)
+            elif original.get(name) is not None and original[name].read_bytes() != data:
+                raise RuntimeError("active original differs from verified archive")
+        if original["ack.json"].read_bytes() not in archive_acks:
+            raise RuntimeError("active ACK checkpoint missing from verified archive")
+        for target in restore_targets:
+            with tempfile.TemporaryDirectory(prefix="r7-retention-restore-") as temp:
+                restored = Path(temp) / "restored"
+                restore_original_inventory(target, restored)
+                recovered = _original_files(restored / "journal", restored / "ack.json", restored / "capture_dir")
+                if full_restore:
+                    if (original.keys() != recovered.keys()
+                            or any(original[name].read_bytes() != recovered[name].read_bytes() for name in original)):
+                        raise RuntimeError("retention restore differs from active originals")
+                    native.configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
+                    if native.position_inventory(restored / "journal", series_id, restored / "ack.json") != before:
+                        raise RuntimeError("retention restore changes position inventory")
+                else:
+                    delta = dict(verified_original_inventory(target))
+                    if any(name not in recovered or recovered[name].read_bytes() != data
+                           for name, data in delta.items()):
+                        raise RuntimeError("retention delta restore differs from archived originals")
+            if target == archive_dir:
+                for name in manifest_names:
+                    _RESTORE_VERIFIED_MANIFESTS.add((str(archive_dir), name))
+            else:
+                _RESTORE_VERIFIED_MANIFESTS.add((str(archive_dir), target.name))
     except BaseException:
-        native.configure_original_inventory_archive(archive_dir)
+        native.configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
         raise
-    native.configure_original_inventory_archive(archive_dir)
+    native.configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
     archived_view = native.position_inventory(journal, series_id, ack_file)
     if archived_view != before:
         raise RuntimeError("verified Mistral archive changes active position inventory")
@@ -527,7 +607,8 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
                 and candidate_id not in before["research_pending"]
                 and ids <= before["acked"] and last < cutoff):
             removable_candidates.add(candidate_id)
-    archived_bytes = dict(verified_original_inventory(archive_dir))
+    archived_bytes = {name: data for name, data in verified_original_inventory(archive_dir)
+                      if name != "ack.json"}
     retired = 0
     for path in sorted(journal.glob("*.json")):
         raw = path.read_bytes()
@@ -562,7 +643,9 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
         raise RuntimeError("local retirement changed the archive-backed position inventory")
     return {"status": "VERIFIED_ORIGINALS_RETIRED", "manifest": str(manifest),
             "retired_files": retired, "active_journal_files": len(list(journal.glob("*.json"))),
-            "active_ack_ids": len(ack["acked"])}
+            "active_ack_ids": len(ack["acked"]), "archive_manifest_count": len(manifests),
+            "active_capture_files": len(list(capture.glob("*.json"))),
+            "retention_days": retention_days}
 
 
 def retained_quote_blobs(adapter, output, series, candidates):

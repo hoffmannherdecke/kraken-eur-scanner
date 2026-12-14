@@ -135,6 +135,56 @@ def main():
             assert archive_backed_inventory == baseline
         finally:
             native.configure_original_inventory_archive(None)
+        prior_cache = native._ORIGINAL_INVENTORY_CACHE
+        verified_reader = native._read_verified_archived_originals
+        verification_calls = {"count":0}
+        def count_archive_verification(directory):
+            verification_calls["count"] += 1
+            yield from verified_reader(directory)
+        native._read_verified_archived_originals = count_archive_verification
+        try:
+            native._ORIGINAL_INVENTORY_CACHE = None
+            native.configure_original_inventory_archive(inventory_archive, defer_cache_miss=True)
+            cold_local = native.position_inventory(source[0], series, source[1])
+            assert cold_local["positions"] == baseline["positions"]
+            assert cold_local["original_history_available"] is False
+            assert verification_calls["count"] == 0
+            native.configure_original_inventory_archive(inventory_archive, defer_cache_miss=False)
+            warmed = native.position_inventory(source[0], series, source[1])
+            assert warmed == baseline
+            assert verification_calls["count"] == 1
+            native.configure_original_inventory_archive(inventory_archive, defer_cache_miss=True)
+            cached = native.position_inventory(source[0], series, source[1])
+            assert cached == baseline
+            assert verification_calls["count"] == 1
+        finally:
+            native._read_verified_archived_originals = verified_reader
+            native._ORIGINAL_INVENTORY_CACHE = prior_cache
+            native.configure_original_inventory_archive(None)
+        delta_capture_item = json.loads(next(source[2].glob("*.json")).read_bytes())
+        delta_capture_item["captured_at_utc"] = (
+            hook["components"]("R7-Paper-Beobachtung.py")["instant"](
+                delta_capture_item["captured_at_utc"]) + timedelta(days=1)).isoformat()
+        delta_capture = json.dumps(delta_capture_item,sort_keys=True,
+                                   separators=(",",":")).encode()
+        delta_capture_path = source[2] / (hashlib.sha256(delta_capture).hexdigest()+".json")
+        delta_capture_path.write_bytes(delta_capture)
+        hook["archive_original_inventory"](*source, inventory_archive)
+        original_read_bytes = Path.read_bytes
+        zip_reads = []
+        def count_partition_reads(path):
+            if path.suffix == ".zip":
+                zip_reads.append(path.name)
+            return original_read_bytes(path)
+        Path.read_bytes = count_partition_reads
+        try:
+            native.configure_original_inventory_archive(inventory_archive, defer_cache_miss=True)
+            native.prepare_original_inventory_archive(inventory_archive)
+            native.position_inventory(source[0], series, source[1])
+        finally:
+            Path.read_bytes = original_read_bytes
+            native.configure_original_inventory_archive(None)
+        assert len(zip_reads) == 1, zip_reads
         assert native.financial_snapshot(recovered_inventory, 500) == native.financial_snapshot(baseline, 500)
         recovered_args = (native, trial, manifest["runtime"], *recovered[:2], observed, recovered[2], root, 30)
         assert hook["evaluate_native_aftercare"](*recovered_args) == report
@@ -408,6 +458,19 @@ def main():
             raise AssertionError("Mismatched profile accepted")
         retention_archive = root / "retention-archive"
         retention_archive.mkdir()
+        retention_window = hook["retention_window_for_inventory"](
+            source[0], source[2], native)
+        assert retention_window["retention_days"] == 365, retention_window
+        assert retention_window["journal_files"] == len(list(source[0].glob("*.json")))
+        assert retention_window["capture_files"] == len(list(source[2].glob("*.json")))
+        prior_journal_limit = native.MAX_JOURNAL_FILES
+        try:
+            native.MAX_JOURNAL_FILES = max(1, retention_window["journal_files"])
+            pressured = hook["retention_window_for_inventory"](
+                source[0], source[2], native)
+            assert pressured["retention_days"] == 90, pressured
+        finally:
+            native.MAX_JOURNAL_FILES = prior_journal_limit
         failed_retention_archive = root / "failed-retention-archive"
         failed_retention_archive.mkdir()
         before_failed_retention = {name:path.read_bytes() for name,path in hook["_original_files"](*source).items()}
@@ -434,10 +497,13 @@ def main():
         latest_local_value = json.loads(latest_local_replay.read_bytes())
         baseline_grouped, baseline_bars, baseline_acks, baseline_conflicts, baseline_tape = replay_probe_values[-1]
         before_retirement = {name: path.read_bytes() for name, path in hook["_original_files"](*source).items()}
+        restore_impl = hook["restore_original_inventory"]
         retired = hook["maintain_original_inventory"](
             native, *source, retention_archive,
             now=start+timedelta(days=1000), retention_days=365)
         assert retired["status"] == "VERIFIED_ORIGINALS_RETIRED"
+        assert all((str(retention_archive.resolve()), p.name) in hook["_RESTORE_VERIFIED_MANIFESTS"]
+                   for p in retention_archive.glob("R7-Originalbestand-*.json"))
         retained_originals = dict(hook["verified_original_inventory"](retention_archive / Path(retired["manifest"]).name))
         assert sum(name.startswith("capture_dir/") for name in retained_originals) == sum(
             name.startswith("capture_dir/") for name in before_retirement)
@@ -461,18 +527,27 @@ def main():
         assert retained_value["journal_evidence_sha256"] == original_value["journal_evidence_sha256"]
         assert retained_value["economic_report"] == original_value["economic_report"]
         first_manifest_count = len(list(retention_archive.glob("R7-Originalbestand-*.json")))
+        restore_calls = []
+        def count_restore(target, destination):
+            restore_calls.append("directory" if Path(target).is_dir() else Path(target).name)
+            return restore_impl(target, destination)
+        hook["restore_original_inventory"] = count_restore
         second_retention = hook["maintain_original_inventory"](
             native, *source, retention_archive,
             now=start+timedelta(days=1001), retention_days=365)
         assert second_retention["status"] == "VERIFIED_ORIGINALS_RETIRED"
+        assert "directory" not in restore_calls and all(x.endswith(".json") for x in restore_calls), restore_calls
+        second_restore_count = len(restore_calls)
         second_manifest_count = len(list(retention_archive.glob("R7-Originalbestand-*.json")))
         assert second_manifest_count <= first_manifest_count + 1
         hook["maintain_original_inventory"](
             native, *source, retention_archive,
             now=start+timedelta(days=1002), retention_days=365)
+        assert len(restore_calls) == second_restore_count, restore_calls
         assert len(list(retention_archive.glob("R7-Originalbestand-*.json"))) == second_manifest_count
         full_restore = root/"full-retention-restore"
-        hook["restore_original_inventory"](retention_archive,full_restore)
+        restore_impl(retention_archive,full_restore)
+        hook["restore_original_inventory"] = restore_impl
         native.configure_original_inventory_archive(retention_archive)
         assert native.position_inventory(full_restore/"journal",series,full_restore/"ack.json") == baseline
         native.configure_original_inventory_archive(None)

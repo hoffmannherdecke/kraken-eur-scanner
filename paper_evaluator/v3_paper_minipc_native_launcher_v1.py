@@ -2730,25 +2730,55 @@ def _paper_original_inventory_archive(sources, state):
         raise
 
 
+_PAPER_ORIGINAL_INVENTORY_API = None
+
+
 def _paper_original_inventory_maintenance(*, sources, params, state, native, series_id):
     """Use existing verified archive/restore hooks; every failure leaves originals in place."""
     import runpy
+    global _PAPER_ORIGINAL_INVENTORY_API
     archive_dir, marker = _paper_original_inventory_archive(sources, state)
-    configure_original_inventory_archive(archive_dir)
-    path = Path(__file__).resolve().parents[1] / "tools/r7_strategy/R7-Paper-Nachbetrachtung.py"
-    api = runpy.run_path(str(path))
-    result = api["maintain_original_inventory"](
+    configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
+    if _PAPER_ORIGINAL_INVENTORY_API is None:
+        path = Path(__file__).resolve().parents[1] / "tools/r7_strategy/R7-Paper-Nachbetrachtung.py"
+        _PAPER_ORIGINAL_INVENTORY_API = runpy.run_path(str(path))
+    inventory_limits = _PAPER_ORIGINAL_INVENTORY_API["retention_window_for_inventory"](
+        params["journal"], params["capture_dir"], native)
+    result = _PAPER_ORIGINAL_INVENTORY_API["maintain_original_inventory"](
         native, params["journal"], params["ack_file"], params["capture_dir"], archive_dir,
-        retention_days=365)
+        retention_days=inventory_limits["retention_days"])
     _replace_json(marker, {"kind": "R7_ORIGINAL_INVENTORY_RETENTION_V1",
                            "archive_directory": str(archive_dir),
                            "manifest": Path(result["manifest"]).name,
+                           "inventory_limits": inventory_limits,
                            "verified_at_utc": _originalhost_wall_clock_utc().isoformat()})
-    return result
+    return {**result, "inventory_limits": inventory_limits}
 
 
-def _paper_economics_aftercare(*, sources, spec, params, runtime_identity=None, status=None):
+def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_identity=None,
+                               status=None, run_retention=False, run_economics=True,
+                               retention_status=None):
     """Run offline research on retained release bytes, outside trade decisions."""
+    if run_retention:
+        try:
+            native_module = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
+            if native_module is None:
+                raise RuntimeError("Native position inventory unavailable")
+            result = _paper_original_inventory_maintenance(
+                sources=sources, params=params, state=state, native=native_module,
+                series_id=spec["series_id"])
+            if retention_status is not None:
+                retention_status.update(status="COMPLETE", last_success_at_utc=
+                    _originalhost_wall_clock_utc().isoformat(),
+                    last_retired_files=result.get("retired_files", 0),
+                    next_due_monotonic=time.monotonic() + 86400, failure_class=None)
+        except Exception as error:
+            if retention_status is not None:
+                retention_status.update(status="UNAVAILABLE",
+                    next_due_monotonic=time.monotonic() + 3600,
+                    failure_class=type(error).__name__)
+    if not run_economics:
+        return
     prefix = "tools/r7_strategy/"
     loaded = {}
 
@@ -2769,7 +2799,9 @@ def _paper_economics_aftercare(*, sources, spec, params, runtime_identity=None, 
         if catalog is not None:
             catalog.build()
         output = _paper_economics_mistral(sources)
-        api = component("R7-Paper-Nachbetrachtung.py")
+        # Retention maintenance and replay share the already loaded verifier
+        # namespace so immutable partition cache entries survive worker runs.
+        api = _PAPER_ORIGINAL_INVENTORY_API or component("R7-Paper-Nachbetrachtung.py")
         trial = json.loads(sources[prefix + "R7-Parametervergleich-P1-P2-v1.json"])
         native = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
         if native is None:
@@ -2872,7 +2904,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     next_retry = None
     economics_worker = None
     economics_due = 0.0
-    original_retention_due = 0.0
+    original_retention_status = {"status":"NOT_YET_RUN", "next_due_monotonic":0.0}
     economics_status = {"status":"NOT_YET_RUN"}
     if not unbounded and (type(max_days) is not int or not 1 <= max_days <= 21):
         raise ValueError("repeated V3 Paper requires a signed finite observation scope")
@@ -3084,7 +3116,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     globals()["_PAPER_ECONOMICS_SOURCES"], state)
                 has_retention = retention_marker.is_file() or any(
                     archive_dir.glob("R7-Originalbestand-*.json"))
-                configure_original_inventory_archive(archive_dir if has_retention else None)
+                configure_original_inventory_archive(
+                    archive_dir if has_retention else None, defer_cache_miss=True)
             except (OSError, ValueError, subprocess.SubprocessError):
                 # First-time Mistral outages leave the complete local originals authoritative.
                 configure_original_inventory_archive(None)
@@ -3136,19 +3169,6 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # All existing authority and relay guards remain mandatory.
                     run_phase("CLOUD_RECEIPT_ACK")
                     sources = globals().get("_PAPER_ECONOMICS_SOURCES", {})
-                    if (unbounded and sources and time.monotonic() >= original_retention_due):
-                        try:
-                            native_module = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
-                            if native_module is None:
-                                raise RuntimeError("Native position inventory unavailable")
-                            _paper_original_inventory_maintenance(
-                                sources=sources, params=params, state=state,
-                                native=native_module, series_id=series_id)
-                            original_retention_due = time.monotonic() + 86400
-                        except (OSError, ValueError, KeyError, TypeError, AttributeError,
-                                OverflowError, RuntimeError, subprocess.SubprocessError):
-                            # Archive/readback failures are isolated before any source retirement.
-                            original_retention_due = time.monotonic() + 3600
                     # A batch may leave backlog. Reconcile it on the next
                     # protected cycle, not by repeating authorization/ACK
                     # solely because research is pending. New journal writes
@@ -3177,19 +3197,34 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             publish("DEGRADED_CLOUD_ACK", "WAITING_TO_RECONCILE_PAPER_RECEIPTS")
                             time.sleep(30)
                             continue
-                    if (unbounded and sources and time.monotonic() >= economics_due
+                    now_monotonic = time.monotonic()
+                    run_retention = (unbounded and bool(sources)
+                        and now_monotonic >= original_retention_status["next_due_monotonic"])
+                    run_economics = unbounded and bool(sources) and now_monotonic >= economics_due
+                    if ((run_retention or run_economics)
                             and (economics_worker is None or not economics_worker.is_alive())):
-                        economics_due = time.monotonic() + 1800
+                        if run_economics:
+                            economics_due = now_monotonic + 1800
+                        if run_retention:
+                            # Publish a retry deadline before dispatch; the optional
+                            # worker shortens it to one hour on failure or one day on success.
+                            original_retention_status["next_due_monotonic"] = now_monotonic + 3600
                         try:
                             from threading import Thread
-                            economics_status.update(status="RUNNING",last_attempt_at_utc=_originalhost_wall_clock_utc().isoformat(),failure_class=None)
-                            identity = {"repo_sha":spec["repo_sha"],"series_id":spec["series_id"],
-                                        "strategy_sha256":spec["strategy_sha256"],
-                                        "sampled_at_utc":economics_status["last_attempt_at_utc"],
-                                        "parameter_selection":parameter_selection}
+                            if run_economics:
+                                economics_status.update(status="RUNNING",last_attempt_at_utc=_originalhost_wall_clock_utc().isoformat(),failure_class=None)
+                            identity = None
+                            if run_economics:
+                                identity = {"repo_sha":spec["repo_sha"],"series_id":spec["series_id"],
+                                            "strategy_sha256":spec["strategy_sha256"],
+                                            "sampled_at_utc":economics_status["last_attempt_at_utc"],
+                                            "parameter_selection":parameter_selection}
                             economics_worker = Thread(target=_paper_economics_aftercare,
-                                kwargs={"sources":sources,"spec":spec,"params":params,
-                                        "runtime_identity":identity,"status":economics_status},
+                                kwargs={"sources":sources,"spec":spec,"params":params,"state":state,
+                                        "runtime_identity":identity,"status":economics_status,
+                                        "run_retention":run_retention,
+                                        "run_economics":run_economics,
+                                        "retention_status":original_retention_status},
                                 name="v3-paper-economics",daemon=True)
                             economics_worker.start()
                         except Exception as error:

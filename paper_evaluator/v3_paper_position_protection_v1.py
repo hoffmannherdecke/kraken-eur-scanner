@@ -17,6 +17,7 @@ import re
 import stat
 import time
 import zipfile
+import threading
 from collections import defaultdict
 from datetime import timedelta
 from pathlib import Path
@@ -39,6 +40,15 @@ MAX_JOURNAL_FILES = 30000    # explicit capacity hold; no partial inventory
 MAX_CAPTURE_FILES = 30000
 MAX_RECEIPT_BYTES = 16000
 _ORIGINAL_INVENTORY_ARCHIVE: Path | None = None
+_ORIGINAL_INVENTORY_DEFER_CACHE_MISS = False
+_ORIGINAL_INVENTORY_CACHE = None
+_ORIGINAL_INVENTORY_PART_CACHE = {}
+_ORIGINAL_INVENTORY_PART_CACHE_BYTES = 0
+_ORIGINAL_INVENTORY_CACHE_LOCK = threading.RLock()
+# The last reported live ledger had 4,153 Journal/ACK receipts. 512 MiB also
+# covers 30k maximum-size receipts plus the existing 8 MiB ACK bound, while
+# keeping Capture originals out of the hot-path cache.
+MAX_ARCHIVE_POSITION_CACHE_BYTES = 512 * 1024 * 1024
 CAPTURE_LAG_MINUTES = 15     # existing prospective provenance contract
 CAPTURE_CADENCE_MINUTES = 5  # existing capture observation intent
 HEX = re.compile(r"[0-9a-f]{64}")
@@ -91,9 +101,10 @@ def _same_position(a: dict, b: dict) -> bool:
     return all(a[k] == b[k] for k in ("series_id", "candidate_id", "revision", "pair")) and clock(a["event_time_utc"]) == clock(b["event_time_utc"])
 
 
-def configure_original_inventory_archive(directory: Path | None) -> None:
-    """Set the existing Mistral original-store read path for all native folds."""
-    global _ORIGINAL_INVENTORY_ARCHIVE
+def configure_original_inventory_archive(directory: Path | None, *, defer_cache_miss=False) -> None:
+    """Set the existing Mistral path; a hot owner cycle may forbid cold reads."""
+    global _ORIGINAL_INVENTORY_ARCHIVE, _ORIGINAL_INVENTORY_DEFER_CACHE_MISS
+    _ORIGINAL_INVENTORY_DEFER_CACHE_MISS = bool(defer_cache_miss)
     if directory is None:
         _ORIGINAL_INVENTORY_ARCHIVE = None
         return
@@ -104,8 +115,9 @@ def configure_original_inventory_archive(directory: Path | None) -> None:
     _ORIGINAL_INVENTORY_ARCHIVE = directory
 
 
-def _verified_archived_originals(directory: Path):
-    """Yield only members covered by the existing partitioned inventory hashes."""
+def _read_verified_archived_originals(directory: Path):
+    """Stream members covered by the existing partitioned inventory hashes."""
+    global _ORIGINAL_INVENTORY_PART_CACHE_BYTES
     if directory is None:
         return
     if not directory.exists():
@@ -113,7 +125,8 @@ def _verified_archived_originals(directory: Path):
     if (not directory.is_dir() or any(p.is_symlink() or getattr(p, "is_junction", lambda: False)()
                                       for p in (directory, *directory.parents))):
         raise ValueError("original inventory archive unavailable")
-    names: dict[str, bytes] = {}
+    names: dict[str, str] = {}
+    ack_digests: set[str] = set()
     manifests = sorted(directory.glob("R7-Originalbestand-*.json"))
     if not manifests:
         raise OSError("verified original inventory manifest unavailable")
@@ -138,34 +151,113 @@ def _verified_archived_originals(directory: Path):
             path = directory / f"R7-Originalbestand-{digest}.zip"
             if path.is_symlink() or not path.is_file() or path.stat().st_size > 32*1024*1024:
                 raise ValueError("original inventory partition unavailable")
-            packed = path.read_bytes()
-            if hashlib.sha256(packed).hexdigest() != digest:
-                raise ValueError("original inventory partition digest mismatch")
-            with zipfile.ZipFile(io.BytesIO(packed)) as archive:
-                if sorted(archive.namelist()) != sorted(expected):
-                    raise ValueError("original inventory partition membership mismatch")
-                for name, checksum in expected.items():
-                    group, separator, leaf = name.partition("/")
-                    member = archive.getinfo(name)
-                    if (name in manifest_names or not isinstance(checksum, str) or not HEX.fullmatch(checksum)
-                            or member.file_size > 16*1024*1024
-                            or (name != "ack.json" and (group not in {"journal", "capture_dir"}
-                            or not separator or not leaf or leaf.endswith((".", " "))
-                            or any(ch in leaf for ch in "/\\:")))):
-                        raise ValueError("invalid original inventory member")
-                    manifest_names.add(name)
-                    raw = archive.read(name)
-                    if len(raw) > 16*1024*1024 or hashlib.sha256(raw).hexdigest() != checksum:
-                        raise ValueError("original inventory member digest mismatch")
+            stat_result = path.stat()
+            part_key = (str(path.resolve()), digest, stat_result.st_size,
+                        stat_result.st_mtime_ns, stat_result.st_ctime_ns)
+            with _ORIGINAL_INVENTORY_CACHE_LOCK:
+                cached_part = _ORIGINAL_INVENTORY_PART_CACHE.get(part_key)
+            if cached_part is None:
+                packed = path.read_bytes()
+                if hashlib.sha256(packed).hexdigest() != digest:
+                    raise ValueError("original inventory partition digest mismatch")
+                with zipfile.ZipFile(io.BytesIO(packed)) as archive:
+                    if sorted(archive.namelist()) != sorted(expected):
+                        raise ValueError("original inventory partition membership mismatch")
+                    records = []
+                    for name, checksum in expected.items():
+                        member = archive.getinfo(name)
+                        raw = archive.read(name)
+                        if len(raw) > 16*1024*1024 or hashlib.sha256(raw).hexdigest() != checksum:
+                            raise ValueError("original inventory member digest mismatch")
+                        records.append((name, checksum, member.file_size,
+                                        raw if name == "ack.json" or name.startswith("journal/") else None))
+                cache_bytes = sum(len(raw) for _, _, _, raw in records if raw is not None) + len(records) * 128
+                cached_part = tuple(records)
+                with _ORIGINAL_INVENTORY_CACHE_LOCK:
+                    if _ORIGINAL_INVENTORY_PART_CACHE_BYTES + cache_bytes <= MAX_ARCHIVE_POSITION_CACHE_BYTES:
+                        _ORIGINAL_INVENTORY_PART_CACHE[part_key] = cached_part
+                        _ORIGINAL_INVENTORY_PART_CACHE_BYTES += cache_bytes
+            if tuple(sorted(name for name, _, _, _ in cached_part)) != tuple(sorted(expected)):
+                raise ValueError("original inventory partition membership mismatch")
+            for name, checksum, member_size, raw in cached_part:
+                group, separator, leaf = name.partition("/")
+                if (name in manifest_names or not isinstance(checksum, str) or not HEX.fullmatch(checksum)
+                        or expected.get(name) != checksum or member_size > 16*1024*1024
+                        or (name != "ack.json" and (group not in {"journal", "capture_dir"}
+                        or not separator or not leaf or leaf.endswith((".", " "))
+                        or any(ch in leaf for ch in "/\\:")))):
+                    raise ValueError("invalid original inventory member")
+                manifest_names.add(name)
+                if name == "ack.json":
+                    if raw is None:
+                        raise ValueError("Original ACK missing from verified cache")
+                    ack_digest = hashlib.sha256(raw).hexdigest()
+                    if ack_digest not in ack_digests:
+                        ack_digests.add(ack_digest)
+                        yield f"ack.json:{ack_digest}", raw
+                else:
                     previous = names.get(name)
-                    if name != "ack.json" and previous is not None and previous != raw:
+                    if previous is not None and previous != checksum:
                         raise ValueError("archived original conflicts across manifests")
-                    if name == "ack.json":
-                        # ACK is a monotone checkpoint and may legitimately advance.
-                        names[f"ack.json:{hashlib.sha256(raw).hexdigest()}"] = raw
-                    else:
-                        names[name] = raw
-    yield from ((name, raw) for name, raw in names.items())
+                    if previous is None:
+                        names[name] = checksum
+                        if name.startswith("journal/"):
+                            if raw is None:
+                                raise ValueError("Archived journal missing from verified cache")
+                            yield name, raw
+
+
+def _archive_directory_signature(directory: Path):
+    info = directory.stat()
+    return info.st_mtime_ns, info.st_ctime_ns, info.st_size
+
+
+def _verified_archived_originals(directory: Path, *, allow_cold=False):
+    """Reuse a process-local verified position snapshot for unchanged archives.
+
+    The content-addressed Mistral files are verified on a cold read. The
+    position path retains only Journal/ACK bytes; Capture originals are still
+    checked on cold reads but are not kept in memory. Directory metadata
+    invalidates the snapshot when an immutable manifest/partition is added or
+    removed. Owner cycles never perform a cold network read when configured to
+    defer it; they use local active originals until the optional worker warms it.
+    """
+    global _ORIGINAL_INVENTORY_CACHE
+    if directory is None:
+        return
+    directory = Path(directory).resolve(strict=False)
+    if not directory.exists():
+        raise OSError("original inventory archive unavailable")
+    signature = _archive_directory_signature(directory)
+    with _ORIGINAL_INVENTORY_CACHE_LOCK:
+        cache = _ORIGINAL_INVENTORY_CACHE
+        if (cache is not None and cache[0] == directory
+                and cache[1] == signature):
+            yield from cache[2]
+            return
+        if not allow_cold and _ORIGINAL_INVENTORY_DEFER_CACHE_MISS:
+            raise OSError("verified original inventory cache is not warm")
+        retained, retained_bytes = [], 0
+        cacheable = True
+        for name, raw in _read_verified_archived_originals(directory):
+            if name.startswith("journal/") or name.startswith("ack.json:"):
+                retained.append((name, raw))
+                retained_bytes += len(raw)
+                if retained_bytes > MAX_ARCHIVE_POSITION_CACHE_BYTES:
+                    cacheable = False
+        if _archive_directory_signature(directory) != signature:
+            raise OSError("original inventory changed during verification")
+        if cacheable:
+            _ORIGINAL_INVENTORY_CACHE = (directory, signature, tuple(retained))
+        else:
+            _ORIGINAL_INVENTORY_CACHE = None
+        yield from retained
+
+
+def prepare_original_inventory_archive(directory: Path | None = None):
+    """Warm the existing verified position snapshot from the optional worker."""
+    directory = Path(directory or _ORIGINAL_INVENTORY_ARCHIVE).resolve(strict=False)
+    return tuple(_verified_archived_originals(directory, allow_cold=True))
 
 
 def _ack_ids(ack_file: Path, series_id: str, archived=()) -> set[str]:
