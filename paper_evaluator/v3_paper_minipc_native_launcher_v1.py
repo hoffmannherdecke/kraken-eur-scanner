@@ -2150,8 +2150,8 @@ def _aftercare_guard_retry_at(exc, now, attempt):
             or guard.get("failed_checks") != ["AFTERCARE_READY"]
             or guard.get("read_failure") is not None
             or not isinstance(diag, dict) or set(diag) != {"lifecycle", "cloudsync"}
-            or not all(v in ("READY", "RESTART_WAIT", "HEARTBEAT_WAIT") for v in diag.values())
-            or not any(v in ("RESTART_WAIT", "HEARTBEAT_WAIT") for v in diag.values())):
+            or not all(v in ("READY", "RESTART_WAIT", "HEARTBEAT_WAIT", "RESTART_EVIDENCE_EXPIRED", "HEARTBEAT_HOLD") for v in diag.values())
+            or not any(v in ("RESTART_WAIT", "HEARTBEAT_WAIT", "RESTART_EVIDENCE_EXPIRED", "HEARTBEAT_HOLD") for v in diag.values())):
         return None
     return now + timedelta(seconds=(5, 15, 30, 45)[attempt])
 
@@ -2169,7 +2169,7 @@ def _combined_aftercare_read_retry_at(exc, now, attempt):
                       "category": "POWERSHELL_TIMEOUT"} and not keys:
         return now + timedelta(seconds=(5, 15, 30, 45)[attempt])
     if "native_guard_failure" in keys and keys <= {"native_guard_failure", "native_error"}:
-        return _native_guard_retry_at(exc, now, attempt)
+        return _native_guard_retry_at(exc, now, min(2, attempt))
     if "owner_http_failure" in keys and keys <= {"owner_http_failure", "native_error"}:
         return _owner_http_retry_at(exc, now, attempt)
     return None
@@ -2835,9 +2835,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     readback_timeout_attempt = 0
     native_guard_retry_attempt = 0
     aftercare_retry_attempt = 0
-    aftercare_retry_deadline = None
+    require_aftercare = False
     aftercare_recheck_pending = False
-    aftercare_retry_error = None
     owner_wait_cycle = "WAITING_FOR_OWNER_RATE_LIMIT_RESET"
     owner_wait_detail = None
     parameter_selection = None
@@ -2846,15 +2845,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     def authorize(*, bootstrap=False):
         nonlocal deadline, approval_sha, aftercare_recheck_pending
         options = {}
-        if aftercare_retry_deadline is not None and not bootstrap:
+        if require_aftercare and not bootstrap:
             options["require_fresh_aftercare"] = True
-            if aftercare_recheck_pending:
-                remaining = aftercare_retry_deadline - time.monotonic()
-                if remaining <= 0:
-                    if aftercare_retry_error is not None:
-                        raise aftercare_retry_error
-                    raise _OriginalhostReadbackHold("AFTERCARE_RECOVERY_WINDOW_EXHAUSTED")
-                options["recovery_timeout"] = remaining
         report = authenticated_originalhost_release_provider(
             args=args, repeated=True, bootstrap=bootstrap, **options)
         if bootstrap and report.get("kind") != "V3_PAPER_RUNTIME_BOOTSTRAP_V1":
@@ -2879,10 +2871,6 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             raise ValueError("unbounded Paper approval changed during this writer session")
         approval_sha = lease["approval_sha256"]
         if aftercare_recheck_pending:
-            if time.monotonic() >= aftercare_retry_deadline:
-                if aftercare_retry_error is not None:
-                    raise aftercare_retry_error
-                raise _OriginalhostReadbackHold("AFTERCARE_RECOVERY_WINDOW_EXHAUSTED")
             aftercare_recheck_pending = False
         return report
 
@@ -3046,10 +3034,6 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             while True:
                 _check_runtime_deadline(deadline)
                 moment = _originalhost_wall_clock_utc()
-                if aftercare_recheck_pending and time.monotonic() >= aftercare_retry_deadline:
-                    if aftercare_retry_error is not None:
-                        raise aftercare_retry_error
-                    raise _OriginalhostReadbackHold("AFTERCARE_RECOVERY_WINDOW_EXHAUSTED")
                 if owner_retry_at is not None:
                     # Refresh before the bounded wait and before a potentially slow
                     # readback. No phase or authority request during the backoff.
@@ -3321,9 +3305,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     readback_timeout_attempt = 0
                     native_guard_retry_attempt = 0
                     aftercare_retry_attempt = 0
-                    aftercare_retry_deadline = None
+                    require_aftercare = False
                     aftercare_recheck_pending = False
-                    aftercare_retry_error = None
                     owner_wait_detail = None
                     # A long cycle has already consumed the ordinary 30s
                     # pacing interval. Do not add another idle wait when
@@ -3354,18 +3337,13 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     _check_runtime_deadline(deadline)
                     now = _originalhost_wall_clock_utc()
                     aftercare_retry_at = _aftercare_guard_retry_at(exc, now, aftercare_retry_attempt)
-                    if aftercare_retry_at is None and aftercare_retry_deadline is not None:
-                        # Keep the SAME strict fresh-aftercare readback and original
-                        # monotonic deadline. Never enter a second retry regime.
+                    if aftercare_retry_at is None and require_aftercare:
+                        # Every retry still requires the complete fresh aftercare readback.
                         aftercare_retry_at = _combined_aftercare_read_retry_at(
                             exc, now, aftercare_retry_attempt)
                     if aftercare_retry_at is not None:
-                        if aftercare_retry_deadline is None:
-                            aftercare_retry_deadline = time.monotonic() + 180
-                        if time.monotonic() + (aftercare_retry_at - now).total_seconds() >= aftercare_retry_deadline:
-                            raise
-                        aftercare_retry_attempt += 1
-                        aftercare_retry_error = exc
+                        require_aftercare = True
+                        aftercare_retry_attempt = min(3, aftercare_retry_attempt + 1)
                         aftercare_recheck_pending = True
                         owner_retry_at = aftercare_retry_at
                         owner_wait_cycle = "WAITING_FOR_AFTERCARE_RESTART_RECOVERY"
@@ -3374,15 +3352,15 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         publish("DEGRADED_AUTHORITY_READ", owner_wait_cycle,
                                 failure_detail=owner_wait_detail)
                         continue
-                    if aftercare_retry_deadline is not None:
+                    if require_aftercare:
                         # A new security/identity/authority/unknown failure or
-                        # exhausted aftercare attempts must never switch to a
+                        # unclassified failure must never switch to a
                         # less restrictive recovery path in this episode.
                         raise
                     native_retry_at = _native_guard_retry_at(
                         exc, _originalhost_wall_clock_utc(), native_guard_retry_attempt)
                     if native_retry_at is not None:
-                        native_guard_retry_attempt += 1
+                        native_guard_retry_attempt = min(2, native_guard_retry_attempt + 1)
                         owner_retry_at = native_retry_at
                         owner_wait_cycle = "WAITING_FOR_NATIVE_GUARD_READ_RECOVERY"
                         owner_wait_detail = exc.detail
@@ -3395,12 +3373,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     if exc.detail["category"] == "POWERSHELL_TIMEOUT":
                         # subprocess.run has terminated the timed-out READ-ONLY
                         # child. Each new attempt repeats full signed authority,
-                        # host and Cloud checks. Bound consecutive failures, not
-                        # the lifetime of an until-revoked authorization.
-                        if readback_timeout_attempt >= 5:
-                            raise
+                        # host and Cloud checks, including STOP and lease expiry.
                         delay = (5, 15, 30, 60, 120)[readback_timeout_attempt]
-                        readback_timeout_attempt += 1
+                        readback_timeout_attempt = min(4, readback_timeout_attempt + 1)
                         owner_retry_at = now + timedelta(seconds=delay)
                         owner_wait_cycle = "WAITING_TO_RECHECK_HOST_READBACK"
                         owner_wait_detail = exc.detail

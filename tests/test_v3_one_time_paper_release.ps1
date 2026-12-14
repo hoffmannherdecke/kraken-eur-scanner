@@ -1349,7 +1349,7 @@ try{
  $previous.observed_at_utc=$now.AddMinutes(-10).ToString('o')
  Need ((Get-V3PaperAutomaticAttemptNumber $previous $now.AddMinutes(-9) $now.AddMinutes(-4) $now) -eq 2) 'AUTO_SECOND_ATTEMPT'
  $previous.automatic_attempt=3
- Reject {Get-V3PaperAutomaticAttemptNumber $previous $now.AddMinutes(-9) $now.AddMinutes(-4) $now} 'V3_AUTO_RESTART_BUDGET_EXHAUSTED_HOLD'
+ Need ((Get-V3PaperAutomaticAttemptNumber $previous $now.AddMinutes(-9) $now.AddMinutes(-4) $now) -eq 4) 'AUTO_FOURTH_ATTEMPT'
  $previous.observed_at_utc=$now.AddHours(-1).ToString('o')
  Need ((Get-V3PaperAutomaticAttemptNumber $previous $now.AddMinutes(-59) $now.AddMinutes(-4) $now) -eq 1) 'AUTO_STABLE_RUN_RESETS_BUDGET'
  $release='V3-ONETIME-'+('a'*32)
@@ -2079,6 +2079,7 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
  Verify-R7Recovered $fixed $after 'AFTERCARE_RESTART'
  foreach($bad in @('pin','pid','series','future','real')){Verify-R7Recovered $fixed $after '' $bad}
  $after.aftercare_diagnostic.lifecycle='HEARTBEAT_HOLD';Verify-R7Recovered $fixed $after 'AFTERCARE_HEARTBEAT_RECOVERED'
+ $after.aftercare_diagnostic.cloudsync='RESTART_EVIDENCE_EXPIRED';Verify-R7Recovered $fixed $after 'AFTERCARE_HEARTBEAT_RECOVERED'
  foreach($bad in @('pin','pid','series','future','real')){Verify-R7Recovered $fixed $after '' $bad}
  $after.aftercare_diagnostic.cloudsync='IDENTITY_HOLD';Verify-R7Recovered $fixed $after ''
  $after.aftercare_diagnostic.cloudsync='READY'

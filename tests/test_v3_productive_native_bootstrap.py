@@ -199,6 +199,8 @@ class RepeatedPaperTests(unittest.TestCase):
                 attempted += 1
                 if attempted in (1, 2, 4, 5, 6, 7, 8, 9):
                     raise native._OriginalhostReadbackHold("POWERSHELL_TIMEOUT")
+                if attempted == 11:
+                    raise native._OriginalhostReadbackHold("INTEGRITY_HOLD")
                 self.phases.append("protected")
                 return {"position_checks_complete": True, "new_intake_allowed_before_recheck": True,
                         "positions": []}
@@ -223,8 +225,8 @@ class RepeatedPaperTests(unittest.TestCase):
                     packet={"primary_decision_route": native.FREE_RULE_ROUTE,
                             "bounded_research_scope": {"max_observation_days": None, "max_candidates": None}},
                     token="offline")
-        self.assertEqual(attempted, 9)
-        self.assertEqual(self.phases, ["protected", "CLOUD_RECEIPT_ACK"])
+        self.assertEqual(attempted, 11)
+        self.assertEqual(self.phases, ["protected", "CLOUD_RECEIPT_ACK"] * 2)
         self.assertTrue(any(beat["status"] == "DEGRADED_AUTHORITY_READ" for beat in self.heartbeats))
         self.assertTrue(any(beat["status"] == "HEALTHY" for beat in self.heartbeats))
         self.assertEqual(json.loads(self.heartbeat.read_text())["status"], "HOLD")
