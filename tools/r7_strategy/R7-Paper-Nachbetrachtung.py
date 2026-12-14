@@ -53,7 +53,8 @@ def observed_sweep(native, observation_dir, **kwargs):
 
 
 def evaluate_native_aftercare(native, trial, runtime_identity, journal, ack_file,
-                              observation_dir, snapshot_dir, output, horizon_minutes, *, latest_only=False):
+                              observation_dir, snapshot_dir, output, horizon_minutes, *,
+                              latest_only=False, original_inventory=None):
     """Call from existing aftercare after journal/ACK reconciliation. No manual export."""
     if runtime_identity["repo_sha"] != trial["source_commit"]:
         raise ValueError("Trial does not match the deployed source identity")
@@ -64,20 +65,48 @@ def evaluate_native_aftercare(native, trial, runtime_identity, journal, ack_file
     initial_files = sorted(journal.glob("*.json"))
     with tempfile.TemporaryDirectory(prefix="r7-native-aftercare-") as directory:
         archive = Path(directory)/"native.zip"
-        count = 0
+        counts = {"journal": 0, "capture_dir": 0, "quotes": 0}
+        archived = {}
         with zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED) as z:
+            if original_inventory is not None:
+                for name, raw in verified_original_inventory(original_inventory):
+                    if name == "ack.json":
+                        previous, current = json.loads(raw), json.loads(ack)
+                        if (previous["series_id"] != series or previous["revision"] != current["revision"]
+                                or not set(previous["acked"]) <= set(current["acked"])):
+                            raise ValueError("Archive acknowledgements are absent from current ACK")
+                        continue
+                    group, leaf = name.split("/", 1)
+                    if group == "journal":
+                        if not leaf.endswith(".json") or json.loads(raw)["series_id"] != series:
+                            continue
+                    elif leaf.endswith(".quote"):
+                        if json.loads(raw)["series_id"] != series:
+                            continue
+                        group, name = "quotes", f"quotes/{leaf}"
+                    elif not leaf.endswith(".json") or json.loads(raw).get("kind") != "KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1":
+                        continue
+                    archived[name] = _original_digest(raw)
+                    z.writestr(name, raw)
+                    counts[group] += 1
             for path in initial_files:
                 raw = path.read_bytes()
                 if json.loads(raw)["series_id"] == series:
-                    z.writestr("journal/"+path.name,raw)
-                    count += 1
+                    name = "journal/" + path.name
+                    if name in archived:
+                        if archived[name] != _original_digest(raw):
+                            raise ValueError("Active and archived original journal bytes differ")
+                        continue
+                    z.writestr(name, raw)
+                    counts["journal"] += 1
             if ack_file.read_bytes() != ack or sorted(journal.glob("*.json")) != initial_files:
                 raise RuntimeError("Journal or ACK changed during aftercare read")
             z.writestr("ack.json",ack)
             z.writestr("manifest.json",json.dumps({
                 "runtime":runtime_identity,"packet_position_execution_contract_count":0,
                 "original_sha256":{"ack":hashlib.sha256(ack).hexdigest()},
-                "journal_count":count,"capture_count":0}))
+                "journal_count":counts["journal"],"capture_count":counts["capture_dir"],
+                "quote_count":counts["quotes"]}))
         return evaluate_aftercare(native,trial,archive,observation_dir,snapshot_dir,output,horizon_minutes,latest_only=latest_only)
 
 
@@ -280,51 +309,59 @@ def archive_original_inventory(journal, ack_file, capture, output):
     return path
 
 
-def restore_original_inventory(manifest, destination):
-    """Verify every original before publishing an isolated restored directory."""
+def verified_original_inventory(manifest):
+    """Read original bytes one verified partition at a time."""
+    if manifest.is_symlink() or not manifest.is_file():
+        raise ValueError("Regular original inventory manifest required")
     raw = manifest.read_bytes()
     if manifest.name != f"R7-Originalbestand-{_original_digest(raw)}.json":
         raise ValueError("Original inventory manifest digest mismatch")
     inventory = json.loads(raw)
     if inventory["kind"] != "R7_ORIGINALBESTAND_V1":
         raise ValueError("Unsupported original inventory manifest")
+    names = set()
+    for part in inventory["parts"]:
+        digest = part["sha256"]
+        if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+            raise ValueError("Invalid original partition digest")
+        path = manifest.with_name(f"R7-Originalbestand-{digest}.zip")
+        if path.is_symlink() or path.stat().st_size > 32 * 1024 * 1024:
+            raise ValueError("Invalid original partition file")
+        raw = path.read_bytes()
+        if _original_digest(raw) != digest:
+            raise ValueError("Original partition digest mismatch")
+        expected = part["files"]
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            if len(expected) > 128 or sorted(archive.namelist()) != sorted(expected):
+                raise ValueError("Original partition inventory mismatch")
+            for name, checksum in expected.items():
+                group, separator, leaf = name.partition("/")
+                member = archive.getinfo(name)
+                if (name in names or member.file_size > 16 * 1024 * 1024 or
+                        (name != "ack.json" and (group not in {"journal", "capture_dir"}
+                         or not separator or not leaf or leaf.endswith((".", " "))
+                         or any(ch in leaf for ch in "/\\:")))):
+                    raise ValueError("Invalid original inventory member")
+                data = archive.read(member)
+                if _original_digest(data) != checksum:
+                    raise ValueError("Original member digest mismatch")
+                names.add(name)
+                yield name, data
+    if "ack.json" not in names:
+        raise ValueError("Original ACK missing")
+
+
+def restore_original_inventory(manifest, destination):
+    """Verify every original before publishing an isolated restored directory."""
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(destination)
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         stage = Path(temp) / "restored"
         (stage / "journal").mkdir(parents=True)
         (stage / "capture_dir").mkdir()
-        names = set()
-        for part in inventory["parts"]:
-            digest = part["sha256"]
-            if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
-                raise ValueError("Invalid original partition digest")
-            path = manifest.with_name(f"R7-Originalbestand-{digest}.zip")
-            if path.is_symlink() or path.stat().st_size > 32 * 1024 * 1024:
-                raise ValueError("Invalid original partition file")
-            raw = path.read_bytes()
-            if _original_digest(raw) != digest:
-                raise ValueError("Original partition digest mismatch")
-            expected = part["files"]
-            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-                if len(expected) > 128 or sorted(archive.namelist()) != sorted(expected):
-                    raise ValueError("Original partition inventory mismatch")
-                for name, checksum in expected.items():
-                    group, separator, leaf = name.partition("/")
-                    member = archive.getinfo(name)
-                    if (name in names or member.file_size > 16 * 1024 * 1024 or
-                            (name != "ack.json" and (group not in {"journal", "capture_dir"}
-                             or not separator or not leaf or leaf.endswith((".", " "))
-                             or any(ch in leaf for ch in "/\\:")))):
-                        raise ValueError("Invalid original inventory member")
-                    data = archive.read(member)
-                    if _original_digest(data) != checksum:
-                        raise ValueError("Original member digest mismatch")
-                    with (stage / name).open("xb") as handle:
-                        handle.write(data)
-                    names.add(name)
-        if "ack.json" not in names:
-            raise ValueError("Original ACK missing")
+        for name, data in verified_original_inventory(manifest):
+            with (stage / name).open("xb") as handle:
+                handle.write(data)
         if destination.exists() or destination.is_symlink():
             raise FileExistsError(destination)
         stage.rename(destination)
@@ -572,12 +609,25 @@ def main():
         restore = commands.add_parser("restore")
         restore.add_argument("manifest", type=Path)
         restore.add_argument("destination", type=Path)
+        replay = commands.add_parser("replay")
+        for name in ("manifest", "runtime_identity", "journal", "ack", "capture",
+                     "observations", "source_root", "trial", "output_dir"):
+            replay.add_argument(name, type=Path)
+        replay.add_argument("--horizon-minutes", type=int, default=120)
         args = parser.parse_args(sys.argv[2:])
         if args.action == "archive":
             print(archive_original_inventory(args.journal, args.ack, args.capture, args.archive_dir))
-        else:
+        elif args.action == "restore":
             restore_original_inventory(args.manifest, args.destination)
             print(args.destination)
+        else:
+            api = components("R7-Originaldaten-Vergleich-v2.py")
+            trial = api["read_trial"](args.trial)
+            print(evaluate_native_aftercare(
+                native_from(args.source_root, trial), trial, json.loads(args.runtime_identity.read_bytes()),
+                args.journal, args.ack, args.observations, args.capture, args.output_dir,
+                args.horizon_minutes, original_inventory=args.manifest,
+            ))
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive",type=Path)

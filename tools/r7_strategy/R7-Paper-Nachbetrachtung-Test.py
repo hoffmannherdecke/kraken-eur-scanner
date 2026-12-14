@@ -107,6 +107,30 @@ def main():
         assert native.financial_snapshot(recovered_inventory, 500) == native.financial_snapshot(baseline, 500)
         recovered_args = (native, trial, manifest["runtime"], *recovered[:2], observed, recovered[2], root, 30)
         assert hook["evaluate_native_aftercare"](*recovered_args) == report
+        active_journal = root / "active-journal"
+        active_capture = root / "active-capture"
+        active_journal.mkdir()
+        active_capture.mkdir()
+        split_args = (native, trial, manifest["runtime"], active_journal, scenario.ack,
+                      observed, active_capture, root, 30)
+        split = json.loads(hook["evaluate_native_aftercare"](
+            *split_args, original_inventory=inventory_manifest).read_bytes())
+        baseline_report = json.loads(report.read_bytes())
+        assert split["verified_supplemental_snapshots"] == 0
+        assert all(split[key] == value for key, value in baseline_report.items()
+                   if key != "verified_supplemental_snapshots")
+        duplicate = next(scenario.journal.glob("*.json"))
+        shadow = active_journal / duplicate.name
+        shadow.write_bytes(duplicate.read_bytes())
+        assert json.loads(hook["evaluate_native_aftercare"](
+            *split_args, original_inventory=inventory_manifest).read_bytes()) == split
+        shadow.write_bytes(duplicate.read_bytes() + b"\n")
+        try:
+            hook["evaluate_native_aftercare"](*split_args, original_inventory=inventory_manifest)
+        except ValueError as exc:
+            assert str(exc) == "Active and archived original journal bytes differ"
+        else:
+            raise AssertionError("Replay accepted conflicting active and archived original bytes")
         partition = next(inventory_archive.glob("*.zip"))
         partition.write_bytes(partition.read_bytes() + b"corrupt")
         refused = root / "refused"
