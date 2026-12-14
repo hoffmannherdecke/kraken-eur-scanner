@@ -21,6 +21,7 @@ New-Item -ItemType Directory -Force -Path $stateDir,$logDir | Out-Null
 
 function Parse-Utc([object]$Value) {
   if (-not $Value) { return $null }
+  if ($Value -is [datetimeoffset]) { return $Value.UtcDateTime }
   try { return ([datetime]$Value).ToUniversalTime() } catch { return $null }
 }
 
@@ -72,6 +73,37 @@ function Write-JsonAtomic([string]$Path,[object]$Payload,[int]$Depth=10) {
     [System.Text.UTF8Encoding]::new($false)
   )
   Move-Item -LiteralPath $tmp -Destination $Path -Force
+}
+
+function Save-RestartHistory([string]$ResultStatus) {
+$historyTasks = [ordered]@{}
+foreach ($key in ($restartHistory.Keys | Sort-Object)) {
+  $value = $restartHistory[$key]
+  $attempt = $attemptHistory[$key]
+  $historyTasks[$key] = [ordered]@{
+    last_restart_at_utc=$(if ($value) { $value.ToString("o") } else { $null })
+    last_attempt_at_utc=$(if ($attempt -and $attempt.last_attempt_at_utc) { $attempt.last_attempt_at_utc.ToString("o") } else { $null })
+    consecutive_failures=$(if ($attempt) { [int]$attempt.consecutive_failures } else { 0 })
+  }
+}
+# Failed attempts can precede the very first verified recovery.
+foreach ($key in ($attemptHistory.Keys | Sort-Object)) {
+  if ($historyTasks.Contains($key)) { continue }
+  $attempt = $attemptHistory[$key]
+  $historyTasks[$key] = [ordered]@{
+    last_restart_at_utc=$null
+    last_attempt_at_utc=$(if ($attempt.last_attempt_at_utc) { $attempt.last_attempt_at_utc.ToString("o") } else { $null })
+    consecutive_failures=[int]$attempt.consecutive_failures
+  }
+}
+$historyPayload = [pscustomobject]@{
+  schema_version=1
+  updated_at_utc=(Get-Date).ToUniversalTime().ToString("o")
+  status=$ResultStatus
+  tasks=$historyTasks
+}
+Write-JsonAtomic $historyPath $historyPayload 8
+
 }
 
 function Wait-TaskNotRunning([string]$TaskName,[int]$TimeoutSeconds) {
@@ -282,6 +314,15 @@ function Get-V3PaperSuccessorReadOnlyObservation(
       }elseif($Heartbeat.status -ceq 'HEALTHY' -and
           $null -ne $Heartbeat.PSObject.Properties['operating_level'] -and $Heartbeat.operating_level -in @(1,2)){
         $status='LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'
+        # A fresh heartbeat alone is not forward progress. This observation
+        # does not authorize terminating a running writer or replaying writes.
+        $progress=$Heartbeat.PSObject.Properties['work_progress']
+        if($progress -and $null -ne $progress.Value){
+          $completed=Parse-Utc $progress.Value.authorized_cycle_completed_at_utc
+          if($null -eq $completed -or ($ObservedUtc.ToUniversalTime()-$completed).TotalSeconds -gt 180){
+            $status='HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN';$heartbeatReason='AUTHORIZED_CYCLE_PROGRESS_STALE_OR_MISSING'
+          }
+        }
       }else{$status='HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN';$heartbeatReason='WRITER_STATUS_OR_LEVEL_MISMATCH'}
     }
   } elseif($FenceMode -ne 'NONE'){$status='HOLD_UNKNOWN_FENCE_MODE'}
@@ -304,22 +345,27 @@ function Get-V3PaperSuccessorReadOnlyObservation(
 
 # Read-only candidate selection; the signed operator independently rechecks
 # all of this under the existing cross-operator mutex before dispatch.
+function Get-V3PaperRecoveryCooldownSeconds([int]$Failures){
+ return [Math]::Min(3600,300*[Math]::Pow(2,[Math]::Min(4,[Math]::Max(0,$Failures))))
+}
 function Test-V3PaperAutomaticRecoveryCandidate($Observation,[string]$MaintenanceMode,[string]$FenceMode,$Marker,$Task,$Heartbeat,$Info,[datetime]$Now) {
  if($Observation.status -cne 'HOLD_NATIVE_SUCCESSOR_TASK_NOT_RUNNING' -or
     $MaintenanceMode -cne 'NONE' -or $FenceMode -cne 'CLOUD_COMMITTED' -or
     $null -eq $Task -or [string]$Task.TaskName -cne 'CryptoMiniPC-V3PaperSingleWriter' -or
     [string]$Task.State -cne 'Ready' -or $Task.Settings.Enabled -ne $true -or
-    $null -eq $Info -or $null -eq $Heartbeat -or
-    [string]$Heartbeat.status -ceq 'STOPPED_BY_OPERATOR' -or
+    $null -eq $Info -or $null -eq $Info.LastTaskResult){return $false}
+ $last=Parse-Utc $Info.LastRunTime
+ if($null -eq $last -or ($Now.ToUniversalTime()-$last).TotalSeconds -lt 180){return $false}
+ if($null -eq $Heartbeat){return $Info.LastTaskResult -ne 0}
+ if([string]$Heartbeat.status -ceq 'STOPPED_BY_OPERATOR' -or
     [string]$Heartbeat.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
     [string]$Heartbeat.series_id -cne [string]$Marker.proposed_successor_series_id -or
     [string]$Heartbeat.release_repo_sha -cne [string]$Marker.proposed_v3_repo_sha -or
     [string]$Heartbeat.runtime_bundle_sha256 -cne [string]$Marker.proposed_v3_bundle_sha256 -or
     [string]$Heartbeat.strategy_sha256 -cne [string]$Marker.proposed_v3_strategy_sha256 -or
     $Heartbeat.paper_only -ne $true -or $Heartbeat.orders -ne $false -or $Heartbeat.real_money_actions -ne $false){return $false}
- $code=[int64]$Info.LastTaskResult -band 4294967295L
  $at=Parse-Utc $Heartbeat.checked_at_utc
- return ($code -in @(1,3221225477L,3221225501L,3221226505L) -and $null -ne $at -and ($Now.ToUniversalTime()-$at).TotalSeconds -ge 180)
+ return ($null -ne $at -and ($Now.ToUniversalTime()-$at).TotalSeconds -ge 180)
 }
 
 $specs = @(
@@ -642,8 +688,7 @@ if($v3FenceMode -eq 'CLOUD_COMMITTED' -and
    [string]$v3FenceReceipt.successor_task_name -ceq 'CryptoMiniPC-V3PaperSingleWriter'){
   $v3SuccessorTask=Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction SilentlyContinue
   $v3SuccessorHeartbeat=Read-Heartbeat (Join-Path $stateDir 'v3-paper-single-writer-heartbeat.json')
-  if($null -ne $v3SuccessorTask -and [string]$v3SuccessorTask.State -ceq 'Ready' -and
-     $null -ne $v3SuccessorHeartbeat){
+  if($null -ne $v3SuccessorTask -and [string]$v3SuccessorTask.State -ceq 'Ready'){
    $v3SuccessorTaskInfo=Get-ScheduledTaskInfo -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction SilentlyContinue
   }
 }
@@ -652,10 +697,27 @@ $v3SuccessorObservation=Get-V3PaperSuccessorReadOnlyObservation -FenceMode $v3Fe
 # The read-only observation retains its meaning for existing consumers.
 # Recovery is separately reported and never credited as runtime health.
 $v3Recovery=[ordered]@{status='NOT_ELIGIBLE';dispatch_confirmed=$false;error=$null}
+$v3TaskName='CryptoMiniPC-V3PaperSingleWriter'
+if(-not $attemptHistory.ContainsKey($v3TaskName)){
+ $attemptHistory[$v3TaskName]=@{last_attempt_at_utc=$null;consecutive_failures=0}
+}
+$v3Attempt=$attemptHistory[$v3TaskName]
+$v3Now=(Get-Date).ToUniversalTime()
+if($v3SuccessorObservation.status -ceq 'LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'){
+ $v3Attempt.consecutive_failures=0
+}
+$v3Cooldown=Get-V3PaperRecoveryCooldownSeconds ([int]$v3Attempt.consecutive_failures)
+$v3Allowed=(-not $v3Attempt.last_attempt_at_utc -or ($v3Now-$v3Attempt.last_attempt_at_utc).TotalSeconds -ge $v3Cooldown)
 if((Test-V3PaperAutomaticRecoveryCandidate $v3SuccessorObservation $maintenanceMode $v3FenceMode $v3FenceReceipt $v3SuccessorTask $v3SuccessorHeartbeat $v3SuccessorTaskInfo (Get-Date)) -and
    $TradingRoot -ceq 'C:\Users\ADMIN\Trading' -and $env:COMPUTERNAME -ceq 'MINI-PC' -and
    [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ceq 'S-1-5-18'){
+  if(-not $v3Allowed){
+    $v3Recovery.status='BACKOFF_RECHECK_PENDING'
+  }else{
   try{
+    $v3Attempt.last_attempt_at_utc=$v3Now
+    $v3Attempt.consecutive_failures=[Math]::Min(5,[int]$v3Attempt.consecutive_failures+1)
+    Save-RestartHistory $status
     $commit=[string]$v3FenceReceipt.proposed_v3_repo_sha
     $root=Join-Path $TradingRoot ('Staging\V3Paper-INACTIVE-'+$commit.Substring(0,12))
     $wire= & (Join-Path $PSScriptRoot 'v3-one-time-release.ps1') -Mode PaperRoutineAutoRestart -PackageRoot $root -ExpectedReleaseCommit $commit
@@ -668,6 +730,7 @@ if((Test-V3PaperAutomaticRecoveryCandidate $v3SuccessorObservation $maintenanceM
   }catch{
     $v3Recovery.status='RECOVERY_HOLD'
     $v3Recovery.error=$_.Exception.Message
+  }
   }
 }
 
@@ -720,33 +783,7 @@ $report = [pscustomobject]@{
 }
 Write-JsonAtomic $statePath $report 10
 
-$historyTasks = [ordered]@{}
-foreach ($key in ($restartHistory.Keys | Sort-Object)) {
-  $value = $restartHistory[$key]
-  $attempt = $attemptHistory[$key]
-  $historyTasks[$key] = [ordered]@{
-    last_restart_at_utc=$(if ($value) { $value.ToString("o") } else { $null })
-    last_attempt_at_utc=$(if ($attempt -and $attempt.last_attempt_at_utc) { $attempt.last_attempt_at_utc.ToString("o") } else { $null })
-    consecutive_failures=$(if ($attempt) { [int]$attempt.consecutive_failures } else { 0 })
-  }
-}
-# Failed attempts can precede the very first verified recovery.
-foreach ($key in ($attemptHistory.Keys | Sort-Object)) {
-  if ($historyTasks.Contains($key)) { continue }
-  $attempt = $attemptHistory[$key]
-  $historyTasks[$key] = [ordered]@{
-    last_restart_at_utc=$null
-    last_attempt_at_utc=$(if ($attempt.last_attempt_at_utc) { $attempt.last_attempt_at_utc.ToString("o") } else { $null })
-    consecutive_failures=[int]$attempt.consecutive_failures
-  }
-}
-$historyPayload = [pscustomobject]@{
-  schema_version=1
-  updated_at_utc=(Get-Date).ToUniversalTime().ToString("o")
-  status=$status
-  tasks=$historyTasks
-}
-Write-JsonAtomic $historyPath $historyPayload 8
+Save-RestartHistory $status
 
 $line = "{0} status={1} restarted={2} failed={3} error={4}" -f (Get-Date).ToString("o"),$status,($restarted -join ","),($failed -join ","),$topError
 Add-Content -Path $logPath -Value $line -Encoding UTF8

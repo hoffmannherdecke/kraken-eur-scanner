@@ -55,7 +55,7 @@ $args = @(
 $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $args
 $triggerStartup = New-ScheduledTaskTrigger -AtStartup
 $triggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 2)
-$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($triggerStartup,$triggerRepeat) -Settings $settings -User "SYSTEM" -RunLevel Highest -Force | Out-Null
 
 Write-Host "3/4 Refresh local watchdog after recovery..."

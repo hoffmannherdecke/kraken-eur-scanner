@@ -2122,7 +2122,7 @@ def _native_guard_retry_at(exc, now, attempt):
             or exc.detail.get("category") != "POWERSHELL_REPORTED_FIXED_CODE"
             or exc.detail.get("reported_code") != "V3_PAPER_ACTUAL_NATIVE_TASK_PROCESS_SOURCE_HOLD"
             or exc.detail.get("returncode") != 1 or type(attempt) is not int
-            or not 0 <= attempt < 3):
+            or attempt < 0):
         return None
     native = getattr(exc, "native_diagnostics", {})
     diag = native.get("native_guard_failure")
@@ -2131,7 +2131,7 @@ def _native_guard_retry_at(exc, now, attempt):
             or diag.get("failed_checks") != ["PARENT_PROCESS", "SYSTEM_TOKEN"]
             or diag.get("read_failure") not in ("CIM_TIMEOUT", "CIM_RPC_BUSY")):
         return None
-    return now + timedelta(seconds=(5, 10, 20)[attempt])
+    return now + timedelta(seconds=(5, 10, 20, 60, 120)[min(attempt, 4)])
 
 
 def _aftercare_guard_retry_at(exc, now, attempt):
@@ -2140,7 +2140,7 @@ def _aftercare_guard_retry_at(exc, now, attempt):
             or exc.detail.get("category") != "POWERSHELL_REPORTED_FIXED_CODE"
             or exc.detail.get("reported_code") != "V3_PAPER_ACTUAL_NATIVE_TASK_PROCESS_SOURCE_HOLD"
             or exc.detail.get("returncode") != 1 or type(attempt) is not int
-            or not 0 <= attempt < 4):
+            or attempt < 0):
         return None
     native = getattr(exc, "native_diagnostics", {})
     guard = native.get("native_guard_failure")
@@ -2153,12 +2153,12 @@ def _aftercare_guard_retry_at(exc, now, attempt):
             or not all(v in ("READY", "RESTART_WAIT", "HEARTBEAT_WAIT") for v in diag.values())
             or not any(v in ("RESTART_WAIT", "HEARTBEAT_WAIT") for v in diag.values())):
         return None
-    return now + timedelta(seconds=(5, 15, 30, 45)[attempt])
+    return now + timedelta(seconds=(5, 15, 30, 60, 120)[min(attempt, 4)])
 
 
 def _combined_aftercare_read_retry_at(exc, now, attempt):
-    """Reuse the existing retry classifiers within the ONE strict recovery budget."""
-    if type(exc) is not _OriginalhostReadbackHold or type(attempt) is not int or not 0 <= attempt < 4:
+    """Reuse the existing retry classifiers without relaxing the strict fresh-aftercare requirement."""
+    if type(exc) is not _OriginalhostReadbackHold or type(attempt) is not int or attempt < 0:
         return None
     native = getattr(exc, "native_diagnostics", {})
     if not isinstance(native, dict):
@@ -2167,7 +2167,7 @@ def _combined_aftercare_read_retry_at(exc, now, attempt):
     # No mixed/unknown diagnostic can be converted into a transient condition.
     if exc.detail == {"kind": "ORIGINALHOST_READBACK_FAILURE_V1",
                       "category": "POWERSHELL_TIMEOUT"} and not keys:
-        return now + timedelta(seconds=(5, 15, 30, 45)[attempt])
+        return now + timedelta(seconds=(5, 15, 30, 60, 120)[min(attempt, 4)])
     if "native_guard_failure" in keys and keys <= {"native_guard_failure", "native_error"}:
         return _native_guard_retry_at(exc, now, attempt)
     if "owner_http_failure" in keys and keys <= {"owner_http_failure", "native_error"}:
@@ -2747,17 +2747,15 @@ def _paper_economics_aftercare(*, sources, spec, params, runtime_identity=None, 
 def _publish_optional_position_report(state, sweep, replace_json):
     """Reporting is not the immutable position ledger or execution authority.
 
-    Only an unavailable projection (capacity or ordinary OS write failure)
-    is isolated. Serialization/integrity errors still propagate. The caller
-    holds new intake while this projection is unavailable, but continues the
-    native protection and ACK sequence. No simulated report is published.
+    Projection failure is reported separately from the native protection
+    and ACK sequence. Never publish an invented report.
     """
-    wire = json.dumps(sweep, allow_nan=False).encode()
-    if len(wire) > 1_000_000:
-        return False
     try:
+        wire = json.dumps(sweep, allow_nan=False).encode()
+        if len(wire) > 1_000_000:
+            return False
         replace_json(state / "v3-paper-position-protection.json", sweep)
-    except OSError:
+    except Exception:
         return False
     return True
 
@@ -2835,9 +2833,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     readback_timeout_attempt = 0
     native_guard_retry_attempt = 0
     aftercare_retry_attempt = 0
-    aftercare_retry_deadline = None
     aftercare_recheck_pending = False
-    aftercare_retry_error = None
     owner_wait_cycle = "WAITING_FOR_OWNER_RATE_LIMIT_RESET"
     owner_wait_detail = None
     parameter_selection = None
@@ -2846,15 +2842,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     def authorize(*, bootstrap=False):
         nonlocal deadline, approval_sha, aftercare_recheck_pending
         options = {}
-        if aftercare_retry_deadline is not None and not bootstrap:
+        if aftercare_recheck_pending and not bootstrap:
+            # Each individual child call remains bounded; no overall expiry
+            # of the safe read-only retry episode.
             options["require_fresh_aftercare"] = True
-            if aftercare_recheck_pending:
-                remaining = aftercare_retry_deadline - time.monotonic()
-                if remaining <= 0:
-                    if aftercare_retry_error is not None:
-                        raise aftercare_retry_error
-                    raise _OriginalhostReadbackHold("AFTERCARE_RECOVERY_WINDOW_EXHAUSTED")
-                options["recovery_timeout"] = remaining
         report = authenticated_originalhost_release_provider(
             args=args, repeated=True, bootstrap=bootstrap, **options)
         if bootstrap and report.get("kind") != "V3_PAPER_RUNTIME_BOOTSTRAP_V1":
@@ -2878,12 +2869,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         if unbounded and approval_sha is not None and approval_sha != lease["approval_sha256"]:
             raise ValueError("unbounded Paper approval changed during this writer session")
         approval_sha = lease["approval_sha256"]
-        if aftercare_recheck_pending:
-            if time.monotonic() >= aftercare_retry_deadline:
-                if aftercare_retry_error is not None:
-                    raise aftercare_retry_error
-                raise _OriginalhostReadbackHold("AFTERCARE_RECOVERY_WINDOW_EXHAUSTED")
-            aftercare_recheck_pending = False
+        # Keep fresh-aftercare checks enabled until the entire cycle succeeds.
         return report
 
     def pause(until=None):
@@ -2893,6 +2879,23 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             if bound is not None:
                 limits.append((bound - now).total_seconds())
         time.sleep(max(0, min(limits)))
+
+    def stop_requested():
+        if not unbounded:
+            return False
+        path = state / f"v3-paper-routine-stop-{os.getpid()}.json"
+        if not path.exists():
+            return False
+        try:
+            return _routine_stop_request_matches(
+                _bounded_release_json(path), pid=os.getpid(), series_id=series_id,
+                commit=spec["repo_sha"], approval_sha=approval_sha,
+                started=writer_started_at, now=_originalhost_wall_clock_utc())
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            # A present but unreadable STOP cannot authorize new intake.
+            return True
 
     def scanner_clock():
         _check_runtime_deadline(deadline)
@@ -2988,8 +2991,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                            if type(exc) is _OriginalhostReadbackHold else {}),
                 "retry_at_utc": retry_at.isoformat() if retry_at is not None else None,
             })
-        except OSError:
-            pass
+        except Exception:
+            pass  # Diagnostics must not turn a recoverable read failure terminal.
 
     def run_phase(phase, candidate=None, preflight=None, readback=authorize, *, position_sweep=False):
         nonlocal current_phase, parameter_selection
@@ -3027,14 +3030,17 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         # keep publishing once this process holds the same lifetime lock.
         # A timed-out read-only child has not granted startup authority.
         # Retry only that explicit transient condition under the lifetime lock.
-        for delay in (5, 15, 30, None):
+        bootstrap_attempt = 0
+        while True:
             try:
                 authorize(bootstrap=True)
                 break
             except _OriginalhostReadbackHold as exc:
-                if not unbounded or exc.detail["category"] != "POWERSHELL_TIMEOUT" or delay is None:
+                if not unbounded or exc.detail["category"] not in (
+                        "POWERSHELL_TIMEOUT", "POWERSHELL_EXECUTION_ERROR", "POWERSHELL_OUTPUT_DECODING_ERROR"):
                     raise
-                time.sleep(delay)
+                time.sleep((5, 15, 30, 60, 120)[min(bootstrap_attempt, 4)])
+                bootstrap_attempt += 1
         # Only authenticated native repeated operation enables the catalog.
         # Offline fixtures without the signed economics source retain the
         # independent original-directory reader.
@@ -3046,14 +3052,11 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             while True:
                 _check_runtime_deadline(deadline)
                 moment = _originalhost_wall_clock_utc()
-                if aftercare_recheck_pending and time.monotonic() >= aftercare_retry_deadline:
-                    if aftercare_retry_error is not None:
-                        raise aftercare_retry_error
-                    raise _OriginalhostReadbackHold("AFTERCARE_RECOVERY_WINDOW_EXHAUSTED")
                 if owner_retry_at is not None:
                     # Refresh before the bounded wait and before a potentially slow
                     # readback. No phase or authority request during the backoff.
-                    publish("DEGRADED_AUTHORITY_READ", owner_wait_cycle,
+                    publish("DEGRADED_AUTHORITY_READ",
+                            "STOP_PENDING_AUTHORITY_READ" if stop_requested() else owner_wait_cycle,
                             failure_detail=owner_wait_detail)
                     if moment < owner_retry_at:
                         pause(owner_retry_at)
@@ -3071,15 +3074,12 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # freshly authenticated Cloud/journal lock boundary.
                     inventory = position_inventory(params["journal"], series_id, params["ack_file"])
                     seen = inventory["seen"]
-                    pending = active_followup_candidates(
-                        inventory, series_id, params["model_reservations"],
-                        _originalhost_wall_clock_utc().isoformat())
                     protection_ok = True
                     intake_ok = True
                     sweep = None
                     position_report_ok = True
                     if (inventory["positions"] or inventory["conflicts"] or inventory["pending_trade_event_ids"]
-                            or inventory["acked_without_local"] or pending or packet.get("position_execution_contract") is not None
+                            or inventory["acked_without_local"] or packet.get("position_execution_contract") is not None
                             or packet.get("primary_decision_route")==FREE_RULE_ROUTE):
                         sweep = run_phase("FOLLOWUP_6H24H72H", position_sweep=True)
                         protection_ok = sweep.get("position_checks_complete") is True
@@ -3087,7 +3087,6 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         # Bounded compact originalhost evidence; no per-quote
                         # Cloud event flood and no new service/Task.
                         position_report_ok = _publish_optional_position_report(state, sweep, _replace_json)
-                        intake_ok = intake_ok and position_report_ok
                     # ACK AFTER protective decisions: a POST outage cannot
                     # erase a durable close or make the next cycle close twice.
                     # All existing authority and relay guards remain mandatory.
@@ -3100,26 +3099,37 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # An original-bound cooperative STOP has priority over all
                     # new optional journal work. Retain the request until the
                     # entire journal (not only trade receipts) is acknowledged.
-                    if unbounded:
+                    if stop_requested():
                         stop_path = state / f"v3-paper-routine-stop-{os.getpid()}.json"
                         try:
-                            stop = _bounded_release_json(stop_path)
                             matching = _routine_stop_request_matches(
-                                stop, pid=os.getpid(), series_id=series_id, commit=spec["repo_sha"],
-                                approval_sha=approval_sha, started=writer_started_at,
-                                now=_originalhost_wall_clock_utc())
-                        except (OSError, ValueError, TypeError, KeyError):
+                                _bounded_release_json(stop_path), pid=os.getpid(),
+                                series_id=series_id, commit=spec["repo_sha"], approval_sha=approval_sha,
+                                started=writer_started_at, now=_originalhost_wall_clock_utc())
+                        except (OSError, ValueError, TypeError, KeyError, AttributeError):
                             matching = False
-                        if matching:
-                            position_state = position_inventory(params["journal"], series_id, params["ack_file"])
-                            if not any(position_state[key] for key in
-                                       ("conflicts", "pending_event_ids", "acked_without_local")):
+                        position_state = position_inventory(params["journal"], series_id, params["ack_file"])
+                        if matching and not any(position_state[key] for key in
+                                               ("conflicts", "pending_event_ids", "acked_without_local")):
+                            publish("STOPPED_BY_OPERATOR", "ROUTINE_STOP_JOURNAL_ACK_DRAINED")
+                            try:
                                 stop_path.unlink()
-                                publish("STOPPED_BY_OPERATOR", "ROUTINE_STOP_JOURNAL_ACK_DRAINED")
-                                return
-                            publish("DEGRADED_CLOUD_ACK", "WAITING_TO_RECONCILE_PAPER_RECEIPTS")
-                            time.sleep(30)
-                            continue
+                            except OSError:
+                                pass  # The clean STOP heartbeat remains authoritative.
+                            return
+                        publish("DEGRADED_CLOUD_ACK", "WAITING_TO_RECONCILE_PAPER_RECEIPTS")
+                        time.sleep(30)
+                        continue
+                    # Follow-up selection is read-only research. Its failure
+                    # cannot preempt the protection sweep or mandatory ACK.
+                    followup_selection_failed = False
+                    try:
+                        pending = active_followup_candidates(
+                            inventory, series_id, params["model_reservations"],
+                            _originalhost_wall_clock_utc().isoformat())
+                    except Exception:
+                        pending = set()
+                        followup_selection_failed = True
                     sources = globals().get("_PAPER_ECONOMICS_SOURCES", {})
                     if (unbounded and sources and time.monotonic() >= economics_due
                             and (economics_worker is None or not economics_worker.is_alive())):
@@ -3153,8 +3163,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             and scanner.get("real_money_actions") is False
                             and 0 <= (_originalhost_wall_clock_utc()
                                       - utc(scanner["checked_at_utc"])).total_seconds() <= 45)
-                    except (KeyError, OSError, TypeError, ValueError):
-                        pass
+                    except Exception:
+                        scanner_ready = False
 
                     prepared = None
                     optional_deferred = False
@@ -3168,7 +3178,6 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     if not intake_ok:
                         cycle_status = ("POSITION_QUOTES_STALE_RECHECK_REQUIRED" if quotes_expired
                                         else "POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD" if not protection_ok
-                                        else "POSITION_REPORT_UNAVAILABLE_INTAKE_HELD" if not position_report_ok
                                         else "POSITION_INTAKE_HELD_BUDGET_STRATEGY_OR_ACK")
                     elif not scanner_ready:
                         cycle_status = "HOLD_ORIGINAL_SCANNER_HEARTBEAT"
@@ -3193,7 +3202,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             cycle_status = "POSITION_PRIORITY_CANDIDATE_DEFERRED"
                         except PaperRuntimeLeaseExpired:
                             raise
-                        except (OSError, RuntimeError, ValueError):
+                        except Exception:
                             cycle_status = "HOLD_ORIGINAL_SCANNER_INPUT"
                             scanner_ready = False
 
@@ -3203,16 +3212,30 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         prepared = None
                         optional_deferred = True
                         cycle_status = "POSITION_PRIORITY_CANDIDATE_DEFERRED"
+                    if prepared is not None and stop_requested():
+                        prepared = None
+                        optional_deferred = True
+                        cycle_status = "STOP_PENDING"
                     if prepared is not None:
-                        candidate, preflight = prepared
-                        cid = candidate["candidate_id"]
-                        path = _scanner_candidate_capture(capture_dir, series_id, cid)
-                        _check_runtime_deadline(deadline)
-                        if path.exists():
-                            if _bounded_release_json(path) != candidate:
-                                raise ValueError("immutable Paper scanner capture identity drift")
-                        else:
-                            _replace_json(path, candidate)
+                        # Capturing an original candidate does not write a trade.
+                        # Reject an inconsistent or unavailable candidate locally.
+                        try:
+                            candidate, preflight = prepared
+                            cid = candidate["candidate_id"]
+                            path = _scanner_candidate_capture(capture_dir, series_id, cid)
+                            _check_runtime_deadline(deadline)
+                            if path.exists():
+                                if _bounded_release_json(path) != candidate:
+                                    raise ValueError("immutable Paper scanner capture identity drift")
+                            else:
+                                _replace_json(path, candidate)
+                        except PaperRuntimeLeaseExpired:
+                            raise
+                        except Exception:
+                            prepared = None
+                            scanner_ready = False
+                            cycle_status = "HOLD_ORIGINAL_SCANNER_CAPTURE"
+                    if prepared is not None and not stop_requested():
                         scan = run_phase("FIRST_SCANNER_MODEL_P4", candidate, preflight)
                         ack_required_after_phase = True
                         if scan.get("status") == "FIRST_SCANNER_POSITION_BUDGET_HOLD":
@@ -3243,9 +3266,6 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                                 sweep = run_phase("FOLLOWUP_6H24H72H", position_sweep=True)
                                 position_report_ok = _publish_optional_position_report(state, sweep, _replace_json)
                                 protection_ok = sweep.get("position_checks_complete") is True
-                                if not position_report_ok:
-                                    position_restricted = True
-                                    cycle_status = "POSITION_REPORT_UNAVAILABLE_INTAKE_HELD"
                                 if not protection_ok:
                                     position_restricted = True
                                     cycle_status = "NEW_FILL_PROTECTION_INCOMPLETE"
@@ -3263,13 +3283,22 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         optional_deferred = True
                         if scanner_ready and not position_restricted:
                             cycle_status = "POSITION_PRIORITY_FOLLOWUP_DEFERRED"
-                    followup_dispatched = bool(pending and protection_ok and not optional_deferred)
+                    followup_dispatched = bool(pending and protection_ok and not optional_deferred
+                                               and not stop_requested())
                     if followup_dispatched:
                         cid = min(pending, key=lambda item: (checked.get(item, 0), item))
-                        path = _scanner_candidate_capture(capture_dir, series_id, cid)
-                        candidate = _bounded_release_json(path)
-                        if candidate.get("candidate_id") != cid:
-                            raise ValueError("V3 Paper follow-up original identity mismatch")
+                        try:
+                            path = _scanner_candidate_capture(capture_dir, series_id, cid)
+                            candidate = _bounded_release_json(path)
+                            if candidate.get("candidate_id") != cid:
+                                raise ValueError("V3 Paper follow-up original identity mismatch")
+                        except Exception:
+                            checked[cid] = time.monotonic()
+                            candidate = None
+                            followup_selection_failed = True
+                        if candidate is None:
+                            followup_dispatched = False
+                    if followup_dispatched:
                         followup = run_phase("FOLLOWUP_6H24H72H", candidate)
                         ack_required_after_phase = True
                         status = str(followup.get("status", ""))
@@ -3303,14 +3332,16 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         position_restricted = True
                         cycle_status = "POSITION_QUOTES_STALE_RECHECK_REQUIRED"
                         first_cycle_failure = first_cycle_failure or cycle_status
-                    if not position_report_ok:
-                        position_restricted = True
-                        if protection_ok:
-                            cycle_status = "POSITION_REPORT_UNAVAILABLE_INTAKE_HELD"
+                    if not position_report_ok or followup_selection_failed:
+                        first_cycle_failure = first_cycle_failure or (
+                            "POSITION_REPORT_UNAVAILABLE" if not position_report_ok
+                            else "FOLLOWUP_SELECTION_UNAVAILABLE")
+                        if protection_ok and not position_restricted:
+                            cycle_status = first_cycle_failure
                     work_progress["authorized_cycle_completed_at_utc"] = _originalhost_wall_clock_utc().isoformat()
                     # Keep the existing operating levels: a position/followup
                     # restriction is not evidence of a broken scanner.
-                    publish("DEGRADED_FOLLOWUP_SOURCE" if position_restricted or cycle_status in ("FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE", "FOLLOWUP_RECENT_CAPTURE_CAPACITY_DEFERRED") else
+                    publish("DEGRADED_FOLLOWUP_SOURCE" if position_restricted or not position_report_ok or followup_selection_failed or cycle_status in ("FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE", "FOLLOWUP_RECENT_CAPTURE_CAPACITY_DEFERRED") else
                             "HEALTHY" if scanner_ready else "DEGRADED_SCANNER_INPUT", cycle_status,
                             failure_detail={"kind": "V3_CYCLE_RESTRICTION_V1",
                                             "reported_code": first_cycle_failure or cycle_status}
@@ -3321,9 +3352,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     readback_timeout_attempt = 0
                     native_guard_retry_attempt = 0
                     aftercare_retry_attempt = 0
-                    aftercare_retry_deadline = None
                     aftercare_recheck_pending = False
-                    aftercare_retry_error = None
                     owner_wait_detail = None
                     # A long cycle has already consumed the ordinary 30s
                     # pacing interval. Do not add another idle wait when
@@ -3354,18 +3383,12 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     _check_runtime_deadline(deadline)
                     now = _originalhost_wall_clock_utc()
                     aftercare_retry_at = _aftercare_guard_retry_at(exc, now, aftercare_retry_attempt)
-                    if aftercare_retry_at is None and aftercare_retry_deadline is not None:
-                        # Keep the SAME strict fresh-aftercare readback and original
-                        # monotonic deadline. Never enter a second retry regime.
+                    if aftercare_retry_at is None and aftercare_recheck_pending:
+                        # Keep the SAME strict fresh-aftercare readback.
                         aftercare_retry_at = _combined_aftercare_read_retry_at(
                             exc, now, aftercare_retry_attempt)
                     if aftercare_retry_at is not None:
-                        if aftercare_retry_deadline is None:
-                            aftercare_retry_deadline = time.monotonic() + 180
-                        if time.monotonic() + (aftercare_retry_at - now).total_seconds() >= aftercare_retry_deadline:
-                            raise
                         aftercare_retry_attempt += 1
-                        aftercare_retry_error = exc
                         aftercare_recheck_pending = True
                         owner_retry_at = aftercare_retry_at
                         owner_wait_cycle = "WAITING_FOR_AFTERCARE_RESTART_RECOVERY"
@@ -3374,10 +3397,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         publish("DEGRADED_AUTHORITY_READ", owner_wait_cycle,
                                 failure_detail=owner_wait_detail)
                         continue
-                    if aftercare_retry_deadline is not None:
-                        # A new security/identity/authority/unknown failure or
-                        # exhausted aftercare attempts must never switch to a
-                        # less restrictive recovery path in this episode.
+                    if aftercare_recheck_pending:
+                        # A new security/identity/authority/unknown failure must
+                        # never switch to a less restrictive recovery path.
                         raise
                     native_retry_at = _native_guard_retry_at(
                         exc, _originalhost_wall_clock_utc(), native_guard_retry_attempt)
@@ -3392,14 +3414,13 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         # Re-enter the existing full authenticated phase path only
                         # after backoff; no cached authority or phase dispatch here.
                         continue
-                    if exc.detail["category"] == "POWERSHELL_TIMEOUT":
+                    if exc.detail["category"] in ("POWERSHELL_TIMEOUT", "POWERSHELL_EXECUTION_ERROR",
+                                                  "POWERSHELL_OUTPUT_DECODING_ERROR"):
                         # subprocess.run has terminated the timed-out READ-ONLY
                         # child. Each new attempt repeats full signed authority,
                         # host and Cloud checks. Bound consecutive failures, not
                         # the lifetime of an until-revoked authorization.
-                        if readback_timeout_attempt >= 5:
-                            raise
-                        delay = (5, 15, 30, 60, 120)[readback_timeout_attempt]
+                        delay = (5, 15, 30, 60, 120)[min(readback_timeout_attempt, 4)]
                         readback_timeout_attempt += 1
                         owner_retry_at = now + timedelta(seconds=delay)
                         owner_wait_cycle = "WAITING_TO_RECHECK_HOST_READBACK"
