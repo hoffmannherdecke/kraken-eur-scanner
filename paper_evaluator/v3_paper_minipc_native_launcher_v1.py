@@ -3276,6 +3276,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             # failed guard for an independent effect.
                             raise
                         except Exception as exc:
+                            if not unbounded:
+                                raise
                             # An interrupted position phase may already have
                             # durably published an original. Re-fold the exact
                             # ledger before ACK; no new entry or blind replay.

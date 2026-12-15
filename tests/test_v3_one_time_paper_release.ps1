@@ -768,7 +768,7 @@ try{
   'reviewed_new_repo_sha','reviewed_new_bundle_sha256','reviewed_new_strategy_sha256')){$request[$key]='x'}
  $request.expected_old_candidate_count=2;$request.expected_old_trade_count=0
  $request.expected_old_last_trade_updated_at=$null
- $request.new_v3_config=@{attack="'; DROP TABLE public.paper_series; --";unicode='ÃƒÂ¼'}
+ $request.new_v3_config=@{attack="'; DROP TABLE public.paper_series; --";unicode='ÃƒÆ’Ã‚Â¼'}
  $sql=Get-V3PaperCasCallSql ([pscustomobject]$request)
  Need (-not $sql.Contains('DROP TABLE')) 'SQL_INJECTION'
  Need ($sql.Contains('NULL::timestamptz')) 'NULL_TYPED_TIMESTAMP_LOST'
@@ -1459,7 +1459,40 @@ try{
    Need ($fixture.stopped -and $fixture.kill -eq 1) 'AUTO_STALL_EXACT_ORPHAN_TERMINATION_CONFIRMED'
    $fixture.stopped=$false;$fixture.kill=0;$fixture.noProcess=$true
    Stop-V3PaperStalledWriter $task $info $hb $ctx $state $raw
-   Need ($fixture.stopped -and $fixture.kill -eq 0) 'AUTO_STALL_RUNNING_TASK_WITH_NO_NATIVE_PROCESS' 
+   Need ($fixture.stopped -and $fixture.kill -eq 0) 'AUTO_STALL_RUNNING_TASK_WITH_NO_NATIVE_PROCESS'
+   # The existing Windows CI sandbox additionally exercises the actual kernel
+   # handle termination/wait path, using only two disposable sleeping children.
+   # All task and authority interactions remain fixtures; never run on host.
+   if($env:GITHUB_ACTIONS -eq 'true' -and $env:OS -ceq 'Windows_NT'){
+    & {
+     $owned=@()
+     try{
+      $owned+=@(Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 90"' -WindowStyle Hidden -PassThru)
+      $owned+=@(Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 90"' -WindowStyle Hidden -PassThru)
+      $worker=$owned[0];$proxy=$owned[1]
+      $nativeHb=$hb|ConvertTo-Json -Depth 10|ConvertFrom-Json
+      $nativeHb.pid=$worker.Id
+      $nativeRaw=[Text.Encoding]::UTF8.GetBytes(($nativeHb|ConvertTo-Json -Compress))
+      [IO.File]::WriteAllBytes($hbPath,$nativeRaw)
+      $fixture.stopped=$false
+      function Get-V3PaperNativeWriterProcesses {
+       if(-not $proxy.HasExited){[pscustomobject]@{ProcessId=$proxy.Id;ExecutablePath='venv'}}
+       if(-not $worker.HasExited){[pscustomobject]@{ProcessId=$worker.Id;ExecutablePath='C:\Users\ADMIN\AppData\Local\Programs\Python\Python313\python.exe'}}
+      }
+      function Get-V3PaperNativeWriterIdentity {
+       return [pscustomobject]@{worker_pid=$worker.Id;launcher_pid=$proxy.Id;
+        worker_started_at_utc=$worker.StartTime.ToUniversalTime().ToString('o');
+        launcher_started_at_utc=$proxy.StartTime.ToUniversalTime().ToString('o')}
+      }
+      function Get-Process {param($Id,$ErrorAction);Microsoft.PowerShell.Management\Get-Process -Id $Id -ErrorAction Stop}
+      Stop-V3PaperStalledWriter $task $info $nativeHb $ctx $state $nativeRaw
+      Need ($worker.HasExited -and $proxy.HasExited -and $fixture.stopped) 'AUTO_STALL_WINDOWS_ACTUAL_HANDLES_EXIT'
+      Write-Output 'V3_PAPER_STALLED_WORKER_WINDOWS_KERNEL_EXIT_PASS'
+     }finally{
+      foreach($child in $owned){if(-not $child.HasExited){$child.Kill();$null=$child.WaitForExit(10000)};$child.Dispose()}
+     }
+    }
+   } 
   }finally{Remove-Item -LiteralPath $hbPath -ErrorAction SilentlyContinue;Remove-Item -LiteralPath $state -ErrorAction SilentlyContinue}
  }
  Write-Output 'V3_PAPER_STALLED_WORKER_RECOVERY_OFFLINE_PASS'
