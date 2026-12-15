@@ -16,6 +16,7 @@ from market_data.kraken_public_budget import (
     reserve_public_request, report_public_rate_limit, KrakenPublicBudgetDeferred,
 )
 import urllib.error,socket
+from paper_evaluator.v3_experimental_paper_journal_v1 import publish_immutable_bytes
 
 class PublicOHLCDeferred(RuntimeError):
     """Only a transient public source outage or unavailable recent bars, never disk/identity."""
@@ -105,10 +106,14 @@ class OriginalCaptureCatalog:
 
     def build(self):
         with self.lock:
-            if self.by_pair is not None or self.building:
+            if self.building or (self.by_pair is not None and self.failure is None):
                 return
-            if isinstance(self.failure, ValueError):
-                raise self.failure
+            # Rebuild from every immutable original after a failed publication
+            # or read. Do not permanently cache a failure or expose a partial
+            # index; a real hash/identity conflict still fails the full pass.
+            self.by_pair = None
+            self.added.clear()
+            self.failure = None
             self.building = True
         records = {}
         try:
@@ -139,7 +144,7 @@ class OriginalCaptureCatalog:
                 self.by_pair = by_pair
                 self.added.clear()
                 self.failure = None
-        except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+        except Exception as exc:
             with self.lock:
                 self.failure = exc
             raise
@@ -200,6 +205,12 @@ def capture_public_1m(*,pair:str,altname:str,outdir:Path,
                 if exc.code==429:
                     report_public_rate_limit(request.full_url,http_status=429)
                 raise
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                raise
+            except Exception as exc:
+                # The actual external read failed; budget and source validation
+                # are outside this boundary and are never bypassed.
+                raise PublicOHLCDeferred("PUBLIC_OHLC_TEMPORARY_TRANSPORT") from exc
             report_public_rate_limit(request.full_url,payload)
             return payload
     started=clock()
@@ -276,12 +287,7 @@ def capture_public_1m(*,pair:str,altname:str,outdir:Path,
         catalog.before_write(p)
     succeeded = False
     try:
-        try:
-            with p.open("xb") as f:
-                f.write(data);f.flush();os.fsync(f.fileno())
-        except FileExistsError:
-            if _snapshot_bytes(p) != report:
-                raise ValueError("capture digest collision")
+        publish_immutable_bytes(p, data, conflict_message="capture digest collision")
         succeeded = True
     finally:
         if catalog is not None:

@@ -41,6 +41,34 @@ class ExperimentalV3JournalTests(unittest.TestCase):
             self.assertEqual(e,snap)
             self.assertEqual(len(list(root.glob("*.json"))),1)
 
+    def test_interrupted_publication_never_leaves_partial_final_receipt(self):
+        from unittest.mock import patch
+        from paper_evaluator import v3_experimental_paper_journal_v1 as journal
+        class UnknownFixture(Exception):
+            pass
+        receipt = event()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch.object(journal.os, "fsync", side_effect=UnknownFixture()):
+                with self.assertRaises(UnknownFixture):
+                    store_receipt_explicitly(root, receipt)
+            self.assertEqual(list(root.glob("*.json")), [])
+            # Simulate the process disappearing after atomic publication
+            # but before confirming the result to the caller.
+            method = "rename" if journal.os.name == "nt" else "link"
+            publish = getattr(journal.os, method)
+            def interrupted(*args, **kwargs):
+                publish(*args, **kwargs)
+                raise UnknownFixture()
+            with patch.object(journal.os, method, side_effect=interrupted):
+                with self.assertRaises(UnknownFixture):
+                    store_receipt_explicitly(root, receipt)
+            self.assertEqual(len(list(root.glob("*.json"))), 1)
+            self.assertEqual(store_receipt_explicitly(root, receipt)[0], "IDEMPOTENT_IDENTICAL")
+            altered = copy.deepcopy(receipt); altered["data"]["unexpected"] = True
+            with self.assertRaisesRegex(ValueError, "conflicting event"):
+                store_receipt_explicitly(root, altered)
+
     def test_no_hidden_reject_and_reason_mentions_are_not_unique_vetoes(self):
         x=[
             event(),

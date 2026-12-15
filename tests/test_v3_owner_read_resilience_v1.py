@@ -165,7 +165,7 @@ class WriterControlFlow(unittest.TestCase):
                     self.assertIn("existing-paper-candidate", pending)
                     pending.remove("existing-paper-candidate")
                     return {"status": "NONCANARY_FOLLOWUP_HOLD_ALL_FOLLOWUPS_FINAL_NO_NEW_SOURCE"}
-                return {"status": "OK"}
+                return {"status": "NO_UNSYNCED_V3_RECEIPTS", "count": 0}
 
             def read_json(path):
                 if path == stop_path:
@@ -184,12 +184,13 @@ class WriterControlFlow(unittest.TestCase):
                 self.assertIsNone(deadline)
 
             from paper_evaluator.v3_paper_native_scanner_input_v1 import PUBLIC_READ_RESERVE_SECONDS
-            env = load(LAUNCHER, ["_owner_http_retry_at", "_native_guard_retry_at", "_aftercare_guard_retry_at", "_publish_optional_position_report", "_terminal_writer_failure_detail", "_routine_stop_request_matches", "_PositionPriorityDeferred", "_run_repeated_paper"],
+            env = load(LAUNCHER, ["_owner_http_retry_at", "_native_guard_retry_at", "_aftercare_guard_retry_at", "_publish_optional_position_report", "_writer_exception_identity", "_terminal_writer_failure_detail", "_routine_stop_request_matches", "_PositionPriorityDeferred", "_run_repeated_paper"],
                 PUBLIC_READ_RESERVE_SECONDS=PUBLIC_READ_RESERVE_SECONDS,
                 _OriginalhostReadbackHold=ReadbackHold,
                 TransientCloudReadUnavailable=type("CloudRead", (Exception,), {}),
                 TransientCloudReceiptAckUnavailable=type("CloudAck", (Exception,), {}),
                 PaperRuntimeLeaseExpired=type("Expired", (Exception,), {}),
+                CloudReleaseGuardError=type("CloudReleaseGuardError", (ValueError,), {}),
                 FREE_RULE_ROUTE="FREE", ORIGINALHOST_TRADING_ROOT=str(root),
                 UNBOUNDED_SPEC="UNBOUNDED", UNBOUNDED_SCOPE="UNTIL_REVOKED",
                 FILE_SHA=re.compile(r"[a-f0-9]{64}"),
@@ -226,7 +227,12 @@ class WriterControlFlow(unittest.TestCase):
                 ["FOLLOWUP_6H24H72H","CLOUD_RECEIPT_ACK"] if stop_requested and not ack_backlog else
                 ["FOLLOWUP_6H24H72H","CLOUD_RECEIPT_ACK","FOLLOWUP_6H24H72H","CLOUD_RECEIPT_ACK"])
             self.assertTrue(all(t >= attempts[7] for t,_ in actions))
-            waiting = [(t,h) for t,h in heartbeats if t < attempts[7] and h["status"] != "STARTING"]
+            startup = [(t,h) for t,h in heartbeats if h["status"] == "STARTING_UNVERIFIED"]
+            self.assertEqual(len(startup), 1)
+            self.assertEqual(startup[0][0], 0)
+            self.assertFalse(startup[0][1]["authority_verified"])
+            self.assertIsNone(startup[0][1]["runtime_approval_sha256"])
+            waiting = [(t,h) for t,h in heartbeats if t < attempts[7] and h["status"] not in ("STARTING", "STARTING_UNVERIFIED")]
             self.assertTrue(waiting)
             self.assertTrue(all(h["status"]=="DEGRADED_AUTHORITY_READ" and h["operating_level"]==3
                                 and h["expires_at_utc"] is None for _,h in waiting))

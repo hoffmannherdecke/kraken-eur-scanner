@@ -143,7 +143,8 @@ class RepeatedPaperTests(unittest.TestCase):
 
         def observe(**kwargs):
             if revoked:
-                raise ValueError("signed approval unavailable")
+                raise native._OriginalhostReadbackHold("POWERSHELL_REPORTED_FIXED_CODE",
+                    reported_code="V3_RELEASE_AUTHORITY_PIN_OR_CMS_HOLD", returncode=1)
             return {"kind": "V3_PAPER_RUNTIME_BOOTSTRAP_V1" if kwargs["bootstrap"] else "live",
                     "runtime_lease": self.lease}
 
@@ -154,7 +155,7 @@ class RepeatedPaperTests(unittest.TestCase):
                 self.assertEqual(kwargs["phase"], "FOLLOWUP_6H24H72H")
                 return {"position_checks_complete": True, "new_intake_allowed_before_recheck": True,
                         "positions": []}
-            return {"status": "NO_UNSYNCED_V3_RECEIPTS"}
+            return {"status": "NO_UNSYNCED_V3_RECEIPTS", "count": 0}
 
         def pause(seconds):
             nonlocal revoked
@@ -169,7 +170,7 @@ class RepeatedPaperTests(unittest.TestCase):
              patch.object(native, "dispatch_from_original_windows_one_shot", side_effect=dispatch), \
              patch.object(native, "prepare_next_scanner_input", return_value=None), \
              patch.object(native.time, "sleep", side_effect=pause):
-            with self.assertRaisesRegex(ValueError, "signed approval unavailable"):
+            with self.assertRaises(native._OriginalhostReadbackHold):
                 native._run_repeated_paper(args=None, spec=self.spec,
                     params={"journal": self.journal, "capture_dir": self.capture_dir,
                     "model_reservations": self.model_reservations, "ack_file": self.ack_file},
@@ -200,12 +201,13 @@ class RepeatedPaperTests(unittest.TestCase):
                 if attempted in (1, 2, 4, 5, 6, 7, 8, 9):
                     raise native._OriginalhostReadbackHold("POWERSHELL_TIMEOUT")
                 if attempted == 11:
-                    raise native._OriginalhostReadbackHold("INTEGRITY_HOLD")
+                    raise native._OriginalhostReadbackHold("POWERSHELL_REPORTED_FIXED_CODE",
+                        reported_code="V3_PAPER_PINNED_BYTES_HOLD", returncode=1)
                 self.phases.append("protected")
                 return {"position_checks_complete": True, "new_intake_allowed_before_recheck": True,
                         "positions": []}
             self.phases.append(kwargs["phase"])
-            return {"status": "NO_UNSYNCED_V3_RECEIPTS"}
+            return {"status": "NO_UNSYNCED_V3_RECEIPTS", "count": 0}
 
         def pause(seconds):
             self.heartbeats.append(json.loads(self.heartbeat.read_text()))
@@ -271,7 +273,7 @@ class RepeatedPaperTests(unittest.TestCase):
                 "FIRST_SCANNER_MODEL_P4": "FIRST_SCANNER_FREE_RULE_P4_DURABLE_WAIT_FOR_FOLLOWUP",
                 "FOLLOWUP_6H24H72H": "NONCANARY_FOLLOWUP_HOLD_ALL_FOLLOWUPS_FINAL_NO_NEW_SOURCE",
                 "CLOUD_RECEIPT_ACK": "NO_UNSYNCED_V3_RECEIPTS",
-            }[kwargs["phase"]]}
+            }[kwargs["phase"]], **({"count": 0} if phase == "CLOUD_RECEIPT_ACK" else {})}
 
         def wait(seconds):
             self.heartbeats.append(json.loads(self.heartbeat.read_text()))
@@ -404,6 +406,16 @@ class OriginalScannerTests(unittest.TestCase):
                 self.assertIsNone(scanner.prepare_next_scanner_input(**args))
                 fetch.assert_not_called()
                 file.write_text(json.dumps(event))
+                unreadable = source / "20261108T153443.133104Z-SCOR-EUR.json"
+                unreadable.write_text(json.dumps(event))
+                class UnknownFixture(Exception):
+                    pass
+                original_reader = args["read_json"]
+                def reader(path):
+                    if path == unreadable:
+                        raise UnknownFixture()
+                    return original_reader(path)
+                args["read_json"] = reader
                 plan.side_effect = lambda **kw: {
                     "selected_candidates": kw["scanner_events"],
                     "review_preflights": [{"eligible_for_full_model_review": True}],

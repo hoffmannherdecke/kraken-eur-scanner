@@ -481,7 +481,7 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
   try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true;throw 'V3_ROUTINE_ABANDONED_OPERATOR_HOLD'}
   if(-not $held){throw 'V3_ROUTINE_CONCURRENT_OPERATOR_HOLD'}
   $task=Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop
-  $requiredState=if($Stop -and $task.State -ceq 'Running'){'Running'}else{'Ready'}
+  $requiredState=if(($Stop -or $Automatic) -and $task.State -ceq 'Running'){'Running'}else{'Ready'}
   $inputs=Get-V3PaperRoutineTaskInputs $task $Root $requiredState
   $commit=$inputs['expected-source-sha']
   if($ExpectedCommit -and $ExpectedCommit -cne $commit){throw 'V3_ROUTINE_EXPECTED_SOURCE_HOLD'}
@@ -544,7 +544,8 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
   $heartbeatRaw=$null;$heartbeat=$null
   if(-not $Automatic -or (Test-Path -LiteralPath $heartbeatPath -ErrorAction Stop)){
    $heartbeatRaw=Read-V3ReleaseLocalBytes $heartbeatPath
-   $heartbeat=Read-V3ReleaseJson -ObjectScopedKeys $heartbeatRaw
+   try{$heartbeat=Read-V3ReleaseJson -ObjectScopedKeys $heartbeatRaw}
+   catch{if(-not $Automatic){throw};$heartbeat=$null}
   }
   $info=Get-ScheduledTaskInfo -TaskName $task.TaskName -TaskPath '\' -ErrorAction Stop
   if($Stop){
@@ -565,7 +566,28 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
    Assert-V3PaperAutomaticTransitionComplete $current $observation ([string]$auth.claims.release_id) $commit $auth.approval_sha256 ([string]$plan.series_id) `
     (Test-V3PaperAutomaticStopPending $state $ctx) `
     (Test-Path -LiteralPath ((Get-V3PaperStateBase $auth.claims.release_id)+'.rollback.attempted.json')) $ctx $heartbeat ([datetimeoffset]::UtcNow)
-   $recovery=Get-V3PaperAutomaticExitClass $heartbeat $info $ctx ([datetimeoffset]::UtcNow) $heartbeatRaw $errorRaw
+   if($requiredState -ceq 'Running' -or @(Get-V3PaperNativeWriterProcesses).Count){
+    # An unverified bootstrap heartbeat is diagnostic only. The signed task
+    # and package above independently bind the exact current runtime.
+    if($null -ne $heartbeat -and [datetimeoffset]$heartbeat.checked_at_utc -ge [datetimeoffset]$info.LastRunTime -and
+       -not (Test-V3PaperHeartbeatBinding $heartbeat $plan $commit $auth.approval_sha256 $null)){
+     if([string]$heartbeat.status -cne 'STARTING_UNVERIFIED' -or
+        -not $heartbeat.PSObject.Properties['authority_verified'] -or $heartbeat.authority_verified -ne $false -or
+        [string]$heartbeat.series_id -cne [string]$plan.series_id -or
+        [string]$heartbeat.release_repo_sha -cne $commit -or [string]$heartbeat.runtime_bundle_sha256 -cne [string]$plan.bundle_sha256 -or
+        [string]$heartbeat.strategy_sha256 -cne [string]$plan.strategy_sha256 -or $heartbeat.paper_only -ne $true -or
+        $heartbeat.orders -ne $false -or $heartbeat.real_money_actions -ne $false){throw 'V3_AUTO_STALL_HEARTBEAT_IDENTITY_HOLD'}
+    }
+    $stall=Get-V3PaperStallReason $heartbeat $info ([datetimeoffset]::UtcNow)
+    if(-not $stall){throw 'V3_AUTO_STALL_PROGRESS_RECOVERED'}
+    Stop-V3PaperStalledWriter $task $info $heartbeat $ctx $state $heartbeatRaw
+    $stoppedInfo=Get-ScheduledTaskInfo -TaskName $task.TaskName -TaskPath '\' -ErrorAction Stop
+    if($stoppedInfo.LastRunTime -ne $info.LastRunTime){throw 'V3_AUTO_STALL_TASK_INSTANCE_DRIFT'}
+    $info=$stoppedInfo
+    $recovery='STALLED_NATIVE_PROCESS_EXIT_'+$stall
+   }else{
+    $recovery=Get-V3PaperAutomaticExitClass $heartbeat $info $ctx ([datetimeoffset]::UtcNow) $heartbeatRaw $errorRaw
+   }
   }else{
    $recovery=Assert-V3PaperRoutinePriorHealth $heartbeat $info $ctx ([datetimeoffset]::UtcNow) $heartbeatRaw $errorRaw
   }

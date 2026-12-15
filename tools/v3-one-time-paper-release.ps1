@@ -290,7 +290,139 @@ function Get-V3PaperNativeWriterIdentity([object]$Action,[int]$HeartbeatPid,
  if((Get-FileHash -LiteralPath $venv -Algorithm SHA256 -ErrorAction Stop).Hash -ine $venvPin -or
     (Get-FileHash -LiteralPath $python -Algorithm SHA256 -ErrorAction Stop).Hash -ine $pythonPin){return}
  return [pscustomobject]@{launcher_pid=[int]$parent.ProcessId;worker_pid=[int]$child.ProcessId;
+  launcher_started_at_utc=([datetimeoffset]$parent.CreationDate).ToUniversalTime().ToString('o');
   worker_started_at_utc=([datetimeoffset]$child.CreationDate).ToUniversalTime().ToString('o')}
+}
+# A running task is not progress. Give the existing bounded native inputs and
+# several ordinary cycles ample time. Either recent completed protection or
+# ACK/authorized cycle counts as work; heartbeat refresh alone does not.
+function Get-V3PaperStallReason($Heartbeat,$Info,[datetimeoffset]$Now) {
+ if($null -eq $Info -or $null -eq $Info.LastRunTime){return}
+ try{$last=[datetimeoffset]$Info.LastRunTime}catch{return}
+ if($last -gt $Now -or ($Now-$last).TotalSeconds -lt 900){return}
+ if($null -eq $Heartbeat){return 'NO_STARTUP_HEARTBEAT'}
+ if([string]$Heartbeat.status -ceq 'STOPPED_BY_OPERATOR'){return}
+ try{$at=[datetimeoffset]$Heartbeat.checked_at_utc}catch{return}
+ if($at -gt $Now){return}
+ if($at -lt $last){return 'NO_CURRENT_PROCESS_HEARTBEAT'}
+ if(($Now-$at).TotalSeconds -ge 900){return 'HEARTBEAT_STALLED'}
+ # A currently observed, bounded recovery wait is not a frozen writer.
+ # Reassess after its deadline plus one bounded authenticated read. Never
+ # credit it as an authorized cycle or accept it in lieu of a stale heartbeat.
+ $retry=$Heartbeat.PSObject.Properties['recovery_retry_at_utc']
+ if($retry -and $retry.Value -and ($Now-$at).TotalSeconds -le 180 -and
+    [string]$Heartbeat.status -cin @('STARTING_UNVERIFIED','DEGRADED_AUTHORITY_READ','DEGRADED_CLOUD_READ','DEGRADED_CLOUD_ACK','DEGRADED_FOLLOWUP_SOURCE')){
+  $retryAt=[datetimeoffset]::MinValue
+  if([datetimeoffset]::TryParse([string]$retry.Value,[ref]$retryAt) -and
+     ($retryAt-$at).TotalSeconds -le 86400 -and ($Now-$retryAt).TotalSeconds -le 180){return}
+ }
+ $latest=$last
+ $progress=$Heartbeat.PSObject.Properties['work_progress']
+ if($progress -and $null -ne $progress.Value){
+  foreach($name in @('position_sweep_completed_at_utc','ack_cycle_completed_at_utc','authorized_cycle_completed_at_utc')){
+   $stamp=$progress.Value.PSObject.Properties[$name]
+   if($stamp -and $null -ne $stamp.Value){
+    try{$done=[datetimeoffset]$stamp.Value}catch{return}
+    if($done -gt $at){return}
+    if($done -gt $latest){$latest=$done}
+   }
+  }
+ }
+ if(($Now-$latest).TotalSeconds -ge 900){return 'CORE_WORK_PROGRESS_STALLED'}
+}
+
+# A recovery termination is NOT a clean operator STOP and does not assert an
+# ACK drain. All durable Paper effects use immutable atomic originals and the
+# next authorized writer folds the journal/ACK before effects. Hold exact OS
+# process handles, not reusable PIDs; the scheduled task has no restart-on-exit.
+function Stop-V3PaperStalledWriter($Task,$Info,$Heartbeat,$Context,[string]$State,[byte[]]$HeartbeatRaw) {
+ $now=[datetimeoffset]::UtcNow
+ if([string]$Task.State -cnotin @('Running','Ready') -or -not (Get-V3PaperStallReason $Heartbeat $Info $now)){
+  throw 'V3_AUTO_STALL_PROGRESS_RECOVERED'
+ }
+ $action=$Task.Actions[0];$actionPin=Get-V3PaperTaskActionSha256 $action
+ $last=[datetimeoffset]$Info.LastRunTime
+ # Independent signed-action discovery, including a stalled proxy before
+ # worker creation or an orphan left by an interrupted scheduler stop.
+ $rows=@(Get-V3PaperNativeWriterProcesses)
+ $base=@($rows|Where-Object {$_.ExecutablePath -ieq 'C:\Users\ADMIN\AppData\Local\Programs\Python\Python313\python.exe'})
+ $members=@()
+ if($rows.Count -eq 2 -and $base.Count -eq 1){
+  $identity=Get-V3PaperNativeWriterIdentity $action ([int]$base[0].ProcessId) $now ($last.AddSeconds(-2))
+  if($null -eq $identity){throw 'V3_AUTO_STALL_PROCESS_IDENTITY_HOLD'}
+  $members=@(@{pid=$identity.worker_pid;born=$identity.worker_started_at_utc},@{pid=$identity.launcher_pid;born=$identity.launcher_started_at_utc})
+ }elseif($rows.Count -eq 1){
+  $row=$rows[0]
+  $pin=switch -Regex ([string]$row.ExecutablePath){
+   '^C:\\Users\\ADMIN\\Trading\\Runtime\\kraken-eur-scanner-venv\\Scripts\\python\.exe$' {'72b29481593c5da37c99248c82777fbfb56217ea7809b771bc760d0a9ecb179b'}
+   '^C:\\Users\\ADMIN\\AppData\\Local\\Programs\\Python\\Python313\\python\.exe$' {'85b71d8c6ec1905935f74be0c9869aae198d00e98f39df699ec66f9c5a84cecd'}
+  }
+  if(-not $pin -or $row.ProcessId -le 0 -or $null -eq $row.CreationDate -or
+     [datetimeoffset]$row.CreationDate -lt $last.AddSeconds(-2) -or [datetimeoffset]$row.CreationDate -gt $now -or
+     [string]$row.CommandLine -notmatch '^(?:"[^"]+"|[^\s"]+) (.*)$' -or
+     $Matches[1] -cne [string]$action.Arguments -or
+     (Get-FileHash -LiteralPath $row.ExecutablePath -Algorithm SHA256 -ErrorAction Stop).Hash -ine $pin){
+   throw 'V3_AUTO_STALL_PROCESS_IDENTITY_HOLD'
+  }
+  $members=@(@{pid=[int]$row.ProcessId;born=([datetimeoffset]$row.CreationDate).ToUniversalTime().ToString('o')})
+ }elseif($rows.Count -ne 0){throw 'V3_AUTO_STALL_PROCESS_IDENTITY_HOLD'}
+ if($base.Count -eq 1 -and $null -ne $Heartbeat -and [datetimeoffset]$Heartbeat.checked_at_utc -ge $last -and
+    [int]$Heartbeat.pid -ne [int]$base[0].ProcessId){throw 'V3_AUTO_STALL_HEARTBEAT_PROCESS_HOLD'}
+ $handles=@()
+ try{
+  foreach($member in $members){
+   $proc=Get-Process -Id $member.pid -ErrorAction Stop
+   $null=$proc.Handle
+   $handles+=@($proc)
+   if($proc.HasExited -or [math]::Abs(($proc.StartTime.ToUniversalTime()-([datetimeoffset]$member.born).UtcDateTime).TotalMilliseconds) -gt 20){
+    throw 'V3_AUTO_STALL_PROCESS_BIRTH_HOLD'
+   }
+  }
+  $current=Get-ScheduledTask -TaskName $Task.TaskName -TaskPath '\' -ErrorAction Stop
+  $currentInfo=Get-ScheduledTaskInfo -TaskName $Task.TaskName -TaskPath '\' -ErrorAction Stop
+  $hbPath=Join-Path $State 'v3-paper-single-writer-heartbeat.json'
+  if([string]$current.State -cne [string]$Task.State -or @($current.Actions).Count -ne 1 -or
+     (Get-V3PaperTaskActionSha256 $current.Actions[0]) -cne $actionPin -or $currentInfo.LastRunTime -ne $Info.LastRunTime -or
+     ($null -ne $HeartbeatRaw -and (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $hbPath)) -cne (Get-V3ReleaseSha256 $HeartbeatRaw)) -or
+     ($null -eq $HeartbeatRaw -and (Test-Path -LiteralPath $hbPath -ErrorAction Stop)) -or
+     (Test-V3PaperAutomaticStopPending $State $Context)){
+   throw 'V3_AUTO_STALL_ORIGINAL_DRIFT_HOLD'
+  }
+  $null=Assert-V3PaperFence $Context @('CLOUD_COMMITTED')
+  Assert-V3PaperNoCompetingTasks
+  Assert-V3PaperDeadline $Context
+  $again=@(Get-V3PaperNativeWriterProcesses)
+  if($again.Count -ne $members.Count -or ($members.Count -gt 0 -and @($again|Where-Object {$_.ProcessId -notin @($members.pid)}).Count) -or
+     @($handles|Where-Object {$_.HasExited}).Count){
+   throw 'V3_AUTO_STALL_PROCESS_SET_DRIFT'
+  }
+  if(($null -ne $HeartbeatRaw -and (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $hbPath)) -cne (Get-V3ReleaseSha256 $HeartbeatRaw)) -or
+     ($null -eq $HeartbeatRaw -and (Test-Path -LiteralPath $hbPath -ErrorAction Stop))){throw 'V3_AUTO_STALL_ORIGINAL_DRIFT_HOLD'}
+  # The worker may be inside a file or HTTP transaction. Do not mark the
+  # transaction completed. Kernel handles bind termination to these originals.
+  try{if([string]$current.State -ceq 'Running'){Stop-ScheduledTask -TaskName $Task.TaskName -TaskPath '\' -ErrorAction Stop}}catch{
+   # An uncertain scheduler result is not process freedom. Resolve only the
+   # confirmed original handles; the final task/process readback is mandatory.
+   $current=Get-ScheduledTask -TaskName $Task.TaskName -TaskPath '\' -ErrorAction Stop
+   if(@($current.Actions).Count -ne 1 -or (Get-V3PaperTaskActionSha256 $current.Actions[0]) -cne $actionPin){throw}
+  }
+  foreach($proc in $handles){
+   if(-not $proc.HasExited){$proc.Kill()}
+   if(-not $proc.WaitForExit(10000)){throw 'V3_AUTO_STALL_PROCESS_EXIT_UNCONFIRMED'}
+  }
+  # The old read-only PowerShell readbacks cannot perform journal/ACK effects.
+  # Native writer absence is independently checked, including any replacement.
+  $clock=[Diagnostics.Stopwatch]::StartNew()
+  do{
+   $current=Get-ScheduledTask -TaskName $Task.TaskName -TaskPath '\' -ErrorAction Stop
+   if(@($current.Actions).Count -ne 1 -or (Get-V3PaperTaskActionSha256 $current.Actions[0]) -cne $actionPin){
+    throw 'V3_AUTO_STALL_TASK_ACTION_DRIFT'
+   }
+   if([string]$current.State -ceq 'Ready' -and @(Get-V3PaperNativeWriterProcesses).Count -eq 0){return}
+   Start-Sleep -Seconds 1
+  }while($clock.Elapsed.TotalSeconds -lt 30)
+  throw 'V3_AUTO_STALL_PROCESS_FREEDOM_HOLD'
+ }finally{foreach($proc in $handles){$proc.Dispose()}}
 }
 # This exact cycle is emitted only after the native signed position sweep,
 # fresh-quote protection check, eligible pending research and receipt ACK.

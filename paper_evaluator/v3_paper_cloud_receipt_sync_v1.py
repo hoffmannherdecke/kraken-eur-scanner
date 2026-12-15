@@ -5,8 +5,6 @@ No activation endpoint, no orders, no V2R4 runtime modifications, no schedule.
 Only push bytes already durably journalled on the isolated V3 host directory.
 """
 from __future__ import annotations
-import errno
-import socket
 import ssl
 import time
 import argparse,hashlib,json,os,re,urllib.request,urllib.error,uuid
@@ -78,26 +76,14 @@ def cloud_transport_exception_detail(exc: BaseException) -> dict[str, Any] | Non
     return detail
 
 
-def _transient_transport_error(exc: OSError) -> bool:
+def _read_transport_retry_eligible(exc: Exception) -> bool:
+    # Only the external request boundary uses this rule. Never interpret a
+    # failed request as an active series or as an accepted receipt.
     if isinstance(exc, urllib.error.HTTPError):
-        return exc.code in (408, 500, 502, 503, 504)
-    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-    if isinstance(reason, ssl.SSLError):
-        return False
-    if isinstance(reason, socket.gaierror):
-        return reason.errno == socket.EAI_AGAIN
-    return isinstance(reason, (TimeoutError, ConnectionResetError, ConnectionAbortedError)) or (
-        isinstance(reason, OSError) and reason.errno in (errno.ETIMEDOUT, errno.ECONNRESET)
-    )
-
-
-def _read_transport_retry_eligible(exc: OSError) -> bool:
-    # Any unavailable read can be retried without inventing authority. Explicit
-    # HTTP denial and TLS trust errors retain their existing hard failure path.
-    if isinstance(exc, urllib.error.HTTPError):
-        return _transient_transport_error(exc)
+        return exc.code in (408, 425, 429) or 500 <= exc.code < 600
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     return not isinstance(reason, ssl.SSLError)
+
 
 def read_active_paper_series(*,series_id:str,token:str,
         relay_url:str=ENDPOINT,post=None)->dict[str,Any]:
@@ -115,7 +101,7 @@ def read_active_paper_series(*,series_id:str,token:str,
     payload={"action":"read_active_paper_series","series_id":series_id}
     try:
         reply = (post or _post_to_existing_relay)(relay_url, token, payload)
-    except OSError as exc:
+    except Exception as exc:
         if not _read_transport_retry_eligible(exc):
             raise ValueError("authenticated original Cloud readback unavailable") from exc
         # Repeat only the read-only action. Keep the extra wait short and
@@ -126,7 +112,7 @@ def read_active_paper_series(*,series_id:str,token:str,
                 reply = _post_to_existing_relay(relay_url, token, payload, timeout=5)
             else:
                 reply = post(relay_url, token, payload)
-        except OSError as retry_exc:
+        except Exception as retry_exc:
             if _read_transport_retry_eligible(retry_exc):
                 raise TransientCloudReadUnavailable(
                     "temporary active Paper series readback unavailable"
@@ -193,9 +179,9 @@ def sync_once(*,journal:Path,series_id:str,ack_file:Path,token:str,
              "strategy_revision":REVISION,"receipts":out}
     try:
         response = (post or _post_to_existing_relay)(relay_url, token, payload)
-    except OSError as exc:
+    except Exception as exc:
         if (_released_cloud_sync_capability is _RELEASED_CLOUD_SYNC_NATIVE_OWNER
-                and _transient_transport_error(exc)):
+                and _read_transport_retry_eligible(exc)):
             # The next authorized cycle resends immutable receipts. The relay
             # accepts existing event IDs only when their content hashes match.
             raise TransientCloudReceiptAckUnavailable(
@@ -211,7 +197,16 @@ def sync_once(*,journal:Path,series_id:str,ack_file:Path,token:str,
     # fixed-name .tmp file block every future 5-minute synchronization.
     # Unique sibling temp + atomic replacement also preserves the older ACK
     # until the new bytes are durable; the actual cloud write is idempotent.
-    _replace_json(ack_file, state)
+    try:
+        _replace_json(ack_file, state)
+    except Exception as exc:
+        if _released_cloud_sync_capability is _RELEASED_CLOUD_SYNC_NATIVE_OWNER:
+            # Even after a confirmed POST the local atomic replacement may
+            # have succeeded or failed. Re-read original ACK/journal next
+            # cycle; never carry a speculative in-memory ACK forward.
+            raise TransientCloudReceiptAckUnavailable(
+                "local Paper acknowledgement persistence uncertain") from exc
+        raise
     return {"status":"V3_RECEIPTS_CLOUD_ACK_VERIFIED","count":len(out),
             "total_acked":len(state["acked"]),"paper_only":True,"orders":False}
 

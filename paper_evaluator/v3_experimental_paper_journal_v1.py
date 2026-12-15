@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import tempfile
 from collections import Counter
 from datetime import datetime,timezone
 from pathlib import Path
@@ -222,6 +223,43 @@ def make_receipt(*,series_id:str,revision:str,candidate_id:str,pair:str,
     }
 
 
+def publish_immutable_bytes(path: Path, data: bytes, *, conflict_message: str) -> bool:
+    """Flush before publishing a final name; never overwrite existing bytes.
+
+    Abandoned unique .tmp files after a process crash are not journal/capture
+    originals. Windows same-directory rename does not replace a destination;
+    POSIX hard-link publication provides the same exclusive atomic contract.
+    """
+    if path.exists():
+        if path.read_bytes() == data:
+            return False
+        raise ValueError(conflict_message)
+    fd, temp_name = tempfile.mkstemp(prefix=".v3-original-", suffix=".tmp", dir=path.parent)
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            if os.name == "nt":
+                os.rename(temp, path)
+            else:
+                os.link(temp, path)
+        except FileExistsError:
+            if path.read_bytes() == data:
+                return False
+            raise ValueError(conflict_message)
+        if path.read_bytes() != data:
+            raise OSError("immutable original durability validation failed")
+        return True
+    finally:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass  # The final original, if any, remains immutable and verifiable.
+
+
 def store_receipt_explicitly(directory:Path,receipt:dict[str,Any])->tuple[str,Path]:
     """Durable exclusive local receipt. Never mutates an existing row or series."""
     if receipt.get("kind")!=KIND or receipt.get("orders") is not False:
@@ -231,26 +269,13 @@ def store_receipt_explicitly(directory:Path,receipt:dict[str,Any])->tuple[str,Pa
     if not directory.is_dir() or directory.is_symlink():
         raise ValueError("caller must prepare a regular standalone journal directory")
     data=(json.dumps(receipt,sort_keys=True,separators=(",",":"),allow_nan=False)+"\n").encode("utf-8")
-    digest=hashlib.sha256(data).hexdigest()
     key="|".join(str(receipt[x]) for x in
                  ("series_id","candidate_id","phase","event_key"))
     label=hashlib.sha256(key.encode("utf-8")).hexdigest()
     path=directory/(label+".json")
-    try:
-        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-    except FileExistsError:
-        if path.read_bytes()==data:
-            return "IDEMPOTENT_IDENTICAL",path
-        raise ValueError("conflicting event identity; never overwrite historical paper evidence")
-    with os.fdopen(fd,"wb") as out:
-        out.write(data)
-        out.flush()
-        os.fsync(out.fileno())
-    # The digest is recomputable from the immutable bytes; cloud sync must
-    # mirror/check this receipt, never rewrite under a rotated Paper series.
-    if hashlib.sha256(path.read_bytes()).hexdigest()!=digest:
-        raise OSError("receipt durability validation failed")
-    return "IMMUTABLE_NEW_RECEIPT",path
+    created = publish_immutable_bytes(path, data, conflict_message=
+        "conflicting event identity; never overwrite historical paper evidence")
+    return ("IMMUTABLE_NEW_RECEIPT" if created else "IDEMPOTENT_IDENTICAL"), path
 
 
 def funnel_summary(receipts:list[dict[str,Any]])->dict[str,Any]:
