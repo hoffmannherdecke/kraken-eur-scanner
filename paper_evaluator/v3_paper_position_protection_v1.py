@@ -1097,7 +1097,7 @@ def _research_capture(*, inv, series_id, capture_dir, capture, clock_now, budget
             old = pairs.setdefault(c["pair"], c["altname"])
             if old != c["altname"]:
                 raise ValueError("ambiguous pair mapping")
-        except (OSError, ValueError, KeyError, TypeError):
+        except Exception:
             source_unknown += 1
     index = (_recent_capture_index(capture_dir, now, deadline=started+budget_seconds, monotonic=monotonic)
              if pairs else {})
@@ -1119,7 +1119,7 @@ def _research_capture(*, inv, series_id, capture_dir, capture, clock_now, budget
             if r.get("status") != "CLOSED_KRAKEN_1M_SNAPSHOT_SAVED" or not r.get("count"):
                 raise ValueError("no durable source capture")
             captured += 1
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        except Exception:
             failed += 1
     return {"tracked_pairs": len(pairs), "due_pairs": len(due), "captured_pairs": captured,
             "failed_pairs": failed, "deferred_pairs": len(due) - attempted,
@@ -1330,7 +1330,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                 commit_trade(p, state, r)
             else:
                 eligible.append((cid, p, q, state))
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError) as exc:
+        except Exception as exc:
             spendable = None
             state.update(status="POSITION_CHECK_UNKNOWN", failure_class=type(exc).__name__)
         results.append(state)
@@ -1377,7 +1377,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                     strategy_complete=False
             else:
                 r = _trade_receipt(p, q, decision_at, partial_policy=policy)
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError) as exc:
+        except Exception as exc:
             spendable = None
             strategy_complete=False
             # The old class alone cannot distinguish a genuine candle conflict
@@ -1393,7 +1393,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
         if r is not None:
             try:
                 commit_trade(p,state,r)
-            except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError) as exc:
+            except Exception as exc:
                 spendable=None
                 strategy_complete=False
                 state.update(status="POSITION_CHECK_UNKNOWN",failure_class=type(exc).__name__)
@@ -1428,7 +1428,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             r = _trade_receipt(p, q, decision_at, stage2_policy=requested)
             if r is not None:
                 commit_trade(p, state, r)
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError) as exc:
+        except Exception as exc:
             spendable = None
             stage2_allowed = False
             state.update(status="POSITION_CHECK_UNKNOWN", failure_class=type(exc).__name__)
@@ -1449,7 +1449,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             research = _research_capture(inv=after, series_id=series_id, capture_dir=capture_dir, capture=capture,
                                          clock_now=clock_now, budget_seconds=capture_budget_seconds,
                                          monotonic=monotonic)
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        except Exception as exc:
             research = {"status": "RESEARCH_CAPTURE_UNKNOWN", "failure_class": type(exc).__name__,
                         "coverage_complete_not_proven": True}
     final = clock(clock_now())

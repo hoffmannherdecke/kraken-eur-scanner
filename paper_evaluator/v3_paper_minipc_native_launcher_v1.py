@@ -2759,6 +2759,19 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
                                status=None, run_retention=False, run_economics=True,
                                retention_status=None):
     """Run offline research on retained release bytes, outside trade decisions."""
+    if run_economics:
+        try:
+            # The position evidence catalog must not depend on Mistral
+            # archival/analytics completing. Build it on the existing worker
+            # before optional remote work; no partial catalog is published.
+            from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import original_capture_catalog
+            catalog = original_capture_catalog(params["capture_dir"])
+            if catalog is not None:
+                catalog.build()
+        except Exception as error:
+            if status is not None:
+                status.update(status="UNAVAILABLE", failure_class=type(error).__name__)
+            run_economics = False
     if run_retention:
         try:
             native_module = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
@@ -2792,12 +2805,6 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
         return loaded[name]
 
     try:
-        # Build the complete original-store navigation once on this existing
-        # non-trading worker, even if Mistral is temporarily unavailable.
-        from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import original_capture_catalog
-        catalog = original_capture_catalog(params["capture_dir"])
-        if catalog is not None:
-            catalog.build()
         output = _paper_economics_mistral(sources)
         # Retention maintenance and replay share the already loaded verifier
         # namespace so immutable partition cache entries survive worker runs.
@@ -2842,6 +2849,24 @@ def _publish_optional_position_report(state, sweep, replace_json):
     except Exception:
         return False
     return True
+
+
+def _writer_exception_identity(exc):
+    """Bounded diagnostic of an ordinary exception, without raw text."""
+    failure_class = ("VALUEERROR" if type(exc) is _OriginalhostReadbackHold
+                     or isinstance(exc, CloudReleaseGuardError) else
+                     re.sub(r"[^A-Z0-9_]", "_", type(exc).__name__.upper())[:60])
+    tb = exc.__traceback__
+    site = None
+    while tb is not None:
+        code = tb.tb_frame.f_code
+        basename = re.split(r"[/\\]", code.co_filename)[-1]
+        if re.fullmatch(r"[A-Za-z0-9_]{1,120}\.py", basename):
+            site = {"file": basename,
+                    "function": re.sub(r"[^A-Za-z0-9_]", "_", code.co_name)[:100],
+                    "line": tb.tb_lineno}
+        tb = tb.tb_next
+    return failure_class, site
 
 
 def _terminal_writer_failure_detail(exc, phase, site, failure_class):
@@ -2913,6 +2938,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     deadline = None
     approval_sha = None
     current_phase = "BOOTSTRAP"
+    reconcile_attempt = 0
     owner_retry_at = None
     owner_retry_attempt = 0
     readback_timeout_attempt = 0
@@ -2978,7 +3004,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 started=writer_started_at, now=_originalhost_wall_clock_utc())
         except FileNotFoundError:
             return False
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        except Exception:
             # A present but unreadable STOP cannot authorize new intake.
             return True
 
@@ -3047,7 +3073,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             "paper_only": True, "orders": False, "real_money_actions": False,
         })
 
-    def persist_readback_failure(exc, retry_at=None, *, terminal_detail=None):
+    def persist_readback_failure(exc, retry_at=None, *, terminal_detail=None, recovery_detail=None):
         # Bounded local evidence, never authority or an input to a later phase.
         try:
             terminal_pins = {}
@@ -3071,7 +3097,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 "series_id": series_id, "runtime_bundle_sha256": spec["bundle_sha256"],
                 "runtime_approval_sha256": approval_sha, "pid": os.getpid(),
                 "phase": current_phase, "failure": (
-                    terminal_detail if terminal_detail is not None else exc.detail),
+                    terminal_detail if terminal_detail is not None else
+                    recovery_detail if recovery_detail is not None else exc.detail),
                 "native": (getattr(exc, "native_diagnostics", {})
                            if type(exc) is _OriginalhostReadbackHold else {}),
                 "retry_at_utc": retry_at.isoformat() if retry_at is not None else None,
@@ -3103,6 +3130,15 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             original_cloud_relay_token=token, candidate=candidate,
             preflight=preflight, **{**params, "phase": phase,
                 **({"position_sweep": True, "observe_position_quotes": unbounded} if position_sweep else {})})
+        if phase == "CLOUD_RECEIPT_ACK":
+            if not isinstance(result, dict):
+                raise ValueError("Paper ACK result missing")
+            count = result.get("count")
+            status = result.get("status")
+            if not (type(count) is int and (
+                    status == "NO_UNSYNCED_V3_RECEIPTS" and count == 0
+                    or status == "V3_RECEIPTS_CLOUD_ACK_VERIFIED" and 0 < count <= 30)):
+                raise ValueError("Paper ACK outcome not verified")
         record_work_progress(phase, result, position_sweep)
         return result
 
@@ -3134,6 +3170,13 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     raise
                 while _originalhost_wall_clock_utc() < retry_at:
                     pause(retry_at)
+                bootstrap_attempt = min(bootstrap_attempt + 1, 4)
+            except PaperRuntimeLeaseExpired:
+                raise
+            except Exception:
+                if not unbounded:
+                    raise
+                time.sleep((5, 15, 30, 60, 120)[bootstrap_attempt])
                 bootstrap_attempt = min(bootstrap_attempt + 1, 4)
         # Only authenticated native repeated operation enables the catalog.
         # Offline fixtures without the signed economics source retain the
@@ -3176,6 +3219,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # No trade write is made by this read-only lifetime-lock fold;
                     # the real sweep below still enters the original native and
                     # freshly authenticated Cloud/journal lock boundary.
+                    current_phase = "JOURNAL_RECONCILIATION"
                     inventory = position_inventory(params["journal"], series_id, params["ack_file"])
                     seen = inventory["seen"]
                     protection_ok = True
@@ -3471,6 +3515,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     readback_timeout_attempt = 0
                     native_guard_retry_attempt = 0
                     aftercare_retry_attempt = 0
+                    reconcile_attempt = 0
                     aftercare_recheck_pending = False
                     owner_wait_detail = None
                     # A long cycle has already consumed the ordinary 30s
@@ -3495,9 +3540,16 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         publish("DEGRADED_CLOUD_READ", "WAITING_FOR_FRESH_ACTIVE_PAPER_SERIES",
                                 failure_detail=({"transport_exception": transport}
                                                 if transport is not None else None))
-                except TransientCloudReceiptAckUnavailable:
+                except TransientCloudReceiptAckUnavailable as exc:
                     _check_runtime_deadline(deadline)
-                    publish("DEGRADED_CLOUD_ACK", "WAITING_TO_RECONCILE_PAPER_RECEIPTS")
+                    original = exc.__cause__ or exc
+                    failure_class, site = _writer_exception_identity(original)
+                    detail = _terminal_writer_failure_detail(original, current_phase, site, failure_class)
+                    detail.update(kind="V3_WRITER_RECOVERY_OBSERVATION_V1",
+                                  category="ACK_OUTCOME_UNCONFIRMED")
+                    publish("DEGRADED_CLOUD_ACK", "WAITING_TO_RECONCILE_PAPER_RECEIPTS",
+                            site, detail)
+                    persist_readback_failure(exc, recovery_detail=detail)
                 except _OriginalhostReadbackHold as exc:
                     _check_runtime_deadline(deadline)
                     now = _originalhost_wall_clock_utc()
@@ -3566,23 +3618,36 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     persist_readback_failure(exc, owner_retry_at)
                     publish("DEGRADED_AUTHORITY_READ", owner_wait_cycle,
                             failure_detail=owner_wait_detail)
+                except (PaperRuntimeLeaseExpired, CloudReleaseGuardError):
+                    # An expired or explicitly failed authority check must
+                    # never be bypassed in this running session.
+                    raise
+                except Exception as exc:
+                    if not unbounded:
+                        raise
+                    # No phase replay here. Discard its unconfirmed result;
+                    # the next cycle folds immutable original journal/ACK
+                    # again and re-enters the existing signed/Cloud guards
+                    # before every effect. A persistent integrity conflict
+                    # therefore remains blocked, but monitoring/rechecks live.
+                    failure_class, site = _writer_exception_identity(exc)
+                    detail = _terminal_writer_failure_detail(exc, current_phase, site, failure_class)
+                    detail.update(kind="V3_WRITER_RECOVERY_OBSERVATION_V1",
+                                  category="RECHECK_ORIGINAL_STATE",
+                                  automatic_replay=False)
+                    now = _originalhost_wall_clock_utc()
+                    retry_at = now + timedelta(seconds=(5, 15, 30)[min(reconcile_attempt, 2)])
+                    reconcile_attempt = min(2, reconcile_attempt + 1)
+                    publish("DEGRADED_FOLLOWUP_SOURCE", "WAITING_FOR_ORIGINAL_STATE_RECONCILIATION",
+                            site, detail)
+                    persist_readback_failure(exc, retry_at, recovery_detail=detail)
+                    pause(retry_at)
+                    continue
                 pause()
         except PaperRuntimeLeaseExpired:
             publish("EXPIRED")
         except Exception as exc:
-            failure_class = ("VALUEERROR" if type(exc) is _OriginalhostReadbackHold
-                             or isinstance(exc, CloudReleaseGuardError) else
-                             re.sub(r"[^A-Z0-9_]", "_", type(exc).__name__.upper())[:60])
-            tb = exc.__traceback__
-            site = None
-            while tb is not None:
-                code = tb.tb_frame.f_code
-                basename = re.split(r"[/\\]", code.co_filename)[-1]
-                if re.fullmatch(r"[A-Za-z0-9_]{1,120}\.py", basename):
-                    site = {"file": basename,
-                            "function": re.sub(r"[^A-Za-z0-9_]", "_", code.co_name)[:100],
-                            "line": tb.tb_lineno}
-                tb = tb.tb_next
+            failure_class, site = _writer_exception_identity(exc)
             # Keep the existing detailed authority diagnostics. For other
             # terminal phases retain a bounded typed original even when the
             # exception has no .detail (do not expose secrets in exception text).

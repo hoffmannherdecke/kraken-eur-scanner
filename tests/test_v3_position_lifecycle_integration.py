@@ -249,6 +249,84 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertEqual(r["new_receipts"],0)
         self.assertAlmostEqual(r["accounting"]["spendable_cash_eur"],151+r["accounting"]["realized_net_pnl_eur"])
 
+    def test_capture_catalog_unknown_read_and_integrity_conflict_rechecked(self):
+        from unittest.mock import patch
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capture
+        class UnknownFixture(Exception):
+            pass
+        self.when = journal.clock(B[3]) + timedelta(minutes=5)
+        self.witnessed_fixture(B, [B[4]] * 5)
+        catalog = capture.OriginalCaptureCatalog(self.c)
+        with patch.object(capture, "_snapshot_bytes", side_effect=UnknownFixture()):
+            with self.assertRaises(UnknownFixture):
+                catalog.build()
+        with self.assertRaises((ValueError, capture.CaptureReadBudgetExceeded)):
+            list(catalog.paths(self.when-timedelta(minutes=1), self.when, B[1]))
+        catalog.build()
+        paths = list(catalog.paths(self.when-timedelta(minutes=1), self.when, B[1]))
+        self.assertEqual(len(paths), 1)
+        original = paths[0].read_bytes()
+        catalog.after_write(paths[0], {}, False)
+        paths[0].write_bytes(b"corrupt")
+        with self.assertRaises(ValueError):
+            catalog.build()
+        with self.assertRaises(ValueError):
+            list(catalog.paths(self.when-timedelta(minutes=1), self.when, B[1]))
+        paths[0].write_bytes(original)
+        catalog.build()
+        self.assertEqual(list(catalog.paths(self.when-timedelta(minutes=1), self.when, B[1])), paths)
+
+    def test_unknown_quote_failure_isolated_from_other_hard_stop(self):
+        class UnknownFixture(Exception):
+            pass
+        self.fill(A); self.fill(B); self.ack_all()
+        self.when = journal.clock(B[3]) + timedelta(minutes=5)
+        self.quotes["ALGOEUR"] = UnknownFixture()
+        self.quotes["NIGHTEUR"] = {"bid": B[5]*.9, "ask": B[5]*.901}
+        blocked = self.sweep(initial_budget_eur=800)
+        self.assertFalse(blocked["position_checks_complete"])
+        self.assertFalse(blocked["new_intake_allowed_before_recheck"])
+        self.assertEqual(blocked["new_receipts"], 1)
+        self.assertEqual(blocked["open_positions_after"], 1)
+        self.ack_all()
+        self.quotes["ALGOEUR"] = {"bid": A[5]*.9, "ask": A[5]*.901}
+        recovered = self.sweep(initial_budget_eur=800)
+        self.assertEqual(recovered["open_positions_after"], 0)
+        self.assertEqual(recovered["new_receipts"], 1)
+        self.ack_all()
+        self.assertEqual(self.sweep(initial_budget_eur=800)["new_receipts"], 0)
+
+    def test_ack_unknown_outcome_and_local_persistence_reconcile_exact_bytes(self):
+        from unittest.mock import patch
+        class UnknownFixture(Exception):
+            pass
+        self.fill(A)
+        accepted, attempts = {}, []
+        def uncertain_post(url, token, body):
+            attempts.append(body)
+            for record in body["receipts"]:
+                eid, digest = record["event_id"], record["sha256"]
+                self.assertEqual(accepted.setdefault(eid, digest), digest)
+            if len(attempts) == 1:
+                raise UnknownFixture()
+            return {"ok": True, "series_id": SERIES, "accepted_receipts": len(body["receipts"])}
+        args = dict(journal=self.j, series_id=SERIES, ack_file=self.ack,
+                    token="x"*24, post=uncertain_post,
+                    _released_cloud_sync_capability=sync._RELEASED_CLOUD_SYNC_NATIVE_OWNER)
+        with self.assertRaises(sync.TransientCloudReceiptAckUnavailable):
+            sync.sync_once(**args)
+        self.assertFalse(self.ack.exists())
+        with patch.object(sync, "_replace_json", side_effect=UnknownFixture()):
+            with self.assertRaises(sync.TransientCloudReceiptAckUnavailable):
+                sync.sync_once(**args)
+        self.assertFalse(self.ack.exists())
+        result = sync.sync_once(**args)
+        self.assertEqual(result["status"], "V3_RECEIPTS_CLOUD_ACK_VERIFIED")
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertEqual(attempts[1], attempts[2])
+        self.assertEqual(set(json.loads(self.ack.read_text())["acked"]), set(accepted))
+        self.assertEqual(sync.sync_once(**args)["count"], 0)
+
     def exit_policy(self, rec):
         # Explicit TEST ONLY policy; never an economic selection or release.
         return dict(candidate_id=rec[0],break_even_r=1,atr_period=3,momentum_period=3,momentum_band_atr=.5,

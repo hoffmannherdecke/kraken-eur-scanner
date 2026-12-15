@@ -39,6 +39,32 @@ class OptionalRetentionDispatchTests(unittest.TestCase):
         self.assertTrue({"run_retention", "run_economics"} <=
                         {key.value for key in kwargs.keys if isinstance(key, ast.Constant)})
 
+    def test_catalog_priority_and_optional_archive_and_report_failure(self):
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capture
+        trace, status, retention = [], {}, {}
+        class UnknownFixture(Exception):
+            pass
+        class Catalog:
+            def build(self):
+                trace.append("catalog")
+        def unavailable_archive(**kwargs):
+            trace.append("archive")
+            raise UnknownFixture()
+        def unavailable_report(sources):
+            trace.append("report")
+            raise UnknownFixture()
+        with patch.object(capture, "original_capture_catalog", return_value=Catalog()), \
+             patch.object(launcher, "_paper_original_inventory_maintenance", side_effect=unavailable_archive), \
+             patch.object(launcher, "_paper_economics_mistral", side_effect=unavailable_report):
+            launcher._paper_economics_aftercare(
+                sources={}, spec={"series_id":"PAPER-V3-20261124T140152Z"},
+                params={"capture_dir":Path("unused")}, state=Path("unused-state"),
+                run_retention=True, run_economics=True, status=status,
+                retention_status=retention)
+        self.assertEqual(trace, ["catalog", "archive", "report"])
+        self.assertEqual(status["status"], "UNAVAILABLE")
+        self.assertEqual(retention["status"], "UNAVAILABLE")
+
     def test_retention_only_worker_does_not_run_full_economic_aftercare(self):
         retention_status = {}
         with patch.object(launcher, "_paper_original_inventory_maintenance",
@@ -2302,13 +2328,14 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         env["publish"]("HOLD")
         self.assertEqual(rows[-1]["operating_level"], 4)
 
-    def exercise_loop(self, outcomes, expect_effect=False, cycle_case=None, bootstrap_outcomes=()):
+    def exercise_loop(self, outcomes, expect_effect=False, cycle_case=None, bootstrap_outcomes=(), recovery_failures=None):
         from datetime import timedelta
         class StopAfterProof(BaseException):
             pass
         clock = [0.0]
         trace, statuses, calls = [], [], []
         bootstrap_attempts = iter(bootstrap_outcomes)
+        recovery_failures = None if recovery_failures is None else list(recovery_failures)
         now = datetime(2026, 12, 1, 7, 45, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             root = Path(tmp)
@@ -2365,6 +2392,8 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
 
             def inventory(*unused):
                 trace.append(("inventory", clock[0]))
+                if recovery_failures and recovery_failures[0][0] == "inventory":
+                    raise recovery_failures.pop(0)[1]
                 return dict(seen=set(), research_pending={candidate["candidate_id"]} if cycle_case and (cycle_case != "position_quote_stale_without_candidate" or cycle_rows) else set(), positions=[],
                             conflicts=[], pending_trade_event_ids=[],
                             acked_without_local=[])
@@ -2391,6 +2420,19 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             def dispatch(**kwargs):
                 kwargs["originalhost_release_readback"]()
                 trace.append(("phase_effect", clock[0]))
+                if recovery_failures is not None:
+                    phase = kwargs["phase"]
+                    trace.append(("phase", phase, clock[0]))
+                    if recovery_failures and recovery_failures[0][0] == phase:
+                        outcome = recovery_failures.pop(0)[1]
+                        if isinstance(outcome, Exception):
+                            raise outcome
+                        return outcome
+                    if kwargs.get("position_sweep"):
+                        return dict(position_checks_complete=True, new_intake_allowed_before_recheck=True, positions=[])
+                    if phase == "CLOUD_RECEIPT_ACK":
+                        return dict(status="NO_UNSYNCED_V3_RECEIPTS", count=0)
+                    raise StopAfterProof("unexpected phase")
                 if cycle_case:
                     phase_calls.append(kwargs["phase"])
                     if kwargs.get("position_sweep"):
@@ -2423,6 +2465,10 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 if payload.get("kind") == "V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1":
                     statuses.append((payload["status"], payload.get("cycle_status")))
                     path.write_text(json.dumps(payload), encoding="utf-8")
+                    if recovery_failures is not None and not recovery_failures and payload.get("cycle_status") == "HOLD_ORIGINAL_SCANNER_HEARTBEAT":
+                        self.assertIn("ack_cycle_completed_at_utc", payload["work_progress"])
+                        self.assertIn("authorized_cycle_completed_at_utc", payload["work_progress"])
+                        raise StopAfterProof()
                     if cycle_case and payload.get("cycle_status") in (
                             "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL", "POSITION_QUOTES_STALE_RECHECK_REQUIRED",
                             "POSITION_PRIORITY_CANDIDATE_DEFERRED", "POSITION_PRIORITY_FOLLOWUP_DEFERRED"):
@@ -2494,6 +2540,29 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 self.assertIn("position_sweep_completed_at_utc", recovered["work_progress"])
                 self.assertIn("ack_cycle_completed_at_utc", recovered["work_progress"])
         return trace, statuses, calls, clock[0]
+
+    def test_unknown_multi_boundary_failures_reconcile_before_work(self):
+        class UnknownFixture(Exception):
+            pass
+        failures = [
+            ("inventory", UnknownFixture()),
+            ("FOLLOWUP_6H24H72H", UnknownFixture()),
+            ("CLOUD_RECEIPT_ACK", UnknownFixture()),
+            ("CLOUD_RECEIPT_ACK", {"status": "UNCONFIRMED", "count": 0}),
+        ]
+        trace, statuses, calls, elapsed = self.exercise_loop(
+            ["ok"] * 20, expect_effect=True, recovery_failures=failures,
+            bootstrap_outcomes=[UnknownFixture()] * 6)
+        self.assertGreater(elapsed, 180)
+        self.assertEqual(sum(row[0] == "inventory" for row in trace), 5)
+        self.assertEqual(sum(status[1] == "WAITING_FOR_ORIGINAL_STATE_RECONCILIATION"
+                             for status in statuses), 4)
+        self.assertEqual(statuses[-1][1], "HOLD_ORIGINAL_SCANNER_HEARTBEAT")
+        self.assertEqual([x[1] for x in trace if x[0] == "phase"],
+                         ["FOLLOWUP_6H24H72H", "FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK",
+                          "FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK", "FOLLOWUP_6H24H72H",
+                          "CLOUD_RECEIPT_ACK"])
+        self.assertTrue(all(not call[0] for call in calls))
 
     def test_bootstrap_read_only_outage_retries_without_effect_before_authority(self):
         def http(status, remaining=None, retry_after=None):

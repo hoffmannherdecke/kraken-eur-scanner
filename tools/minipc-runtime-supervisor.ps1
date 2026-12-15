@@ -346,7 +346,29 @@ function Get-V3PaperSuccessorReadOnlyObservation(
 # Read-only candidate selection; the signed operator independently rechecks
 # all of this under the existing cross-operator mutex before dispatch.
 function Get-V3PaperRecoveryCooldownSeconds([int]$Failures){
- return [Math]::Min(3600,300*[Math]::Pow(2,[Math]::Min(4,[Math]::Max(0,$Failures))))
+ return [Math]::Min(600,180*[Math]::Pow(2,[Math]::Min(4,[Math]::Max(0,$Failures))))
+}
+# A degraded optional source is not a failed restart when the exact running
+# writer has demonstrably completed fresh authority and ACK cycles.
+function Test-V3PaperRecoveryProgress($Observation,$Heartbeat,$LastAttempt,[datetime]$Now) {
+ if($Observation.status -cnotin @('LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF',
+    'LOCAL_TASK_AND_DEGRADED_HEARTBEAT_MATCH_NOT_RELEASE_PROOF') -or
+    $null -eq $Heartbeat -or -not $Heartbeat.PSObject.Properties['work_progress'] -or
+    $null -eq $Heartbeat.work_progress -or
+    -not $Heartbeat.work_progress.PSObject.Properties['authorized_cycle_completed_at_utc'] -or
+    -not $Heartbeat.work_progress.PSObject.Properties['ack_cycle_completed_at_utc']){return $false}
+ $at=Parse-Utc $Heartbeat.checked_at_utc
+ $auth=Parse-Utc $Heartbeat.work_progress.authorized_cycle_completed_at_utc
+ $ack=Parse-Utc $Heartbeat.work_progress.ack_cycle_completed_at_utc
+ if($null -eq $at -or $null -eq $auth -or $null -eq $ack -or
+    $at -gt $Now -or ($Now-$at).TotalSeconds -gt 180 -or
+    $auth -gt $at -or $ack -gt $at -or
+    ($Now-$auth).TotalSeconds -gt 180 -or ($Now-$ack).TotalSeconds -gt 180){return $false}
+ if($LastAttempt){
+  $last=Parse-Utc $LastAttempt
+  if($null -eq $last -or $auth -lt $last -or $ack -lt $last){return $false}
+ }
+ return $true
 }
 function Test-V3PaperAutomaticRecoveryCandidate($Observation,[string]$MaintenanceMode,[string]$FenceMode,$Marker,$Task,$Heartbeat,$Info,[datetime]$Now) {
  if($Observation.status -cne 'HOLD_NATIVE_SUCCESSOR_TASK_NOT_RUNNING' -or
@@ -703,7 +725,7 @@ if(-not $attemptHistory.ContainsKey($v3TaskName)){
 }
 $v3Attempt=$attemptHistory[$v3TaskName]
 $v3Now=(Get-Date).ToUniversalTime()
-if($v3SuccessorObservation.status -ceq 'LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'){
+if(Test-V3PaperRecoveryProgress $v3SuccessorObservation $v3SuccessorHeartbeat $v3Attempt.last_attempt_at_utc $v3Now){
  $v3Attempt.consecutive_failures=0
 }
 $v3Cooldown=Get-V3PaperRecoveryCooldownSeconds ([int]$v3Attempt.consecutive_failures)
@@ -771,7 +793,7 @@ $report = [pscustomobject]@{
     restart_requires_task_stop_confirmation=$true
     restart_history_records_verified_recovery_only=$true
     restart_attempt_history_persisted=$true
-    max_restart_cooldown_seconds=3600
+    max_restart_cooldown_seconds=600
     wait_source_progress_opt_in=[bool]$WaitSourceProgressOptIn
     wait_source_launcher_pin_present=([bool]$WaitSourceLauncherPath -and [bool]$WaitSourceLauncherSha256)
     wait_source_progress_never_healthy=$true

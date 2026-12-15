@@ -94,9 +94,11 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
     for path in sorted(fresh)[:100]:
         try:
             event = read_json(path)
-        except (OSError, ValueError):
+            candidate = original_candidate(event, observed=observed, series_started=series_started)
+        except Exception:
+            # One unreadable original cannot suppress later valid candidates.
+            # Nothing from this candidate is admitted or marked as seen.
             continue
-        candidate = original_candidate(event, observed=observed, series_started=series_started)
         if candidate is None or candidate["candidate_id"] in (seen | attempted):
             continue
         attempted.add(candidate["candidate_id"])

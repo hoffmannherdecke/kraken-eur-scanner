@@ -1351,14 +1351,23 @@ try{
  $d=@($supAst.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-V3PaperRecoveryCooldownSeconds'},$true))
  Need ($d.Count -eq 1) 'AUTO_COOLDOWN_FUNCTION'
  . ([scriptblock]::Create($d[0].Extent.Text))
- Need ((Get-V3PaperRecoveryCooldownSeconds 0) -eq 300) 'AUTO_INITIAL_BACKOFF'
- Need ((Get-V3PaperRecoveryCooldownSeconds 4) -eq 3600) 'AUTO_LATER_RETRY'
- Need ((Get-V3PaperRecoveryCooldownSeconds 100) -eq 3600) 'AUTO_NO_TERMINAL_BUDGET'
- foreach($fn in @('Parse-Utc','Test-V3PaperAutomaticRecoveryCandidate')){
+ Need ((Get-V3PaperRecoveryCooldownSeconds 0) -eq 180) 'AUTO_INITIAL_BACKOFF'
+ Need ((Get-V3PaperRecoveryCooldownSeconds 4) -eq 600) 'AUTO_LATER_RETRY'
+ Need ((Get-V3PaperRecoveryCooldownSeconds 100) -eq 600) 'AUTO_NO_TERMINAL_BUDGET'
+ foreach($fn in @('Parse-Utc','Test-V3PaperRecoveryProgress','Test-V3PaperAutomaticRecoveryCandidate')){
   $d=@($supAst.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $fn},$true))
   Need ($d.Count -eq 1) 'AUTO_CANDIDATE_FUNCTION'
   . ([scriptblock]::Create($d[0].Extent.Text))
  }
+ $degraded=[pscustomobject]@{status='LOCAL_TASK_AND_DEGRADED_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'}
+ $progress=[pscustomobject]@{checked_at_utc=$now.AddSeconds(-10).ToString('o');work_progress=[pscustomobject]@{
+  authorized_cycle_completed_at_utc=$now.AddSeconds(-11).ToString('o')
+  ack_cycle_completed_at_utc=$now.AddSeconds(-12).ToString('o')}}
+ Need (Test-V3PaperRecoveryProgress $degraded $progress $now.AddMinutes(-2) $now.UtcDateTime) 'AUTO_DEGRADED_VERIFIED_PROGRESS_RESETS_BACKOFF'
+ Need (-not (Test-V3PaperRecoveryProgress $degraded $progress $now.AddSeconds(-5) $now.UtcDateTime)) 'AUTO_PREATTEMPT_PROGRESS_NOT_RECOVERY'
+ $progress.work_progress.ack_cycle_completed_at_utc=$now.AddMinutes(-5).ToString('o')
+ Need (-not (Test-V3PaperRecoveryProgress $degraded $progress $now.AddMinutes(-6) $now.UtcDateTime)) 'AUTO_OLD_ACK_NOT_RECOVERY'
+ Need (-not (Test-V3PaperRecoveryProgress $degraded ([pscustomobject]@{checked_at_utc=$now.ToString('o')}) $null $now.UtcDateTime)) 'AUTO_MISSING_WORK_PROGRESS_NOT_RECOVERY'
  $obs=[pscustomobject]@{status='HOLD_NATIVE_SUCCESSOR_TASK_NOT_RUNNING'}
  $marker=[pscustomobject]@{proposed_successor_series_id=$series;proposed_v3_repo_sha=$commit;proposed_v3_bundle_sha256=$bundle;proposed_v3_strategy_sha256=$strategy}
  $task=[pscustomobject]@{TaskName='CryptoMiniPC-V3PaperSingleWriter';State='Ready';Settings=[pscustomobject]@{Enabled=$true}}
