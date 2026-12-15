@@ -206,7 +206,10 @@ def _read_verified_archived_originals(directory: Path):
                         raise ValueError("archived original conflicts across manifests")
                     if previous is None:
                         names[name] = checksum
-                        if name.startswith("journal/"):
+                        # The complete archive also retains non-receipt files.
+                        # Project only the same JSON receipt domain as the live
+                        # journal glob; all member bytes were verified above.
+                        if group == "journal" and Path(leaf).match("*.json"):
                             if raw is None:
                                 raise ValueError("Archived journal missing from verified cache")
                             yield name, raw

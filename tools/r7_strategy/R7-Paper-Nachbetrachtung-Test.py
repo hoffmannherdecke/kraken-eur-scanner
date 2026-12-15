@@ -88,6 +88,9 @@ def main():
         inventory_archive = root / "inventory-archive"
         inventory_archive.mkdir()
         source = (scenario.journal, scenario.ack, scenario.snapshots)
+        # A real original inventory includes the writer's non-JSON lock.
+        # Preserve its bytes for restoration without treating it as a receipt.
+        (source[0] / ".v3-existing-owner-cycle.lock").write_bytes(b"\x00")
         original_files = {name: path.read_bytes() for name, path in hook["_original_files"](*source).items()}
         namespace = hook["archive_original_inventory"].__globals__
         publish = namespace["publish_report"]
@@ -135,6 +138,24 @@ def main():
             assert archive_backed_inventory == baseline
         finally:
             native.configure_original_inventory_archive(None)
+        # A hash-verified but malformed JSON receipt is still an integrity
+        # failure; classification must not weaken the actual journal guard.
+        bad_archive = root / "bad-receipt-archive"
+        bad_archive.mkdir()
+        bad_receipt = source[0] / ("f" * 64 + ".json")
+        bad_receipt.write_bytes(b"\x00")
+        try:
+            hook["archive_original_inventory"](*source, bad_archive)
+            native.configure_original_inventory_archive(bad_archive)
+            try:
+                native.position_inventory(archived_only_journal, series, root / "archived-only-ack.json")
+            except json.JSONDecodeError:
+                pass
+            else:
+                raise AssertionError("Malformed archived JSON receipt accepted")
+        finally:
+            native.configure_original_inventory_archive(None)
+            bad_receipt.unlink()
         prior_cache = native._ORIGINAL_INVENTORY_CACHE
         verified_reader = native._read_verified_archived_originals
         verification_calls = {"count":0}
