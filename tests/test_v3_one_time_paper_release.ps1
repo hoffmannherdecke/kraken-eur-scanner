@@ -1385,6 +1385,17 @@ try{
   ack_cycle_completed_at_utc=$now.AddMinutes(-20).ToString('o');
   authorized_cycle_completed_at_utc=$now.AddMinutes(-20).ToString('o')})
  Need ((Get-V3PaperStallReason $stallHb $info $now) -ceq 'CORE_WORK_PROGRESS_STALLED') 'AUTO_FRESH_HEARTBEAT_NO_WORK'
+ $waitHb=$stallHb|ConvertTo-Json -Depth 10|ConvertFrom-Json
+ $waitHb.status='DEGRADED_AUTHORITY_READ'
+ $waitHb|Add-Member -NotePropertyName recovery_retry_at_utc -NotePropertyValue $now.AddHours(1).ToString('o')
+ Need (-not (Get-V3PaperStallReason $waitHb $info $now)) 'AUTO_ACTIVE_RETRY_NOT_FROZEN'
+ $waitHb.checked_at_utc=$now.AddMinutes(-20).ToString('o')
+ Need ((Get-V3PaperStallReason $waitHb $info $now) -ceq 'HEARTBEAT_STALLED') 'AUTO_STALE_RETRY_NOT_EXEMPT'
+ $waitHb.checked_at_utc=$now.AddSeconds(-10).ToString('o')
+ $waitHb.recovery_retry_at_utc=$now.AddMinutes(-4).ToString('o')
+ Need ((Get-V3PaperStallReason $waitHb $info $now) -ceq 'CORE_WORK_PROGRESS_STALLED') 'AUTO_EXPIRED_RETRY_NOT_EXEMPT'
+ $waitHb.recovery_retry_at_utc=$now.AddDays(2).ToString('o')
+ Need ((Get-V3PaperStallReason $waitHb $info $now) -ceq 'CORE_WORK_PROGRESS_STALLED') 'AUTO_UNBOUNDED_RETRY_NOT_EXEMPT'
  Need (Test-V3PaperAutomaticRecoveryCandidate $obs 'NONE' 'CLOUD_COMMITTED' $marker $task $stallHb $info $now.UtcDateTime 'CORE_WORK_PROGRESS_STALLED') 'AUTO_RUNNING_STALLED_TASK_CANDIDATE'
  Need (-not (Test-V3PaperAutomaticRecoveryCandidate $obs 'ACTIVE' 'CLOUD_COMMITTED' $marker $task $stallHb $info $now.UtcDateTime 'CORE_WORK_PROGRESS_STALLED')) 'AUTO_STALL_MAINTENANCE_NO_DISPATCH'
  $stallHb.work_progress.position_sweep_completed_at_utc=$now.AddSeconds(-11).ToString('o')

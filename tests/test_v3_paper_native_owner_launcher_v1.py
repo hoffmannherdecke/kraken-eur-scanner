@@ -65,6 +65,25 @@ class OptionalRetentionDispatchTests(unittest.TestCase):
         self.assertEqual(status["status"], "UNAVAILABLE")
         self.assertEqual(retention["status"], "UNAVAILABLE")
 
+    def test_missing_catalog_initialization_isolated_then_retried(self):
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capture
+        status, retention = {}, {}
+        from unittest.mock import Mock
+        catalog = Mock()
+        with patch.object(capture, "original_capture_catalog", return_value=None), \
+             patch.object(capture, "enable_original_capture_catalog", side_effect=[RuntimeError(), catalog]) as enable, \
+             patch.object(launcher, "_paper_original_inventory_maintenance", return_value={}) as maintain, \
+             patch.object(launcher, "_paper_economics_mistral", side_effect=OSError()) as report:
+            for _ in range(2):
+                launcher._paper_economics_aftercare(sources={}, spec={"series_id": "PAPER-V3-20261124T140152Z"},
+                    params={"capture_dir": Path("unused")}, run_retention=True,
+                    status=status, retention_status=retention)
+            self.assertEqual(enable.call_count, 2)
+            self.assertEqual(maintain.call_count, 2)
+            catalog.build.assert_called_once()
+            report.assert_called_once()
+            self.assertEqual(retention["status"], "COMPLETE")
+
     def test_retention_only_worker_does_not_run_full_economic_aftercare(self):
         retention_status = {}
         with patch.object(launcher, "_paper_original_inventory_maintenance",
@@ -2110,7 +2129,9 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             'V3_NATIVE_AFTERCARE_DIAGNOSTIC_V1 {"lifecycle":"RESTART_WAIT","cloudsync":"READY","extra":true}')
         self.assertNotIn("aftercare_diagnostic", malformed)
         # Also prove preservation of terminal evidence in the selected stage test.
-        self.exercise_loop([self.failure(), self.failure("UNKNOWN")])
+        # Unknown read evidence retains strict aftercare and never authorizes a
+        # phase until the original proof is actually available again.
+        self.exercise_loop([self.failure(), self.failure("UNKNOWN"), "ok", "ok"], expect_effect=True)
         self.exercise_loop([self.failure(), "late", "ok"], expect_effect=True)
         self.assert_degraded_heartbeat_level_contract()
         self.assert_combined_temporary_readback_recovery()
@@ -2308,7 +2329,8 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                    approval_sha="d"*64, deadline=None, unbounded=True,
                    UNBOUNDED_SCOPE=launcher.UNBOUNDED_SCOPE, parameter_selection=None,
                    economics_status={"status":"UNAVAILABLE","failure_class":"OSError"},
-                   work_progress={}, _originalhost_wall_clock_utc=lambda: now,
+                   work_progress={}, maintenance_events={}, owner_retry_at=None,
+                   _originalhost_wall_clock_utc=lambda: now,
                    _replace_json=lambda path, value: rows.append(value))
         exec(compile(ast.Module(body=[fn], type_ignores=[]), "<actual-heartbeat>", "exec"), env)
         for status in ("DEGRADED_SCANNER_INPUT", "DEGRADED_FOLLOWUP_SOURCE",
@@ -2328,11 +2350,13 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         env["publish"]("HOLD")
         self.assertEqual(rows[-1]["operating_level"], 4)
 
-    def exercise_loop(self, outcomes, expect_effect=False, cycle_case=None, bootstrap_outcomes=(), recovery_failures=None):
+    def exercise_loop(self, outcomes, expect_effect=False, cycle_case=None, bootstrap_outcomes=(), recovery_failures=None,
+                      heartbeat_write_failures=0):
         from datetime import timedelta
         class StopAfterProof(BaseException):
             pass
         clock = [0.0]
+        expected_heartbeat_failures = heartbeat_write_failures
         trace, statuses, calls = [], [], []
         bootstrap_attempts = iter(bootstrap_outcomes)
         recovery_failures = None if recovery_failures is None else list(recovery_failures)
@@ -2464,16 +2488,27 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 raise StopAfterProof()
 
             def publish(path, payload):
+                nonlocal heartbeat_write_failures
                 if payload.get("kind") == "V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1":
+                    if heartbeat_write_failures:
+                        heartbeat_write_failures -= 1
+                        raise RuntimeError("unclassified heartbeat write failure")
                     statuses.append((payload["status"], payload.get("cycle_status")))
                     if payload["status"] == "STARTING_UNVERIFIED":
                         self.assertFalse(payload["authority_verified"])
+                        if payload.get("cycle_status") == "WAITING_FOR_BOOTSTRAP_AUTHORITY":
+                            self.assertIn("recovery_retry_at_utc", payload)
+                    if payload["status"] == "DEGRADED_AUTHORITY_READ":
+                        self.assertIn("recovery_retry_at_utc", payload)
                     if payload.get("failure_detail", {}).get("kind") == "V3_WRITER_RECOVERY_OBSERVATION_V1":
                         self.assertNotIn("recovery_authorized", payload["failure_detail"])
                     path.write_text(json.dumps(payload), encoding="utf-8")
                     if recovery_failures is not None and not recovery_failures and payload.get("cycle_status") == "HOLD_ORIGINAL_SCANNER_HEARTBEAT":
                         self.assertIn("ack_cycle_completed_at_utc", payload["work_progress"])
                         self.assertIn("authorized_cycle_completed_at_utc", payload["work_progress"])
+                        if expected_heartbeat_failures:
+                            self.assertEqual(next(row["observations"] for row in payload["maintenance_events"]
+                                                  if row["code"] == "HEARTBEAT_PUBLICATION"), expected_heartbeat_failures)
                         raise StopAfterProof()
                     if cycle_case and payload.get("cycle_status") in (
                             "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL", "POSITION_QUOTES_STALE_RECHECK_REQUIRED",
@@ -2636,12 +2671,34 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         self.assertFalse(any(row[0] == "phase_effect" for row in trace))
         self.assertEqual(statuses[-1][0], "HOLD")
 
-    def test_unknown_evidence_is_immediate_hold(self):
-        trace, statuses, calls, elapsed = self.exercise_loop([self.failure("UNKNOWN")])
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(elapsed, 0)
-        self.assertFalse(any(row[0] == "phase_effect" for row in trace))
-        self.assertEqual(statuses[-1][0], "HOLD")
+    def test_unknown_aftercare_evidence_rechecks_without_relaxing_authority(self):
+        trace, statuses, calls, elapsed = self.exercise_loop(
+            [self.failure("UNKNOWN"), "ok", "ok"], expect_effect=True)
+        self.assertEqual([x[0] for x in calls], [False, True, True])
+        self.assertGreaterEqual(elapsed, 5)
+        self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
+        self.assertIn(("DEGRADED_AUTHORITY_READ", "WAITING_FOR_AFTERCARE_RESTART_RECOVERY"), statuses)
+
+    def test_unclassified_and_invalid_readonly_results_recover_without_exit(self):
+        unknown = launcher._OriginalhostReadbackHold("POWERSHELL_UNCLASSIFIED_ERROR", returncode=1)
+        malformed = launcher._OriginalhostReadbackHold("POWERSHELL_REPORT_JSON_HOLD", returncode=0)
+        trace, statuses, calls, elapsed = self.exercise_loop(
+            [unknown, malformed, "ok"], expect_effect=True,
+            bootstrap_outcomes=[unknown, malformed] * 4)
+        self.assertGreater(elapsed, 120)
+        self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
+        self.assertTrue(all(not call[0] for call in calls))
+        self.assertIn(("DEGRADED_AUTHORITY_READ", "WAITING_TO_RECHECK_HOST_READBACK"), statuses)
+        trace, statuses, calls, elapsed = self.exercise_loop(
+            [self.failure(), unknown, malformed, "ok", "ok"], expect_effect=True)
+        self.assertEqual([x[0] for x in calls], [False, True, True, True, True])
+        self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
+
+    def test_failed_heartbeat_publication_is_not_writer_veto(self):
+        trace, statuses, _, _ = self.exercise_loop(
+            ["ok"] * 4, expect_effect=True, recovery_failures=[],
+            heartbeat_write_failures=2)
+        self.assertTrue(any(row[0] == "phase" and row[1] == "CLOUD_RECEIPT_ACK" for row in trace))
 
     def test_late_success_after_readback_still_requires_fresh_phase_authority(self):
         trace, statuses, calls, _ = self.exercise_loop(

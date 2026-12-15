@@ -2764,10 +2764,12 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
             # The position evidence catalog must not depend on Mistral
             # archival/analytics completing. Build it on the existing worker
             # before optional remote work; no partial catalog is published.
-            from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import original_capture_catalog
+            from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import (
+                original_capture_catalog, enable_original_capture_catalog)
             catalog = original_capture_catalog(params["capture_dir"])
-            if catalog is not None:
-                catalog.build()
+            if catalog is None:
+                catalog = enable_original_capture_catalog(params["capture_dir"])
+            catalog.build()
         except Exception as error:
             if status is not None:
                 status.update(status="UNAVAILABLE", failure_class=type(error).__name__)
@@ -2950,6 +2952,36 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     owner_wait_detail = None
     parameter_selection = None
     work_progress = {}
+    maintenance_events = {}
+
+    def note_maintenance(code, category):
+        # A bounded summary in the existing heartbeat, not a new log stream.
+        key = tuple(re.sub(r"[^A-Z0-9_]", "_", str(x).upper())[:100] for x in (code, category))
+        if key not in maintenance_events and len(maintenance_events) >= 16:
+            maintenance_events.pop(next(iter(maintenance_events)))
+        row = maintenance_events.setdefault(key, {"code": key[0], "category": key[1],
+                                                   "observations": 0})
+        row["observations"] = min(1_000_000, row["observations"] + 1)
+
+    def unverified_read_retry_at(exc, now, attempt):
+        # An unsuccessful READ cannot authorize any phase, but another complete
+        # read is safe. Unknown/invalid transport output is not positive proof
+        # of an identity or authorization conflict. Keep explicit negatives HOLD.
+        if not unbounded:
+            return None
+        native = getattr(exc, "native_diagnostics", {})
+        http = native.get("owner_http_failure", {})
+        if http.get("status") in (401, 403):
+            return None  # explicit authorization denial (rate limits handled above)
+        if exc.detail.get("category") == "POWERSHELL_REPORTED_FIXED_CODE":
+            guard = native.get("native_guard_failure", {})
+            aftercare = native.get("aftercare_diagnostic", {})
+            if not (guard.get("failed_checks") == ["AFTERCARE_READY"]
+                    and "UNKNOWN" in aftercare.values()
+                    and all(v in ("READY", "UNKNOWN", "RESTART_WAIT", "HEARTBEAT_WAIT",
+                                  "RESTART_EVIDENCE_EXPIRED", "HEARTBEAT_HOLD") for v in aftercare.values())):
+                return None  # an actual failed guard, not merely an unknown exception
+        return now + timedelta(seconds=(5, 15, 30, 60, 120)[min(attempt, 4)])
 
     def authorize(*, bootstrap=False):
         nonlocal deadline, approval_sha, aftercare_recheck_pending
@@ -3044,7 +3076,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 work_progress["ack_cycle_completed_at_utc"] = stamp
                 work_progress["ack_batch_verified_at_utc"] = stamp
 
-    def publish(status, cycle_status=None, failure_site=None, failure_detail=None):
+    def publish(status, cycle_status=None, failure_site=None, failure_detail=None, *, retry_not_before=None):
         operating_level = {
             "HEALTHY": 1,
             "STARTING_UNVERIFIED": 3,
@@ -3059,8 +3091,17 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         }.get(status)
         if operating_level == 1 and cycle_status == "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL":
             operating_level = 2
-        _replace_json(heartbeat, {
+        if unbounded and failure_detail is not None and status in (
+                "STARTING_UNVERIFIED", "DEGRADED_SCANNER_INPUT", "DEGRADED_FOLLOWUP_SOURCE",
+                "DEGRADED_CLOUD_READ", "DEGRADED_CLOUD_ACK", "DEGRADED_AUTHORITY_READ"):
+            note_maintenance(cycle_status, failure_detail.get("reported_code",
+                             failure_detail.get("failure_class", failure_detail.get("category", "UNVERIFIED"))))
+        wait = retry_not_before or (owner_retry_at if status == "DEGRADED_AUTHORITY_READ" else None)
+        payload = {
             "operating_level": operating_level,
+            **({"maintenance_events": list(maintenance_events.values())} if maintenance_events else {}),
+            # A bounded, actively refreshed retry wait is not core health.
+            **({"recovery_retry_at_utc": wait.isoformat()} if wait is not None else {}),
             **({"work_progress": dict(work_progress)} if work_progress else {}),
             **({"failure_site": failure_site} if failure_site is not None else {}),
             **({"failure_detail": failure_detail} if failure_detail is not None else {}),
@@ -3080,7 +3121,15 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                if parameter_selection is not None else {}),
             "paper_economics": dict(economics_status),
             "paper_only": True, "orders": False, "real_money_actions": False,
-        })
+        }
+        try:
+            _replace_json(heartbeat, payload)
+        except Exception as exc:
+            if not unbounded or status in ("STOPPED_BY_OPERATOR", "HOLD", "EXPIRED"):
+                raise
+            # Status publication is not execution authority. Preserve the
+            # supervisor's independent stale-heartbeat/recovery checks.
+            note_maintenance("HEARTBEAT_PUBLICATION", _writer_exception_identity(exc)[0])
 
     def persist_readback_failure(exc, retry_at=None, *, terminal_detail=None, recovery_detail=None):
         # Bounded local evidence, never authority or an input to a later phase.
@@ -3173,6 +3222,19 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     observed_approval_sha = hashlib.sha256(approval_path.read_bytes()).hexdigest()
             except Exception:
                 pass
+        if unbounded:
+            try:
+                previous = _bounded_release_json(heartbeat)
+                if (previous.get("series_id") == series_id
+                        and previous.get("release_repo_sha") == spec["repo_sha"]):
+                    for row in previous.get("maintenance_events", [])[:16]:
+                        if (isinstance(row, dict) and set(row) == {"code", "category", "observations"}
+                                and all(isinstance(row[k], str) and re.fullmatch(r"[A-Z0-9_]{1,100}", row[k])
+                                        for k in ("code", "category"))
+                                and type(row["observations"]) is int and 0 <= row["observations"] <= 1_000_000):
+                            maintenance_events[(row["code"], row["category"])] = dict(row)
+            except Exception:
+                pass  # Existing diagnostic data is not a startup dependency.
         bootstrap_attempt = 0
         while True:
             try:
@@ -3186,14 +3248,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 now = _originalhost_wall_clock_utc()
                 retry_at = None
                 if isinstance(exc, _OriginalhostReadbackHold):
-                    if exc.detail["category"] in (
-                            "POWERSHELL_TIMEOUT", "POWERSHELL_EXECUTION_ERROR",
-                            "POWERSHELL_OUTPUT_DECODING_ERROR", "POWERSHELL_REPORT_SIZE_HOLD",
-                            "POWERSHELL_REPORT_JSON_HOLD", "POWERSHELL_REPORT_OBJECT_HOLD"):
-                        retry_at = now + timedelta(seconds=(5, 15, 30, 60, 120)[bootstrap_attempt])
-                    else:
-                        retry_at = (_owner_http_retry_at(exc, now, bootstrap_attempt)
-                                    or _native_guard_retry_at(exc, now, bootstrap_attempt))
+                    retry_at = (_owner_http_retry_at(exc, now, bootstrap_attempt)
+                                or _native_guard_retry_at(exc, now, bootstrap_attempt)
+                                or unverified_read_retry_at(exc, now, bootstrap_attempt))
                 elif not isinstance(exc, (PaperRuntimeLeaseExpired, CloudReleaseGuardError)):
                     # Unexpected technical exception: no effects; retry the
                     # entire original authenticated read, never cached authority.
@@ -3207,7 +3264,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     raise
                 site, detail = recovery_observation(exc, "BOOTSTRAP_AUTHORITY_UNAVAILABLE")
                 try:
-                    publish("STARTING_UNVERIFIED", "WAITING_FOR_BOOTSTRAP_AUTHORITY", site, detail)
+                    publish("STARTING_UNVERIFIED", "WAITING_FOR_BOOTSTRAP_AUTHORITY", site, detail,
+                            retry_not_before=retry_at)
                     persist_readback_failure(exc, retry_at, recovery_detail=detail)
                 except Exception:
                     pass  # Supervisor independently detects missing/stale evidence.
@@ -3215,7 +3273,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     pause(retry_at)
                     if _originalhost_wall_clock_utc() < retry_at:
                         try:
-                            publish("STARTING_UNVERIFIED", "WAITING_FOR_BOOTSTRAP_AUTHORITY", site, detail)
+                            publish("STARTING_UNVERIFIED", "WAITING_FOR_BOOTSTRAP_AUTHORITY", site, detail,
+                            retry_not_before=retry_at)
                         except Exception:
                             pass
                 bootstrap_attempt = min(bootstrap_attempt + 1, 4)
@@ -3223,8 +3282,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         # Offline fixtures without the signed economics source retain the
         # independent original-directory reader.
         if unbounded and globals().get("_PAPER_ECONOMICS_SOURCES"):
-            from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import enable_original_capture_catalog
-            enable_original_capture_catalog(capture_dir)
+            # Capture catalog construction is optional and retried by the
+            # existing economics worker, not a prerequisite for operation.
             # Mistral may be unavailable exactly when the writer restarts
             # after an interrupted retention. Never assume that all historical
             # originals are local; use the existing optional verifier to warm
@@ -3595,18 +3654,19 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     _check_runtime_deadline(deadline)
                     if isinstance(exc, CloudReleaseClockDeferred):
                         publish("DEGRADED_CLOUD_READ", "WAITING_FOR_FRESH_ACTIVE_PAPER_SERIES",
-                                failure_detail=exc.detail)
+                                failure_detail=exc.detail, retry_not_before=_originalhost_wall_clock_utc() + timedelta(seconds=30))
                     else:
                         transport = cloud_transport_exception_detail(exc)
                         publish("DEGRADED_CLOUD_READ", "WAITING_FOR_FRESH_ACTIVE_PAPER_SERIES",
                                 failure_detail=({"transport_exception": transport}
-                                                if transport is not None else None))
+                                                if transport is not None else None),
+                                retry_not_before=_originalhost_wall_clock_utc() + timedelta(seconds=30))
                 except TransientCloudReceiptAckUnavailable as exc:
                     _check_runtime_deadline(deadline)
                     original = exc.__cause__ or exc
                     site, detail = recovery_observation(original, "ACK_OUTCOME_UNCONFIRMED")
                     publish("DEGRADED_CLOUD_ACK", "WAITING_TO_RECONCILE_PAPER_RECEIPTS",
-                            site, detail)
+                            site, detail, retry_not_before=_originalhost_wall_clock_utc() + timedelta(seconds=30))
                     persist_readback_failure(exc, recovery_detail=detail)
                 except _OriginalhostReadbackHold as exc:
                     _check_runtime_deadline(deadline)
@@ -3614,8 +3674,13 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     aftercare_retry_at = _aftercare_guard_retry_at(exc, now, aftercare_retry_attempt)
                     if aftercare_retry_at is None and aftercare_recheck_pending:
                         # Keep the SAME strict fresh-aftercare readback.
-                        aftercare_retry_at = _combined_aftercare_read_retry_at(
+                        aftercare_retry_at = (_combined_aftercare_read_retry_at(
                             exc, now, aftercare_retry_attempt)
+                            or unverified_read_retry_at(exc, now, aftercare_retry_attempt))
+                    if (aftercare_retry_at is None and unbounded
+                            and getattr(exc, "native_diagnostics", {}).get("native_guard_failure", {})
+                                .get("failed_checks") == ["AFTERCARE_READY"]):
+                        aftercare_retry_at = unverified_read_retry_at(exc, now, aftercare_retry_attempt)
                     if aftercare_retry_at is not None:
                         aftercare_retry_attempt += 1
                         aftercare_recheck_pending = True
@@ -3665,13 +3730,16 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     owner_retry_at = _owner_http_retry_at(
                         exc, _originalhost_wall_clock_utc(), owner_retry_attempt, jitter_seconds=jitter)
                     if owner_retry_at is None:
-                        raise
+                        owner_retry_at = unverified_read_retry_at(exc, now, owner_retry_attempt)
+                        if owner_retry_at is None:
+                            raise
+                        owner_wait_cycle = "WAITING_TO_RECHECK_HOST_READBACK"
+                    else:
+                        http = exc.native_diagnostics["owner_http_failure"]
+                        owner_wait_cycle = (
+                            "WAITING_FOR_OWNER_RATE_LIMIT_RESET"
+                            if http["status"] in (403, 429) else "WAITING_FOR_OWNER_READ_RECOVERY")
                     owner_retry_attempt = min(4, owner_retry_attempt + 1)
-                    http = exc.native_diagnostics["owner_http_failure"]
-                    owner_wait_cycle = (
-                        "WAITING_FOR_OWNER_RATE_LIMIT_RESET"
-                        if http["status"] in (403, 429) else "WAITING_FOR_OWNER_READ_RECOVERY"
-                    )
                     owner_wait_detail = exc.detail
                     persist_readback_failure(exc, owner_retry_at)
                     publish("DEGRADED_AUTHORITY_READ", owner_wait_cycle,
@@ -3693,7 +3761,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     retry_at = now + timedelta(seconds=(5, 15, 30)[min(reconcile_attempt, 2)])
                     reconcile_attempt = min(2, reconcile_attempt + 1)
                     publish("DEGRADED_FOLLOWUP_SOURCE", "WAITING_FOR_ORIGINAL_STATE_RECONCILIATION",
-                            site, detail)
+                            site, detail, retry_not_before=retry_at)
                     persist_readback_failure(exc, retry_at, recovery_detail=detail)
                     pause(retry_at)
                     continue

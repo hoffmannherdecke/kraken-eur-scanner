@@ -306,6 +306,16 @@ function Get-V3PaperStallReason($Heartbeat,$Info,[datetimeoffset]$Now) {
  if($at -gt $Now){return}
  if($at -lt $last){return 'NO_CURRENT_PROCESS_HEARTBEAT'}
  if(($Now-$at).TotalSeconds -ge 900){return 'HEARTBEAT_STALLED'}
+ # A currently observed, bounded recovery wait is not a frozen writer.
+ # Reassess after its deadline plus one bounded authenticated read. Never
+ # credit it as an authorized cycle or accept it in lieu of a stale heartbeat.
+ $retry=$Heartbeat.PSObject.Properties['recovery_retry_at_utc']
+ if($retry -and $retry.Value -and ($Now-$at).TotalSeconds -le 180 -and
+    [string]$Heartbeat.status -cin @('STARTING_UNVERIFIED','DEGRADED_AUTHORITY_READ','DEGRADED_CLOUD_READ','DEGRADED_CLOUD_ACK','DEGRADED_FOLLOWUP_SOURCE')){
+  $retryAt=[datetimeoffset]::MinValue
+  if([datetimeoffset]::TryParse([string]$retry.Value,[ref]$retryAt) -and
+     ($retryAt-$at).TotalSeconds -le 86400 -and ($Now-$retryAt).TotalSeconds -le 180){return}
+ }
  $latest=$last
  $progress=$Heartbeat.PSObject.Properties['work_progress']
  if($progress -and $null -ne $progress.Value){
