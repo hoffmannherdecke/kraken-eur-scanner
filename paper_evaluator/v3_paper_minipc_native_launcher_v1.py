@@ -3113,19 +3113,28 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         writer_started_at = _originalhost_wall_clock_utc()
         # Authentication precedes a status write. A previous process cannot
         # keep publishing once this process holds the same lifetime lock.
-        # A timed-out read-only child has not granted startup authority.
-        # Retry only that explicit transient condition under the lifetime lock.
+        # Temporary read-only failures have not granted startup authority.
+        # Retry the same evidenced transient classes under the lifetime lock.
         bootstrap_attempt = 0
         while True:
             try:
                 authorize(bootstrap=True)
                 break
             except _OriginalhostReadbackHold as exc:
-                if not unbounded or exc.detail["category"] not in (
-                        "POWERSHELL_TIMEOUT", "POWERSHELL_EXECUTION_ERROR", "POWERSHELL_OUTPUT_DECODING_ERROR"):
+                if not unbounded:
                     raise
-                time.sleep((5, 15, 30, 60, 120)[min(bootstrap_attempt, 4)])
-                bootstrap_attempt += 1
+                now = _originalhost_wall_clock_utc()
+                if exc.detail["category"] in (
+                        "POWERSHELL_TIMEOUT", "POWERSHELL_EXECUTION_ERROR", "POWERSHELL_OUTPUT_DECODING_ERROR"):
+                    retry_at = now + timedelta(seconds=(5, 15, 30, 60, 120)[min(bootstrap_attempt, 4)])
+                else:
+                    retry_at = (_owner_http_retry_at(exc, now, bootstrap_attempt)
+                                or _native_guard_retry_at(exc, now, bootstrap_attempt))
+                if retry_at is None:
+                    raise
+                while _originalhost_wall_clock_utc() < retry_at:
+                    pause(retry_at)
+                bootstrap_attempt = min(bootstrap_attempt + 1, 4)
         # Only authenticated native repeated operation enables the catalog.
         # Offline fixtures without the signed economics source retain the
         # independent original-directory reader.

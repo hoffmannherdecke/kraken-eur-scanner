@@ -435,13 +435,32 @@ function Test-V3PaperAutomaticStopPending([string]$State,$Context){
  }
  return $false
 }
-# Same durable operation-completion record used by the existing transition
-# selector. No Mistral, Notebook or new state is required for recovery.
-function Assert-V3PaperAutomaticTransitionComplete($Current,$Observation,[string]$ReleaseId,[string]$Commit,[string]$ApprovalSha,[string]$Series,[bool]$StopPending,[bool]$RollbackPending) {
- if($StopPending -or $RollbackPending -or $null -eq $Current -or $null -eq $Observation -or
+# Prefer the existing completion record. Its absence alone must not block
+# an already operated, exactly bound runtime with completed authority and ACK cycles.
+function Assert-V3PaperAutomaticTransitionComplete($Current,$Observation,[string]$ReleaseId,[string]$Commit,[string]$ApprovalSha,[string]$Series,[bool]$StopPending,[bool]$RollbackPending,$Context=$null,$Heartbeat=$null,[datetimeoffset]$Now=[datetimeoffset]::UtcNow) {
+ if($StopPending -or $RollbackPending -or $null -eq $Current -or
     [string]$Current.release_id -cne $ReleaseId -or [string]$Current.release_commit -cne $Commit -or
-    [string]$Current.request_leaf -cne 'PaperActivate.request.json' -or
-    [string]$Observation.kind -cne 'V3_ROUTINE_ORIGINALHOST_OPERATION_OBSERVATION_V1' -or
+    [string]$Current.request_leaf -cne 'PaperActivate.request.json'){
+  throw 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'
+ }
+ if($null -eq $Observation){
+  if($null -ne $Context -and $null -ne $Heartbeat -and
+     (Test-V3PaperHeartbeatBinding $Heartbeat $Context.plan $Commit $ApprovalSha $null) -and
+     ([string]$Heartbeat.status -ceq 'HEALTHY' -or [string]$Heartbeat.status -clike 'DEGRADED_*') -and
+     $Heartbeat.PSObject.Properties['work_progress'] -and $null -ne $Heartbeat.work_progress -and
+     $Heartbeat.work_progress.PSObject.Properties['authorized_cycle_completed_at_utc'] -and
+     $Heartbeat.work_progress.PSObject.Properties['ack_cycle_completed_at_utc'] -and
+     $null -ne $Heartbeat.work_progress.authorized_cycle_completed_at_utc -and
+     $null -ne $Heartbeat.work_progress.ack_cycle_completed_at_utc){
+   $at=[datetimeoffset]$Heartbeat.checked_at_utc
+   $authorized=[datetimeoffset]$Heartbeat.work_progress.authorized_cycle_completed_at_utc
+   $ack=[datetimeoffset]$Heartbeat.work_progress.ack_cycle_completed_at_utc
+   if($at -le $Now -and $authorized -ge $Context.authorization.not_before -and $authorized -le $at -and
+      $ack -ge $Context.authorization.not_before -and $ack -le $at){return}
+  }
+  throw 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'
+ }
+ if([string]$Observation.kind -cne 'V3_ROUTINE_ORIGINALHOST_OPERATION_OBSERVATION_V1' -or
     [string]$Observation.release_id -cne $ReleaseId -or [string]$Observation.release_commit -cne $Commit -or
     [string]$Observation.series_id -cne $Series -or
     [string]$Observation.status -cne 'NATIVE_START_AND_CURRENT_HEARTBEAT_OBSERVED' -or
@@ -539,12 +558,13 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
    $local=Join-Path (Split-Path $state -Parent) ('Staging\V3Routine-'+[string]$auth.claims.release_id)
    $observationPath=Join-Path $local 'operation-observation.json'
    $observation=$null
-   if(Test-Path -LiteralPath $observationPath -PathType Leaf){
+   if(Test-Path -LiteralPath $observationPath -ErrorAction Stop){
     $observation=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $observationPath)
+    if($null -eq $observation){throw 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'}
    }
    Assert-V3PaperAutomaticTransitionComplete $current $observation ([string]$auth.claims.release_id) $commit $auth.approval_sha256 ([string]$plan.series_id) `
     (Test-V3PaperAutomaticStopPending $state $ctx) `
-    (Test-Path -LiteralPath ((Get-V3PaperStateBase $auth.claims.release_id)+'.rollback.attempted.json'))
+    (Test-Path -LiteralPath ((Get-V3PaperStateBase $auth.claims.release_id)+'.rollback.attempted.json')) $ctx $heartbeat ([datetimeoffset]::UtcNow)
    $recovery=Get-V3PaperAutomaticExitClass $heartbeat $info $ctx ([datetimeoffset]::UtcNow) $heartbeatRaw $errorRaw
   }else{
    $recovery=Assert-V3PaperRoutinePriorHealth $heartbeat $info $ctx ([datetimeoffset]::UtcNow) $heartbeatRaw $errorRaw
