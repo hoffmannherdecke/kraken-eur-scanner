@@ -9,12 +9,16 @@ export function appNativePositionAccounting(rows,series,at){
  const nonnegative=v=>number(v)&&v>=0;
  const same=(x,y)=>number(x)&&number(y)&&Math.abs(x-y)<=Math.max(1e-9,1e-8*Math.max(Math.abs(x),Math.abs(y)));
  const date=v=>typeof v==='string'?Date.parse(v):NaN;
- const t=date(at),maxAge=150000;
+ const t=date(at),maxAge=150000,maxHostAge=180000,maxConfirmedAge=maxAge+2*maxHostAge;
  if(!Array.isArray(rows)||!Array.isArray(series)||series.length!==1||series[0]?.status!=='active'||!/^PAPER-V3-\d{8}T\d{6}Z$/.test(series[0]?.series_id||'')||!Number.isFinite(t))return null;
  const matches=rows.filter(r=>r?.node_id==='MINI-PC');
  if(matches.length!==1)return null;
  const host=matches[0],e=host.position_accounting,hostAt=date(host.observed_at),obs=date(e?.observed_at),sid=series[0].series_id;
- if(!object(e)||e.verified!==true||e.source!=='LOCAL_ORIGINAL_JOURNAL'||e.series_id!==sid||!Number.isFinite(hostAt)||!Number.isFinite(obs)||obs>hostAt||hostAt>t||t-obs>maxAge)return null;
+ if(!object(e)||e.verified!==true||e.source!=='LOCAL_ORIGINAL_JOURNAL'||e.series_id!==sid||!Number.isFinite(hostAt)||!Number.isFinite(obs)||obs>hostAt||hostAt>t||t-obs>maxConfirmedAge)return null;
+ const check=host.accounting_check?.detail,carried=check==='ACCOUNTING_PROJECT_REPORT_AFTER_HEARTBEAT';
+ const historical=carried||t-obs>maxAge;
+ // A genuine observation was fresh at its original host check; only the transport delay is tolerated.
+ if(!carried&&hostAt-obs>maxAge||historical&&(t-hostAt>maxHostAge||!['ACCOUNTING_VERIFIED','ACCOUNTING_PROJECT_REPORT_AFTER_HEARTBEAT'].includes(check)))return null;
  const a=e.accounting;
  if(!object(a)||a.kind!=='V3_PAPER_POSITION_ACCOUNTING_V1'||a.complete!==true||a.paper_only!==true||a.real_money_actions!==false||a.ledger_scope!=='LOCAL_ORIGINAL_JOURNAL'||a.cloud_inventory_verified!==false||a.cloud_trade_ack_complete!==true||!object(a.positions))return null;
  if(![a.total_buy_cost_eur,a.open_cost_eur,a.cash_released_eur].every(nonnegative)||!number(a.realized_net_pnl_eur))return null;
@@ -65,5 +69,5 @@ export function appNativePositionAccounting(rows,series,at){
    }else if((h.coverage===undefined||h.coverage==='SERIES_START')&&first===started)history={verified:true,complete:true,series_id:sid,points};
   }
  }
- return {verified:true,source:'LOCAL_ORIGINAL_JOURNAL',series_id:sid,read_at:at,observed_at:e.observed_at,accounting,execution_costs,history};
+ return {verified:true,source:'LOCAL_ORIGINAL_JOURNAL',series_id:sid,read_at:at,observed_at:e.observed_at,accounting,execution_costs,history,...(historical?{freshness:'LAST_CONFIRMED',host_observed_at:host.observed_at}:{})};
 }

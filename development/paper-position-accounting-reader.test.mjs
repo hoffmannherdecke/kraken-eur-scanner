@@ -15,3 +15,19 @@ test('only actual ordered history from exact series start is projected',()=>{con
 test('empty native inventory remains a verified zero only when all totals reconcile',()=>{const h=input(),a=h[0].position_accounting.accounting;Object.assign(a,{positions:{},open_cost_eur:0,total_buy_cost_eur:0,realized_net_pnl_eur:0,cash_released_eur:0,available_cash_eur:800,spendable_cash_eur:800});assert.equal(project(h,series,at).accounting.total_buy_cost_eur,0);});
 
 test('shared adjustable budget is preserved without inventing opening capital',()=>{const h=input(),a=h[0].position_accounting.accounting;Object.assign(a,{initial_budget_eur:null,configured_paper_budget_eur:800,paper_budget:{kind:'PAPER_APP_BUDGET_V1',series_id:sid,read_at:obs,currency:'EUR',amount_eur:800,source:'OWNER_CONFIGURED_PAPER',real_money:false}});const p=project(h,series,at);assert.equal(p.accounting.initial_budget_eur,null);assert.equal(p.accounting.configured_paper_budget_eur,800);assert.equal(p.accounting.available_cash_eur,749.1);for(const patch of [{series_id:'OTHER'},{read_at:'1999-12-31T23:59:00Z'},{amount_eur:801},{real_money:true}]){const old=a.paper_budget;a.paper_budget={...old,...patch};assert.equal(project(h,series,at),null);a.paper_budget=old;}a.available_cash_eur=750;assert.equal(project(h,series,at),null);});
+
+test('valid original at host observation remains historical during normal transport delay',()=>{
+ const h=input();h[0].observed_at='2000-01-01T00:02:30Z';h[0].accounting_check={detail:'ACCOUNTING_VERIFIED'};
+ const r=project(h,series,'2000-01-01T00:04:42Z');
+ assert.equal(r.freshness,'LAST_CONFIRMED');assert.equal(r.observed_at,obs);assert.equal(r.host_observed_at,h[0].observed_at);assert.equal(r.accounting.available_cash_eur,749.1);
+ assert.equal(project(h,series,'2000-01-01T00:05:31Z'),null);
+ h[0].position_accounting.accounting.cloud_trade_ack_complete=false;assert.equal(project(h,series,'2000-01-01T00:04:42Z'),null);
+});
+test('retained gap snapshot is never fresh, even below 150 seconds; hard expiry and bad input',()=>{
+ const h=input();h[0].observed_at='2000-01-01T00:02:00Z';h[0].accounting_check={detail:'ACCOUNTING_PROJECT_REPORT_AFTER_HEARTBEAT'};
+ assert.equal(project(h,series,'2000-01-01T00:02:01Z').freshness,'LAST_CONFIRMED');
+ h[0].observed_at='2000-01-01T00:08:00Z';
+ assert.equal(project(h,series,'2000-01-01T00:09:30Z').freshness,'LAST_CONFIRMED');
+ assert.equal(project(h,series,'2000-01-01T00:09:30.001Z'),null);
+ h[0].accounting_check.detail='ACCOUNTING_PROJECT_REPORT_CONFLICTS';assert.equal(project(h,series,'2000-01-01T00:08:01Z'),null);
+});

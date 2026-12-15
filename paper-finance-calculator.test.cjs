@@ -54,7 +54,7 @@ test('invalid purchase remainder stays unknown',()=>{for(const x of [null,undefi
 test('no canonical adapter means all position results remain unknown',()=>{const s=snapshot();s.ledger=base().ledger;s.valuation=base().valuation;s.paper_positions={verified:true};assert.ok(Object.values(ui.paperFinancePositionView(s,true)).every(x=>x===null));const view=ui.paperFinanceSummary(s,true,purchases);const cells=flatten(view).filter(x=>x.className==='paper-finance-unknown-item');assert.equal(cells.length,11);assert.ok(cells.slice(1).every(x=>x.children[1].txt===unknownText));});
 test('stale Cloud snapshot cannot produce current positions',()=>{assert.equal(ui.paperFinancePositionView(snapshot(),false),null);assert.ok(uiText(snapshot(),false).some(t=>t.includes('nicht aktuell')));});
 test('existing purchase display survives missing budget',()=>{const s=snapshot();delete s.paper_budget;const t=uiText(s);assert.ok(t.some(v=>v.includes('251,50')));assert.ok(t.includes('Budgetkonfiguration fehlt oder ist ungültig'));});
-test('production loads calculator before trade view and never test file',()=>{const a=htmlSource.indexOf('src="./paper-finance-calculator.js?v=0.18.32"'),b=htmlSource.indexOf('src="./trade-view.js?v=0.18.32"');assert.ok(a>=0&&b>a);assert.ok(htmlSource.includes('Version 0.18.32'));assert.ok(!/<script[^>]+(?:test\.cjs|fixture)/i.test(htmlSource));});
+test('production loads calculator before trade view and never test file',()=>{const a=htmlSource.indexOf('src="./paper-finance-calculator.js?v=0.18.33"'),b=htmlSource.indexOf('src="./trade-view.js?v=0.18.33"');assert.ok(a>=0&&b>a);assert.ok(htmlSource.includes('Version 0.18.33'));assert.ok(!/<script[^>]+(?:test\.cjs|fixture)/i.test(htmlSource));});
 
 const {paperEntryMark}=require('./paper-finance-calculator.js');
 const quoteAt=new Date(100000).toISOString(),entry={pair:'TEST/EUR',qty:100,ask_eur:.5,fee_eur:.3},bid={pair:'TEST/EUR',available:true,bid:.55};
@@ -353,4 +353,21 @@ test('overview tile preserves time and distinguishes gap, stale, invalid and los
  assert.ok(t.some(x=>x.includes('Veraltet'))&&t.includes('Letzter Netto-Positionswert'));
  const bad=nativeTransport();bad.paper_position_accounting.accounting.cloud_trade_ack_complete=false;
  assert.ok(texts(ui.paperFinanceOverview(bad,true,null,11000)).includes('Bestand nicht belegt'));
+});
+
+test('cold start displays retained original without pretending current inventory or quotes',()=>{
+ const s=nativeTransport(),e=s.paper_position_accounting,a=e.accounting;
+ s.read_at=new Date(231500).toISOString();s.paper_budget.read_at=s.read_at;e.read_at=s.read_at;
+ e.host_observed_at=new Date(95000).toISOString();e.freshness='LAST_CONFIRMED';
+ s.hosts=[{node_id:'MINI-PC',observed_at:e.host_observed_at}];
+ assert.equal(fullFinance(s,nativeCache(),231500),null);
+ let t=texts(ui.paperFinanceSummary(s,true,purchases,nativeCache(),231500));
+ assert.ok(t.some(x=>x.includes('Veraltet')));assert.ok(t.includes('Portfolio · Zuletzt bestätigte offene Positionen (1)'));assert.ok(t.includes('Unrealisiertes Nettoergebnis: Nicht belegt'));assert.ok(!t.includes('Aktuelles Gesamtergebnis'));
+ ui.resetPaperFinanceCache();
+ Object.assign(a,{positions:{},open_cost_eur:0,total_buy_cost_eur:0,cash_released_eur:0,realized_net_pnl_eur:0,available_cash_eur:800,spendable_cash_eur:800});
+ t=texts(ui.paperFinanceSummary(s,true,purchases,null,231500));
+ assert.ok(t.includes('Portfolio · Zuletzt bestätigte offene Positionen (0)'));assert.ok(t.some(x=>x.includes('800,00')));
+ ui.resetPaperFinanceCache();e.freshness='UNKNOWN';
+ assert.ok(texts(ui.paperFinanceSummary(s,true,purchases,null,231500)).includes('Portfolio · Offene Positionen (nicht belegt)'));
+ e.freshness='LAST_CONFIRMED';assert.ok(texts(ui.paperFinanceSummary(s,true,purchases,null,276000)).includes('Portfolio · Offene Positionen (nicht belegt)'));
 });

@@ -129,6 +129,8 @@ function evaluatePaperFinanceSnapshot(snapshot, adapters, policy) {
 // host projection, not reconstruct it from the 180-day receipt list.
 // Missing, old, partial, foreign or unverified projections remain unavailable.
 const PAPER_FINANCE_LEDGER_AGE_MS=150000;
+const PAPER_FINANCE_HOST_DUE_MS=180000;
+const PAPER_FINANCE_LAST_CONFIRMED_AGE_MS=PAPER_FINANCE_LEDGER_AGE_MS+2*PAPER_FINANCE_HOST_DUE_MS;
 const PAPER_FINANCE_QUOTE_AGE_MS=90000;
 function paperNativeQuoteValuation(ledger,cache,costs,now,maxAge=PAPER_FINANCE_QUOTE_AGE_MS){
  if(!ledger?.verified||!Array.isArray(ledger.positions)||ledger.openCount!==ledger.positions.length||!Number.isFinite(now)||!Number.isFinite(maxAge)||maxAge<0)return null;
@@ -173,6 +175,7 @@ function paperFinanceSnapshotModel(snapshot,quoteCache,now=Date.now(),policy={})
  const s=snapshot?.series,readAt=Date.parse(snapshot?.read_at),e=snapshot?.paper_position_accounting;
  const ledgerAge=policy.maxLedgerAgeMs??PAPER_FINANCE_LEDGER_AGE_MS,quoteAge=policy.maxQuoteAgeMs??PAPER_FINANCE_QUOTE_AGE_MS;
  const observed=Date.parse(e?.observed_at);
+ if(e?.freshness!==undefined&&!(e.freshness==='LAST_CONFIRMED'&&policy.lastConfirmed===true))return null;
  if(!Array.isArray(s)||s.length!==1||s[0]?.status!=='active'||!Number.isFinite(now)||!Number.isFinite(ledgerAge)||ledgerAge<0||!Number.isFinite(quoteAge)||quoteAge<0||!Number.isFinite(readAt)||readAt>now||now-readAt>ledgerAge||!e||e.verified!==true||e.source!=='LOCAL_ORIGINAL_JOURNAL'||e.series_id!==s[0].series_id||e.read_at!==snapshot.read_at||!Number.isFinite(observed)||observed>readAt||now-observed>ledgerAge)return null;
  const ledger=nativePaperAccountingLedger(e.accounting,{verified:true,seriesId:e.series_id,observedAtMs:observed});
  if(!ledger)return null;
@@ -184,6 +187,16 @@ function paperFinanceSnapshotModel(snapshot,quoteCache,now=Date.now(),policy={})
  const total=outcome!==null&&result.available!==null&&Number.isSafeInteger(budget+outcome)&&netValue!==null&&Math.abs((result.available+netValue)-(budget+outcome))<=2?budget+outcome:null;
  const unrealizedPct=Number.isSafeInteger(result.unrealized)&&result.bound>0?result.unrealized/result.bound*100:null;
  return {ledger,result,budget,netValue,unrealizedPct,outcome,total,spendable:result.available!==null?ledger.nativeSpendable:null,observedAt:e.observed_at,quoteAt:valuation&&ledger.openCount?quoteCache.at:null,marks:valuation?.marks??[],history:paperFinanceHistoryPoints(snapshot,e,readAt)};
+}
+
+// Read last-confirmed evidence on a cold start, never as current holdings.
+function paperFinanceLastConfirmedModel(snapshot,now){
+ const e=snapshot?.paper_position_accounting,readAt=Date.parse(snapshot?.read_at),hostAt=Date.parse(e?.host_observed_at),obs=Date.parse(e?.observed_at);
+ if(e?.freshness!=='LAST_CONFIRMED'||![now,readAt,hostAt,obs].every(Number.isFinite)||obs>hostAt||hostAt>readAt||readAt>now||now-hostAt>PAPER_FINANCE_HOST_DUE_MS||now-readAt>PAPER_FINANCE_LEDGER_AGE_MS||now-obs>PAPER_FINANCE_LAST_CONFIRMED_AGE_MS)return null;
+ const hosts=Array.isArray(snapshot.hosts)?snapshot.hosts.filter(h=>h?.node_id==='MINI-PC'):[];
+ if(hosts.length!==1||Date.parse(hosts[0].observed_at)!==hostAt)return null;
+ // Current quotes are not evidence of the value of historical open positions.
+ return paperFinanceSnapshotModel(snapshot,null,now,{lastConfirmed:true,maxLedgerAgeMs:PAPER_FINANCE_LAST_CONFIRMED_AGE_MS});
 }
 
 // Original purchase quantity only; not a current position or realized profit.
