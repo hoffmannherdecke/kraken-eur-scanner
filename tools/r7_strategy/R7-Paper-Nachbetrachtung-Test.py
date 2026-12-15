@@ -204,6 +204,39 @@ def main():
             native._read_verified_archived_originals = verified_reader
             native._ORIGINAL_INVENTORY_CACHE = prior_cache
             native.configure_original_inventory_archive(None)
+        # Test the very same production 512-MiB boundary with a scaled limit:
+        # exact fit, one byte over, no partial cache, local protection and recovery.
+        assert native.MAX_ARCHIVE_POSITION_CACHE_BYTES == 512 * 1024 * 1024
+        prior_limit = native.MAX_ARCHIVE_POSITION_CACHE_BYTES
+        prior_cache = native._ORIGINAL_INVENTORY_CACHE
+        try:
+            native._ORIGINAL_INVENTORY_CACHE = None
+            native.configure_original_inventory_archive(inventory_archive, defer_cache_miss=True)
+            snapshot = native.prepare_original_inventory_archive(inventory_archive)
+            used = sum(len(raw) + 128 for _, raw in snapshot)
+            assert native.original_inventory_cache_usage()["archive_position_cache_bytes"] == used
+            native.MAX_ARCHIVE_POSITION_CACHE_BYTES = used
+            native._ORIGINAL_INVENTORY_CACHE = None
+            assert native.prepare_original_inventory_archive(inventory_archive) == snapshot
+            native.MAX_ARCHIVE_POSITION_CACHE_BYTES = used - 1
+            native._ORIGINAL_INVENTORY_CACHE = None
+            try:
+                native.prepare_original_inventory_archive(inventory_archive)
+            except native.ArchivePositionCacheCapacityDeferred:
+                pass
+            else:
+                raise AssertionError("Over-capacity cache published")
+            assert native._ORIGINAL_INVENTORY_CACHE is None
+            cold = native.position_inventory(source[0], series, source[1])
+            assert cold["positions"] == baseline["positions"]
+            assert cold["original_history_available"] is False
+            native.MAX_ARCHIVE_POSITION_CACHE_BYTES = prior_limit
+            assert native.prepare_original_inventory_archive(inventory_archive) == snapshot
+            assert native.position_inventory(source[0], series, source[1]) == baseline
+        finally:
+            native.MAX_ARCHIVE_POSITION_CACHE_BYTES = prior_limit
+            native._ORIGINAL_INVENTORY_CACHE = prior_cache
+            native.configure_original_inventory_archive(None)
         delta_capture_item = json.loads(next(source[2].glob("*.json")).read_bytes())
         delta_capture_item["captured_at_utc"] = (
             hook["components"]("R7-Paper-Beobachtung.py")["instant"](
@@ -535,6 +568,42 @@ def main():
         finally:
             namespace["publish_report"] = publish
         assert before_failed_retention == {name:path.read_bytes() for name,path in hook["_original_files"](*source).items()}
+        # Both existing native archive warmups must use the exact same
+        # background checkpoint; abort at either before any local retirement.
+        hook["archive_original_inventory"](*source, failed_retention_archive)
+        original_prepare = native.prepare_original_inventory_archive
+        original_fold = native.position_inventory
+        checkpoint = lambda: None
+        original_checkpoint = namespace["_background_checkpoint"]
+        try:
+            namespace["_background_checkpoint"] = checkpoint
+            for fail_at in (1, 2):
+                warm_calls = []
+                def interrupt_warm(directory, **kwargs):
+                    assert kwargs["checkpoint"] is checkpoint
+                    warm_calls.append(directory)
+                    if len(warm_calls) == fail_at:
+                        raise MemoryError("simulated background resource pressure")
+                    return original_prepare(directory, **kwargs)
+                def checked_fold(*args, **kwargs):
+                    assert kwargs["checkpoint"] is checkpoint
+                    return original_fold(*args, **kwargs)
+                native.prepare_original_inventory_archive = interrupt_warm
+                native.position_inventory = checked_fold
+                try:
+                    hook["maintain_original_inventory"](native, *source, failed_retention_archive,
+                        now=start+timedelta(days=1000), retention_days=365)
+                except MemoryError:
+                    pass
+                else:
+                    raise AssertionError("Retirement continued after resource deferral")
+                assert len(warm_calls) == fail_at
+                assert before_failed_retention == {name:path.read_bytes() for name,path in hook["_original_files"](*source).items()}
+        finally:
+            namespace["_background_checkpoint"] = original_checkpoint
+            native.prepare_original_inventory_archive = original_prepare
+            native.position_inventory = original_fold
+            native.configure_original_inventory_archive(None)
         latest_local_replay = hook["evaluate_native_aftercare"](
             native, trial, manifest["runtime"], source[0], source[1], observed,
             source[2], root, 30)

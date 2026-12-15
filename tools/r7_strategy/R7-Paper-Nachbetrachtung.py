@@ -557,13 +557,13 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
     native.configure_original_inventory_archive(archive_dir if has_prior_archive else None,
                                                 defer_cache_miss=True)
     if has_prior_archive:
-        native.prepare_original_inventory_archive(archive_dir)
-    before = native.position_inventory(journal, series_id, ack_file)
+        native.prepare_original_inventory_archive(archive_dir, checkpoint=_background_checkpoint)
+    before = native.position_inventory(journal, series_id, ack_file, checkpoint=_background_checkpoint)
     manifest = archive_original_inventory(journal, ack_file, capture, archive_dir)
     # Only new immutable parts are fetched after a checkpoint; verified old
     # partitions are reused by the native per-part and snapshot caches.
     native.configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
-    native.prepare_original_inventory_archive(archive_dir)
+    native.prepare_original_inventory_archive(archive_dir, checkpoint=_background_checkpoint)
     # Complete isolated restore is the release condition for local retirement.
     try:
         original = _original_files(journal, ack_file, capture)
@@ -597,7 +597,7 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
                             or any(original[name].read_bytes() != recovered[name].read_bytes() for name in original)):
                         raise RuntimeError("retention restore differs from active originals")
                     native.configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
-                    if native.position_inventory(restored / "journal", series_id, restored / "ack.json") != before:
+                    if native.position_inventory(restored / "journal", series_id, restored / "ack.json", checkpoint=_background_checkpoint) != before:
                         raise RuntimeError("retention restore changes position inventory")
                 else:
                     if any(name not in recovered or recovered[name].read_bytes() != data
@@ -612,13 +612,14 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
         native.configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
         raise
     native.configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
-    archived_view = native.position_inventory(journal, series_id, ack_file)
+    archived_view = native.position_inventory(journal, series_id, ack_file, checkpoint=_background_checkpoint)
     if archived_view != before:
         raise RuntimeError("verified Mistral archive changes active position inventory")
 
     cutoff = now - timedelta(days=retention_days)
     removable_candidates = set()
     for candidate_id, rows in before["by"].items():
+        _background_checkpoint()
         ids = {native.event_id(row) for row in rows}
         last = max(native.clock(row["known_at_utc"]) for row in rows)
         if (candidate_id not in before["positions"]
@@ -661,7 +662,7 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
             active_ids.add(native.event_id(row))
         ack["acked"] = sorted(set(ack["acked"]) & active_ids)
         publish_report(ack_file, components("R7-Paper-Beobachtung.py")["encode"](ack))
-    final = native.position_inventory(journal, series_id, ack_file)
+    final = native.position_inventory(journal, series_id, ack_file, checkpoint=_background_checkpoint)
     if final != before:
         raise RuntimeError("local retirement changed the archive-backed position inventory")
     return {"status": "VERIFIED_ORIGINALS_RETIRED", "manifest": str(manifest),

@@ -2833,6 +2833,22 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
     warm_checkpoint = _background_checkpoint(delay=delay)
     disk_paths = [tempfile.gettempdir()]
     checkpoint = _background_checkpoint(disk_paths=disk_paths, delay=delay)
+
+    def defer_remaining_bulk(error):
+        # Resource pressure applies to the whole worker, not just its current
+        # component. Preserve the existing retry cadence and completed work.
+        if not isinstance(error, (_BackgroundResourceDeferred, MemoryError)):
+            return False
+        if run_economics and status is not None and status.get("status") != "COMPLETE":
+            status.update(status="UNAVAILABLE", failure_class=type(error).__name__)
+        if run_retention and retention_status is not None:
+            native_module = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
+            if native_module is not None:
+                retention_status.update(native_module.original_inventory_cache_usage())
+            retention_status.update(status="UNAVAILABLE", failure_class=type(error).__name__,
+                                    next_due_monotonic=time.monotonic() + 300)
+        return True
+
     if run_retention:
         try:
             native_module = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
@@ -2842,7 +2858,11 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
             disk_paths.append(archive_dir)
             if any(archive_dir.glob("R7-Originalbestand-*.json")):
                 native_module.prepare_original_inventory_archive(archive_dir, checkpoint=warm_checkpoint)
+                if retention_status is not None:
+                    retention_status.update(native_module.original_inventory_cache_usage())
         except Exception as error:
+            if defer_remaining_bulk(error):
+                return
             if retention_status is not None:
                 retention_status.update(status="UNAVAILABLE", failure_class=type(error).__name__)
     if run_economics:
@@ -2861,8 +2881,8 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
                 status.update(status="UNAVAILABLE", failure_class=type(error).__name__)
             # The catalog and economics are independent readers. Only an
             # actual resource gate should defer another bulk job immediately.
-            if isinstance(error, _BackgroundResourceDeferred):
-                run_economics = False
+            if defer_remaining_bulk(error):
+                return
     if run_economics:
         prefix = "tools/r7_strategy/"
         loaded = {}
@@ -2903,6 +2923,8 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
             if status is not None:
                 _, site = _writer_exception_identity(error)
                 status.update(status="UNAVAILABLE", failure_class=type(error).__name__, failure_site=site)
+            if defer_remaining_bulk(error):
+                return
         else:
             if status is not None:
                 status.update(status="COMPLETE", last_success_at_utc=_originalhost_wall_clock_utc().isoformat(), failure_class=None, failure_site=None)
@@ -2915,14 +2937,17 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
                 sources=sources, params=params, state=state, native=native_module,
                 series_id=spec["series_id"], checkpoint=checkpoint)
             if retention_status is not None:
+                retention_status.update(native_module.original_inventory_cache_usage())
                 retention_status.update(status="COMPLETE", last_success_at_utc=
                     _originalhost_wall_clock_utc().isoformat(),
                     last_retired_files=result.get("retired_files", 0),
                     next_due_monotonic=time.monotonic() + 86400, failure_class=None)
         except Exception as error:
+            if defer_remaining_bulk(error):
+                return
             if retention_status is not None:
                 retention_status.update(status="UNAVAILABLE",
-                    next_due_monotonic=time.monotonic() + (300 if isinstance(error, _BackgroundResourceDeferred) else 3600),
+                    next_due_monotonic=time.monotonic() + 3600,
                     failure_class=type(error).__name__)
 
 
@@ -3020,6 +3045,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     series_id = spec["series_id"]
     series_started = datetime.strptime(series_id, "PAPER-V3-%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
     checked = {}
+    intake_cycles_since_followup = 0
     attempted = set()
     next_retry = None
     economics_worker = None
@@ -3212,6 +3238,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 "position_parameter_update_sha256": parameter_selection["update_sha256"]}
                if parameter_selection is not None else {}),
             "paper_economics": dict(economics_status),
+            "original_inventory_retention": {key: value for key, value in original_retention_status.items()
+                                             if key != "next_due_monotonic"},
             "paper_only": True, "orders": False, "real_money_actions": False,
         }
         try:
@@ -3658,9 +3686,13 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         optional_deferred = True
                         if scanner_ready and not position_restricted:
                             cycle_status = "POSITION_PRIORITY_FOLLOWUP_DEFERRED"
-                    # Preserve the next scanner/protection window after an
-                    # intake phase; research may run on an idle scanner cycle.
-                    followup_dispatched = bool((not unbounded or prepared is None) and pending and protection_ok and not optional_deferred
+                    # Prefer intake on busy cycles, but give WAIT/research one
+                    # opportunity after three intake cycles even in a sustained
+                    # backlog. The same quote/ACK/STOP gates remain in force.
+                    if prepared is not None:
+                        intake_cycles_since_followup += 1
+                    followup_dispatched = bool((not unbounded or prepared is None or
+                                                intake_cycles_since_followup >= 3) and pending and protection_ok and not optional_deferred
                                                and not stop_requested())
                     if followup_dispatched:
                         cid = min(pending, key=lambda item: (checked.get(item, 0), item))
@@ -3677,6 +3709,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             followup_dispatched = False
                     if followup_dispatched:
                         followup = run_phase("FOLLOWUP_6H24H72H", candidate)
+                        intake_cycles_since_followup = 0
                         ack_required_after_phase = True
                         status = str(followup.get("status", ""))
                         deferred = status == (
