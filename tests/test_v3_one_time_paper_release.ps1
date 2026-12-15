@@ -768,7 +768,7 @@ try{
   'reviewed_new_repo_sha','reviewed_new_bundle_sha256','reviewed_new_strategy_sha256')){$request[$key]='x'}
  $request.expected_old_candidate_count=2;$request.expected_old_trade_count=0
  $request.expected_old_last_trade_updated_at=$null
- $request.new_v3_config=@{attack="'; DROP TABLE public.paper_series; --";unicode='ÃƒÆ’Ã‚Â¼'}
+ $request.new_v3_config=@{attack="'; DROP TABLE public.paper_series; --";unicode=([string][char]0x00fc)}
  $sql=Get-V3PaperCasCallSql ([pscustomobject]$request)
  Need (-not $sql.Contains('DROP TABLE')) 'SQL_INJECTION'
  Need ($sql.Contains('NULL::timestamptz')) 'NULL_TYPED_TIMESTAMP_LOST'
