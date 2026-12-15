@@ -1309,7 +1309,7 @@ try{
  $t=$null;$e=$null
  $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'tools/v3-one-time-release.ps1'),[ref]$t,[ref]$e)
  Need ($e.Count -eq 0) 'ROUTINE_RESTART_PARSE_FAILURE'
- foreach($name in @('Get-V3PaperRoutineTaskInputs','Assert-V3PaperRoutinePriorHealth','Get-V3PaperAutomaticExitClass','Test-V3PaperAutomaticStopPending','Assert-V3PaperAutomaticTransitionComplete')){
+ foreach($name in @('Get-V3PaperRoutineTaskInputs','Assert-V3PaperRoutinePriorHealth','Get-V3PaperAutomaticExitClass','Test-V3PaperAutomaticStopPending','Get-V3PaperIdleRecoveryStopRequest','Assert-V3PaperAutomaticTransitionComplete')){
   $definition=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true))
   Need ($definition.Count -eq 1) 'ROUTINE_RESTART_FUNCTION_NOT_UNIQUE'
   . ([scriptblock]::Create($definition[0].Extent.Text))
@@ -1320,7 +1320,7 @@ try{
  $approval='d'*64
  $series='PAPER-V3-20261124T140152Z'
  $now=[datetimeoffset]::UtcNow
- $ctx=[pscustomobject]@{commit=$commit;plan=[pscustomobject]@{series_id=$series;bundle_sha256=$bundle;strategy_sha256=$strategy};
+ $ctx=[pscustomobject]@{commit=$commit;plan=[pscustomobject]@{series_id=$series;repo_sha=$commit;bundle_sha256=$bundle;strategy_sha256=$strategy};
   authorization=[pscustomobject]@{not_before=$now.AddDays(-2);approval_sha256=$approval}}
  $info=[pscustomobject]@{LastTaskResult=0;LastRunTime=$now.AddDays(-1)}
  $hb=[pscustomobject]@{kind='V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1';status='HEALTHY';operating_level=2;cycle_status='FOLLOWUP_DEFERRED_MODEL_NOT_FINAL';runtime_scope='V3_PAPER_RUNTIME_UNTIL_REVOKED';series_id=$series;
@@ -1388,7 +1388,15 @@ try{
  $waitHb=$stallHb|ConvertTo-Json -Depth 10|ConvertFrom-Json
  $waitHb.status='DEGRADED_AUTHORITY_READ'
  $waitHb|Add-Member -NotePropertyName recovery_retry_at_utc -NotePropertyValue $now.AddHours(1).ToString('o')
- Need (-not (Get-V3PaperStallReason $waitHb $info $now)) 'AUTO_ACTIVE_RETRY_NOT_FROZEN'
+ Need ((Get-V3PaperStallReason $waitHb $info $now) -ceq 'CORE_WORK_PROGRESS_STALLED') 'AUTO_RENEWED_RETRY_CANNOT_HIDE_STALL'
+ foreach($status in @('STARTING_UNVERIFIED','DEGRADED_CLOUD_READ','DEGRADED_CLOUD_ACK','DEGRADED_FOLLOWUP_SOURCE')){
+  $waitHb.status=$status
+  $waitHb.recovery_retry_at_utc=$now.AddSeconds(30).ToString('o')
+  Need ((Get-V3PaperStallReason $waitHb $info $now) -ceq 'CORE_WORK_PROGRESS_STALLED') 'AUTO_ANY_RETRY_WITHOUT_PROGRESS_STALLED'
+ }
+ $waitHb.work_progress.position_sweep_completed_at_utc=$now.AddMinutes(-2).ToString('o')
+ Need (-not (Get-V3PaperStallReason $waitHb $info $now)) 'AUTO_RECENT_PROTECTION_WORK_DURING_RETRY'
+ $waitHb.work_progress.position_sweep_completed_at_utc=$now.AddMinutes(-20).ToString('o')
  $waitHb.checked_at_utc=$now.AddMinutes(-20).ToString('o')
  Need ((Get-V3PaperStallReason $waitHb $info $now) -ceq 'HEARTBEAT_STALLED') 'AUTO_STALE_RETRY_NOT_EXEMPT'
  $waitHb.checked_at_utc=$now.AddSeconds(-10).ToString('o')
@@ -1443,7 +1451,7 @@ try{
    }
    function Get-ScheduledTask {
     param($TaskName,$TaskPath,$ErrorAction)
-    return [pscustomobject]@{State=if($fixture.stopped){'Ready'}else{'Running'};Actions=@([pscustomobject]@{Arguments=if($fixture.drift){'changed'}else{'exact'}})}
+    return [pscustomobject]@{TaskName=$task.TaskName;State=if($fixture.stopped){'Ready'}else{'Running'};Actions=@([pscustomobject]@{Arguments=if($fixture.drift){'changed'}else{'exact'}})}
    }
    function Get-ScheduledTaskInfo {return $info}
    function Test-V3PaperAutomaticStopPending {return $fixture.stopPending}
@@ -1463,6 +1471,38 @@ try{
    Need (-not $fixture.stopped -and $fixture.kill -eq 0) 'AUTO_STALL_NO_EFFECT_BEFORE_GUARDS'
    Stop-V3PaperStalledWriter $task $info $hb $ctx $state $raw
    Need ($fixture.stopped -and $fixture.kill -eq 2) 'AUTO_STALL_EXACT_PROCESS_TERMINATION_CONFIRMED'
+   # An explicit, original STOP may complete despite changing live retry
+   # heartbeats. No claim of ACK drain, no permission for automatic dispatch.
+   $fixture.stopped=$false;$fixture.kill=0;$fixture.stopPending=$true
+   $anchor=[pscustomobject]@{pid=123;worker_started_at_utc=$born.ToString('o');
+    last_run_utc=([datetimeoffset]$info.LastRunTime).ToString('o');requested_at_utc=$now.AddMinutes(-5).ToString('o')}
+   $req=Join-Path $state 'v3-paper-routine-stop-123.json'
+   $request=[ordered]@{kind='V3_PAPER_ROUTINE_STOP_REQUEST_V1';pid=123;series_id=$ctx.plan.series_id;
+    release_commit=$ctx.plan.repo_sha;runtime_approval_sha256=$approval;requested_at_utc=$anchor.requested_at_utc}
+   [IO.File]::WriteAllText($req,($request|ConvertTo-Json -Compress))
+   $request.runtime_approval_sha256='f'*64
+   [IO.File]::WriteAllText($req,($request|ConvertTo-Json -Compress))
+   Reject {Stop-V3PaperStalledWriter $task $info $waitHb $ctx $state $null $anchor $approval} 'V3_RECOVERY_STOP_REQUEST_HOLD'
+   $request.runtime_approval_sha256=$approval
+   $request.requested_at_utc=[datetimeoffset]::UtcNow.ToString('o')
+   [IO.File]::WriteAllText($req,($request|ConvertTo-Json -Compress))
+   Reject {Stop-V3PaperStalledWriter $task $info $waitHb $ctx $state $null $anchor $approval} 'V3_RECOVERY_STOP_REQUEST_HOLD'
+   $request.requested_at_utc=$anchor.requested_at_utc
+   [IO.File]::WriteAllText($req,($request|ConvertTo-Json -Compress))
+   Need (-not $fixture.stopped -and $fixture.kill -eq 0) 'RECOVERY_STOP_NO_EFFECT_BEFORE_EXACT_REQUEST'
+   $waitHb.pid=123
+   $recovered=Invoke-V3PaperControlledStop $task $info $waitHb $ctx.plan $approval $state $anchor (Get-V3PaperNativeWriterIdentity) $ctx
+   $confirmed=Assert-V3PaperRecoveryStopCompletion ([pscustomobject]@{State='Ready'}) $info $ctx.plan $approval $state $anchor
+   Need ($fixture.stopped -and $fixture.kill -eq 2 -and $recovered.status -ceq 'RECOVERY_STOP_PROCESS_ABSENT' -and
+    $recovered.journal_ack_drained -eq $false -and (Test-Path -LiteralPath $req)) 'RECOVERY_STOP_EXACT_ABSENCE_NO_FALSE_DRAIN'
+   $idle=Get-V3PaperIdleRecoveryStopRequest $state $ctx $info
+   Need ($idle.sha -ceq $recovered.stop_request_sha256 -and $confirmed.stop_request_sha256 -ceq $idle.sha) 'RECOVERY_STOP_PROCESS_FREE_RESUME_BOUND'
+   $request.series_id='wrong-series'
+   [IO.File]::WriteAllText($req,($request|ConvertTo-Json -Compress))
+   Reject {Get-V3PaperIdleRecoveryStopRequest $state $ctx $info} 'V3_ROUTINE_STOP_REQUEST_IDENTITY_HOLD'
+   $request.series_id=$ctx.plan.series_id
+   [IO.File]::WriteAllText($req,($request|ConvertTo-Json -Compress))
+   $fixture.stopPending=$false
    $fixture.stopped=$false;$fixture.kill=0;$fixture.waitFail=$true
    Reject {Stop-V3PaperStalledWriter $task $info $hb $ctx $state $raw} 'V3_AUTO_STALL_PROCESS_EXIT_UNCONFIRMED'
    $fixture.stopped=$false;$fixture.kill=0;$fixture.waitFail=$false;$fixture.single=$true
@@ -1504,7 +1544,7 @@ try{
      }
     }
    } 
-  }finally{Remove-Item -LiteralPath $hbPath -ErrorAction SilentlyContinue;Remove-Item -LiteralPath $state -ErrorAction SilentlyContinue}
+  }finally{Remove-Item -LiteralPath $hbPath -ErrorAction SilentlyContinue;Remove-Item -LiteralPath (Join-Path $state 'v3-paper-routine-stop-123.json') -ErrorAction SilentlyContinue;[IO.Directory]::Delete($state)}
  }
  Write-Output 'V3_PAPER_STALLED_WORKER_RECOVERY_OFFLINE_PASS'
 

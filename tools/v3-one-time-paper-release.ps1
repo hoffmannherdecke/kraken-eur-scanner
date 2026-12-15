@@ -301,21 +301,13 @@ function Get-V3PaperStallReason($Heartbeat,$Info,[datetimeoffset]$Now) {
  try{$last=[datetimeoffset]$Info.LastRunTime}catch{return}
  if($last -gt $Now -or ($Now-$last).TotalSeconds -lt 900){return}
  if($null -eq $Heartbeat){return 'NO_STARTUP_HEARTBEAT'}
- if([string]$Heartbeat.status -ceq 'STOPPED_BY_OPERATOR'){return}
  try{$at=[datetimeoffset]$Heartbeat.checked_at_utc}catch{return}
  if($at -gt $Now){return}
  if($at -lt $last){return 'NO_CURRENT_PROCESS_HEARTBEAT'}
+ if([string]$Heartbeat.status -ceq 'STOPPED_BY_OPERATOR'){return}
  if(($Now-$at).TotalSeconds -ge 900){return 'HEARTBEAT_STALLED'}
- # A currently observed, bounded recovery wait is not a frozen writer.
- # Reassess after its deadline plus one bounded authenticated read. Never
- # credit it as an authorized cycle or accept it in lieu of a stale heartbeat.
- $retry=$Heartbeat.PSObject.Properties['recovery_retry_at_utc']
- if($retry -and $retry.Value -and ($Now-$at).TotalSeconds -le 180 -and
-    [string]$Heartbeat.status -cin @('STARTING_UNVERIFIED','DEGRADED_AUTHORITY_READ','DEGRADED_CLOUD_READ','DEGRADED_CLOUD_ACK','DEGRADED_FOLLOWUP_SOURCE')){
-  $retryAt=[datetimeoffset]::MinValue
-  if([datetimeoffset]::TryParse([string]$retry.Value,[ref]$retryAt) -and
-     ($retryAt-$at).TotalSeconds -le 86400 -and ($Now-$retryAt).TotalSeconds -le 180){return}
- }
+ # Retry deadlines are diagnostics, not work. The original 900-second
+ # progress window already allows ordinary bounded transient failures.
  $latest=$last
  $progress=$Heartbeat.PSObject.Properties['work_progress']
  if($progress -and $null -ne $progress.Value){
@@ -331,13 +323,36 @@ function Get-V3PaperStallReason($Heartbeat,$Info,[datetimeoffset]$Now) {
  if(($Now-$latest).TotalSeconds -ge 900){return 'CORE_WORK_PROGRESS_STALLED'}
 }
 
+function Get-V3PaperTimedOutStopRequest($Anchor,$Info,$Plan,[string]$ApprovalSha,[string]$State,[datetimeoffset]$Now) {
+ if($null -eq $Anchor -or $Anchor.pid -le 0 -or
+    [datetimeoffset]$Anchor.last_run_utc -ne [datetimeoffset]$Info.LastRunTime -or
+    [datetimeoffset]$Anchor.worker_started_at_utc -lt ([datetimeoffset]$Info.LastRunTime).AddSeconds(-2)){
+  throw 'V3_RECOVERY_STOP_ORIGINAL_INSTANCE_HOLD'
+ }
+ $path=Join-Path $State ('v3-paper-routine-stop-'+[int]$Anchor.pid+'.json')
+ $raw=Read-V3ReleaseLocalBytes $path 16384
+ $request=Read-V3ReleaseJson -ObjectScopedKeys $raw
+ $at=[datetimeoffset]$request.requested_at_utc
+ if([string]$request.kind -cne 'V3_PAPER_ROUTINE_STOP_REQUEST_V1' -or
+    $request.pid -ne $Anchor.pid -or [string]$request.series_id -cne [string]$Plan.series_id -or
+    [string]$request.release_commit -cne [string]$Plan.repo_sha -or
+    [string]$request.runtime_approval_sha256 -cne $ApprovalSha -or
+    $at -lt [datetimeoffset]$Anchor.worker_started_at_utc -or
+    $at -lt [datetimeoffset]$Anchor.requested_at_utc -or ($Now-$at).TotalSeconds -lt 125){
+  throw 'V3_RECOVERY_STOP_REQUEST_HOLD'
+ }
+ return (Get-V3ReleaseSha256 $raw)
+}
+
 # A recovery termination is NOT a clean operator STOP and does not assert an
 # ACK drain. All durable Paper effects use immutable atomic originals and the
 # next authorized writer folds the journal/ACK before effects. Hold exact OS
 # process handles, not reusable PIDs; the scheduled task has no restart-on-exit.
-function Stop-V3PaperStalledWriter($Task,$Info,$Heartbeat,$Context,[string]$State,[byte[]]$HeartbeatRaw) {
+function Stop-V3PaperStalledWriter($Task,$Info,$Heartbeat,$Context,[string]$State,[byte[]]$HeartbeatRaw,$StopAnchor=$null,[string]$StopApprovalSha='') {
  $now=[datetimeoffset]::UtcNow
- if([string]$Task.State -cnotin @('Running','Ready') -or -not (Get-V3PaperStallReason $Heartbeat $Info $now)){
+ $explicitStop=$null -ne $StopAnchor
+ $requestPin=if($explicitStop){Get-V3PaperTimedOutStopRequest $StopAnchor $Info $Context.plan $StopApprovalSha $State $now}
+ if([string]$Task.State -cnotin @('Running','Ready') -or (-not $explicitStop -and -not (Get-V3PaperStallReason $Heartbeat $Info $now))){
   throw 'V3_AUTO_STALL_PROGRESS_RECOVERED'
  }
  $action=$Task.Actions[0];$actionPin=Get-V3PaperTaskActionSha256 $action
@@ -350,6 +365,10 @@ function Stop-V3PaperStalledWriter($Task,$Info,$Heartbeat,$Context,[string]$Stat
  if($rows.Count -eq 2 -and $base.Count -eq 1){
   $identity=Get-V3PaperNativeWriterIdentity $action ([int]$base[0].ProcessId) $now ($last.AddSeconds(-2))
   if($null -eq $identity){throw 'V3_AUTO_STALL_PROCESS_IDENTITY_HOLD'}
+  if($explicitStop -and ($identity.worker_pid -ne $StopAnchor.pid -or
+     [datetimeoffset]$identity.worker_started_at_utc -ne [datetimeoffset]$StopAnchor.worker_started_at_utc)){
+   throw 'V3_RECOVERY_STOP_ORIGINAL_INSTANCE_HOLD'
+  }
   $members=@(@{pid=$identity.worker_pid;born=$identity.worker_started_at_utc},@{pid=$identity.launcher_pid;born=$identity.launcher_started_at_utc})
  }elseif($rows.Count -eq 1){
   $row=$rows[0]
@@ -363,6 +382,10 @@ function Stop-V3PaperStalledWriter($Task,$Info,$Heartbeat,$Context,[string]$Stat
      $Matches[1] -cne [string]$action.Arguments -or
      (Get-FileHash -LiteralPath $row.ExecutablePath -Algorithm SHA256 -ErrorAction Stop).Hash -ine $pin){
    throw 'V3_AUTO_STALL_PROCESS_IDENTITY_HOLD'
+  }
+  if($explicitStop -and ($row.ProcessId -ne $StopAnchor.pid -or
+     [datetimeoffset]$row.CreationDate -ne [datetimeoffset]$StopAnchor.worker_started_at_utc)){
+   throw 'V3_RECOVERY_STOP_ORIGINAL_INSTANCE_HOLD'
   }
   $members=@(@{pid=[int]$row.ProcessId;born=([datetimeoffset]$row.CreationDate).ToUniversalTime().ToString('o')})
  }elseif($rows.Count -ne 0){throw 'V3_AUTO_STALL_PROCESS_IDENTITY_HOLD'}
@@ -383,9 +406,10 @@ function Stop-V3PaperStalledWriter($Task,$Info,$Heartbeat,$Context,[string]$Stat
   $hbPath=Join-Path $State 'v3-paper-single-writer-heartbeat.json'
   if([string]$current.State -cne [string]$Task.State -or @($current.Actions).Count -ne 1 -or
      (Get-V3PaperTaskActionSha256 $current.Actions[0]) -cne $actionPin -or $currentInfo.LastRunTime -ne $Info.LastRunTime -or
-     ($null -ne $HeartbeatRaw -and (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $hbPath)) -cne (Get-V3ReleaseSha256 $HeartbeatRaw)) -or
+     (-not $explicitStop -and (($null -ne $HeartbeatRaw -and (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $hbPath)) -cne (Get-V3ReleaseSha256 $HeartbeatRaw)) -or
      ($null -eq $HeartbeatRaw -and (Test-Path -LiteralPath $hbPath -ErrorAction Stop)) -or
-     (Test-V3PaperAutomaticStopPending $State $Context)){
+     (Test-V3PaperAutomaticStopPending $State $Context))) -or
+     ($explicitStop -and (Get-V3PaperTimedOutStopRequest $StopAnchor $currentInfo $Context.plan $StopApprovalSha $State ([datetimeoffset]::UtcNow)) -cne $requestPin)){
    throw 'V3_AUTO_STALL_ORIGINAL_DRIFT_HOLD'
   }
   $null=Assert-V3PaperFence $Context @('CLOUD_COMMITTED')
@@ -396,8 +420,9 @@ function Stop-V3PaperStalledWriter($Task,$Info,$Heartbeat,$Context,[string]$Stat
      @($handles|Where-Object {$_.HasExited}).Count){
    throw 'V3_AUTO_STALL_PROCESS_SET_DRIFT'
   }
-  if(($null -ne $HeartbeatRaw -and (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $hbPath)) -cne (Get-V3ReleaseSha256 $HeartbeatRaw)) -or
-     ($null -eq $HeartbeatRaw -and (Test-Path -LiteralPath $hbPath -ErrorAction Stop))){throw 'V3_AUTO_STALL_ORIGINAL_DRIFT_HOLD'}
+  if((-not $explicitStop -and (($null -ne $HeartbeatRaw -and (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $hbPath)) -cne (Get-V3ReleaseSha256 $HeartbeatRaw)) -or
+     ($null -eq $HeartbeatRaw -and (Test-Path -LiteralPath $hbPath -ErrorAction Stop)))) -or
+     ($explicitStop -and (Get-V3PaperTimedOutStopRequest $StopAnchor $currentInfo $Context.plan $StopApprovalSha $State ([datetimeoffset]::UtcNow)) -cne $requestPin)){throw 'V3_AUTO_STALL_ORIGINAL_DRIFT_HOLD'}
   # The worker may be inside a file or HTTP transaction. Do not mark the
   # transaction completed. Kernel handles bind termination to these originals.
   try{if([string]$current.State -ceq 'Running'){Stop-ScheduledTask -TaskName $Task.TaskName -TaskPath '\' -ErrorAction Stop}}catch{
@@ -482,6 +507,17 @@ function Get-V3PaperLiveWriterIdentity($Action,$Heartbeat,$Plan,[string]$Commit,
  if($at -lt $StartedAt -or $age -lt 0 -or $age -gt $MaxAgeSeconds){return}
  Get-V3PaperNativeWriterIdentity $Action ([int]$Heartbeat.pid) $at $StartedAt
 }
+function Get-V3PaperBoundStopIdentity($Action,$Heartbeat,$Plan,[string]$ApprovalSha,$Info) {
+ # The signed task and independently observed process pair authorize stopping
+ # the original instance even when the ordinary heartbeat cannot prove health.
+ $last=([datetimeoffset]$Info.LastRunTime).AddSeconds(-2)
+ $identity=Get-V3PaperLiveWriterIdentity $Action $Heartbeat $Plan ([string]$Plan.repo_sha) $ApprovalSha $null $last
+ if($null -ne $identity){return $identity}
+ $rows=@(Get-V3PaperNativeWriterProcesses)
+ $workers=@($rows|Where-Object {$_.ExecutablePath -ieq 'C:\Users\ADMIN\AppData\Local\Programs\Python\Python313\python.exe'})
+ if($rows.Count -ne 2 -or $workers.Count -ne 1){return}
+ Get-V3PaperNativeWriterIdentity $Action ([int]$workers[0].ProcessId) ([datetimeoffset]::UtcNow) $last
+}
 # Observation budget is deliberately separate from proof freshness and the
 # signed effectful authorization deadline. Never restart on timeout.
 function Get-V3PaperStartObservationSeconds {return 600}
@@ -507,8 +543,8 @@ function Get-V3PaperRepeatedHealth([object]$Context,[object]$Runtime,[object]$Ac
   operating_level=$heartbeat.operating_level;paper_operational_claimed=$false}
 }
 # The same cooperative STOP is used by a routine stop and a signed update.
-# Only a PID/runtime-bound request; never forcibly terminate an identified
-# writer with potentially unsynchronized journal/ACK work.
+# Prefer cooperative drain. A timed-out exact authorized request may use
+# the existing process-recovery path without claiming journal/ACK drain.
 function New-V3PaperStopAnchor($Identity,$Info) {
  $now=[datetimeoffset]::UtcNow
  return [ordered]@{pid=[int]$Identity.worker_pid;
@@ -532,14 +568,30 @@ function Assert-V3PaperStopCompletion($Task,$Info,$Heartbeat,$Plan,[string]$Appr
     (Test-Path -LiteralPath (Join-Path $State ('v3-paper-routine-stop-'+[int]$Heartbeat.pid+'.json'))) -or
     @(Get-V3PaperNativeWriterProcesses).Count){throw 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'}
 }
-function Invoke-V3PaperControlledStop($Task,$Info,$Heartbeat,$Plan,[string]$ApprovalSha,[string]$State,$Anchor=$null,$Identity=$null) {
+function Assert-V3PaperRecoveryStopCompletion($Task,$Info,$Plan,[string]$ApprovalSha,[string]$State,$Anchor) {
+ if([string]$Task.State -cnotin @('Ready','Disabled') -or @(Get-V3PaperNativeWriterProcesses).Count){
+  throw 'V3_RECOVERY_STOP_PROCESS_FREEDOM_HOLD'
+ }
+ $pin=Get-V3PaperTimedOutStopRequest $Anchor $Info $Plan $ApprovalSha $State ([datetimeoffset]::UtcNow)
+ return @{kind='V3_PAPER_ROUTINE_STOP_READBACK_V1';release_commit=$Plan.repo_sha;series_id=$Plan.series_id;
+  status='RECOVERY_STOP_PROCESS_ABSENT';journal_ack_drained=$false;stop_request_sha256=$pin;
+  new_personal_signature=$false;cloud_rebind_performed=$false}
+}
+function Invoke-V3PaperControlledStop($Task,$Info,$Heartbeat,$Plan,[string]$ApprovalSha,[string]$State,$Anchor=$null,$Identity=$null,$RecoveryContext=$null) {
  if([string]$Task.State -cin @('Ready','Disabled')){
-  Assert-V3PaperStopCompletion $Task $Info $Heartbeat $Plan $ApprovalSha $State $Anchor
+  try{Assert-V3PaperStopCompletion $Task $Info $Heartbeat $Plan $ApprovalSha $State $Anchor}
+  catch{
+   if($null -eq $RecoveryContext -or $null -eq $Anchor){throw}
+   return Assert-V3PaperRecoveryStopCompletion $Task $Info $Plan $ApprovalSha $State $Anchor
+  }
  }else{
   if([string]$Task.State -cne 'Running'){throw 'V3_ROUTINE_STOP_TASK_STATE_DRIFT_HOLD'}
   $action=$Task.Actions[0]
-  if($null -eq $Identity){$Identity=Get-V3PaperLiveWriterIdentity $action $Heartbeat $Plan ([string]$Plan.repo_sha) $ApprovalSha $null (([datetimeoffset]$Info.LastRunTime).AddSeconds(-2))}
+  if($null -eq $Identity){$Identity=if($null -ne $RecoveryContext){
+   Get-V3PaperBoundStopIdentity $action $Heartbeat $Plan $ApprovalSha $Info
+  }else{Get-V3PaperLiveWriterIdentity $action $Heartbeat $Plan ([string]$Plan.repo_sha) $ApprovalSha $null (([datetimeoffset]$Info.LastRunTime).AddSeconds(-2))}}
   if($null -eq $Identity){throw 'V3_ROUTINE_STOP_WRITER_IDENTITY_HOLD'}
+  $newAnchor=$null -eq $Anchor
   if($null -eq $Anchor){$Anchor=New-V3PaperStopAnchor $Identity $Info}
   if([int]$Identity.worker_pid -ne [int]$Anchor.pid -or
      [datetimeoffset]$Identity.worker_started_at_utc -ne [datetimeoffset]$Anchor.worker_started_at_utc -or
@@ -555,6 +607,8 @@ function Invoke-V3PaperControlledStop($Task,$Info,$Heartbeat,$Plan,[string]$Appr
       [datetimeoffset]$pending.requested_at_utc -gt [datetimeoffset]::UtcNow){throw 'V3_ROUTINE_STOP_REQUEST_IDENTITY_HOLD'}
    # An interrupted caller may only wait for the same existing request.
    # Do not replace bytes the worker might already be consuming.
+   $requested=[datetimeoffset]$pending.requested_at_utc
+   if($newAnchor){$Anchor.requested_at_utc=$requested.ToString('o')}
   }else{
    $requested=[datetimeoffset]::UtcNow
    $temporary=$requestPath+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
@@ -576,14 +630,29 @@ function Invoke-V3PaperControlledStop($Task,$Info,$Heartbeat,$Plan,[string]$Appr
    }
    if($current.State -ceq 'Ready'){
     $finalInfo=Get-ScheduledTaskInfo -TaskName $Task.TaskName -TaskPath '\' -ErrorAction Stop
-    $final=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes (Join-Path $State 'v3-paper-single-writer-heartbeat.json'))
-    Assert-V3PaperStopCompletion $current $finalInfo $final $Plan $ApprovalSha $State $Anchor
+    try{
+     $final=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes (Join-Path $State 'v3-paper-single-writer-heartbeat.json'))
+     Assert-V3PaperStopCompletion $current $finalInfo $final $Plan $ApprovalSha $State $Anchor
+    }
+    catch{
+     if($null -eq $RecoveryContext){throw}
+     return Assert-V3PaperRecoveryStopCompletion $current $finalInfo $Plan $ApprovalSha $State $Anchor
+    }
     break
    }
    if($current.State -cne 'Running'){throw 'V3_ROUTINE_STOP_TASK_STATE_DRIFT_HOLD'}
    Start-Sleep -Seconds 1
-  }while($clock.Elapsed.TotalSeconds -lt 125)
-  if($current.State -cne 'Ready'){throw 'V3_ROUTINE_STOP_TIMEOUT_NO_FORCED_TERMINATION'}
+  }while($clock.Elapsed.TotalSeconds -lt 125 -and ($null -eq $RecoveryContext -or ([datetimeoffset]::UtcNow-$requested).TotalSeconds -ge 0 -and ([datetimeoffset]::UtcNow-$requested).TotalSeconds -lt 125))
+  if($current.State -cne 'Ready'){
+   if($null -eq $RecoveryContext){throw 'V3_ROUTINE_STOP_TIMEOUT_NO_FORCED_TERMINATION'}
+   # The exact authorized STOP, not an exception class or heartbeat age,
+   # binds termination after the cooperative drain's bounded wait.
+   $freshInfo=Get-ScheduledTaskInfo -TaskName $Task.TaskName -TaskPath '\' -ErrorAction Stop
+   Stop-V3PaperStalledWriter $current $freshInfo $Heartbeat $RecoveryContext $State $null $Anchor $ApprovalSha
+   $current=Get-ScheduledTask -TaskName $Task.TaskName -TaskPath '\' -ErrorAction Stop
+   $finalInfo=Get-ScheduledTaskInfo -TaskName $Task.TaskName -TaskPath '\' -ErrorAction Stop
+   return Assert-V3PaperRecoveryStopCompletion $current $finalInfo $Plan $ApprovalSha $State $Anchor
+  }
  }
  return @{kind='V3_PAPER_ROUTINE_STOP_READBACK_V1';release_commit=$Plan.repo_sha;series_id=$Plan.series_id;
   status='STOPPED_BY_OPERATOR';journal_ack_drained=$true;new_personal_signature=$false;cloud_rebind_performed=$false}
