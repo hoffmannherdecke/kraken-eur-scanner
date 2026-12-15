@@ -2302,12 +2302,13 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         env["publish"]("HOLD")
         self.assertEqual(rows[-1]["operating_level"], 4)
 
-    def exercise_loop(self, outcomes, expect_effect=False, cycle_case=None):
+    def exercise_loop(self, outcomes, expect_effect=False, cycle_case=None, bootstrap_outcomes=()):
         from datetime import timedelta
         class StopAfterProof(BaseException):
             pass
         clock = [0.0]
         trace, statuses, calls = [], [], []
+        bootstrap_attempts = iter(bootstrap_outcomes)
         now = datetime(2026, 12, 1, 7, 45, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             root = Path(tmp)
@@ -2334,6 +2335,11 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 self.assertTrue(repeated)
                 if bootstrap:
                     self.assertFalse(require_fresh_aftercare)
+                    attempt = next(bootstrap_attempts, None)
+                    if isinstance(attempt, BaseException):
+                        self.assertFalse(statuses)
+                        self.assertFalse(trace)
+                        raise attempt
                     return dict(kind="V3_PAPER_RUNTIME_BOOTSTRAP_V1",
                                 runtime_lease=lease)
                 calls.append((require_fresh_aftercare, recovery_timeout))
@@ -2447,7 +2453,11 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             with self.assertRaises(expected) as caught:
                 launcher._run_repeated_paper(args=object(), spec=spec,
                                              params=params, packet=packet, token="fixture")
-            if not expect_effect:
+            if not expect_effect and bootstrap_outcomes:
+                self.assertFalse(statuses)
+                self.assertFalse(trace)
+                self.assertFalse(calls)
+            elif not expect_effect:
                 hb_raw = (root / "State/v3-paper-single-writer-heartbeat.json").read_bytes()
                 hb = json.loads(hb_raw)
                 error = json.loads((root / "State/v3-paper-originalhost-readback-error.json").read_bytes())
@@ -2484,6 +2494,27 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 self.assertIn("position_sweep_completed_at_utc", recovered["work_progress"])
                 self.assertIn("ack_cycle_completed_at_utc", recovered["work_progress"])
         return trace, statuses, calls, clock[0]
+
+    def test_bootstrap_read_only_outage_retries_without_effect_before_authority(self):
+        def http(status, remaining=None, retry_after=None):
+            exc = launcher._OriginalhostReadbackHold("POWERSHELL_UNCLASSIFIED_ERROR", returncode=1)
+            exc.native_diagnostics = launcher._originalhost_native_diagnostics(
+                "V3_OWNER_HTTP_FAILURE_V1 " + json.dumps(dict(
+                    status=status, remaining=remaining, reset_epoch=None,
+                    retry_after_sec=retry_after, web_status="ProtocolError")))
+            return exc
+        cim = self.failure()
+        cim.native_diagnostics = launcher._originalhost_native_diagnostics(
+            "V3_NATIVE_GUARD_FAILURE_V1 " + json.dumps(dict(
+                failed_checks=["PARENT_PROCESS", "SYSTEM_TOKEN"],
+                read_failure="CIM_TIMEOUT", inventory_status="COMPLETE")))
+        trace, _, _, elapsed = self.exercise_loop(
+            ["ok", "ok"], expect_effect=True,
+            bootstrap_outcomes=[http(503)] * 6 + [http(429, 0, 360), cim])
+        self.assertGreaterEqual(elapsed, 361)
+        self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
+        for denied in (http(401), http(403, 1), self.failure(checks=["AFTERCARE_READY", "TASK_ACTION_PIN"])):
+            self.exercise_loop([], bootstrap_outcomes=[denied])
 
     def test_cycle_restriction_retained_and_recovered_without_restart(self):
         for case in ("scanner_failure", "expired", "position_quote_stale", "position_quote_stale_after_scan",

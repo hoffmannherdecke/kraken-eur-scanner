@@ -1406,7 +1406,24 @@ try{
  Reject {Assert-V3PaperAutomaticTransitionComplete $selection $done $release $commit $approval $series $true $false} 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'
  Reject {Assert-V3PaperAutomaticTransitionComplete $selection $done $release $commit $approval $series $false $true} 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'
  Reject {Assert-V3PaperAutomaticTransitionComplete $selection $null $release $commit $approval $series $false $false} 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'
+ Reject {Assert-V3PaperAutomaticTransitionComplete $selection $null $release $commit $approval $series $false $false $ctx $hb $now} 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'
+ $hb|Add-Member -NotePropertyName work_progress -NotePropertyValue ([pscustomobject]@{
+  authorized_cycle_completed_at_utc=$now.AddHours(-2).AddSeconds(-1).ToString('o')
+  ack_cycle_completed_at_utc=$now.AddHours(-2).ToString('o')})
+ Assert-V3PaperAutomaticTransitionComplete $selection $null $release $commit $approval $series $false $false $ctx $hb $now
+ $done.native_start_readback.runtime_approval_sha256='f'*64
+ Reject {Assert-V3PaperAutomaticTransitionComplete $selection $done $release $commit $approval $series $false $false $ctx $hb $now} 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'
+ $done.native_start_readback.runtime_approval_sha256=$approval
+ Reject {Assert-V3PaperAutomaticTransitionComplete $selection $null $release $commit $approval $series $true $false $ctx $hb $now} 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'
+ Reject {Assert-V3PaperAutomaticTransitionComplete $selection $null $release $commit $approval $series $false $true $ctx $hb $now} 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'
+ $hb.runtime_approval_sha256='f'*64
+ Reject {Assert-V3PaperAutomaticTransitionComplete $selection $null $release $commit $approval $series $false $false $ctx $hb $now} 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'
+ $hb.runtime_approval_sha256=$approval
+ $hb.work_progress.ack_cycle_completed_at_utc=$null
+ Reject {Assert-V3PaperAutomaticTransitionComplete $selection $null $release $commit $approval $series $false $false $ctx $hb $now} 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'
+ $hb.work_progress.ack_cycle_completed_at_utc=$now.AddHours(-2).ToString('o')
  $selection.request_leaf='PaperSameSeriesRebind.request.json'
+ Reject {Assert-V3PaperAutomaticTransitionComplete $selection $null $release $commit $approval $series $false $false $ctx $hb $now} 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'
  Reject {Assert-V3PaperAutomaticTransitionComplete $selection $done $release $commit $approval $series $false $false} 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'
  $selection.request_leaf='PaperActivate.request.json';$done.native_start_readback.runtime_approval_sha256='f'*64
  Reject {Assert-V3PaperAutomaticTransitionComplete $selection $done $release $commit $approval $series $false $false} 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'
