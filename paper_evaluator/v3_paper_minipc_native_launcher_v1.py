@@ -275,7 +275,9 @@ from tools.v3_experimental_paper_technical_gate import (
     FREE_RULE_ROUTE, assess_v3_native_source_import_closure, validate_experimental_paper_packet,
 )
 from paper_evaluator.v3_paper_minipc_one_candidate_v1 import REVISION
-from paper_evaluator.v3_paper_position_protection_v1 import position_inventory, active_followup_candidates
+from paper_evaluator.v3_paper_position_protection_v1 import (
+    position_inventory, active_followup_candidates, configure_original_inventory_archive,
+)
 from paper_evaluator.v3_paper_native_scanner_input_v1 import (prepare_next_scanner_input,
                                                              PUBLIC_READ_RESERVE_SECONDS)
 from paper_evaluator.v3_paper_positive_source_entry_v1 import utc
@@ -2150,8 +2152,8 @@ def _aftercare_guard_retry_at(exc, now, attempt):
             or guard.get("failed_checks") != ["AFTERCARE_READY"]
             or guard.get("read_failure") is not None
             or not isinstance(diag, dict) or set(diag) != {"lifecycle", "cloudsync"}
-            or not all(v in ("READY", "RESTART_WAIT", "HEARTBEAT_WAIT") for v in diag.values())
-            or not any(v in ("RESTART_WAIT", "HEARTBEAT_WAIT") for v in diag.values())):
+            or not all(v in ("READY", "RESTART_WAIT", "HEARTBEAT_WAIT", "RESTART_EVIDENCE_EXPIRED", "HEARTBEAT_HOLD") for v in diag.values())
+            or not any(v in ("RESTART_WAIT", "HEARTBEAT_WAIT", "RESTART_EVIDENCE_EXPIRED", "HEARTBEAT_HOLD") for v in diag.values())):
         return None
     return now + timedelta(seconds=(5, 15, 30, 45)[attempt])
 
@@ -2169,7 +2171,7 @@ def _combined_aftercare_read_retry_at(exc, now, attempt):
                       "category": "POWERSHELL_TIMEOUT"} and not keys:
         return now + timedelta(seconds=(5, 15, 30, 45)[attempt])
     if "native_guard_failure" in keys and keys <= {"native_guard_failure", "native_error"}:
-        return _native_guard_retry_at(exc, now, attempt)
+        return _native_guard_retry_at(exc, now, min(2, attempt))
     if "owner_http_failure" in keys and keys <= {"owner_http_failure", "native_error"}:
         return _owner_http_retry_at(exc, now, attempt)
     return None
@@ -2700,8 +2702,83 @@ def _paper_economics_mistral(sources):
     return target
 
 
-def _paper_economics_aftercare(*, sources, spec, params, runtime_identity=None, status=None):
+def _paper_original_inventory_archive(sources, state):
+    """Resolve the already approved Mistral economics share and retain its path across outages."""
+    marker = state / "r7-original-inventory-retention.json"
+    remembered = None
+    try:
+        if marker.is_symlink() or marker.stat().st_size > 4096:
+            raise ValueError("invalid local original retention marker")
+        value = json.loads(marker.read_bytes())
+        if value.get("kind") == "R7_ORIGINAL_INVENTORY_RETENTION_V1":
+            expected = Path("D:/R7-Wirtschaft/R7-Originalbestand").resolve(strict=False)
+            candidate = Path(value["archive_directory"]).resolve(strict=False)
+            if candidate != expected:
+                raise ValueError("retention marker points outside existing Mini-PC Mistral path")
+            remembered = candidate
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        directory = _paper_economics_mistral(sources) / "R7-Originalbestand"
+        directory.mkdir(exist_ok=True)
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError("unsafe Mistral original inventory directory")
+        return directory.resolve(strict=True), marker
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if remembered is not None:
+            return remembered, marker
+        raise
+
+
+_PAPER_ORIGINAL_INVENTORY_API = None
+
+
+def _paper_original_inventory_maintenance(*, sources, params, state, native, series_id):
+    """Use existing verified archive/restore hooks; every failure leaves originals in place."""
+    import runpy
+    global _PAPER_ORIGINAL_INVENTORY_API
+    archive_dir, marker = _paper_original_inventory_archive(sources, state)
+    configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
+    if _PAPER_ORIGINAL_INVENTORY_API is None:
+        path = Path(__file__).resolve().parents[1] / "tools/r7_strategy/R7-Paper-Nachbetrachtung.py"
+        _PAPER_ORIGINAL_INVENTORY_API = runpy.run_path(str(path))
+    inventory_limits = _PAPER_ORIGINAL_INVENTORY_API["retention_window_for_inventory"](
+        params["journal"], params["capture_dir"], native)
+    result = _PAPER_ORIGINAL_INVENTORY_API["maintain_original_inventory"](
+        native, params["journal"], params["ack_file"], params["capture_dir"], archive_dir,
+        retention_days=inventory_limits["retention_days"])
+    _replace_json(marker, {"kind": "R7_ORIGINAL_INVENTORY_RETENTION_V1",
+                           "archive_directory": str(archive_dir),
+                           "manifest": Path(result["manifest"]).name,
+                           "inventory_limits": inventory_limits,
+                           "verified_at_utc": _originalhost_wall_clock_utc().isoformat()})
+    return {**result, "inventory_limits": inventory_limits}
+
+
+def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_identity=None,
+                               status=None, run_retention=False, run_economics=True,
+                               retention_status=None):
     """Run offline research on retained release bytes, outside trade decisions."""
+    if run_retention:
+        try:
+            native_module = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
+            if native_module is None:
+                raise RuntimeError("Native position inventory unavailable")
+            result = _paper_original_inventory_maintenance(
+                sources=sources, params=params, state=state, native=native_module,
+                series_id=spec["series_id"])
+            if retention_status is not None:
+                retention_status.update(status="COMPLETE", last_success_at_utc=
+                    _originalhost_wall_clock_utc().isoformat(),
+                    last_retired_files=result.get("retired_files", 0),
+                    next_due_monotonic=time.monotonic() + 86400, failure_class=None)
+        except Exception as error:
+            if retention_status is not None:
+                retention_status.update(status="UNAVAILABLE",
+                    next_due_monotonic=time.monotonic() + 3600,
+                    failure_class=type(error).__name__)
+    if not run_economics:
+        return
     prefix = "tools/r7_strategy/"
     loaded = {}
 
@@ -2722,7 +2799,9 @@ def _paper_economics_aftercare(*, sources, spec, params, runtime_identity=None, 
         if catalog is not None:
             catalog.build()
         output = _paper_economics_mistral(sources)
-        api = component("R7-Paper-Nachbetrachtung.py")
+        # Retention maintenance and replay share the already loaded verifier
+        # namespace so immutable partition cache entries survive worker runs.
+        api = _PAPER_ORIGINAL_INVENTORY_API or component("R7-Paper-Nachbetrachtung.py")
         trial = json.loads(sources[prefix + "R7-Parametervergleich-P1-P2-v1.json"])
         native = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
         if native is None:
@@ -2732,10 +2811,12 @@ def _paper_economics_aftercare(*, sources, spec, params, runtime_identity=None, 
         # The staged bootstrap already verified the full source bytes.
         raw = sources["paper_evaluator/v3_paper_position_protection_v1.py"]
         trial["native_position_module_git_blob"] = hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()
+        original_inventory = output / "R7-Originalbestand"
         api["evaluate_native_aftercare"](native, trial,
             runtime_identity or {"repo_sha":spec["repo_sha"],"series_id":spec["series_id"]},
             params["journal"],params["ack_file"],params["capture_dir"],
-            params["capture_dir"],output,120,latest_only=True)
+            params["capture_dir"],output,120,latest_only=True,
+            original_inventory=original_inventory if original_inventory.is_dir() else None)
     except Exception as error:
         if status is not None:
             status.update(status="UNAVAILABLE", failure_class=type(error).__name__)
@@ -2823,6 +2904,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     next_retry = None
     economics_worker = None
     economics_due = 0.0
+    original_retention_status = {"status":"NOT_YET_RUN", "next_due_monotonic":0.0}
     economics_status = {"status":"NOT_YET_RUN"}
     if not unbounded and (type(max_days) is not int or not 1 <= max_days <= 21):
         raise ValueError("repeated V3 Paper requires a signed finite observation scope")
@@ -2835,9 +2917,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     readback_timeout_attempt = 0
     native_guard_retry_attempt = 0
     aftercare_retry_attempt = 0
-    aftercare_retry_deadline = None
+    require_aftercare = False
     aftercare_recheck_pending = False
-    aftercare_retry_error = None
     owner_wait_cycle = "WAITING_FOR_OWNER_RATE_LIMIT_RESET"
     owner_wait_detail = None
     parameter_selection = None
@@ -2846,15 +2927,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     def authorize(*, bootstrap=False):
         nonlocal deadline, approval_sha, aftercare_recheck_pending
         options = {}
-        if aftercare_retry_deadline is not None and not bootstrap:
+        if require_aftercare and not bootstrap:
             options["require_fresh_aftercare"] = True
-            if aftercare_recheck_pending:
-                remaining = aftercare_retry_deadline - time.monotonic()
-                if remaining <= 0:
-                    if aftercare_retry_error is not None:
-                        raise aftercare_retry_error
-                    raise _OriginalhostReadbackHold("AFTERCARE_RECOVERY_WINDOW_EXHAUSTED")
-                options["recovery_timeout"] = remaining
         report = authenticated_originalhost_release_provider(
             args=args, repeated=True, bootstrap=bootstrap, **options)
         if bootstrap and report.get("kind") != "V3_PAPER_RUNTIME_BOOTSTRAP_V1":
@@ -2879,10 +2953,6 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             raise ValueError("unbounded Paper approval changed during this writer session")
         approval_sha = lease["approval_sha256"]
         if aftercare_recheck_pending:
-            if time.monotonic() >= aftercare_retry_deadline:
-                if aftercare_retry_error is not None:
-                    raise aftercare_retry_error
-                raise _OriginalhostReadbackHold("AFTERCARE_RECOVERY_WINDOW_EXHAUSTED")
             aftercare_recheck_pending = False
         return report
 
@@ -3041,15 +3111,21 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         if unbounded and globals().get("_PAPER_ECONOMICS_SOURCES"):
             from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import enable_original_capture_catalog
             enable_original_capture_catalog(capture_dir)
+            try:
+                archive_dir, retention_marker = _paper_original_inventory_archive(
+                    globals()["_PAPER_ECONOMICS_SOURCES"], state)
+                has_retention = retention_marker.is_file() or any(
+                    archive_dir.glob("R7-Originalbestand-*.json"))
+                configure_original_inventory_archive(
+                    archive_dir if has_retention else None, defer_cache_miss=True)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                # First-time Mistral outages leave the complete local originals authoritative.
+                configure_original_inventory_archive(None)
         publish("STARTING")
         try:
             while True:
                 _check_runtime_deadline(deadline)
                 moment = _originalhost_wall_clock_utc()
-                if aftercare_recheck_pending and time.monotonic() >= aftercare_retry_deadline:
-                    if aftercare_retry_error is not None:
-                        raise aftercare_retry_error
-                    raise _OriginalhostReadbackHold("AFTERCARE_RECOVERY_WINDOW_EXHAUSTED")
                 if owner_retry_at is not None:
                     # Refresh before the bounded wait and before a potentially slow
                     # readback. No phase or authority request during the backoff.
@@ -3092,6 +3168,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # erase a durable close or make the next cycle close twice.
                     # All existing authority and relay guards remain mandatory.
                     run_phase("CLOUD_RECEIPT_ACK")
+                    sources = globals().get("_PAPER_ECONOMICS_SOURCES", {})
                     # A batch may leave backlog. Reconcile it on the next
                     # protected cycle, not by repeating authorization/ACK
                     # solely because research is pending. New journal writes
@@ -3120,20 +3197,34 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             publish("DEGRADED_CLOUD_ACK", "WAITING_TO_RECONCILE_PAPER_RECEIPTS")
                             time.sleep(30)
                             continue
-                    sources = globals().get("_PAPER_ECONOMICS_SOURCES", {})
-                    if (unbounded and sources and time.monotonic() >= economics_due
+                    now_monotonic = time.monotonic()
+                    run_retention = (unbounded and bool(sources)
+                        and now_monotonic >= original_retention_status["next_due_monotonic"])
+                    run_economics = unbounded and bool(sources) and now_monotonic >= economics_due
+                    if ((run_retention or run_economics)
                             and (economics_worker is None or not economics_worker.is_alive())):
-                        economics_due = time.monotonic() + 1800
+                        if run_economics:
+                            economics_due = now_monotonic + 1800
+                        if run_retention:
+                            # Publish a retry deadline before dispatch; the optional
+                            # worker shortens it to one hour on failure or one day on success.
+                            original_retention_status["next_due_monotonic"] = now_monotonic + 3600
                         try:
                             from threading import Thread
-                            economics_status.update(status="RUNNING",last_attempt_at_utc=_originalhost_wall_clock_utc().isoformat(),failure_class=None)
-                            identity = {"repo_sha":spec["repo_sha"],"series_id":spec["series_id"],
-                                        "strategy_sha256":spec["strategy_sha256"],
-                                        "sampled_at_utc":economics_status["last_attempt_at_utc"],
-                                        "parameter_selection":parameter_selection}
+                            if run_economics:
+                                economics_status.update(status="RUNNING",last_attempt_at_utc=_originalhost_wall_clock_utc().isoformat(),failure_class=None)
+                            identity = None
+                            if run_economics:
+                                identity = {"repo_sha":spec["repo_sha"],"series_id":spec["series_id"],
+                                            "strategy_sha256":spec["strategy_sha256"],
+                                            "sampled_at_utc":economics_status["last_attempt_at_utc"],
+                                            "parameter_selection":parameter_selection}
                             economics_worker = Thread(target=_paper_economics_aftercare,
-                                kwargs={"sources":sources,"spec":spec,"params":params,
-                                        "runtime_identity":identity,"status":economics_status},
+                                kwargs={"sources":sources,"spec":spec,"params":params,"state":state,
+                                        "runtime_identity":identity,"status":economics_status,
+                                        "run_retention":run_retention,
+                                        "run_economics":run_economics,
+                                        "retention_status":original_retention_status},
                                 name="v3-paper-economics",daemon=True)
                             economics_worker.start()
                         except Exception as error:
@@ -3321,9 +3412,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     readback_timeout_attempt = 0
                     native_guard_retry_attempt = 0
                     aftercare_retry_attempt = 0
-                    aftercare_retry_deadline = None
+                    require_aftercare = False
                     aftercare_recheck_pending = False
-                    aftercare_retry_error = None
                     owner_wait_detail = None
                     # A long cycle has already consumed the ordinary 30s
                     # pacing interval. Do not add another idle wait when
@@ -3354,18 +3444,13 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     _check_runtime_deadline(deadline)
                     now = _originalhost_wall_clock_utc()
                     aftercare_retry_at = _aftercare_guard_retry_at(exc, now, aftercare_retry_attempt)
-                    if aftercare_retry_at is None and aftercare_retry_deadline is not None:
-                        # Keep the SAME strict fresh-aftercare readback and original
-                        # monotonic deadline. Never enter a second retry regime.
+                    if aftercare_retry_at is None and require_aftercare:
+                        # Every retry still requires the complete fresh aftercare readback.
                         aftercare_retry_at = _combined_aftercare_read_retry_at(
                             exc, now, aftercare_retry_attempt)
                     if aftercare_retry_at is not None:
-                        if aftercare_retry_deadline is None:
-                            aftercare_retry_deadline = time.monotonic() + 180
-                        if time.monotonic() + (aftercare_retry_at - now).total_seconds() >= aftercare_retry_deadline:
-                            raise
-                        aftercare_retry_attempt += 1
-                        aftercare_retry_error = exc
+                        require_aftercare = True
+                        aftercare_retry_attempt = min(3, aftercare_retry_attempt + 1)
                         aftercare_recheck_pending = True
                         owner_retry_at = aftercare_retry_at
                         owner_wait_cycle = "WAITING_FOR_AFTERCARE_RESTART_RECOVERY"
@@ -3374,15 +3459,15 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         publish("DEGRADED_AUTHORITY_READ", owner_wait_cycle,
                                 failure_detail=owner_wait_detail)
                         continue
-                    if aftercare_retry_deadline is not None:
+                    if require_aftercare:
                         # A new security/identity/authority/unknown failure or
-                        # exhausted aftercare attempts must never switch to a
+                        # unclassified failure must never switch to a
                         # less restrictive recovery path in this episode.
                         raise
                     native_retry_at = _native_guard_retry_at(
                         exc, _originalhost_wall_clock_utc(), native_guard_retry_attempt)
                     if native_retry_at is not None:
-                        native_guard_retry_attempt += 1
+                        native_guard_retry_attempt = min(2, native_guard_retry_attempt + 1)
                         owner_retry_at = native_retry_at
                         owner_wait_cycle = "WAITING_FOR_NATIVE_GUARD_READ_RECOVERY"
                         owner_wait_detail = exc.detail
@@ -3395,12 +3480,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     if exc.detail["category"] == "POWERSHELL_TIMEOUT":
                         # subprocess.run has terminated the timed-out READ-ONLY
                         # child. Each new attempt repeats full signed authority,
-                        # host and Cloud checks. Bound consecutive failures, not
-                        # the lifetime of an until-revoked authorization.
-                        if readback_timeout_attempt >= 5:
-                            raise
+                        # host and Cloud checks, including STOP and lease expiry.
                         delay = (5, 15, 30, 60, 120)[readback_timeout_attempt]
-                        readback_timeout_attempt += 1
+                        readback_timeout_attempt = min(4, readback_timeout_attempt + 1)
                         owner_retry_at = now + timedelta(seconds=delay)
                         owner_wait_cycle = "WAITING_TO_RECHECK_HOST_READBACK"
                         owner_wait_detail = exc.detail

@@ -356,7 +356,7 @@ function Get-V3PaperRoutineRecoveredReadFailure($Heartbeat,[byte[]]$HeartbeatRaw
     # Only the existing terminal-byte binding and the FULL current READY
     # recheck below permit one recovery attempt, with the original signed runtime.
     if(@($d.PSObject.Properties).Count -eq 2 -and
-       @($states|Where-Object {$_ -cnotin @('READY','HEARTBEAT_HOLD','HEARTBEAT_WAIT')}).Count -eq 0 -and
+       @($states|Where-Object {$_ -cnotin @('READY','HEARTBEAT_HOLD','HEARTBEAT_WAIT','RESTART_WAIT','RESTART_EVIDENCE_EXPIRED')}).Count -eq 0 -and
        @($states|Where-Object {$_ -cin @('HEARTBEAT_HOLD','HEARTBEAT_WAIT')}).Count -gt 0){return 'AFTERCARE_HEARTBEAT_RECOVERED'}
    }
   }
@@ -436,11 +436,10 @@ function Get-V3PaperAutomaticAttemptNumber([object]$Previous,[datetimeoffset]$La
  if($Previous.automatic_attempt -isnot [int] -and $Previous.automatic_attempt -isnot [long]){throw 'V3_AUTO_RESTART_HISTORY_HOLD'}
  $n=[int]$Previous.automatic_attempt
  $priorAt=[datetimeoffset]$Previous.observed_at_utc
- if($n -lt 1 -or $n -gt 3 -or $priorAt -gt $Now){throw 'V3_AUTO_RESTART_HISTORY_HOLD'}
+ if($n -lt 1 -or $priorAt -gt $Now){throw 'V3_AUTO_RESTART_HISTORY_HOLD'}
  if(($Now-$priorAt).TotalMinutes -lt 5){throw 'V3_AUTO_RESTART_BACKOFF_HOLD'}
- # A distinct run that lasted at least 30 minutes resets the outage budget.
+ # Reset the diagnostic counter after a stable run.
  if($LastRun -ge $priorAt -and ($HeartbeatAt-$LastRun).TotalMinutes -ge 30){return 1}
- if($n -ge 3){throw 'V3_AUTO_RESTART_BUDGET_EXHAUSTED_HOLD'}
  return ($n+1)
 }
 # Same durable operation-completion record used by the existing transition
@@ -502,6 +501,10 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
      [string]$plan.kind -cne 'V3_ONE_TIME_PAPER_RELEASE_PLAN_V1' -or
      [string]$plan.repo_sha -cne $commit){throw 'V3_ROUTINE_RUNTIME_IDENTITY_HOLD'}
   $ctx=[pscustomobject]@{authorization=$auth;commit=$commit;plan=$plan;fence=(Get-V3PaperFencePath)}
+  # Resolve the Paper helpers and their native module from the leased package.
+  Import-Module (Join-Path $Root 'tools/v3-one-time-originalhost-release.psm1') -Scope Local -Force
+  Import-Module (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Scope Local
+  . (Join-Path $Root 'tools/v3-one-time-paper-release.ps1')
   $receipt=Read-V3PaperIndependentReceipt $ctx $inputs['host-receipt'] $inputs['host-cms'] $b.host_receipt_sha256
   $null=Get-V3PaperRepeatedStart $ctx $spec $receipt
   $activation=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes ((Get-V3PaperStateBase $auth.claims.release_id)+'.activate.attempted.json'))
@@ -514,8 +517,6 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
      [string]$action.Arguments -cne (Get-V3PaperNativeActionArguments $plan $Root $inputs['runtime-spec'] $inputs['admission-sha256'] $commit)){
    throw 'V3_ROUTINE_SIGNED_ACTION_HOLD'
   }
-  Import-Module (Join-Path $Root 'tools/v3-one-time-originalhost-release.psm1') -Force
-  Import-Module (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Scope Local
   . (Join-Path $Root 'tools/v3-one-time-paper-same-series.ps1')
   Assert-V3PaperTaskPins $plan -AllowDisabledIntake -AllowRunningWriter
   Assert-V3PaperProcesses $plan -Absent
@@ -567,7 +568,7 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
   Assert-V3PaperNoCompetingTasks
   Assert-V3PaperDeadline $ctx
   if($recovery){
-   # One attempt per terminal heartbeat, using the existing immutable latch.
+   # Recheck the observations under the operator mutex before recording dispatch.
    $currentInfo=Get-ScheduledTaskInfo -TaskName $task.TaskName -TaskPath '\' -ErrorAction Stop
    if($currentInfo.LastRunTime -ne $info.LastRunTime -or $currentInfo.LastTaskResult -ne $info.LastTaskResult -or
       (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $heartbeatPath)) -cne (Get-V3ReleaseSha256 $heartbeatRaw) -or
@@ -579,22 +580,39 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
    $latch=(Get-V3PaperStateBase $auth.claims.release_id)+'.restart-'+$failurePin+'.attempted.json'
    $attemptNumber=$null
    if($Automatic){
-    # The same immutable attempt latch prevents replay, including across a
-    # supervisor crash. Count only actual automatically dispatched attempts.
+    # Migrate the latest legacy attempt once, preserving its backoff.
+    $latest=(Get-V3PaperStateBase $auth.claims.release_id)+'.restart-latest.json'
     $previous=$null
-    foreach($file in @(Get-ChildItem -LiteralPath $state -Filter ($auth.claims.release_id+'.restart-*.attempted.json') -File -ErrorAction Stop)){
-     $record=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $file.FullName)
-     if($record.PSObject.Properties['automatic_attempt'] -and $null -ne $record.automatic_attempt){
-      if([string]$record.runtime_approval_sha256 -cne $auth.approval_sha256){throw 'V3_AUTO_RESTART_HISTORY_HOLD'}
-      if($null -eq $previous -or [datetimeoffset]$record.observed_at_utc -gt [datetimeoffset]$previous.observed_at_utc){$previous=$record}
+    if(Test-Path -LiteralPath $latest){
+     $previous=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $latest)
+     if([string]$previous.kind -cne 'V3_PAPER_RECOVERED_READ_RESTART_ATTEMPT_V1' -or
+        [string]$previous.runtime_approval_sha256 -cne $auth.approval_sha256 -or
+        [string]$previous.release_commit -cne $commit -or [string]$previous.series_id -cne $plan.series_id){throw 'V3_AUTO_RESTART_HISTORY_HOLD'}
+    }else{
+     foreach($file in @(Get-ChildItem -LiteralPath $state -Filter ($auth.claims.release_id+'.restart-*.attempted.json') -File -ErrorAction Stop)){
+      $record=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $file.FullName)
+      if($record.PSObject.Properties['automatic_attempt'] -and $null -ne $record.automatic_attempt){
+       if([string]$record.runtime_approval_sha256 -cne $auth.approval_sha256){throw 'V3_AUTO_RESTART_HISTORY_HOLD'}
+       if($null -eq $previous -or [datetimeoffset]$record.observed_at_utc -gt [datetimeoffset]$previous.observed_at_utc){$previous=$record}
+      }
      }
     }
     $attemptNumber=Get-V3PaperAutomaticAttemptNumber $previous ([datetimeoffset]$info.LastRunTime) ([datetimeoffset]$heartbeat.checked_at_utc) ([datetimeoffset]::UtcNow)
    }
-   Write-V3PaperReceipt $latch @{kind='V3_PAPER_RECOVERED_READ_RESTART_ATTEMPT_V1';release_commit=$commit;
+   $attemptRecord=@{kind='V3_PAPER_RECOVERED_READ_RESTART_ATTEMPT_V1';release_commit=$commit;
     series_id=$plan.series_id;runtime_approval_sha256=$auth.approval_sha256;heartbeat_sha256=$failurePin;
     readback_error_sha256=$(if($null -ne $errorRaw){Get-V3ReleaseSha256 $errorRaw}else{$null});recovery_class=$recovery;automatic_attempt=$attemptNumber;
     observed_at_utc=[datetimeoffset]::UtcNow.ToString('o');real_money_actions=$false}
+   if($Automatic){
+    # Record before dispatch. The next supervisor must repeat the task,
+    # process, STOP, fence and authority checks under this same mutex.
+    $tmp=$latest+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+    try{
+     Write-V3PaperReceipt $tmp $attemptRecord
+     if([IO.File]::Exists($latest)){[IO.File]::Replace($tmp,$latest,[NullString]::Value)}
+     else{[IO.File]::Move($tmp,$latest)}
+    }finally{if([IO.File]::Exists($tmp)){[IO.File]::Delete($tmp)}}
+   }else{Write-V3PaperReceipt $latch $attemptRecord}
   }
   $started=[datetimeoffset]::UtcNow
   $attempted=$true

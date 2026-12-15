@@ -1,6 +1,7 @@
 """Original V3 Paper one native-owner launcher: offline only, never Cloud/model."""
 
 import contextlib
+import ast
 import hashlib
 import io
 import json
@@ -11,6 +12,45 @@ from pathlib import Path
 from unittest.mock import patch
 
 from paper_evaluator import v3_paper_minipc_native_launcher_v1 as launcher
+
+
+class OptionalRetentionDispatchTests(unittest.TestCase):
+    def test_retention_maintenance_runs_only_in_optional_worker(self):
+        tree = ast.parse(Path(launcher.__file__).read_text(encoding="utf-8"))
+        parents = {}
+        for parent in ast.walk(tree):
+            for child in ast.iter_child_nodes(parent):
+                parents[child] = parent
+        maintenance_calls = [node for node in ast.walk(tree)
+                             if isinstance(node, ast.Call)
+                             and isinstance(node.func, ast.Name)
+                             and node.func.id == "_paper_original_inventory_maintenance"]
+        self.assertEqual(len(maintenance_calls), 1)
+        owner = parents[maintenance_calls[0]]
+        while owner is not None and not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = parents.get(owner)
+        self.assertEqual(owner.name, "_paper_economics_aftercare")
+        workers = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                   and isinstance(node.func, ast.Name) and node.func.id == "Thread"
+                   and any(k.arg == "target" and isinstance(k.value, ast.Name)
+                           and k.value.id == "_paper_economics_aftercare" for k in node.keywords)]
+        self.assertEqual(len(workers), 1)
+        kwargs = next(k.value for k in workers[0].keywords if k.arg == "kwargs")
+        self.assertTrue({"run_retention", "run_economics"} <=
+                        {key.value for key in kwargs.keys if isinstance(key, ast.Constant)})
+
+    def test_retention_only_worker_does_not_run_full_economic_aftercare(self):
+        retention_status = {}
+        with patch.object(launcher, "_paper_original_inventory_maintenance",
+                          return_value={"retired_files": 3}) as maintain:
+            launcher._paper_economics_aftercare(
+                sources={}, spec={"series_id":"PAPER-V3-20261124T140152Z"},
+                params={}, state=Path("unused-state"), run_retention=True,
+                run_economics=False, retention_status=retention_status)
+        maintain.assert_called_once()
+        self.assertEqual(retention_status["status"], "COMPLETE")
+        self.assertEqual(retention_status["last_retired_files"], 3)
+        self.assertGreater(retention_status["next_due_monotonic"], 0)
 
 
 class HistoricalAftercareRestartTests(unittest.TestCase):
@@ -2027,9 +2067,10 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                              now + timedelta(seconds=delay))
         self.assertEqual(launcher._aftercare_guard_retry_at(self.failure("HEARTBEAT_WAIT"), now, 0),
                          now + timedelta(seconds=5))
+        self.assertEqual(launcher._aftercare_guard_retry_at(
+            self.failure("RESTART_EVIDENCE_EXPIRED", "HEARTBEAT_HOLD"), now, 0), now + timedelta(seconds=5))
         for bad in (
-                self.failure("UNKNOWN"), self.failure("HEARTBEAT_HOLD"),
-                self.failure("RESTART_EVIDENCE_EXPIRED"),
+                self.failure("UNKNOWN"),
                 self.failure("READY", "READY"),
                 self.failure("HISTORICAL_DELAY", "RESTART_WAIT"),
                 self.failure(checks=["AFTERCARE_READY", "TASK_ACTION_PIN"])):
@@ -2043,7 +2084,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             'V3_NATIVE_AFTERCARE_DIAGNOSTIC_V1 {"lifecycle":"RESTART_WAIT","cloudsync":"READY","extra":true}')
         self.assertNotIn("aftercare_diagnostic", malformed)
         # Also prove preservation of terminal evidence in the selected stage test.
-        self.exercise_loop([self.failure(), "late"])
+        self.exercise_loop([self.failure(), self.failure("UNKNOWN")])
         self.assert_degraded_heartbeat_level_contract()
         self.assert_combined_temporary_readback_recovery()
         self.assert_kraken_public_budget_deferral()
@@ -2204,11 +2245,11 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 trace, statuses, calls, elapsed = self.exercise_loop(
                     [self.failure(), second, "ok", "ok"], expect_effect=True)
                 self.assertEqual([x[0] for x in calls], [False, True, True, True])
-                self.assertTrue(0 < calls[2][1] < calls[1][1] <= 180)
+                self.assertIsNone(calls[2][1])
                 self.assertLess(elapsed, 180)
                 self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
         for second in (http(401), http(403, remaining=1),
-                       http(429, retry_after=180),
+
                        self.failure(checks=["AFTERCARE_READY", "TASK_ACTION_PIN"])):
             with self.subTest(rejected=second.detail):
                 trace, statuses, calls, elapsed = self.exercise_loop([self.failure(), second])
@@ -2452,7 +2493,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             [self.failure(), self.failure("READY", "RESTART_WAIT"), "ok", "ok"],
             expect_effect=True)
         self.assertEqual([x[0] for x in calls], [False, True, True, True])
-        self.assertTrue(all(0 < x[1] <= 180 for x in calls[1:3]))
+        self.assertTrue(all(x[1] is None for x in calls[1:3]))
         self.assertIsNone(calls[3][1])
         self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
         self.assertEqual(sum(row[0] == "inventory" for row in trace), 2)
@@ -2467,12 +2508,12 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         self.assertIn(("DEGRADED_AUTHORITY_READ", "WAITING_FOR_AFTERCARE_RESTART_RECOVERY"), statuses)
         self.assertEqual(elapsed, 5)
 
-    def test_persistent_restart_exhausts_attempts_and_keeps_hold(self):
-        trace, statuses, calls, elapsed = self.exercise_loop([self.failure() for _ in range(5)])
-        self.assertEqual(len(calls), 5)
-        self.assertLessEqual(elapsed, 180)
-        self.assertFalse(any(row[0] == "phase_effect" for row in trace))
-        self.assertEqual(statuses[-1][0], "HOLD")
+    def test_long_read_outage_recovers_only_after_fresh_authorization(self):
+        trace, statuses, calls, elapsed = self.exercise_loop(
+            [self.failure()] * 9 + ["ok", "ok"], expect_effect=True)
+        self.assertGreater(elapsed, 180)
+        self.assertTrue(all(fresh for fresh, _ in calls[1:]))
+        self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
 
     def test_security_violation_during_wait_cannot_switch_recovery_path(self):
         trace, statuses, calls, _ = self.exercise_loop(
@@ -2488,11 +2529,9 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         self.assertFalse(any(row[0] == "phase_effect" for row in trace))
         self.assertEqual(statuses[-1][0], "HOLD")
 
-    def test_late_success_after_recovery_window_never_dispatches(self):
-        trace, statuses, calls, _ = self.exercise_loop([self.failure(), "late"])
-        self.assertEqual(len(calls), 2)
-        self.assertFalse(any(row[0] == "phase_effect" for row in trace))
-        self.assertEqual(statuses[-1][0], "HOLD")
+    def test_delayed_fresh_readback_recovers(self):
+        trace, _, _, _ = self.exercise_loop([self.failure(), "late", "ok"], expect_effect=True)
+        self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
 
     def test_readback_provider_passes_explicit_pinned_package_root_in_both_modes(self):
         from pathlib import Path
