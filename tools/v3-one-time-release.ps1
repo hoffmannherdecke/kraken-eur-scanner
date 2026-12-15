@@ -356,7 +356,7 @@ function Get-V3PaperRoutineRecoveredReadFailure($Heartbeat,[byte[]]$HeartbeatRaw
     # Only the existing terminal-byte binding and the FULL current READY
     # recheck below permit one recovery attempt, with the original signed runtime.
     if(@($d.PSObject.Properties).Count -eq 2 -and
-       @($states|Where-Object {$_ -cnotin @('READY','HEARTBEAT_HOLD','HEARTBEAT_WAIT')}).Count -eq 0 -and
+       @($states|Where-Object {$_ -cnotin @('READY','HEARTBEAT_HOLD','HEARTBEAT_WAIT','RESTART_WAIT','RESTART_EVIDENCE_EXPIRED')}).Count -eq 0 -and
        @($states|Where-Object {$_ -cin @('HEARTBEAT_HOLD','HEARTBEAT_WAIT')}).Count -gt 0){return 'AFTERCARE_HEARTBEAT_RECOVERED'}
    }
   }
@@ -494,10 +494,11 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
      [string]$plan.kind -cne 'V3_ONE_TIME_PAPER_RELEASE_PLAN_V1' -or
      [string]$plan.repo_sha -cne $commit){throw 'V3_ROUTINE_RUNTIME_IDENTITY_HOLD'}
   $ctx=[pscustomobject]@{authorization=$auth;commit=$commit;plan=$plan;fence=(Get-V3PaperFencePath)}
-  $receipt=Read-V3PaperIndependentReceipt $ctx $inputs['host-receipt'] $inputs['host-cms'] $b.host_receipt_sha256
-  # The inventory is already leased and signed. Native module consumers
-  # in RepeatedStart must see precisely this package before first use.
+  # Resolve the Paper helpers and their native module from the leased package.
   Import-Module (Join-Path $Root 'tools/v3-one-time-originalhost-release.psm1') -Scope Local -Force
+  Import-Module (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Scope Local
+  . (Join-Path $Root 'tools/v3-one-time-paper-release.ps1')
+  $receipt=Read-V3PaperIndependentReceipt $ctx $inputs['host-receipt'] $inputs['host-cms'] $b.host_receipt_sha256
   $null=Get-V3PaperRepeatedStart $ctx $spec $receipt
   $activation=Read-V3ReleaseJson (Read-V3ReleaseLocalBytes ((Get-V3PaperStateBase $auth.claims.release_id)+'.activate.attempted.json'))
   if([string]$activation.runtime_approval_sha256 -cne $auth.approval_sha256 -or
@@ -509,7 +510,6 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
      [string]$action.Arguments -cne (Get-V3PaperNativeActionArguments $plan $Root $inputs['runtime-spec'] $inputs['admission-sha256'] $commit)){
    throw 'V3_ROUTINE_SIGNED_ACTION_HOLD'
   }
-  Import-Module (Join-Path $Root 'tools/v3-one-time-release-authorization.psm1') -Scope Local
   . (Join-Path $Root 'tools/v3-one-time-paper-same-series.ps1')
   Assert-V3PaperTaskPins $plan -AllowDisabledIntake -AllowRunningWriter
   Assert-V3PaperProcesses $plan -Absent
@@ -560,7 +560,7 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
   Assert-V3PaperNoCompetingTasks
   Assert-V3PaperDeadline $ctx
   if($recovery){
-   # One attempt per terminal heartbeat, using the existing immutable latch.
+   # Recheck the observations under the operator mutex before recording dispatch.
    $currentInfo=Get-ScheduledTaskInfo -TaskName $task.TaskName -TaskPath '\' -ErrorAction Stop
    if($currentInfo.LastRunTime -ne $info.LastRunTime -or $currentInfo.LastTaskResult -ne $info.LastTaskResult -or
       ($null -ne $heartbeatRaw -and (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $heartbeatPath)) -cne (Get-V3ReleaseSha256 $heartbeatRaw)) -or

@@ -1365,6 +1365,9 @@ try{
  $info.LastTaskResult=789L
  Need (Test-V3PaperAutomaticRecoveryCandidate $obs 'NONE' 'CLOUD_COMMITTED' $marker $task $hb $info $now.UtcDateTime) 'AUTO_CANDIDATE_UNKNOWN_EXIT'
  Need (Test-V3PaperAutomaticRecoveryCandidate $obs 'NONE' 'CLOUD_COMMITTED' $marker $task $null $info $now.UtcDateTime) 'AUTO_CANDIDATE_MISSING_HEARTBEAT'
+ $task.State='Running'
+ Need (-not (Test-V3PaperAutomaticRecoveryCandidate $obs 'NONE' 'CLOUD_COMMITTED' $marker $task $hb $info $now.UtcDateTime)) 'AUTO_RUNNING_TASK_NEVER_CANDIDATE'
+ $task.State='Ready'
  $task.Settings.Enabled=$false
  Need (-not (Test-V3PaperAutomaticRecoveryCandidate $obs 'NONE' 'CLOUD_COMMITTED' $marker $task $hb $info $now.UtcDateTime)) 'AUTO_DISABLED_TASK_NEVER_CANDIDATE'
  $task.Settings.Enabled=$true
@@ -2123,6 +2126,7 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
  Verify-R7Recovered $fixed $after 'AFTERCARE_RESTART'
  foreach($bad in @('pin','pid','series','future','real')){Verify-R7Recovered $fixed $after '' $bad}
  $after.aftercare_diagnostic.lifecycle='HEARTBEAT_HOLD';Verify-R7Recovered $fixed $after 'AFTERCARE_HEARTBEAT_RECOVERED'
+ $after.aftercare_diagnostic.cloudsync='RESTART_EVIDENCE_EXPIRED';Verify-R7Recovered $fixed $after 'AFTERCARE_HEARTBEAT_RECOVERED'
  foreach($bad in @('pin','pid','series','future','real')){Verify-R7Recovered $fixed $after '' $bad}
  $after.aftercare_diagnostic.cloudsync='IDENTITY_HOLD';Verify-R7Recovered $fixed $after ''
  $after.aftercare_diagnostic.cloudsync='READY'
