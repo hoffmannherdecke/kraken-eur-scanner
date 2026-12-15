@@ -328,16 +328,18 @@ if($Mode -ceq 'Resume'){
    $stage=Join-Path $staging ('V3Paper-INACTIVE-'+$ReleaseCommit.Substring(0,12))
   }
   if($pending.pending_stop){
-   # A reviewed repair checkout may finish the exact already drained STOP
-   # solely to restore the original runtime. No forward CAS or new STOP.
+   # A protected repair checkout may finish only the exact existing signed
+   # STOP. The already bound package then owns all subsequent phases.
    Need (-not $RecoveryIntent -or $RecoveryIntent -ceq 'Restore') 'V3_CURRENT_OPERATION_STOP_RESUME_REQUIRED'
+   $originalOperator=$null
    if($pending.commit -cne $repairCommit){
-    Need ($RecoveryIntent -ceq 'Restore' -and -not $installed) 'V3_ENTRY_RESUME_ORIGINAL_STOP_OPERATOR_REQUIRED'
+    Need (-not $installed) 'V3_ENTRY_RESUME_ORIGINAL_STOP_OPERATOR_REQUIRED'
     $head=Get-V3EntryProtectedMerge
     Need ([string]$head.sha -ceq $repairCommit) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
     $tree=@(& git.exe -C $source rev-parse 'HEAD^{tree}')
     Need ($LASTEXITCODE -eq 0 -and $tree.Count -eq 1 -and $tree[0] -ceq [string]$head.tree) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
-    Need ([bool](Get-V3EntryBoundStage $current $trading)) 'V3_ENTRY_RESUME_ORIGINAL_STOP_OPERATOR_REQUIRED'
+    $originalOperator=Get-V3EntryBoundStage $current $trading
+    Need ([bool]$originalOperator) 'V3_ENTRY_RESUME_ORIGINAL_STOP_OPERATOR_REQUIRED'
     Assert-V3EntryGitSourcePins (Join-Path $trading 'Repos/kraken-eur-scanner') $repairCommit $source @('tools/v3-paper-operation.ps1','tools/v3-one-time-release-authorization.psm1','tools/v3-one-time-paper-release.ps1','tools/v3-one-time-paper-same-series.ps1','tools/v3-one-time-release.ps1','tools/v3-one-time-originalhost-release.psm1')
    }
    if($RecoveryIntent -ceq 'Restore'){
@@ -364,7 +366,8 @@ if($Mode -ceq 'Resume'){
    $marker=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $share 'PaperSameSeriesStop.ready.json' 16384)
    Copy-V3RoutineSignedPhase $share $context.local $ReleaseId $row $marker
    # The native phase validates the exact existing attempted latch, signed
-   # original STOP, scheduler/process identity and journal-drained heartbeat.
+   # original STOP, scheduler/process identity and either journal drain or
+   # explicitly recorded recovery process freedom without a drain claim.
    # It can only complete that same STOP; no CAS is reachable here.
    $result=Invoke-V3OneTimePaperRelease -Mode PaperSameSeriesStop -PackageRoot $stage -ExpectedReleaseCommit $ReleaseCommit `
     -AuthorityAdmissionJson $admissionPath -ExpectedAuthorityAdmissionSha256 $admissionPin -PaperPlanJson $row.plan_json `
@@ -374,6 +377,8 @@ if($Mode -ceq 'Resume'){
    Publish-V3RoutineOriginalReceipt $context 'PaperSameSeriesStop' $result
    if($RecoveryIntent -ceq 'Restore'){
     Invoke-V3EntryOperation Restore $ReleaseId
+   }elseif($originalOperator){
+    & $originalOperator -Mode Resume -CaFile $CaFile
    }else{
     Invoke-V3EntryOperation Resume $ReleaseId
    }

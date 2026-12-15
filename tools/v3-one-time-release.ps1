@@ -435,6 +435,28 @@ function Test-V3PaperAutomaticStopPending([string]$State,$Context){
  }
  return $false
 }
+# The explicit start/stop operator already verifies the signed task, fence,
+# runtime and process absence. A pending request for its last instance is
+# retained as evidence, not as a fabricated clean terminal heartbeat.
+function Get-V3PaperIdleRecoveryStopRequest([string]$State,$Context,$Info){
+ $requests=@()
+ foreach($file in @(Get-ChildItem -LiteralPath $State -Filter 'v3-paper-routine-stop-*.json' -File -ErrorAction Stop)){
+  $raw=Read-V3ReleaseLocalBytes $file.FullName 16384
+  $r=Read-V3ReleaseJson -ObjectScopedKeys $raw
+  if([string]$r.kind -cne 'V3_PAPER_ROUTINE_STOP_REQUEST_V1' -or
+     [string]$r.runtime_approval_sha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_ROUTINE_STOP_REQUEST_IDENTITY_HOLD'}
+  if([string]$r.runtime_approval_sha256 -cne $Context.authorization.approval_sha256){continue}
+  $at=[datetimeoffset]$r.requested_at_utc
+  if([string]$r.series_id -cne [string]$Context.plan.series_id -or [string]$r.release_commit -cne $Context.commit -or
+     $r.pid -le 0 -or $file.Name -cne ('v3-paper-routine-stop-'+[int]$r.pid+'.json') -or
+     $at -lt [datetimeoffset]$Info.LastRunTime -or ([datetimeoffset]::UtcNow-$at).TotalSeconds -lt 125){
+   throw 'V3_ROUTINE_STOP_REQUEST_IDENTITY_HOLD'
+  }
+  $requests+=@([pscustomobject]@{path=$file.FullName;sha=(Get-V3ReleaseSha256 $raw)})
+ }
+ if($requests.Count -gt 1){throw 'V3_ROUTINE_STOP_REQUEST_IDENTITY_HOLD'}
+ if($requests.Count -eq 1){return $requests[0]}
+}
 # Prefer the existing completion record. Its absence alone must not block
 # an already operated, exactly bound runtime with completed authority and ACK cycles.
 function Assert-V3PaperAutomaticTransitionComplete($Current,$Observation,[string]$ReleaseId,[string]$Commit,[string]$ApprovalSha,[string]$Series,[bool]$StopPending,[bool]$RollbackPending,$Context=$null,$Heartbeat=$null,[datetimeoffset]$Now=[datetimeoffset]::UtcNow) {
@@ -548,9 +570,18 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
    catch{if(-not $Automatic){throw};$heartbeat=$null}
   }
   $info=Get-ScheduledTaskInfo -TaskName $task.TaskName -TaskPath '\' -ErrorAction Stop
+  $idleStop=$null
+  if(-not $Automatic -and $task.State -ceq 'Ready' -and @(Get-V3PaperNativeWriterProcesses).Count -eq 0){
+   $idleStop=Get-V3PaperIdleRecoveryStopRequest $state $ctx $info
+  }
   if($Stop){
    Assert-V3PaperDeadline $ctx
-   return Invoke-V3PaperControlledStop $task $info $heartbeat $plan $auth.approval_sha256 $state
+   if($idleStop){
+    return @{kind='V3_PAPER_ROUTINE_STOP_READBACK_V1';release_commit=$commit;series_id=$plan.series_id;
+     status='RECOVERY_STOP_PROCESS_ABSENT';journal_ack_drained=$false;stop_request_sha256=$idleStop.sha;
+     new_personal_signature=$false;cloud_rebind_performed=$false}
+   }
+   return Invoke-V3PaperControlledStop $task $info $heartbeat $plan $auth.approval_sha256 $state $null $null $ctx
   }
   $errorRaw=$null
   if($info.LastTaskResult -eq 1 -and -not $Automatic){$errorRaw=Read-V3ReleaseLocalBytes $errorPath}
@@ -588,6 +619,14 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
    }else{
     $recovery=Get-V3PaperAutomaticExitClass $heartbeat $info $ctx ([datetimeoffset]::UtcNow) $heartbeatRaw $errorRaw
    }
+  }elseif($idleStop){
+   $selection=Get-V3RoutineCurrentSelection $state
+   if($null -eq $selection -or [string]$selection.release_id -cne [string]$auth.claims.release_id -or
+      [string]$selection.release_commit -cne $commit -or [string]$selection.request_leaf -cne 'PaperActivate.request.json' -or
+      (Test-Path -LiteralPath ((Get-V3PaperStateBase $auth.claims.release_id)+'.rollback.attempted.json'))){
+    throw 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'
+   }
+   $recovery='EXPLICIT_RECOVERY_STOP_RESTART'
   }else{
    $recovery=Assert-V3PaperRoutinePriorHealth $heartbeat $info $ctx ([datetimeoffset]::UtcNow) $heartbeatRaw $errorRaw
   }
@@ -621,6 +660,12 @@ function Invoke-V3PaperRoutineRestart([string]$Root,[string]$ExpectedCommit,[swi
    }
   }
   if($Automatic -and (Test-V3PaperAutomaticStopPending $state $ctx)){throw 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'}
+  if($idleStop){
+   $currentStop=Get-V3PaperIdleRecoveryStopRequest $state $ctx (Get-ScheduledTaskInfo -TaskName $task.TaskName -TaskPath '\' -ErrorAction Stop)
+   if($null -eq $currentStop -or $currentStop.sha -cne $idleStop.sha -or $currentStop.path -cne $idleStop.path){throw 'V3_ROUTINE_STOP_REQUEST_IDENTITY_HOLD'}
+   # Only this explicit start consumes the original intent; preserve bytes.
+   [IO.File]::Move($idleStop.path,($idleStop.path+'.consumed-'+$idleStop.sha))
+  }
   $started=[datetimeoffset]::UtcNow
   $attempted=$true
   Start-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -TaskPath '\' -ErrorAction Stop

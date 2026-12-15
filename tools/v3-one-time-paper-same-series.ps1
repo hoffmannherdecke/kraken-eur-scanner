@@ -101,7 +101,9 @@ function Assert-V3SameSeriesHost($OldContext,$Plan,[switch]$Stopped,[switch]$Alr
    throw 'V3_REBIND_RUNNING_WRITER_IDENTITY_HOLD'
   }
   if($null -eq $Heartbeat){$Heartbeat=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')}
-  $identity=Get-V3PaperLiveWriterIdentity $writer.Actions[0] $Heartbeat $OldContext.plan ([string]$OldContext.commit) ([string]$Plan.previous_runtime_approval_sha256) $null
+  $identity=if($IncludeLiveIdentity){
+   Get-V3PaperBoundStopIdentity $writer.Actions[0] $Heartbeat $OldContext.plan ([string]$Plan.previous_runtime_approval_sha256) (Get-ScheduledTaskInfo -TaskName $writer.TaskName -TaskPath '\' -ErrorAction Stop)
+  }else{Get-V3PaperLiveWriterIdentity $writer.Actions[0] $Heartbeat $OldContext.plan ([string]$OldContext.commit) ([string]$Plan.previous_runtime_approval_sha256) $null}
   if($null -eq $identity){throw 'V3_REBIND_RUNNING_WRITER_IDENTITY_HOLD'}
  }
  if($IncludeLiveIdentity){return [pscustomobject]@{task=$writer;identity=$identity}}
@@ -877,8 +879,9 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
     }
     Write-V3PaperReceipt $attemptPath $attempt
    }
+   $stopReadback=$null
    if(-not $failedActivation -and -not $failedMode){
-    $null=Invoke-V3PaperControlledStop $writer $info $hb $old $plan.previous_runtime_approval_sha256 (Split-Path $ctx.fence -Parent) $anchor $identity
+    $stopReadback=Invoke-V3PaperControlledStop $writer $info $hb $old $plan.previous_runtime_approval_sha256 (Split-Path $ctx.fence -Parent) $anchor $identity $ctx
    }
    Assert-V3PaperDeadline $ctx
    if(-not $failedActivation -and -not $reuseStop -and -not $continuingDisabled){Disable-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop|Out-Null}
@@ -891,8 +894,13 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
    $disabled=Assert-V3SameSeriesHost $ctx $plan -Stopped
    if($null -ne $anchor){
     $finalInfo=Get-ScheduledTaskInfo -TaskName $disabled.TaskName -TaskPath '\' -ErrorAction Stop
-    $final=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
-    Assert-V3PaperStopCompletion $disabled $finalInfo $final $old $plan.previous_runtime_approval_sha256 (Split-Path $ctx.fence -Parent) $anchor
+    if($null -ne $stopReadback -and $stopReadback.journal_ack_drained -eq $false){
+     $recovery=Assert-V3PaperRecoveryStopCompletion $disabled $finalInfo $old $plan.previous_runtime_approval_sha256 (Split-Path $ctx.fence -Parent) $anchor
+     if($recovery.stop_request_sha256 -cne $stopReadback.stop_request_sha256){throw 'V3_RECOVERY_STOP_REQUEST_DRIFT'}
+    }else{
+     $final=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes 'C:\Users\ADMIN\Trading\State\v3-paper-single-writer-heartbeat.json')
+     Assert-V3PaperStopCompletion $disabled $finalInfo $final $old $plan.previous_runtime_approval_sha256 (Split-Path $ctx.fence -Parent) $anchor
+    }
    }
    $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'))
    $stopReceipt=[ordered]@{
@@ -912,6 +920,12 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
    if($failedActivation){$stopReceipt['failed_activation_no_restart']=$true}
    if($failedRuntime){$stopReceipt['failed_writer_no_restart']=$true}
    if($cleanStop){$stopReceipt['stopped_writer_no_restart']=$true}
+   if($null -ne $stopReadback -and $stopReadback.journal_ack_drained -eq $false){
+    # This receipt proves process absence only, never a cooperative drain.
+    # The successor's existing authenticated journal/ACK reconciliation is mandatory.
+    $stopReceipt['journal_ack_drained']=$false
+    $stopReceipt['recovery_stop_request_sha256']=$stopReadback.stop_request_sha256
+   }
    Write-V3PaperReceipt $stopPath $stopReceipt
    return @{kind='V3_SAME_SERIES_STOP_RETURNED';stop_receipt_path=$stopPath;
     stop_receipt_sha256=(Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $stopPath));cloud_cas_performed=$false;writer_started=$false}
