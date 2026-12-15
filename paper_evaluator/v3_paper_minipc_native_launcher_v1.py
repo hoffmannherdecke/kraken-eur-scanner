@@ -2171,7 +2171,7 @@ def _combined_aftercare_read_retry_at(exc, now, attempt):
                       "category": "POWERSHELL_TIMEOUT"} and not keys:
         return now + timedelta(seconds=(5, 15, 30, 60, 120)[min(attempt, 4)])
     if "native_guard_failure" in keys and keys <= {"native_guard_failure", "native_error"}:
-        return _native_guard_retry_at(exc, now, min(2, attempt))
+        return _native_guard_retry_at(exc, now, min(4, attempt))
     if "owner_http_failure" in keys and keys <= {"owner_http_failure", "native_error"}:
         return _owner_http_retry_at(exc, now, attempt)
     return None
@@ -2831,11 +2831,14 @@ def _publish_optional_position_report(state, sweep, replace_json):
     Projection failure is reported separately from the native protection
     and ACK sequence. Never publish an invented report.
     """
+    # Invalid protection data is not a mere failure of optional reporting.
+    wire = json.dumps(sweep, allow_nan=False).encode()
+    if len(wire) > 1_000_000:
+        return False
     try:
-        wire = json.dumps(sweep, allow_nan=False).encode()
-        if len(wire) > 1_000_000:
-            return False
         replace_json(state / "v3-paper-position-protection.json", sweep)
+    except (ValueError, TypeError):
+        raise
     except Exception:
         return False
     return True
@@ -3511,7 +3514,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     native_retry_at = _native_guard_retry_at(
                         exc, _originalhost_wall_clock_utc(), native_guard_retry_attempt)
                     if native_retry_at is not None:
-                        native_guard_retry_attempt = min(2, native_guard_retry_attempt + 1)
+                        native_guard_retry_attempt = min(4, native_guard_retry_attempt + 1)
                         owner_retry_at = native_retry_at
                         owner_wait_cycle = "WAITING_FOR_NATIVE_GUARD_READ_RECOVERY"
                         owner_wait_detail = exc.detail
