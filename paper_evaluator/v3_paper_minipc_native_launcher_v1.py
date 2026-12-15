@@ -3660,7 +3660,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             cycle_status = "POSITION_PRIORITY_FOLLOWUP_DEFERRED"
                     # Preserve the next scanner/protection window after an
                     # intake phase; research may run on an idle scanner cycle.
-                    followup_dispatched = bool(prepared is None and pending and protection_ok and not optional_deferred
+                    followup_dispatched = bool((not unbounded or prepared is None) and pending and protection_ok and not optional_deferred
                                                and not stop_requested())
                     if followup_dispatched:
                         cid = min(pending, key=lambda item: (checked.get(item, 0), item))
@@ -3742,7 +3742,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         if remaining:
                             pause(_originalhost_wall_clock_utc() + timedelta(seconds=remaining))
                         continue
-                    if time.monotonic() - cycle_started >= 30:
+                    if (unbounded or quotes_expired or optional_deferred) and time.monotonic() - cycle_started >= 30:
                         continue
                 except TransientCloudReadUnavailable as exc:
                     _check_runtime_deadline(deadline)
