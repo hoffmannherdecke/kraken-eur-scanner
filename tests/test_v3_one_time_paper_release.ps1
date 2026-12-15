@@ -1404,7 +1404,7 @@ try{
   $hb.pid=123
   $born=$now.AddHours(-2).AddSeconds(-1)
   $hb.checked_at_utc=$now.AddHours(-2).ToString('o')
-  $state=Join-Path $env:TEMP ('v5-stall-fixture-'+[guid]::NewGuid().ToString('n'))
+  $state=Join-Path ([IO.Path]::GetTempPath()) ('v5-stall-fixture-'+[guid]::NewGuid().ToString('n'))
   $null=New-Item -ItemType Directory -Path $state
   try{
    $hbPath=Join-Path $state 'v3-paper-single-writer-heartbeat.json'
