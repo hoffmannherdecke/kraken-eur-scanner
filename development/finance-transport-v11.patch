@@ -1,0 +1,19 @@
+# Targeted deployment patch for the existing deployed v11 entrypoints.
+# krypto-app-read ezbr_sha256 c3e5afcd24700174ab6f5f2fbb44361a194a988102793fb59ca567212aa3bc4b
+# minipc-status-relay ezbr_sha256 b5cc9f19450fcd6519099b2df745f9cd8350228e52bfcdd04c1649ee53532f90
+# Preserve all other source, authentication and runtime configuration.
+--- a/krypto-app-read/index.ts
++++ b/krypto-app-read/index.ts
+@@ -591,1 +591,1 @@
+-    read("minipc_status_current",{select:"node_id,observed_at,status,payload->issues,payload->checks->kraken_universe_heartbeat->ok,writer:payload->checks->v3_paper_single_writer,disk:payload->checks->disk_space,position_accounting:payload->paper_position_accounting",order:"observed_at.desc",limit:"10"},true)
++    read("minipc_status_current",{select:"node_id,observed_at,status,payload->issues,payload->checks->kraken_universe_heartbeat->ok,writer:payload->checks->v3_paper_single_writer,disk:payload->checks->disk_space,accounting_check:payload->checks->v3_paper_accounting_projection,position_accounting:payload->paper_position_accounting",order:"observed_at.desc",limit:"10"},true)
+--- a/minipc-status-relay/index.ts
++++ b/minipc-status-relay/index.ts
+@@ -2,0 +3,1 @@
++import { preserveConfirmedAccounting } from "./minipc-status-relay-accounting-retain.mjs";
+@@ -65,1 +66,1 @@
+-    .select("node_id,observed_at").eq("node_id",nodeId).maybeSingle();
++    .select("node_id,observed_at,status,payload").eq("node_id",nodeId).maybeSingle();
+@@ -73,1 +74,1 @@
+-  const row={node_id:nodeId,observed_at:dt.toISOString(),status,payload,updated_at:new Date().toISOString()};
++  const row={node_id:nodeId,observed_at:dt.toISOString(),status,payload:preserveConfirmedAccounting(nodeId,status,payload,dt.toISOString(),existing),updated_at:new Date().toISOString()};

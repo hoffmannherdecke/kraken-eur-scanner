@@ -53,6 +53,14 @@ function paperFinanceDisplayModel(v,current,cache,now){
   paperFinanceLastConfirmed={series,model:fresh,evidence:paperFinanceEnvelopeEvidence(v.paper_position_accounting)};
   return {model:fresh,previous:false,expired:false};
  }
+ const delayed=current&&typeof paperFinanceLastConfirmedModel==='function'?paperFinanceLastConfirmedModel(v,now):null;
+ if(delayed&&(!paperFinanceLastConfirmed||Date.parse(delayed.observedAt)>=Date.parse(paperFinanceLastConfirmed.model.observedAt))){
+  // Keep the already confirmed valuation for identical original accounting, if available.
+  const prior=paperFinanceLastConfirmed?.model;
+  const model=prior&&prior.observedAt===delayed.observedAt&&JSON.stringify(prior.ledger)===JSON.stringify(delayed.ledger)&&prior.budget===delayed.budget?prior:delayed;
+  paperFinanceLastConfirmed={series,model,evidence:paperFinanceEnvelopeEvidence(v.paper_position_accounting)};
+  return {model,previous:true,expired:now-Date.parse(model.observedAt)>PAPER_FINANCE_LEDGER_AGE_MS||!!model.quoteAt&&now-Date.parse(model.quoteAt)>PAPER_FINANCE_QUOTE_AGE_MS};
+ }
  const old=paperFinanceLastConfirmed?.model;
  if(!old||!Number.isFinite(now)||Date.parse(old.observedAt)>now)return {model:null,previous:false,expired:false};
  // Do not substitute old data for a newly supplied but invalid envelope.
