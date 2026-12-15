@@ -277,11 +277,28 @@ if($Mode -cin @('Resume','Restore','Rollback')){
 if($Mode -ceq 'Resume'){
  # The stored ID alone selects the local originals. No historical fallback.
  if($FixedEntry -and [string]$current.release_commit -cne $repairCommit){
-  $originalOperator=Get-V3EntryBoundStage $current $trading
-  if($originalOperator){
-   $originalMode=if($RecoveryIntent){$RecoveryIntent}else{'Resume'}
-   & $originalOperator -Mode $originalMode -CaFile $CaFile
-   return
+  # A signed package binds the payload, not the version of the coordinating
+  # operator. Use protected source for interrupted same-series transitions.
+  $base=Join-Path $state ([string]$current.release_id)
+  $recovering=(Test-Path -LiteralPath ($base+'.same-series.stop.attempted.json')) -and
+   -not (Test-Path -LiteralPath ($base+'.activate.attempted.json')) -and
+   -not (Test-Path -LiteralPath ($base+'.same-series.restore.attempted.json')) -and
+   -not (Test-Path -LiteralPath ($base+'.rollback.attempted.json'))
+  if($recovering){
+   $head=Get-V3EntryProtectedMerge
+   if($installed -or [string]$head.sha -cne $repairCommit){
+    $next=Get-V3EntryReviewedCheckout ([string]$head.sha) ([string]$head.tree)
+    $modeToResume=if($RecoveryIntent){$RecoveryIntent}else{'Resume'}
+    & $next -Mode $modeToResume -CaFile $CaFile
+    return
+   }
+  }else{
+   $originalOperator=Get-V3EntryBoundStage $current $trading
+   if($originalOperator){
+    $originalMode=if($RecoveryIntent){$RecoveryIntent}else{'Resume'}
+    & $originalOperator -Mode $originalMode -CaFile $CaFile
+    return
+   }
   }
  }
  $staging=Join-Path $trading 'Staging'
@@ -307,9 +324,7 @@ if($Mode -ceq 'Resume'){
   $casAttempted=Test-Path -LiteralPath ($prefix+'.cas.attempted.json') -PathType Leaf
   # The observed STOP and CAS attempt, not the repair commit, select resolution.
   $resolveRebind=$stopped -and $casAttempted
-  $unconfirmedRebind=$resolveRebind -and
-   (-not (Test-Path -LiteralPath ($prefix+'.same-series.prepare.attempted.json')) -or
-    (Test-Path -LiteralPath ($prefix+'.same-series.prepare.completed.json') -PathType Leaf))
+  $unconfirmedRebind=$resolveRebind
   $preCas=$stopped -and (Test-Path -LiteralPath ($prefix+'.same-series.stop.attempted.json') -PathType Leaf) -and
    -not (Test-Path -LiteralPath ($prefix+'.cas.attempted.json')) -and
    -not (Test-Path -LiteralPath ($prefix+'.cas.returned.json')) -and
@@ -328,8 +343,8 @@ if($Mode -ceq 'Resume'){
    $stage=Join-Path $staging ('V3Paper-INACTIVE-'+$ReleaseCommit.Substring(0,12))
   }
   if($pending.pending_stop){
-   # A protected repair checkout may finish only the exact existing signed
-   # STOP. The already bound package then owns all subsequent phases.
+   # The protected coordinator may finish the exact existing signed STOP;
+   # every subsequent phase still binds the original package and originals.
    Need (-not $RecoveryIntent -or $RecoveryIntent -ceq 'Restore') 'V3_CURRENT_OPERATION_STOP_RESUME_REQUIRED'
    $originalOperator=$null
    if($pending.commit -cne $repairCommit){
@@ -377,17 +392,24 @@ if($Mode -ceq 'Resume'){
    Publish-V3RoutineOriginalReceipt $context 'PaperSameSeriesStop' $result
    if($RecoveryIntent -ceq 'Restore'){
     Invoke-V3EntryOperation Restore $ReleaseId
-   }elseif($originalOperator){
-    & $originalOperator -Mode Resume -CaFile $CaFile
    }else{
     Invoke-V3EntryOperation Resume $ReleaseId
    }
    return
   }
   if($pending.resolve_rebind){
+   if($pending.commit -cne $repairCommit){
+    Need (-not $installed) 'V3_ENTRY_RESUME_ORIGINAL_STOP_OPERATOR_REQUIRED'
+    $head=Get-V3EntryProtectedMerge
+    Need ([string]$head.sha -ceq $repairCommit) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+    $tree=@(& git.exe -C $source rev-parse 'HEAD^{tree}')
+    Need ($LASTEXITCODE -eq 0 -and $tree.Count -eq 1 -and $tree[0] -ceq [string]$head.tree) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+    Need ([bool](Get-V3EntryBoundStage $current $trading)) 'V3_ENTRY_RESUME_ORIGINAL_STOP_OPERATOR_REQUIRED'
+    Assert-V3EntryGitSourcePins (Join-Path $trading 'Repos/kraken-eur-scanner') $repairCommit $source @('tools/v3-paper-operation.ps1','tools/v3-one-time-release-authorization.psm1','tools/v3-one-time-paper-release.ps1','tools/v3-one-time-paper-same-series.ps1','tools/v3-one-time-release.ps1','tools/v3-one-time-originalhost-release.psm1')
+   }
    . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
    . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
-   $bound=Read-V3RoutineBoundStopContext $state $ReleaseId $WaitSeconds
+   $bound=Read-V3RoutineBoundStopContext $state $ReleaseId $WaitSeconds -AllowMissingStopRelay
    $context=$bound.context;$stop=$bound.stop;$originalRoot=$bound.root
    $original=$context.raw;$share=$context.share;$prePin=$context.prepin;$admissionPin=$context.admissionpin
    $null=Read-V3RoutineSelectedRequest $current (Split-Path $share -Parent)
@@ -427,13 +449,14 @@ if($Mode -ceq 'Resume'){
     Microsoft.PowerShell.Core\Import-Module -Name $authorizationModulePath -Scope Local -ErrorAction Stop
     $oldContext=[pscustomobject]@{plan=$context.old;commit=$context.old.repo_sha;fence=(Get-V3PaperFencePath);authorization=$context.oldauth}
     $prepared=Test-Path -LiteralPath ($pending.prefix+'.same-series.prepare.completed.json') -PathType Leaf
-    Need ($prepared -or -not (Test-Path -LiteralPath ($pending.prefix+'.same-series.prepare.attempted.json'))) 'V3_ENTRY_RESUME_PREPARE_UNCONFIRMED_HOLD'
+    # A Prepare attempt alone is not proof of effects. Below, exact old
+    # disabled task/fence readback permits a retry; drift stays fail-closed.
     if($prepared){$null=Assert-V3SameSeriesWriterDisabled}else{
      $null=Assert-V3SameSeriesHost $oldContext $context.pre -Stopped
      $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'))
      Need ((Get-V3ReleaseSha256 $xml) -ceq [string]$stop.value.disabled_writer_xml_sha256) 'V3_ENTRY_RESUME_STOPPED_TASK_DRIFT_HOLD'
-    if($relayMissing){Publish-V3RoutineOriginalReceipt $context 'PaperSameSeriesStop' @{stop_receipt_sha256=$stop.sha}}
     }
+    if($bound.stop_relay_missing){Publish-V3RoutineOriginalReceipt $context 'PaperSameSeriesStop' @{stop_receipt_sha256=$stop.sha}}
     Need ([string](Get-V3RoutineCurrentSelection $state).release_id -ceq $ReleaseId) 'V3_CURRENT_OPERATION_RESUME_ID_HOLD'
     $holdPins=[ordered]@{}
     foreach($name in @('minipc.hold.json','notebook.hold.json')){
@@ -503,7 +526,7 @@ COMMIT;
     return
    }
    Set-V3RoutineField $context 'rebind_resolution' ([pscustomobject]@{
-    release_id=$ReleaseId;outcome=$outcome;repair_commit=$ReleaseCommit;hold_pins=[pscustomobject]$holdPins;
+    release_id=$ReleaseId;outcome=$outcome;repair_commit=$repairCommit;hold_pins=[pscustomobject]$holdPins;
     transition_sha256=$result.transition_sha256;approval_sha256=$result.approval_sha256;
     stop_receipt_sha256=$result.stop_receipt_sha256;release_packet_sha256=$result.release_packet_sha256})
    $phases=if($committed){
@@ -522,11 +545,7 @@ COMMIT;
     $readback=Read-V3ReleaseLocalBytes $row.reader_json
     Assert-V3ReleaseCms $readback (Read-V3ReleaseLocalBytes $row.reader_cms 32768) $context.readerpin
     $observed=Read-V3ReleaseJson -ObjectScopedKeys $readback
-    Need ([string]$observed.release_id -ceq $ReleaseId -and [string]$observed.epoch_id -ceq $epoch -and
-     [string]$observed.rebind_resolution.outcome -ceq $outcome -and (Test-V3SameSeriesReaderCurrent $observed)) 'V3_ENTRY_RESUME_SIGNED_RESOLUTION_HOLD'
-    foreach($field in @('transition_sha256','approval_sha256','stop_receipt_sha256','release_packet_sha256')){
-     Need ([string]$observed.rebind_resolution.$field -ceq [string]$result.$field) 'V3_ENTRY_RESUME_SIGNED_RESOLUTION_BINDING_HOLD'
-    }
+    Assert-V3RoutineResumeReader $observed $ReleaseId $epoch $pending.commit $outcome $result $row.mode
     $phaseInputs=@{Mode=$row.mode;PackageRoot=$originalRoot;ExpectedReleaseCommit=$pending.commit;
      AuthorityAdmissionJson=(Join-Path $context.local 'authority-admission.json');ExpectedAuthorityAdmissionSha256=$admissionPin;
      PaperPlanJson=$row.plan_json;RuntimeSpecJson=$row.runtime_spec_json;ApprovalJson=$row.approval_json;
