@@ -475,6 +475,17 @@ if($HandoffTimeoutOnly){
   $hold=''
   try{$null=Get-V3RoutineSelectedNotebookRelease ([pscustomobject]$current) $fixture ('e'*40)}catch{$hold=$_.Exception.Message}
   if($hold -cne 'V3_CURRENT_OPERATION_NOTEBOOK_COMMIT_HOLD'){throw 'Unreviewed Restore source accepted'}
+  # The refreshed activation still selects the original signed runtime, not
+  # the repair source; the same notebook handoff can receive it while waiting.
+  $activationStem='PaperActivate-'+('f'*32)
+  $activationRequest=$activationStem+'.request.json'
+  $resolution.outcome='COMMITTED';$resolution.stop_receipt_sha256='c'*64
+  $resolution | Add-Member -NotePropertyName repair_commit -NotePropertyValue ('e'*40) -Force
+  $rawRequest=ConvertTo-V3RoutineBytes @{release_id=$id;release_commit=$commit;mode='PaperActivate';plan_sha256=('a'*64);rebind_resolution=$resolution}
+  [IO.File]::WriteAllBytes((Join-Path $share $activationRequest),$rawRequest)
+  $current.request_leaf=$activationRequest;$current.request_sha256=Get-V3ReleaseSha256 $rawRequest
+  $selected=Get-V3RoutineSelectedNotebookRelease ([pscustomobject]$current) $fixture ('e'*40) -IncludeRebindRecovery
+  if($selected.id -cne $id -or $selected.commit -cne $commit -or $selected.resolution.outcome -cne 'COMMITTED'){throw 'ACTIVATION_REFRESH_LOST_ORIGINAL_IDENTITY'}
   'R7_HANDOFF_TIMEOUT_PENDING_REQUEST_PASS'
  }finally{Remove-Item -LiteralPath $fixture -Recurse -Force}
  return
@@ -495,11 +506,17 @@ function Test-V3ResumeImmutablePhases {
   $result=[pscustomobject]$pins
   $resolution=[pscustomobject]@{release_id=$id;outcome='COMMITTED';repair_commit='d'*40;hold_pins=[pscustomobject]@{};
    transition_sha256=$result.transition_sha256;approval_sha256=$result.approval_sha256;stop_receipt_sha256=$result.stop_receipt_sha256;release_packet_sha256=$result.release_packet_sha256}
-  $c=[pscustomobject]@{id=$id;commit=$commit;share=$share;local=$local;rebind_resolution=$resolution;wait=1;stage=$local;admissionpin='5'*64}
+  $series='PAPER-V3-20261124T140152Z';$identity=[pscustomobject]@{repo_sha=$commit;bundle_sha256='7'*64;strategy_sha256='8'*64}
+  $c=[pscustomobject]@{id=$id;commit=$commit;share=$share;local=$local;rebind_resolution=$resolution;wait=1;stage=$local;admissionpin='5'*64;
+   series=$series;readerpin='9'*64;old=[pscustomobject]@{cas_epoch=[pscustomobject]@{epoch_id=$epoch}};transition=[pscustomobject]@{next=$identity}}
   $plan=[byte[]](42);$spec=[byte[]](43);$actionPin='6'*64
   $receipt=[pscustomobject]@{disabled_writer_xml_sha256=(Get-V3ReleaseSha256 ([Text.Encoding]::UTF8.GetBytes('xml')));native_task_action_sha256=$actionPin;fence_sha256=(Get-V3ReleaseSha256 ([byte[]](44)))}
   [IO.File]::WriteAllBytes((Join-Path $local 'fence.json'),[byte[]](44))
-  function Get-V3RoutinePhaseData($C,$Mode){[pscustomobject]@{planbytes=$plan;bindings=@{plan_sha256=(Get-V3ReleaseSha256 $plan)};post=[pscustomobject]@{plan=[pscustomobject]@{};specbytes=$spec};prepared=[pscustomobject]@{receipt=$receipt}}}
+  $base=Join-Path $local $id;$preparedBytes=ConvertTo-V3RoutineBytes $receipt
+  [IO.File]::WriteAllBytes(($base+'.same-series.prepare.completed.json'),$preparedBytes)
+  function Get-V3PaperStateBase { $base }
+  function Get-V3RoutinePhaseData($C,$Mode){[pscustomobject]@{planbytes=$plan;readbytes=$plan;bindings=@{plan_sha256=(Get-V3ReleaseSha256 $plan)};post=[pscustomobject]@{plan=[pscustomobject]@{};specbytes=$spec;binding=$pins};prepared=[pscustomobject]@{receipt=$receipt;sha=(Get-V3ReleaseSha256 $preparedBytes)}}}
+  function Assert-V3ReleaseCms {} # Existing native CMS tests exercise the cryptographic boundary.
   function Get-V3PaperNativeActionArguments { 'fixture' }
   function Get-V3PaperTaskActionSha256 { $actionPin }
   function Assert-V3SameSeriesWriterDisabled { [pscustomobject]@{Actions=@('fixture')} }
@@ -508,8 +525,32 @@ function Test-V3ResumeImmutablePhases {
   # Substitute only atomic file creation (some local sandboxes reject rename)
   # and scheduler I/O. The production request/ready/copy validators are used.
   function Write-V3RoutineNewBytes($Path,[byte[]]$Bytes){if(Test-Path -LiteralPath $Path){throw 'FIXTURE_DUPLICATE_WRITE'};[IO.File]::WriteAllBytes($Path,$Bytes)}
-  function Wait-V3RoutineMarker($Dir,$Name,$Seconds,$Resolution){Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $Dir $Name 16384)}
-  $rows=(Get-V3RoutinePhaseRows $local $commit $id 'PAPER-V3-20261124T140152Z').phases
+  $selection=@{stem=$null;renewals=0}
+  function Get-V3RoutineRestoreRequestStem { $selection.stem }
+  function Write-FixtureActivationSet($Stem,[bool]$Stale){
+   $at=if($Stale){[datetimeoffset]::UtcNow.AddHours(-2)}else{[datetimeoffset]::UtcNow}
+   $reader=[ordered]@{kind='V3_PAPER_RELEASE_EPOCH_READER_V1';release_id=$id;epoch_id=$epoch;repo_sha=$commit;
+    state='CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE';observed_at_utc=$at.ToString('o');plan_sha256=(Get-V3ReleaseSha256 $plan);
+    successor_series_id=$series;bundle_sha256=$identity.bundle_sha256;strategy_sha256=$identity.strategy_sha256;
+    runtime_transition_sha256=$result.transition_sha256;runtime_transition_approval_sha256=$result.approval_sha256;
+    runtime_transition_stop_receipt_sha256=$result.stop_receipt_sha256;runtime_transition_release_packet_sha256=$result.release_packet_sha256}
+   $f=[ordered]@{}
+   foreach($name in @('approval.json','approval.cms','reader.json','reader.cms','runtime-approval.json','runtime-approval.cms')){
+    $bytes=if($name -ceq 'reader.json'){ConvertTo-V3RoutineBytes $reader}else{,[Text.Encoding]::UTF8.GetBytes($Stem+$name)}
+    [IO.File]::WriteAllBytes((Join-Path $share ($Stem+'.'+$name)),$bytes);$f[$name]=Get-V3ReleaseSha256 $bytes
+   }
+   [IO.File]::WriteAllBytes((Join-Path $share ($Stem+'.ready.json')),(ConvertTo-V3RoutineBytes @{release_id=$id;mode='PaperActivate';files=$f}))
+  }
+  function Wait-V3RoutineMarker($Dir,$Name,$Seconds,$Resolution){
+   if($Name -cmatch '^PaperActivate(?:-[a-f0-9]{32})?[.]ready[.]json$'){
+    $selection.stem=$Name -creplace '[.]ready[.]json$',''
+    if(-not (Test-Path -LiteralPath (Join-Path $Dir $Name))){
+     $selection.renewals++;Write-FixtureActivationSet $selection.stem $false
+    }
+   }
+   Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $Dir $Name 16384)
+  }
+  $rows=(Get-V3RoutinePhaseRows $local $commit $id $series).phases
   foreach($row in @($rows[2],$rows[3])){
    $mode=$row.mode;$action=if($mode -ceq 'PaperSameSeriesPrepareStart'){$actionPin}
    $historical=Read-V3ReleaseJson (ConvertTo-V3RoutineBytes $resolution);$historical.repair_commit='e'*40
@@ -517,16 +558,55 @@ function Test-V3ResumeImmutablePhases {
    $requestPath=Join-Path $share ($mode+'.request.json')
    [IO.File]::WriteAllBytes($requestPath,(ConvertTo-V3RoutineBytes $request))
    $originalPin=(Get-FileHash $requestPath).Hash
-   $files=[ordered]@{};$names=@('approval.json','approval.cms','reader.json','reader.cms')
-   if($mode -ceq 'PaperActivate'){$names+=@('runtime-approval.json','runtime-approval.cms')}
-   foreach($name in $names){$bytes=[Text.Encoding]::UTF8.GetBytes($mode+$name);[IO.File]::WriteAllBytes((Join-Path $share ($mode+'.'+$name)),$bytes);$files[$name]=Get-V3ReleaseSha256 $bytes}
-   [IO.File]::WriteAllBytes((Join-Path $share ($mode+'.ready.json')),(ConvertTo-V3RoutineBytes @{release_id=$id;mode=$mode;files=$files}))
+   if($mode -ceq 'PaperActivate'){Write-FixtureActivationSet $mode $true}else{
+    $files=[ordered]@{}
+    foreach($name in @('approval.json','approval.cms','reader.json','reader.cms')){$bytes=[Text.Encoding]::UTF8.GetBytes($mode+$name);[IO.File]::WriteAllBytes((Join-Path $share ($mode+'.'+$name)),$bytes);$files[$name]=Get-V3ReleaseSha256 $bytes}
+    [IO.File]::WriteAllBytes((Join-Path $share ($mode+'.ready.json')),(ConvertTo-V3RoutineBytes @{release_id=$id;mode=$mode;files=$files}))
+   }
    # Re-enter after request, partial local copy and local ready publication.
    [IO.File]::WriteAllBytes($row.approval_json,[Text.Encoding]::UTF8.GetBytes($mode+'approval.json'))
    Receive-V3RoutinePhase $c $row
    Receive-V3RoutinePhase $c $row
    if((Get-FileHash $requestPath).Hash -cne $originalPin -or $c.rebind_resolution.repair_commit -cne $historical.repair_commit){throw 'RESUME_REQUEST_REWRITTEN'}
    if(-not (Test-Path -LiteralPath $row.ready_json)){throw 'RESUME_READY_NOT_PRESERVED'}
+   if($mode -ceq 'PaperActivate'){
+    $fresh=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes $row.reader_json)
+    Assert-V3RoutineResumeReader $fresh $id $epoch $commit 'COMMITTED' $result $mode
+    if($selection.renewals -ne 1 -or $selection.stem -cnotmatch '^PaperActivate-[a-f0-9]{32}$'){throw 'ACTIVATION_RENEWAL_NOT_REUSED'}
+    $priorBytes=Read-V3RoutineSharedBytes $share 'PaperActivate.approval.json'
+    $archive=$row.approval_json+'.prior-'+(Get-V3ReleaseSha256 $priorBytes)
+    if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $archive)) -cne (Get-V3ReleaseSha256 $priorBytes)){throw 'ACTIVATION_ORIGINAL_LOST'}
+    # Native dispatch must see the renewed current reader and the exact six
+    # selected copies, not the expired signed set. An attempt latch forbids retry.
+    $newMarker=Read-V3ReleaseJson (Read-V3RoutineSharedBytes $share ($selection.stem+'.ready.json'))
+    foreach($item in @(@{name='approval.json';path=$row.approval_json},@{name='approval.cms';path=$row.approval_cms},
+      @{name='reader.json';path=$row.reader_json},@{name='reader.cms';path=$row.reader_cms},
+      @{name='runtime-approval.json';path=(Join-Path $local 'runtime-approval.json')},@{name='runtime-approval.cms';path=(Join-Path $local 'runtime-approval.cms')})){
+     if((Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $item.path)) -cne [string]$newMarker.files.($item.name)){throw 'ACTIVATION_WRONG_DISPATCH_BYTES'}
+    }
+    # Execute the existing Resume dispatch, not just the freshness predicate.
+    # The native boundary is inert here; all selected files must reach it.
+    $tokens=$null;$errors=$null
+    $entryAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $repo 'tools/v3-paper-operation.ps1'),[ref]$tokens,[ref]$errors)
+    $dispatchAst=$entryAst.Find({param($n) $n -is [Management.Automation.Language.ForEachStatementAst] -and
+     $n.Variable.VariablePath.UserPath -ceq 'row' -and $n.Extent.Text.Contains('Invoke-V3OneTimePaperRelease @phaseInputs')},$true)
+    if($null -eq $dispatchAst -or $errors.Count){throw 'ACTIVATION_DISPATCH_MISSING'}
+    $dispatch=[scriptblock]::Create($dispatchAst.Extent.Text.Replace('Microsoft.PowerShell.Core\Import-Module -Name $authorizationModulePath -Scope Local -ErrorAction Stop',''))
+    $phases=@($row);$context=$c;$ReleaseId=$id;$pending=@{commit=$commit};$outcome='COMMITTED';$originalRoot=$local;$admissionPin=$c.admissionpin;$committed=$true
+    $native=@{calls=0}
+    function Invoke-V3OneTimePaperRelease {
+     param($Mode,$PackageRoot,$ExpectedReleaseCommit,$AuthorityAdmissionJson,$ExpectedAuthorityAdmissionSha256,$PaperPlanJson,$RuntimeSpecJson,$ApprovalJson,$ApprovalCms,$HostReceiptJson,$HostReceiptCms)
+     if($Mode -cne 'PaperActivate' -or $ExpectedReleaseCommit -cne $commit -or
+        (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $HostReceiptJson)) -cne [string]$newMarker.files.'reader.json' -or
+        (Get-V3ReleaseSha256 (Read-V3ReleaseLocalBytes $ApprovalJson)) -cne [string]$newMarker.files.'approval.json'){throw 'ACTIVATION_WRONG_DISPATCH_BYTES'}
+     $native.calls++;[IO.File]::WriteAllText(($base+'.activate.attempted.json'),'{}')
+     return @{kind='V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1'}
+    }
+    function Publish-V3RoutineOriginalReceipt {}
+    & $dispatch | Out-Null
+    if($native.calls -ne 1){throw 'RENEWED_ACTIVATION_NOT_DISPATCHED'}
+    try{Receive-V3RoutinePhase $c $row;throw 'ATTEMPT_REPLAYED'}catch{if($_.Exception.Message -cne 'V3_ROUTINE_ACTIVATION_EFFECT_UNKNOWN_HOLD'){throw}}
+   }
   }
   $r=[pscustomobject]@{release_id=$id;epoch_id=$epoch;repo_sha=$commit;state='CAS_COMMITTED_EXACT_SUCCESSOR_SINGLE_ACTIVE';
    observed_at_utc=[datetimeoffset]::UtcNow.AddHours(-2).ToString('o');runtime_transition_sha256=$result.transition_sha256;
