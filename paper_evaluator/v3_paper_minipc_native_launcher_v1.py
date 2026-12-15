@@ -2733,7 +2733,63 @@ def _paper_original_inventory_archive(sources, state):
 _PAPER_ORIGINAL_INVENTORY_API = None
 
 
-def _paper_original_inventory_maintenance(*, sources, params, state, native, series_id):
+class _BackgroundResourceDeferred(OSError):
+    pass
+
+
+def _background_windows_priority():
+    """Existing worker only: Windows background mode lowers CPU, I/O and memory priority."""
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetCurrentThread.restype = ctypes.c_void_p
+        kernel.SetThreadPriority.argtypes = (ctypes.c_void_p, ctypes.c_int)
+        if not kernel.SetThreadPriority(kernel.GetCurrentThread(), 0x00010000):
+            raise OSError("Windows background scheduling unavailable")
+
+
+def _background_memory_available():
+    if os.name != "nt":
+        return True
+    import ctypes
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32)] + [
+            (name, ctypes.c_uint64) for name in ("total_phys", "avail_phys", "total_page",
+                "avail_page", "total_virtual", "avail_virtual", "avail_extended")]
+    info = MemoryStatus()
+    info.length = ctypes.sizeof(info)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(info)):
+        return False
+    return info.avail_phys >= 1024**3 and info.load < 90
+
+
+def _background_checkpoint(*, disk_paths=(), memory_available=_background_memory_available, delay=0.02):
+    """Bound the optional worker's demand; resume the same traversal after a short pause."""
+    import shutil
+    checks = 0
+    def checkpoint():
+        nonlocal checks
+        checks += 1
+        if checks != 1 and checks % 32:
+            return
+        # Always yield between bounded file/record batches, including when
+        # the machine is healthy. Do not hold any writer lock over this wait.
+        time.sleep(delay)
+        if not memory_available():
+            for _ in range(10):
+                time.sleep(1)
+                if memory_available():
+                    break
+            else:
+                raise _BackgroundResourceDeferred("optional work deferred for available RAM")
+        if checks == 1 or checks % 256 == 0:
+            for path in disk_paths:
+                if shutil.disk_usage(path).free < 1024**3:
+                    raise _BackgroundResourceDeferred("optional work deferred for free disk space")
+    return checkpoint
+
+
+def _paper_original_inventory_maintenance(*, sources, params, state, native, series_id, checkpoint=lambda: None):
     """Use existing verified archive/restore hooks; every failure leaves originals in place."""
     import runpy
     global _PAPER_ORIGINAL_INVENTORY_API
@@ -2742,6 +2798,7 @@ def _paper_original_inventory_maintenance(*, sources, params, state, native, ser
     if _PAPER_ORIGINAL_INVENTORY_API is None:
         path = Path(__file__).resolve().parents[1] / "tools/r7_strategy/R7-Paper-Nachbetrachtung.py"
         _PAPER_ORIGINAL_INVENTORY_API = runpy.run_path(str(path))
+    _PAPER_ORIGINAL_INVENTORY_API["configure_background_checkpoint"](checkpoint)
     inventory_limits = _PAPER_ORIGINAL_INVENTORY_API["retention_window_for_inventory"](
         params["journal"], params["capture_dir"], native)
     result = _PAPER_ORIGINAL_INVENTORY_API["maintain_original_inventory"](
@@ -2759,6 +2816,35 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
                                status=None, run_retention=False, run_economics=True,
                                retention_status=None):
     """Run offline research on retained release bytes, outside trade decisions."""
+    # Accounting reuses the already verified historical originals. Warm that
+    # cache BEFORE the optional full catalog, retention/restore and replay.
+    # This never retires an original or authorizes a trade.
+    priority_error = None
+    try:
+        _background_windows_priority()
+    except Exception as error:
+        priority_error = error
+        # A platform limitation is not a permanent veto: fall back to more
+        # conservative cooperative pacing and publish the scheduling mode.
+    if status is not None:
+        status["background_priority"] = "COOPERATIVE" if priority_error else "BACKGROUND"
+    import tempfile
+    delay = 0.1 if priority_error else 0.02
+    warm_checkpoint = _background_checkpoint(delay=delay)
+    disk_paths = [tempfile.gettempdir()]
+    checkpoint = _background_checkpoint(disk_paths=disk_paths, delay=delay)
+    if run_retention:
+        try:
+            native_module = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
+            if native_module is None:
+                raise RuntimeError("Native position inventory unavailable")
+            archive_dir, _ = _paper_original_inventory_archive(sources, state)
+            disk_paths.append(archive_dir)
+            if any(archive_dir.glob("R7-Originalbestand-*.json")):
+                native_module.prepare_original_inventory_archive(archive_dir, checkpoint=warm_checkpoint)
+        except Exception as error:
+            if retention_status is not None:
+                retention_status.update(status="UNAVAILABLE", failure_class=type(error).__name__)
     if run_economics:
         try:
             # The position evidence catalog must not depend on Mistral
@@ -2769,11 +2855,57 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
             catalog = original_capture_catalog(params["capture_dir"])
             if catalog is None:
                 catalog = enable_original_capture_catalog(params["capture_dir"])
-            catalog.build()
+            catalog.build(checkpoint=warm_checkpoint)
         except Exception as error:
             if status is not None:
                 status.update(status="UNAVAILABLE", failure_class=type(error).__name__)
-            run_economics = False
+            # The catalog and economics are independent readers. Only an
+            # actual resource gate should defer another bulk job immediately.
+            if isinstance(error, _BackgroundResourceDeferred):
+                run_economics = False
+    if run_economics:
+        prefix = "tools/r7_strategy/"
+        loaded = {}
+
+        def component(name):
+            if name not in loaded:
+                path = prefix + name
+                namespace = {"__name__": "_v3_paper_economics", "__file__": path}
+                exec(compile(sources[path], path, "exec", dont_inherit=True), namespace)
+                namespace["components"] = component
+                loaded[name] = namespace
+            return loaded[name]
+
+        try:
+            output = _paper_economics_mistral(sources)
+            if output not in disk_paths:
+                disk_paths.append(output)
+            # Retention maintenance and replay share the already loaded verifier
+            # namespace so immutable partition cache entries survive worker runs.
+            api = _PAPER_ORIGINAL_INVENTORY_API or component("R7-Paper-Nachbetrachtung.py")
+            api["configure_background_checkpoint"](checkpoint)
+            trial = json.loads(sources[prefix + "R7-Parametervergleich-P1-P2-v1.json"])
+            native = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
+            if native is None:
+                raise RuntimeError("Native economics source unavailable")
+            trial["source_commit"] = spec["repo_sha"]
+            trial.setdefault("observation_retention", {"minimum_hours": 72, "maximum_case_reports": 2048})
+            # The staged bootstrap already verified the full source bytes.
+            raw = sources["paper_evaluator/v3_paper_position_protection_v1.py"]
+            trial["native_position_module_git_blob"] = hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()
+            original_inventory = output / "R7-Originalbestand"
+            api["evaluate_native_aftercare"](native, trial,
+                runtime_identity or {"repo_sha":spec["repo_sha"],"series_id":spec["series_id"]},
+                params["journal"],params["ack_file"],params["capture_dir"],
+                params["capture_dir"],output,120,latest_only=True,
+                original_inventory=original_inventory if original_inventory.is_dir() else None)
+        except Exception as error:
+            if status is not None:
+                _, site = _writer_exception_identity(error)
+                status.update(status="UNAVAILABLE", failure_class=type(error).__name__, failure_site=site)
+        else:
+            if status is not None:
+                status.update(status="COMPLETE", last_success_at_utc=_originalhost_wall_clock_utc().isoformat(), failure_class=None, failure_site=None)
     if run_retention:
         try:
             native_module = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
@@ -2781,7 +2913,7 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
                 raise RuntimeError("Native position inventory unavailable")
             result = _paper_original_inventory_maintenance(
                 sources=sources, params=params, state=state, native=native_module,
-                series_id=spec["series_id"])
+                series_id=spec["series_id"], checkpoint=checkpoint)
             if retention_status is not None:
                 retention_status.update(status="COMPLETE", last_success_at_utc=
                     _originalhost_wall_clock_utc().isoformat(),
@@ -2790,48 +2922,8 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
         except Exception as error:
             if retention_status is not None:
                 retention_status.update(status="UNAVAILABLE",
-                    next_due_monotonic=time.monotonic() + 3600,
+                    next_due_monotonic=time.monotonic() + (300 if isinstance(error, _BackgroundResourceDeferred) else 3600),
                     failure_class=type(error).__name__)
-    if not run_economics:
-        return
-    prefix = "tools/r7_strategy/"
-    loaded = {}
-
-    def component(name):
-        if name not in loaded:
-            path = prefix + name
-            namespace = {"__name__": "_v3_paper_economics", "__file__": path}
-            exec(compile(sources[path], path, "exec", dont_inherit=True), namespace)
-            namespace["components"] = component
-            loaded[name] = namespace
-        return loaded[name]
-
-    try:
-        output = _paper_economics_mistral(sources)
-        # Retention maintenance and replay share the already loaded verifier
-        # namespace so immutable partition cache entries survive worker runs.
-        api = _PAPER_ORIGINAL_INVENTORY_API or component("R7-Paper-Nachbetrachtung.py")
-        trial = json.loads(sources[prefix + "R7-Parametervergleich-P1-P2-v1.json"])
-        native = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
-        if native is None:
-            raise RuntimeError("Native economics source unavailable")
-        trial["source_commit"] = spec["repo_sha"]
-        trial.setdefault("observation_retention", {"minimum_hours": 72, "maximum_case_reports": 2048})
-        # The staged bootstrap already verified the full source bytes.
-        raw = sources["paper_evaluator/v3_paper_position_protection_v1.py"]
-        trial["native_position_module_git_blob"] = hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()
-        original_inventory = output / "R7-Originalbestand"
-        api["evaluate_native_aftercare"](native, trial,
-            runtime_identity or {"repo_sha":spec["repo_sha"],"series_id":spec["series_id"]},
-            params["journal"],params["ack_file"],params["capture_dir"],
-            params["capture_dir"],output,120,latest_only=True,
-            original_inventory=original_inventory if original_inventory.is_dir() else None)
-    except Exception as error:
-        if status is not None:
-            status.update(status="UNAVAILABLE", failure_class=type(error).__name__)
-    else:
-        if status is not None:
-            status.update(status="COMPLETE", last_success_at_utc=_originalhost_wall_clock_utc().isoformat(), failure_class=None)
 
 
 def _publish_optional_position_report(state, sweep, replace_json):
@@ -3566,7 +3658,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         optional_deferred = True
                         if scanner_ready and not position_restricted:
                             cycle_status = "POSITION_PRIORITY_FOLLOWUP_DEFERRED"
-                    followup_dispatched = bool(pending and protection_ok and not optional_deferred
+                    # Preserve the next scanner/protection window after an
+                    # intake phase; research may run on an idle scanner cycle.
+                    followup_dispatched = bool(prepared is None and pending and protection_ok and not optional_deferred
                                                and not stop_requested())
                     if followup_dispatched:
                         cid = min(pending, key=lambda item: (checked.get(item, 0), item))
@@ -3648,7 +3742,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         if remaining:
                             pause(_originalhost_wall_clock_utc() + timedelta(seconds=remaining))
                         continue
-                    if (quotes_expired or optional_deferred) and time.monotonic() - cycle_started >= 30:
+                    if time.monotonic() - cycle_started >= 30:
                         continue
                 except TransientCloudReadUnavailable as exc:
                     _check_runtime_deadline(deadline)

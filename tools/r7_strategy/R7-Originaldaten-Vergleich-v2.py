@@ -53,7 +53,7 @@ def read_trial(path):
     return trial
 
 
-def read_evidence(path, trial, *, isolate_candle_conflicts=False):
+def read_evidence(path, trial, *, isolate_candle_conflicts=False, checkpoint=lambda: None):
     rows = collections.defaultdict(list)
     bars = collections.defaultdict(dict)
     conflicts = collections.defaultdict(set)
@@ -74,6 +74,7 @@ def read_evidence(path, trial, *, isolate_candle_conflicts=False):
             raise ValueError("ACK series mismatch")
         count = collections.Counter()
         for member in archive.infolist():
+            checkpoint()
             parts = member.filename.replace(chr(92), "/").split("/")
             if len(parts) != 2 or not parts[1].endswith(".json"):
                 continue

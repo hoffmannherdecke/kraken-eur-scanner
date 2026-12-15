@@ -2075,7 +2075,11 @@ function Invoke-V3OneTimePaperRelease {
      $aftercareReady=Test-V3PaperHistoricalAftercareDelayOnHost $observed ([string]$plan.series_id)
     }
    }
-   if($repeated -and -not $RequireFreshAftercare -and -not $aftercareReady -and
+    # A complete fresh readback can prove the historical restart is isolated
+    # even during a recovery recheck. Requiring a new historical heartbeat in
+    # that case makes the old lifecycle a permanent dependency of V3. The
+    # exact identity, fence, Cloud and competing-process checks still follow.
+    if($repeated -and -not $aftercareReady -and
       [string]$auth.claims.scope -ceq 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -and
       [string]$local.status -ceq 'NOT_INDEPENDENT_RELEASE_EVIDENCE' -and
       (Test-V3PaperIsolatedHistoricalRestart $aftercareDiagnostic)){

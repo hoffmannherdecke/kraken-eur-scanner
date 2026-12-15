@@ -104,7 +104,7 @@ class OriginalCaptureCatalog:
             if i == len(entries) or entries[i] != row:
                 entries.insert(i, row)
 
-    def build(self):
+    def build(self, *, checkpoint=lambda: None):
         with self.lock:
             if self.building or (self.by_pair is not None and self.failure is None):
                 return
@@ -119,6 +119,7 @@ class OriginalCaptureCatalog:
         try:
             with os.scandir(self.root) as entries:
                 for entry in entries:
+                    checkpoint()
                     if not entry.name.endswith(".json"):
                         continue
                     path = Path(entry.path)
@@ -155,7 +156,7 @@ class OriginalCaptureCatalog:
     def paths(self, since, until, pair=None, *, maximum=None):
         with self.lock:
             if self.failure is not None:
-                if isinstance(self.failure, OSError):
+                if not isinstance(self.failure, ValueError):
                     raise CaptureReadBudgetExceeded("capture inventory read unavailable")
                 raise ValueError("capture inventory integrity failure") from self.failure
             if self.by_pair is None or self.writing:

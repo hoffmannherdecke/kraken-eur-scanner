@@ -26,6 +26,21 @@ def main():
     start,series = helpers["START"],helpers["SERIES"]
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
+        # Actual legacy format from the retained 15 Dec original: no case ZIP
+        # digest. It must not abort unrelated economics or invent quote bytes.
+        legacy = root / "legacy"
+        legacy.mkdir()
+        adapter = runpy.run_path(str(HERE/"R7-Paper-Beobachtung.py"))
+        wanted = "1" * 64
+        old = adapter["encode"]({"kind":"R7_PAPER_WIRKUNGSFALL_V1", "series_id":series,
+                                 "case":{"case_id":"legacy"}, "retired_quote_sha256":[wanted]})
+        (legacy / ("R7-Wirkungsfall-"+hashlib.sha256(old).hexdigest()+".json")).write_bytes(old)
+        missing = {}
+        assert list(hook["retained_quote_blobs"](adapter, legacy, series, {"legacy"}, missing=missing)) == []
+        assert missing == {"legacy":1}
+        missing.clear()
+        assert list(hook["retained_quote_blobs"](adapter, legacy, series, {"legacy"}, available={wanted}, missing=missing)) == []
+        assert missing == {}
         scenario = helpers["Scenario"](root/"native",native,capture)
         scenario.add_fill("fixture","CCC")
         for end in range(5,31,5):
@@ -159,9 +174,9 @@ def main():
         prior_cache = native._ORIGINAL_INVENTORY_CACHE
         verified_reader = native._read_verified_archived_originals
         verification_calls = {"count":0}
-        def count_archive_verification(directory):
+        def count_archive_verification(directory, **kwargs):
             verification_calls["count"] += 1
-            yield from verified_reader(directory)
+            yield from verified_reader(directory, **kwargs)
         native._read_verified_archived_originals = count_archive_verification
         try:
             native._ORIGINAL_INVENTORY_CACHE = None

@@ -120,7 +120,7 @@ def configure_original_inventory_archive(directory: Path | None, *, defer_cache_
     _ORIGINAL_INVENTORY_ARCHIVE = directory
 
 
-def _read_verified_archived_originals(directory: Path):
+def _read_verified_archived_originals(directory: Path, *, checkpoint=lambda: None):
     """Stream members covered by the existing partitioned inventory hashes."""
     global _ORIGINAL_INVENTORY_PART_CACHE_BYTES
     if directory is None:
@@ -138,6 +138,7 @@ def _read_verified_archived_originals(directory: Path):
     if len(manifests) > 10000:
         raise ValueError("original inventory manifest capacity exceeded")
     for manifest in manifests:
+        checkpoint()
         if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size > 8_000_000:
             raise ValueError("invalid original inventory manifest")
         wire = manifest.read_bytes()
@@ -149,6 +150,7 @@ def _read_verified_archived_originals(directory: Path):
             raise ValueError("unsupported original inventory manifest")
         manifest_names: set[str] = set()
         for part in value["parts"]:
+            checkpoint()
             digest, expected = part.get("sha256"), part.get("files")
             if (not isinstance(digest, str) or not HEX.fullmatch(digest)
                     or not isinstance(expected, dict) or len(expected) > 128):
@@ -170,6 +172,7 @@ def _read_verified_archived_originals(directory: Path):
                         raise ValueError("original inventory partition membership mismatch")
                     records = []
                     for name, checksum in expected.items():
+                        checkpoint()
                         member = archive.getinfo(name)
                         raw = archive.read(name)
                         if len(raw) > 16*1024*1024 or hashlib.sha256(raw).hexdigest() != checksum:
@@ -220,7 +223,7 @@ def _archive_directory_signature(directory: Path):
     return info.st_mtime_ns, info.st_ctime_ns, info.st_size
 
 
-def _verified_archived_originals(directory: Path, *, allow_cold=False):
+def _verified_archived_originals(directory: Path, *, allow_cold=False, checkpoint=lambda: None):
     """Reuse a process-local verified position snapshot for unchanged archives.
 
     The content-addressed Mistral files are verified on a cold read. The
@@ -262,7 +265,7 @@ def _verified_archived_originals(directory: Path, *, allow_cold=False):
     # Verify away from the core-path lock. Only publish a whole verified
     # snapshot; no partial manifests, changed bytes or local retirement.
     try:
-        for name, raw in _read_verified_archived_originals(directory):
+        for name, raw in _read_verified_archived_originals(directory, checkpoint=checkpoint):
             if name.startswith("journal/") or name.startswith("ack.json:"):
                 retained.append((name, raw))
                 retained_bytes += len(raw)
@@ -281,10 +284,10 @@ def _verified_archived_originals(directory: Path, *, allow_cold=False):
     yield from retained
 
 
-def prepare_original_inventory_archive(directory: Path | None = None):
+def prepare_original_inventory_archive(directory: Path | None = None, *, checkpoint=lambda: None):
     """Warm the existing verified position snapshot from the optional worker."""
     directory = Path(directory or _ORIGINAL_INVENTORY_ARCHIVE)
-    return tuple(_verified_archived_originals(directory, allow_cold=True))
+    return tuple(_verified_archived_originals(directory, allow_cold=True, checkpoint=checkpoint))
 
 
 def _ack_ids(ack_file: Path, series_id: str, archived=()) -> set[str]:

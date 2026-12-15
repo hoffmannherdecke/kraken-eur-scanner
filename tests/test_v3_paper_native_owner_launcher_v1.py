@@ -45,8 +45,11 @@ class OptionalRetentionDispatchTests(unittest.TestCase):
         class UnknownFixture(Exception):
             pass
         class Catalog:
-            def build(self):
+            def build(self, **kwargs):
                 trace.append("catalog")
+        def unavailable_warm(*args, **kwargs):
+            trace.append("warm")
+            raise UnknownFixture()
         def unavailable_archive(**kwargs):
             trace.append("archive")
             raise UnknownFixture()
@@ -54,6 +57,8 @@ class OptionalRetentionDispatchTests(unittest.TestCase):
             trace.append("report")
             raise UnknownFixture()
         with patch.object(capture, "original_capture_catalog", return_value=Catalog()), \
+             patch.object(launcher, "_background_windows_priority"), \
+             patch.object(launcher, "_paper_original_inventory_archive", side_effect=unavailable_warm), \
              patch.object(launcher, "_paper_original_inventory_maintenance", side_effect=unavailable_archive), \
              patch.object(launcher, "_paper_economics_mistral", side_effect=unavailable_report):
             launcher._paper_economics_aftercare(
@@ -61,7 +66,7 @@ class OptionalRetentionDispatchTests(unittest.TestCase):
                 params={"capture_dir":Path("unused")}, state=Path("unused-state"),
                 run_retention=True, run_economics=True, status=status,
                 retention_status=retention)
-        self.assertEqual(trace, ["catalog", "archive", "report"])
+        self.assertEqual(trace, ["warm", "catalog", "report", "archive"])
         self.assertEqual(status["status"], "UNAVAILABLE")
         self.assertEqual(retention["status"], "UNAVAILABLE")
 
@@ -71,6 +76,8 @@ class OptionalRetentionDispatchTests(unittest.TestCase):
         from unittest.mock import Mock
         catalog = Mock()
         with patch.object(capture, "original_capture_catalog", return_value=None), \
+             patch.object(launcher, "_background_windows_priority"), \
+             patch.object(launcher, "_paper_original_inventory_archive", side_effect=OSError()), \
              patch.object(capture, "enable_original_capture_catalog", side_effect=[RuntimeError(), catalog]) as enable, \
              patch.object(launcher, "_paper_original_inventory_maintenance", return_value={}) as maintain, \
              patch.object(launcher, "_paper_economics_mistral", side_effect=OSError()) as report:
@@ -81,12 +88,14 @@ class OptionalRetentionDispatchTests(unittest.TestCase):
             self.assertEqual(enable.call_count, 2)
             self.assertEqual(maintain.call_count, 2)
             catalog.build.assert_called_once()
-            report.assert_called_once()
+            self.assertEqual(report.call_count, 2)
             self.assertEqual(retention["status"], "COMPLETE")
 
     def test_retention_only_worker_does_not_run_full_economic_aftercare(self):
         retention_status = {}
-        with patch.object(launcher, "_paper_original_inventory_maintenance",
+        with patch.object(launcher, "_background_windows_priority"), \
+             patch.object(launcher, "_paper_original_inventory_archive", side_effect=OSError()), \
+             patch.object(launcher, "_paper_original_inventory_maintenance",
                           return_value={"retired_files": 3}) as maintain:
             launcher._paper_economics_aftercare(
                 sources={}, spec={"series_id":"PAPER-V3-20261124T140152Z"},
@@ -2087,6 +2096,22 @@ class CompiledRuntimeSnapshotTests(unittest.TestCase):
                 launcher.validate_successor_series_assignment(decision, **args)
 
 
+class R7BackgroundResourceTests(unittest.TestCase):
+    def test_pressure_defers_optional_batch_and_recovers(self):
+        from types import SimpleNamespace
+        memory = [False] * 11 + [True]
+        with patch.object(launcher.time, "sleep"), patch("shutil.disk_usage", return_value=SimpleNamespace(free=2**31)):
+            check = launcher._background_checkpoint(disk_paths=("fixture",), memory_available=lambda: memory.pop(0))
+            with self.assertRaises(launcher._BackgroundResourceDeferred):
+                check()
+            for _ in range(31):
+                check()
+            # A later batch automatically continues once memory returns.
+            with patch("shutil.disk_usage", return_value=SimpleNamespace(free=1)):
+                with self.assertRaises(launcher._BackgroundResourceDeferred):
+                    launcher._background_checkpoint(disk_paths=("fixture",), memory_available=lambda: True)()
+
+
 class R7AftercareRestartRecoveryTests(unittest.TestCase):
     """Actual existing repeated-loop recovery, with offline authority/phase boundaries."""
 
@@ -2512,7 +2537,8 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                         raise StopAfterProof()
                     if cycle_case and payload.get("cycle_status") in (
                             "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL", "POSITION_QUOTES_STALE_RECHECK_REQUIRED",
-                            "POSITION_PRIORITY_CANDIDATE_DEFERRED", "POSITION_PRIORITY_FOLLOWUP_DEFERRED"):
+                            "POSITION_PRIORITY_CANDIDATE_DEFERRED", "POSITION_PRIORITY_FOLLOWUP_DEFERRED",
+                            "SCANNER_ORIGINAL_EXPIRED_NO_REPLAY"):
                         cycle_rows.append(payload)
                         if len(cycle_rows) == 2:
                             raise StopAfterProof()
