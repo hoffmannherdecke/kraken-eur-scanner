@@ -154,9 +154,11 @@ class HistoricalAftercareRestartTests(unittest.TestCase):
                 self.assertTrue(launcher._historical_aftercare_admissible(report, True))
                 self.assertFalse(launcher._historical_aftercare_admissible(report, False))
                 for blocked in ("UNKNOWN", "IDENTITY_HOLD", "TASK_STATE_HOLD",
-                                "HEARTBEAT_HOLD", "HEARTBEAT_WAIT", "TIME_HOLD"):
+                                "HEARTBEAT_HOLD", "TIME_HOLD"):
                     bad = dict(report, historical_aftercare_restart={role: state, other: blocked})
                     self.assertFalse(launcher._historical_aftercare_admissible(bad, True))
+                self.assertTrue(launcher._historical_aftercare_admissible(
+                    dict(report, historical_aftercare_restart={role: state, other: "HEARTBEAT_WAIT"}), True))
                 self.assertFalse(launcher._historical_aftercare_admissible(
                     dict(report, **{f"old_{other}_task_running": False}), True))
         self.assertFalse(launcher._historical_aftercare_admissible(
@@ -2354,7 +2356,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             with self.subTest(second=second.detail):
                 trace, statuses, calls, elapsed = self.exercise_loop(
                     [self.failure(), second, "ok", "ok"], expect_effect=True)
-                self.assertEqual([x[0] for x in calls], [False, True, True, True])
+                self.assertEqual([x[0] for x in calls], [False, True, True, False])
                 self.assertTrue(all(x[1] is None for x in calls))
                 self.assertLess(elapsed, 180)
                 self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
@@ -2476,7 +2478,9 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             candidate = {"candidate_id": "fixture-pending"}
             cycle_rows = []
             phase_calls = []
-            backlog = cycle_case == "candidate_backlog"
+            backlog = cycle_case in ("candidate_backlog", "candidate_fault_backlog")
+            faults = cycle_case == "candidate_fault_backlog"
+            followup_times = []
             admitted, followups, seen_backlog = [], [], set()
             if backlog:
                 from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
@@ -2495,8 +2499,12 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                         source_snapshot_written_at_utc=stamp.isoformat(), last_eur=1.0,
                         returns={}, reasons=[])
                     (event_dir / f"{stamp:%Y%m%dT%H%M%S.%fZ}-C{i}-EUR.json").write_text(json.dumps(event))
+                public_reads = [0]
                 def public_call(*args, **kwargs):
                     clock[0] += 4
+                    public_reads[0] += 1
+                    if faults and public_reads[0] == 4:
+                        raise OSError("simulated Kraken read outage")
                     return {"error": [], "result": {}}
                 def ticker(*args, **kwargs):
                     clock[0] += 4
@@ -2582,11 +2590,16 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                             self.assertLessEqual(age, 600)
                             admitted.append((cid, age))
                             seen_backlog.add(cid)
+                            if faults and len(admitted) == 1:
+                                raise OSError("simulated exception after durable original")
                             return dict(status="FIRST_SCANNER_FREE_RULE_P4_DURABLE_WAIT_FOR_FOLLOWUP",
                                         paper_entry_receipt_verified_local=False)
                         else:
                             clock[0] += 8
                             followups.append((kwargs["candidate"]["candidate_id"], len(admitted)))
+                            followup_times.append(clock[0])
+                            if faults and kwargs["candidate"]["candidate_id"] == followups[0][0]:
+                                raise ValueError("different captured prices for same closed 1m")
                     if kwargs.get("position_sweep"):
                         positions = ([{"remaining_qty": 1, "last_valid_quote_at_utc": (now+timedelta(seconds=clock[0])).isoformat()}]
                                      if cycle_case in ("position_quote_stale", "position_quote_stale_after_scan", "position_priority_before_prepare", "position_priority_after_prepare", "position_priority_followup", "position_priority_during_prepare", "position_priority_ack_pending", "position_quote_stale_without_candidate") else [])
@@ -2636,7 +2649,11 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                             self.assertEqual(next(row["observations"] for row in payload["maintenance_events"]
                                                   if row["code"] == "HEARTBEAT_PUBLICATION"), expected_heartbeat_failures)
                         raise StopAfterProof()
-                    if backlog:
+                    if faults and payload.get("status") in ("HEALTHY", "DEGRADED_FOLLOWUP_SOURCE", "DEGRADED_SCANNER_INPUT"):
+                        cycle_rows.append(payload)
+                        if len(admitted) == 9 and len(cycle_rows) >= 30:
+                            raise StopAfterProof()
+                    elif backlog:
                         if payload.get("cycle_status") in ("SCANNER_FREE_RULE_P4_COMPLETE", "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL"):
                             cycle_rows.append(payload)
                             if len(admitted) == 9:
@@ -2666,6 +2683,8 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             stack.enter_context(patch.object(launcher.time, "monotonic", lambda: clock[0]))
             stack.enter_context(patch.object(launcher.time, "sleep",
                                             lambda seconds: clock.__setitem__(0, clock[0]+seconds)))
+            if faults:
+                stack.enter_context(patch.object(launcher, "_publish_optional_position_report", side_effect=OSError("report unavailable")))
             if cycle_case:
                 stack.enter_context(patch.object(launcher, "prepare_next_scanner_input", scanner_input))
                 stack.enter_context(patch.object(launcher, "_scanner_expiry_is_durable", return_value=cycle_case == "expired"))
@@ -2692,7 +2711,15 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 self.assertEqual(len(admitted), 9)
                 self.assertEqual(len(seen_backlog), 9)
                 self.assertGreaterEqual(len(followups), 3, (followups, admitted, statuses[-30:]))
-                self.assertEqual([n for _, n in followups[:3]], [3, 6, 9])
+                if faults:
+                    self.assertGreaterEqual(len(cycle_rows), 30)
+                    self.assertTrue(all("ack_cycle_completed_at_utc" in r["work_progress"] for r in cycle_rows))
+                    self.assertTrue(all("authorized_cycle_completed_at_utc" in r["work_progress"] for r in cycle_rows))
+                    self.assertNotIn(("DEGRADED_FOLLOWUP_SOURCE", "WAITING_FOR_ORIGINAL_STATE_RECONCILIATION"), statuses)
+                    repeated = [t for (cid, _), t in zip(followups, followup_times) if cid == followups[0][0]]
+                    self.assertTrue(all(b-a >= 300 for a,b in zip(repeated,repeated[1:])))
+                else:
+                    self.assertEqual([n for _, n in followups[:3]], [3, 6, 9])
                 self.assertEqual(len({cid for cid, _ in followups[:3]}), 3)
                 self.assertTrue(all("ack_cycle_completed_at_utc" in row["work_progress"] for row in cycle_rows))
             elif cycle_case:
@@ -2770,6 +2797,10 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             self.exercise_loop([], bootstrap_outcomes=[denied])
         self.exercise_loop([], bootstrap_outcomes=[{"kind": "V3_PAPER_RUNTIME_BOOTSTRAP_V1", "runtime_lease": {"scope": "wrong"}}])
 
+    def test_combined_candidate_and_report_errors_preserve_core_progress(self):
+        self.exercise_loop([self.failure("HEARTBEAT_WAIT"), "ok"] + ["ok"] * 400,
+                           expect_effect=True, cycle_case="candidate_fault_backlog")
+
     def test_valid_scanner_backlog_preserves_deadlines_and_wait_rotation(self):
         self.exercise_loop(["ok"] * 100, expect_effect=True, cycle_case="candidate_backlog")
 
@@ -2784,7 +2815,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         trace, statuses, calls, elapsed = self.exercise_loop(
             [self.failure(), self.failure("READY", "RESTART_WAIT"), "ok", "ok"],
             expect_effect=True)
-        self.assertEqual([x[0] for x in calls], [False, True, True, True])
+        self.assertEqual([x[0] for x in calls], [False, True, True, False])
         self.assertTrue(all(x[1] is None for x in calls))
         self.assertIsNone(calls[3][1])
         self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
@@ -2795,7 +2826,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
     def test_heartbeat_wait_requires_full_recheck_before_effect(self):
         trace, statuses, calls, elapsed = self.exercise_loop(
             [self.failure("HEARTBEAT_WAIT"), "ok", "ok"], expect_effect=True)
-        self.assertEqual([x[0] for x in calls], [False, True, True])
+        self.assertEqual([x[0] for x in calls], [False, True, False])
         self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
         self.assertIn(("DEGRADED_AUTHORITY_READ", "WAITING_FOR_AFTERCARE_RESTART_RECOVERY"), statuses)
         self.assertEqual(elapsed, 5)
@@ -2805,7 +2836,8 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             [self.failure() for _ in range(9)] + ["ok", "ok"], expect_effect=True)
         self.assertEqual(len(calls), 11)
         self.assertGreater(elapsed, 180)
-        self.assertTrue(all(x[0] for x in calls[1:]))
+        self.assertTrue(all(x[0] for x in calls[1:-1]))
+        self.assertFalse(calls[-1][0])
         self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
 
     def test_security_violation_during_wait_cannot_switch_recovery_path(self):
@@ -2818,7 +2850,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
     def test_unknown_aftercare_evidence_rechecks_without_relaxing_authority(self):
         trace, statuses, calls, elapsed = self.exercise_loop(
             [self.failure("UNKNOWN"), "ok", "ok"], expect_effect=True)
-        self.assertEqual([x[0] for x in calls], [False, True, True])
+        self.assertEqual([x[0] for x in calls], [False, True, False])
         self.assertGreaterEqual(elapsed, 5)
         self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
         self.assertIn(("DEGRADED_AUTHORITY_READ", "WAITING_FOR_AFTERCARE_RESTART_RECOVERY"), statuses)
@@ -2835,7 +2867,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         self.assertIn(("DEGRADED_AUTHORITY_READ", "WAITING_TO_RECHECK_HOST_READBACK"), statuses)
         trace, statuses, calls, elapsed = self.exercise_loop(
             [self.failure(), unknown, malformed, "ok", "ok"], expect_effect=True)
-        self.assertEqual([x[0] for x in calls], [False, True, True, True, True])
+        self.assertEqual([x[0] for x in calls], [False, True, True, True, False])
         self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
 
     def test_failed_heartbeat_publication_is_not_writer_veto(self):
@@ -2848,7 +2880,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         trace, statuses, calls, _ = self.exercise_loop(
             [self.failure(), "late", "ok"], expect_effect=True)
         self.assertEqual(len(calls), 3)
-        self.assertEqual([x[0] for x in calls], [False, True, True])
+        self.assertEqual([x[0] for x in calls], [False, True, False])
         self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
 
     def test_readback_provider_passes_explicit_pinned_package_root_in_both_modes(self):

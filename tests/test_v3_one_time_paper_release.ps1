@@ -1126,10 +1126,11 @@ try{
  $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 200) (R7Sync 20) $series $now
  Need ($d.lifecycle -ceq 'RESTART_EVIDENCE_EXPIRED') 'R7_UNBOUNDED_RESTART_ACCEPTED'
  Need (Test-V3PaperIsolatedHistoricalRestart $d) 'R7_HISTORICAL_RESTART_TIMEOUT_BLOCKS_WRITER'
- foreach($blocked in @('UNKNOWN','IDENTITY_HOLD','TASK_STATE_HOLD','HEARTBEAT_HOLD','TIME_HOLD','HEARTBEAT_WAIT')){
+ foreach($blocked in @('UNKNOWN','IDENTITY_HOLD','TASK_STATE_HOLD','HEARTBEAT_HOLD','TIME_HOLD')){
   Need (-not (Test-V3PaperIsolatedHistoricalRestart ([pscustomobject]@{lifecycle='RESTART_WAIT';cloudsync=$blocked}))) ('R7_UNSAFE_OTHER_ROLE_ACCEPTED_'+$blocked)
  }
  Need (-not (Test-V3PaperIsolatedHistoricalRestart ([pscustomobject]@{lifecycle='READY';cloudsync='READY'}))) 'R7_NO_RESTART_NOT_EXCEPTION'
+ Need (Test-V3PaperIsolatedHistoricalRestart ([pscustomobject]@{lifecycle='HEARTBEAT_WAIT';cloudsync='READY'})) 'V5_VALID_HISTORICAL_WAIT_ISOLATION'
  $l.last_run_utc=$now.AddSeconds(-900).ToString('o')
  $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 200) (R7Sync 20) $series $now
  Need ($d.lifecycle -ceq 'HISTORICAL_DELAY') 'R7_HISTORICAL_CURRENT_EXECUTION_CLASSIFICATION_LOST'

@@ -820,8 +820,8 @@ function Get-V3PaperAftercareRestartDiagnostic($Observed,$Lifecycle,$CloudSync,[
 function Test-V3PaperIsolatedHistoricalRestart($Diagnostic) {
  if($null -eq $Diagnostic -or @($Diagnostic.PSObject.Properties).Count -ne 2){return $false}
  $states=@([string]$Diagnostic.lifecycle,[string]$Diagnostic.cloudsync)
- return (@($states|Where-Object {$_ -cnotin @('READY','HISTORICAL_DELAY','RESTART_WAIT','RESTART_EVIDENCE_EXPIRED')}).Count -eq 0 -and
-         @($states|Where-Object {$_ -cin @('RESTART_WAIT','RESTART_EVIDENCE_EXPIRED')}).Count -gt 0)
+ return (@($states|Where-Object {$_ -cnotin @('READY','HISTORICAL_DELAY','RESTART_WAIT','RESTART_EVIDENCE_EXPIRED','HEARTBEAT_WAIT')}).Count -eq 0 -and
+         @($states|Where-Object {$_ -cin @('RESTART_WAIT','RESTART_EVIDENCE_EXPIRED','HEARTBEAT_WAIT')}).Count -gt 0)
 }
 function Get-V3PaperAftercareRestartDiagnosticOnHost($Observed,[string]$Successor,[datetimeoffset]$NotBefore=[datetimeoffset]::MinValue) {
  $life=$null;$sync=$null
