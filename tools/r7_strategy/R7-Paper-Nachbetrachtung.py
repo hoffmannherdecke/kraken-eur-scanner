@@ -25,6 +25,13 @@ _ORIGINAL_PART_CACHE_BYTES = 0
 _ORIGINAL_PART_CACHE_LIMIT = 128 * 1024 * 1024
 _RESTORE_VERIFIED_MANIFESTS = set()
 _ORIGINAL_ARCHIVE_CACHE_LOCK = threading.RLock()
+_background_checkpoint = lambda: None
+
+
+def configure_background_checkpoint(checkpoint):
+    """Set only by the existing isolated economics/retention worker."""
+    global _background_checkpoint
+    _background_checkpoint = checkpoint
 
 
 @lru_cache(maxsize=4)
@@ -82,6 +89,7 @@ def evaluate_native_aftercare(native, trial, runtime_identity, journal, ack_file
                                sorted(Path(original_inventory).glob("R7-Originalbestand-*.json")))
                 for inventory_manifest in inventories:
                     for name, raw in verified_original_inventory(inventory_manifest):
+                        _background_checkpoint()
                         if name == "ack.json":
                             previous = json.loads(raw)
                             current = json.loads(ack)
@@ -109,6 +117,7 @@ def evaluate_native_aftercare(native, trial, runtime_identity, journal, ack_file
                         z.writestr(name, raw)
                         counts[group] += 1
             for path in initial_files:
+                _background_checkpoint()
                 raw = path.read_bytes()
                 if json.loads(raw)["series_id"] == series:
                     name = "journal/" + path.name
@@ -197,6 +206,7 @@ def retain_completed_quotes(adapter, augmented, grouped, acked, matched, output,
                 evidence[cid].append((Path(member.filename).name, raw))
     available = maximum - len(list(output.glob("R7-Wirkungsfall-*.json")))
     for cid, files in evidence.items():
+        _background_checkpoint()
         if not files:
             continue
         if available <= 0:
@@ -214,6 +224,7 @@ def retain_completed_quotes(adapter, augmented, grouped, acked, matched, output,
             manifest = json.loads(original.read("manifest.json"))
             selected = []
             for name in sorted(original.namelist()):
+                _background_checkpoint()
                 if name in journal_names or name == "ack.json":
                     selected.append(name)
                 elif name.startswith("capture_dir/"):
@@ -316,6 +327,7 @@ def archive_original_inventory(journal, ack_file, capture, output):
     manifests = sorted(target.glob("R7-Originalbestand-*.json"))
     for existing in manifests:
         for name, raw in verified_original_inventory(existing):
+            _background_checkpoint()
             if name == "ack.json":
                 previous = json.loads(raw)
                 ids = previous.get("acked")
@@ -328,20 +340,22 @@ def archive_original_inventory(journal, ack_file, capture, output):
                     raise ValueError("Archived ACK identity mismatch")
                 prior_ack_digests.add(_original_digest(raw))
                 continue
+            digest = _original_digest(raw)
             old = prior.get(name)
-            if old is not None and old != raw:
+            if old is not None and old != digest:
                 raise ValueError("Archived original conflict across checkpoints")
-            prior[name] = raw
+            prior[name] = digest
     parts, entries, size = [], {}, 0
     new_originals = False
     limit = 16 * 1024 * 1024
     for name, path in files.items():
+        _background_checkpoint()
         with path.open("rb") as handle:
             raw = handle.read(limit + 1)
         if len(raw) > limit:
             raise ValueError(f"Original exceeds archive member limit: {name}")
         if name != "ack.json" and name in prior:
-            if prior[name] != raw:
+            if prior[name] != _original_digest(raw):
                 raise ValueError(f"Archived original differs from active bytes: {name}")
             continue
         if name != "ack.json":
@@ -390,6 +404,7 @@ def verified_original_inventory(manifest):
         raise ValueError("Unsupported original inventory manifest")
     names = set()
     for part in inventory["parts"]:
+        _background_checkpoint()
         digest = part["sha256"]
         if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
             raise ValueError("Invalid original partition digest")
@@ -415,6 +430,7 @@ def verified_original_inventory(manifest):
                 if len(expected) > 128 or sorted(archive.namelist()) != sorted(expected):
                     raise ValueError("Original partition inventory mismatch")
                 for name, checksum in expected.items():
+                    _background_checkpoint()
                     group, separator, leaf = name.partition("/")
                     member = archive.getinfo(name)
                     if (name in names or member.file_size > 16 * 1024 * 1024 or
@@ -455,6 +471,7 @@ def restore_original_inventory(manifest, destination):
             ack_ids, ack_raws, identity, names = set(), {}, None, {}
             for item in inventories:
                 for name, data in verified_original_inventory(item):
+                    _background_checkpoint()
                     if name == "ack.json":
                         current = json.loads(data)
                         key = (current.get("series_id"), current.get("revision"), current.get("schema"))
@@ -470,12 +487,13 @@ def restore_original_inventory(manifest, destination):
                         ack_ids.update(ids)
                         ack_raws[_original_digest(data)] = data
                         continue
+                    digest = _original_digest(data)
                     previous = names.get(name)
                     if previous is not None:
-                        if previous != data:
+                        if previous != digest:
                             raise ValueError("Archived original conflict during restore")
                         continue
-                    names[name] = data
+                    names[name] = digest
                     group, leaf = name.split("/", 1)
                     with (stage / group / leaf).open("xb") as handle:
                         handle.write(data)
@@ -501,6 +519,7 @@ def restore_original_inventory(manifest, destination):
         (stage / "journal").mkdir(parents=True)
         (stage / "capture_dir").mkdir()
         for name, data in verified_original_inventory(manifest):
+            _background_checkpoint()
             with (stage / name).open("xb") as handle:
                 handle.write(data)
         if destination.exists() or destination.is_symlink():
@@ -538,13 +557,13 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
     native.configure_original_inventory_archive(archive_dir if has_prior_archive else None,
                                                 defer_cache_miss=True)
     if has_prior_archive:
-        native.prepare_original_inventory_archive(archive_dir)
-    before = native.position_inventory(journal, series_id, ack_file)
+        native.prepare_original_inventory_archive(archive_dir, checkpoint=_background_checkpoint)
+    before = native.position_inventory(journal, series_id, ack_file, checkpoint=_background_checkpoint)
     manifest = archive_original_inventory(journal, ack_file, capture, archive_dir)
     # Only new immutable parts are fetched after a checkpoint; verified old
     # partitions are reused by the native per-part and snapshot caches.
     native.configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
-    native.prepare_original_inventory_archive(archive_dir)
+    native.prepare_original_inventory_archive(archive_dir, checkpoint=_background_checkpoint)
     # Complete isolated restore is the release condition for local retirement.
     try:
         original = _original_files(journal, ack_file, capture)
@@ -563,10 +582,10 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
         archive_acks = set()
         for name, data in verified_original_inventory(archive_dir):
             if name == "ack.json":
-                archive_acks.add(data)
+                archive_acks.add(_original_digest(data))
             elif original.get(name) is not None and original[name].read_bytes() != data:
                 raise RuntimeError("active original differs from verified archive")
-        if original["ack.json"].read_bytes() not in archive_acks:
+        if _original_digest(original["ack.json"].read_bytes()) not in archive_acks:
             raise RuntimeError("active ACK checkpoint missing from verified archive")
         for target in restore_targets:
             with tempfile.TemporaryDirectory(prefix="r7-retention-restore-") as temp:
@@ -578,12 +597,11 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
                             or any(original[name].read_bytes() != recovered[name].read_bytes() for name in original)):
                         raise RuntimeError("retention restore differs from active originals")
                     native.configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
-                    if native.position_inventory(restored / "journal", series_id, restored / "ack.json") != before:
+                    if native.position_inventory(restored / "journal", series_id, restored / "ack.json", checkpoint=_background_checkpoint) != before:
                         raise RuntimeError("retention restore changes position inventory")
                 else:
-                    delta = dict(verified_original_inventory(target))
                     if any(name not in recovered or recovered[name].read_bytes() != data
-                           for name, data in delta.items()):
+                           for name, data in verified_original_inventory(target)):
                         raise RuntimeError("retention delta restore differs from archived originals")
             if target == archive_dir:
                 for name in manifest_names:
@@ -594,30 +612,33 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
         native.configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
         raise
     native.configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
-    archived_view = native.position_inventory(journal, series_id, ack_file)
+    archived_view = native.position_inventory(journal, series_id, ack_file, checkpoint=_background_checkpoint)
     if archived_view != before:
         raise RuntimeError("verified Mistral archive changes active position inventory")
 
     cutoff = now - timedelta(days=retention_days)
     removable_candidates = set()
     for candidate_id, rows in before["by"].items():
+        _background_checkpoint()
         ids = {native.event_id(row) for row in rows}
         last = max(native.clock(row["known_at_utc"]) for row in rows)
         if (candidate_id not in before["positions"]
                 and candidate_id not in before["research_pending"]
                 and ids <= before["acked"] and last < cutoff):
             removable_candidates.add(candidate_id)
-    archived_bytes = {name: data for name, data in verified_original_inventory(archive_dir)
+    archived_digests = {name: _original_digest(data) for name, data in verified_original_inventory(archive_dir)
                       if name != "ack.json"}
     retired = 0
+    retired_journal = 0
     for path in sorted(journal.glob("*.json")):
         raw = path.read_bytes()
         row = json.loads(raw)
         if row.get("candidate_id") in removable_candidates:
-            if archived_bytes.get("journal/" + path.name) != raw:
+            if archived_digests.get("journal/" + path.name) != _original_digest(raw):
                 raise RuntimeError("journal original not present byte-for-byte in verified archive")
             path.unlink()
             retired += 1
+            retired_journal += 1
     for path in sorted(capture.glob("*.json")):
         raw = path.read_bytes()
         if hashlib.sha256(raw).hexdigest() != path.stem:
@@ -625,20 +646,23 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
         item = json.loads(raw)
         captured = components("R7-Paper-Beobachtung.py")["instant"](item["captured_at_utc"])
         if captured < cutoff:
-            if archived_bytes.get("capture_dir/" + path.name) != raw:
+            if archived_digests.get("capture_dir/" + path.name) != _original_digest(raw):
                 raise RuntimeError("capture original not present byte-for-byte in verified archive")
             path.unlink()
             retired += 1
     # Keep only ACKs needed to skip the still-active local journal. Older ACKs
     # remain recoverable from the verified Mistral checkpoints above.
-    active_ids = set()
-    for path in journal.glob("*.json"):
-        row = json.loads(path.read_bytes())
-        active_ids.add(native.event_id(row))
     ack = json.loads(ack_file.read_bytes())
-    ack["acked"] = sorted(set(ack["acked"]) & active_ids)
-    publish_report(ack_file, components("R7-Paper-Beobachtung.py")["encode"](ack))
-    final = native.position_inventory(journal, series_id, ack_file)
+    # An archive checkpoint or capture-only retirement must not rewrite the
+    # live ACK at all. The original verified checkpoint remains unchanged.
+    if retired_journal:
+        active_ids = set()
+        for path in journal.glob("*.json"):
+            row = json.loads(path.read_bytes())
+            active_ids.add(native.event_id(row))
+        ack["acked"] = sorted(set(ack["acked"]) & active_ids)
+        publish_report(ack_file, components("R7-Paper-Beobachtung.py")["encode"](ack))
+    final = native.position_inventory(journal, series_id, ack_file, checkpoint=_background_checkpoint)
     if final != before:
         raise RuntimeError("local retirement changed the archive-backed position inventory")
     return {"status": "VERIFIED_ORIGINALS_RETIRED", "manifest": str(manifest),
@@ -648,9 +672,10 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
             "retention_days": retention_days}
 
 
-def retained_quote_blobs(adapter, output, series, candidates):
+def retained_quote_blobs(adapter, output, series, candidates, *, available=(), missing=None):
     """Recover original quotes through the existing Mistral case reports."""
     for index, report in enumerate(sorted(output.glob("R7-Wirkungsfall-*.json")), 1):
+        _background_checkpoint()
         if index > 4096 or report.is_symlink() or report.stat().st_size > 524288:
             raise ValueError("Invalid retained case report inventory")
         raw = report.read_bytes()
@@ -661,6 +686,20 @@ def retained_quote_blobs(adapter, output, series, candidates):
             raise ValueError("Invalid retained case report kind")
         cid = case["case"]["case_id"]
         if case["series_id"] != series or cid not in candidates:
+            continue
+        # Older verified compact reports predate the per-case ZIP pointer.
+        # Their report hash is evidence of the recorded result, NOT of the
+        # original quote bytes. Reuse quotes already verified in the current
+        # original inventory; otherwise disclose the missing originals.
+        if "original_archive_sha256" not in case:
+            retired = case.get("retired_quote_sha256")
+            if (not isinstance(retired, list) or not retired or
+                    any(not isinstance(key, str) or len(key) != 64 or
+                        any(c not in "0123456789abcdef" for c in key) for key in retired)):
+                raise ValueError("Invalid historical quote inventory")
+            unavailable = set(retired) - set(available)
+            if unavailable and missing is not None:
+                missing[cid] = len(unavailable)
             continue
         digest = case["original_archive_sha256"]
         if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
@@ -791,21 +830,28 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
         raise ValueError("Unsupported comparison horizon")
     with tempfile.TemporaryDirectory(prefix="r7-aftercare-") as directory:
         augmented = Path(directory)/"verified.zip"
-        adapter["augment"](archive,snapshot_dir,augmented)
+        adapter["augment"](archive,snapshot_dir,augmented,checkpoint=_background_checkpoint)
         manifest, grouped, bars, acked, _ = api["read_evidence"](
-            augmented, trial, isolate_candle_conflicts=True)
+            augmented, trial, isolate_candle_conflicts=True, checkpoint=_background_checkpoint)
         conflicts = {pair: {adapter["instant"](at) for at in minutes}
                      for pair, minutes in manifest["conflicting_original_candles"].items()}
         series = manifest["runtime"]["series_id"]
+        missing_retained_quotes = {}
         if observation_dir.resolve() == snapshot_dir.resolve():
+            # Quote blobs are small and bounded by the existing archive limit.
+            # Collect their digests after byte verification, before attempting
+            # the optional historical compact-case recovery.
+            original_quotes = list(adapter["archived_quote_blobs"](augmented))
             tape = adapter["_quote_records"](chain(
-                adapter["archived_quote_blobs"](augmented),
-                retained_quote_blobs(adapter, output, series, grouped),
+                original_quotes,
+                retained_quote_blobs(adapter, output, series, grouped,
+                    available={key for key, _ in original_quotes}, missing=missing_retained_quotes),
             ), series)
         else:
             tape = adapter["quote_tape"](observation_dir,series)
         tapes = tape["candidates"]
         def compare(horizon):
+            _background_checkpoint()
             matched = replay["observations"](native,api,grouped,bars,acked,tapes,trial,timedelta(minutes=horizon), candle_conflicts=conflicts)
             return {"observations":matched,"economic_report":scorer["evaluate"](matched),
                     "quote_quality_report":replay["quality_report"](matched),
@@ -821,7 +867,9 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
                   "decision_quotes_sha256":api["fingerprint"](tapes),
                   "verified_supplemental_snapshots":manifest["byte_verified_supplemental_snapshots"],
                   "conflicting_original_candles":manifest["conflicting_original_candles"],
-                  **primary}
+                   "retained_quote_evidence": {"status": "INCOMPLETE" if missing_retained_quotes else "VERIFIED",
+                                                "missing_quote_counts_by_candidate": missing_retained_quotes},
+                   **primary}
         horizon_results = {}
         if latest_only:
             horizon_results = {str(h): primary if h == horizon_minutes else compare(h) for h in HORIZONS}
@@ -833,6 +881,7 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
             result["candidate_price_windows"] = {}
             result["retained_original_cases"] = sorted(p.name for p in output.glob("R7-Wirkungsfall-*.json"))
             for cid,rows in sorted(grouped.items()):
+                _background_checkpoint()
                 events = []
                 for eid,row in sorted(rows,key=lambda item: (item[1]["known_at_utc"],item[0])):
                     data = row["data"]

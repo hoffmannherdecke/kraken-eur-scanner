@@ -45,8 +45,11 @@ class OptionalRetentionDispatchTests(unittest.TestCase):
         class UnknownFixture(Exception):
             pass
         class Catalog:
-            def build(self):
+            def build(self, **kwargs):
                 trace.append("catalog")
+        def unavailable_warm(*args, **kwargs):
+            trace.append("warm")
+            raise UnknownFixture()
         def unavailable_archive(**kwargs):
             trace.append("archive")
             raise UnknownFixture()
@@ -54,6 +57,8 @@ class OptionalRetentionDispatchTests(unittest.TestCase):
             trace.append("report")
             raise UnknownFixture()
         with patch.object(capture, "original_capture_catalog", return_value=Catalog()), \
+             patch.object(launcher, "_background_windows_priority"), \
+             patch.object(launcher, "_paper_original_inventory_archive", side_effect=unavailable_warm), \
              patch.object(launcher, "_paper_original_inventory_maintenance", side_effect=unavailable_archive), \
              patch.object(launcher, "_paper_economics_mistral", side_effect=unavailable_report):
             launcher._paper_economics_aftercare(
@@ -61,7 +66,7 @@ class OptionalRetentionDispatchTests(unittest.TestCase):
                 params={"capture_dir":Path("unused")}, state=Path("unused-state"),
                 run_retention=True, run_economics=True, status=status,
                 retention_status=retention)
-        self.assertEqual(trace, ["catalog", "archive", "report"])
+        self.assertEqual(trace, ["warm", "catalog", "report", "archive"])
         self.assertEqual(status["status"], "UNAVAILABLE")
         self.assertEqual(retention["status"], "UNAVAILABLE")
 
@@ -71,6 +76,8 @@ class OptionalRetentionDispatchTests(unittest.TestCase):
         from unittest.mock import Mock
         catalog = Mock()
         with patch.object(capture, "original_capture_catalog", return_value=None), \
+             patch.object(launcher, "_background_windows_priority"), \
+             patch.object(launcher, "_paper_original_inventory_archive", side_effect=OSError()), \
              patch.object(capture, "enable_original_capture_catalog", side_effect=[RuntimeError(), catalog]) as enable, \
              patch.object(launcher, "_paper_original_inventory_maintenance", return_value={}) as maintain, \
              patch.object(launcher, "_paper_economics_mistral", side_effect=OSError()) as report:
@@ -81,12 +88,51 @@ class OptionalRetentionDispatchTests(unittest.TestCase):
             self.assertEqual(enable.call_count, 2)
             self.assertEqual(maintain.call_count, 2)
             catalog.build.assert_called_once()
-            report.assert_called_once()
+            self.assertEqual(report.call_count, 2)
             self.assertEqual(retention["status"], "COMPLETE")
+
+    def test_resource_deferral_stops_remaining_bulk_then_retries(self):
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capture
+        from unittest.mock import Mock
+        for failing in ("warm", "catalog", "report"):
+            for error in (launcher._BackgroundResourceDeferred("pressure"), MemoryError("capacity")):
+                with self.subTest(failing=failing, error=type(error).__name__):
+                    trace = []
+                    def phase(name, result=None):
+                        def call(*args, **kwargs):
+                            trace.append(name)
+                            if name == failing and trace.count(name) == 1:
+                                raise error
+                            if name == "report":
+                                raise RuntimeError("ordinary optional source failure")
+                            return result
+                        return call
+                    catalog = Mock()
+                    catalog.build.side_effect = phase("catalog")
+                    with patch.object(capture, "original_capture_catalog", return_value=catalog), \
+                         patch.object(launcher, "_background_windows_priority"), \
+                         patch.object(launcher, "_paper_original_inventory_archive", side_effect=phase("warm", (Path("unused"), None))), \
+                         patch.object(launcher, "_paper_economics_mistral", side_effect=phase("report")), \
+                         patch.object(launcher, "_paper_original_inventory_maintenance", side_effect=phase("archive", {})):
+                        status, retention = {}, {}
+                        kwargs = dict(sources={}, spec={"series_id":"PAPER-V3-20261124T140152Z"},
+                                      params={"capture_dir":Path("unused")}, run_retention=True,
+                                      status=status, retention_status=retention)
+                        launcher._paper_economics_aftercare(**kwargs)
+                        expected = ["warm", "catalog", "report", "archive"]
+                        self.assertEqual(trace, expected[:expected.index(failing)+1])
+                        self.assertEqual(retention["failure_class"], type(error).__name__)
+                        self.assertGreater(retention["next_due_monotonic"], launcher.time.monotonic())
+                        old_length = len(trace)
+                        launcher._paper_economics_aftercare(**kwargs)
+                        self.assertEqual(trace[old_length:], expected)
+                        self.assertEqual(retention["status"], "COMPLETE")
 
     def test_retention_only_worker_does_not_run_full_economic_aftercare(self):
         retention_status = {}
-        with patch.object(launcher, "_paper_original_inventory_maintenance",
+        with patch.object(launcher, "_background_windows_priority"), \
+             patch.object(launcher, "_paper_original_inventory_archive", side_effect=OSError()), \
+             patch.object(launcher, "_paper_original_inventory_maintenance",
                           return_value={"retired_files": 3}) as maintain:
             launcher._paper_economics_aftercare(
                 sources={}, spec={"series_id":"PAPER-V3-20261124T140152Z"},
@@ -2087,6 +2133,22 @@ class CompiledRuntimeSnapshotTests(unittest.TestCase):
                 launcher.validate_successor_series_assignment(decision, **args)
 
 
+class R7BackgroundResourceTests(unittest.TestCase):
+    def test_pressure_defers_optional_batch_and_recovers(self):
+        from types import SimpleNamespace
+        memory = [False] * 11 + [True]
+        with patch.object(launcher.time, "sleep"), patch("shutil.disk_usage", return_value=SimpleNamespace(free=2**31)):
+            check = launcher._background_checkpoint(disk_paths=("fixture",), memory_available=lambda: memory.pop(0))
+            with self.assertRaises(launcher._BackgroundResourceDeferred):
+                check()
+            for _ in range(31):
+                check()
+            # A later batch automatically continues once memory returns.
+            with patch("shutil.disk_usage", return_value=SimpleNamespace(free=1)):
+                with self.assertRaises(launcher._BackgroundResourceDeferred):
+                    launcher._background_checkpoint(disk_paths=("fixture",), memory_available=lambda: True)()
+
+
 class R7AftercareRestartRecoveryTests(unittest.TestCase):
     """Actual existing repeated-loop recovery, with offline authority/phase boundaries."""
 
@@ -2329,6 +2391,8 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                    approval_sha="d"*64, deadline=None, unbounded=True,
                    UNBOUNDED_SCOPE=launcher.UNBOUNDED_SCOPE, parameter_selection=None,
                    economics_status={"status":"UNAVAILABLE","failure_class":"OSError"},
+                   original_retention_status={"status":"UNAVAILABLE","next_due_monotonic":600,
+                                              "archive_position_cache_limit_bytes":512*1024*1024},
                    work_progress={}, maintenance_events={}, owner_retry_at=None,
                    _originalhost_wall_clock_utc=lambda: now,
                    _replace_json=lambda path, value: rows.append(value))
@@ -2347,6 +2411,8 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         env["publish"]("HEALTHY", "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL")
         self.assertEqual(rows[-1]["operating_level"], 2)
         self.assertEqual(rows[-1]["paper_economics"], env["economics_status"])
+        self.assertEqual(rows[-1]["original_inventory_retention"],
+                         {"status":"UNAVAILABLE", "archive_position_cache_limit_bytes":512*1024*1024})
         env["publish"]("HOLD")
         self.assertEqual(rows[-1]["operating_level"], 4)
 
@@ -2410,6 +2476,41 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             candidate = {"candidate_id": "fixture-pending"}
             cycle_rows = []
             phase_calls = []
+            backlog = cycle_case == "candidate_backlog"
+            admitted, followups, seen_backlog = [], [], set()
+            if backlog:
+                from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
+                event_dir = root / "State/v2r4-ws-shadow-events"
+                event_dir.mkdir()
+                # Nine queued originals, initially 120 seconds old at most.
+                # The actual scanner input reads canonical originals oldest-first.
+                for i in range(9):
+                    stamp = now - timedelta(seconds=120 - i*12)
+                    pair = f"C{i}/EUR"
+                    event = dict(kind="V2R4_WS_SHADOW_DISCOVERY", schema_version=1,
+                        shadow_only=True, paper_only=True, real_money_actions_enabled=False,
+                        fresh_recheck_invoked=False, next_action="SHADOW_OBSERVE_ONLY",
+                        pair=pair, observed_at_utc=stamp.isoformat(),
+                        source_pair_received_at_utc=stamp.isoformat(),
+                        source_snapshot_written_at_utc=stamp.isoformat(), last_eur=1.0,
+                        returns={}, reasons=[])
+                    (event_dir / f"{stamp:%Y%m%dT%H%M%S.%fZ}-C{i}-EUR.json").write_text(json.dumps(event))
+                def public_call(*args, **kwargs):
+                    clock[0] += 4
+                    return {"error": [], "result": {}}
+                def ticker(*args, **kwargs):
+                    clock[0] += 4
+                    return {}
+                def plan(**kwargs):
+                    return {"review_preflights":[{"eligible_for_full_model_review":True}],
+                            "selected_candidates": kwargs["scanner_events"]}
+                for name, value in (
+                    ("http_json", public_call), ("kraken_ticker", ticker),
+                    ("online_eur_universe", lambda _: [{"symbol":f"C{i}/EUR","altname":f"C{i}EUR"} for i in range(9)]),
+                    ("fetch_public_entry_evidence", lambda *a, **k: (k["loader"]("fixture", 1), k["loader"]("fixture", 5))),
+                    ("verified_spot_metadata", lambda *a: {}),
+                    ("plan_writer_preflight", plan)):
+                    stack.enter_context(patch.object(scanner, name, value))
             if cycle_case:
                 launcher._scanner_candidate_capture(capture, spec["series_id"], candidate["candidate_id"]).write_text(json.dumps(candidate))
                 (root / "State/v2r4-ws-shadow-heartbeat.json").write_text(json.dumps({
@@ -2420,11 +2521,13 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 trace.append(("inventory", clock[0]))
                 if recovery_failures and recovery_failures[0][0] == "inventory":
                     raise recovery_failures.pop(0)[1]
-                return dict(seen=set(), research_pending={candidate["candidate_id"]} if cycle_case and (cycle_case != "position_quote_stale_without_candidate" or cycle_rows) else set(), positions=[],
+                return dict(seen=set(seen_backlog), research_pending=({candidate["candidate_id"]} | seen_backlog) if backlog else {candidate["candidate_id"]} if cycle_case and (cycle_case != "position_quote_stale_without_candidate" or cycle_rows) else set(), positions=[],
                             conflicts=[], pending_trade_event_ids=[],
                             acked_without_local=[])
 
             def scanner_input(**kwargs):
+                if backlog:
+                    return scanner.prepare_next_scanner_input(**kwargs)
                 if cycle_rows:
                     return None
                 if cycle_case == "scanner_failure":
@@ -2461,6 +2564,29 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                     raise StopAfterProof("unexpected phase")
                 if cycle_case:
                     phase_calls.append(kwargs["phase"])
+                    if backlog:
+                        if kwargs.get("position_sweep"):
+                            clock[0] += 4
+                        elif kwargs["phase"] == "CLOUD_RECEIPT_ACK":
+                            clock[0] += 4
+                            scanner_path = root / "State/v2r4-ws-shadow-heartbeat.json"
+                            current = json.loads(scanner_path.read_text())
+                            current["checked_at_utc"] = (now+timedelta(seconds=clock[0])).isoformat()
+                            scanner_path.write_text(json.dumps(current))
+                        elif kwargs["phase"] == "FIRST_SCANNER_MODEL_P4":
+                            clock[0] += 10
+                            original = kwargs["candidate"]
+                            cid = original["candidate_id"]
+                            self.assertNotIn(cid, seen_backlog)
+                            age = (now+timedelta(seconds=clock[0])-datetime.fromisoformat(original["event_time_utc"])).total_seconds()
+                            self.assertLessEqual(age, 600)
+                            admitted.append((cid, age))
+                            seen_backlog.add(cid)
+                            return dict(status="FIRST_SCANNER_FREE_RULE_P4_DURABLE_WAIT_FOR_FOLLOWUP",
+                                        paper_entry_receipt_verified_local=False)
+                        else:
+                            clock[0] += 8
+                            followups.append((kwargs["candidate"]["candidate_id"], len(admitted)))
                     if kwargs.get("position_sweep"):
                         positions = ([{"remaining_qty": 1, "last_valid_quote_at_utc": (now+timedelta(seconds=clock[0])).isoformat()}]
                                      if cycle_case in ("position_quote_stale", "position_quote_stale_after_scan", "position_priority_before_prepare", "position_priority_after_prepare", "position_priority_followup", "position_priority_during_prepare", "position_priority_ack_pending", "position_quote_stale_without_candidate") else [])
@@ -2510,13 +2636,21 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                             self.assertEqual(next(row["observations"] for row in payload["maintenance_events"]
                                                   if row["code"] == "HEARTBEAT_PUBLICATION"), expected_heartbeat_failures)
                         raise StopAfterProof()
-                    if cycle_case and payload.get("cycle_status") in (
+                    if backlog:
+                        if payload.get("cycle_status") in ("SCANNER_FREE_RULE_P4_COMPLETE", "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL"):
+                            cycle_rows.append(payload)
+                            if len(admitted) == 9:
+                                raise StopAfterProof()
+                    elif cycle_case and payload.get("cycle_status") in (
                             "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL", "POSITION_QUOTES_STALE_RECHECK_REQUIRED",
-                            "POSITION_PRIORITY_CANDIDATE_DEFERRED", "POSITION_PRIORITY_FOLLOWUP_DEFERRED"):
+                            "POSITION_PRIORITY_CANDIDATE_DEFERRED", "POSITION_PRIORITY_FOLLOWUP_DEFERRED",
+                            "SCANNER_ORIGINAL_EXPIRED_NO_REPLAY"):
                         cycle_rows.append(payload)
                         if len(cycle_rows) == 2:
                             raise StopAfterProof()
                 elif payload.get("kind") == "V3_ORIGINALHOST_LOCAL_ERROR_V2":
+                    path.write_text(json.dumps(payload), encoding="utf-8")
+                elif backlog and payload.get("kind") == "CANONICAL_CANDIDATE_HANDOFF_V1":
                     path.write_text(json.dumps(payload), encoding="utf-8")
 
             for name, value in (
@@ -2554,7 +2688,14 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 self.assertIsNone(error["retry_at_utc"])
                 if "late" in outcomes:
                     self.assertEqual(error["native"], outcomes[0].native_diagnostics)
-            if cycle_case:
+            if backlog:
+                self.assertEqual(len(admitted), 9)
+                self.assertEqual(len(seen_backlog), 9)
+                self.assertGreaterEqual(len(followups), 3, (followups, admitted, statuses[-30:]))
+                self.assertEqual([n for _, n in followups[:3]], [3, 6, 9])
+                self.assertEqual(len({cid for cid, _ in followups[:3]}), 3)
+                self.assertTrue(all("ack_cycle_completed_at_utc" in row["work_progress"] for row in cycle_rows))
+            elif cycle_case:
                 self.assertEqual(len(cycle_rows), 2)
                 first, recovered = cycle_rows
                 self.assertEqual(first["status"], "DEGRADED_SCANNER_INPUT" if cycle_case == "scanner_failure" else "DEGRADED_FOLLOWUP_SOURCE" if cycle_case in ("position_quote_stale", "position_quote_stale_after_scan", "position_quote_stale_without_candidate") else "HEALTHY")
@@ -2628,6 +2769,9 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                        launcher.CloudReleaseGuardError("EXPECTED_RELEASE_IDENTITY_INVALID")):
             self.exercise_loop([], bootstrap_outcomes=[denied])
         self.exercise_loop([], bootstrap_outcomes=[{"kind": "V3_PAPER_RUNTIME_BOOTSTRAP_V1", "runtime_lease": {"scope": "wrong"}}])
+
+    def test_valid_scanner_backlog_preserves_deadlines_and_wait_rotation(self):
+        self.exercise_loop(["ok"] * 100, expect_effect=True, cycle_case="candidate_backlog")
 
     def test_cycle_restriction_retained_and_recovered_without_restart(self):
         for case in ("scanner_failure", "expired", "position_quote_stale", "position_quote_stale_after_scan",

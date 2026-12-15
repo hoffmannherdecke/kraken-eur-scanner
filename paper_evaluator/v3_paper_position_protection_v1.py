@@ -49,6 +49,10 @@ _ORIGINAL_INVENTORY_CACHE_LOCK = threading.RLock()
 # covers 30k maximum-size receipts plus the existing 8 MiB ACK bound, while
 # keeping Capture originals out of the hot-path cache.
 MAX_ARCHIVE_POSITION_CACHE_BYTES = 512 * 1024 * 1024
+
+class ArchivePositionCacheCapacityDeferred(MemoryError):
+    """The complete historical position snapshot exceeds its existing bound."""
+
 CAPTURE_LAG_MINUTES = 15     # existing prospective provenance contract
 CAPTURE_CADENCE_MINUTES = 5  # existing capture observation intent
 HEX = re.compile(r"[0-9a-f]{64}")
@@ -120,7 +124,7 @@ def configure_original_inventory_archive(directory: Path | None, *, defer_cache_
     _ORIGINAL_INVENTORY_ARCHIVE = directory
 
 
-def _read_verified_archived_originals(directory: Path):
+def _read_verified_archived_originals(directory: Path, *, checkpoint=lambda: None):
     """Stream members covered by the existing partitioned inventory hashes."""
     global _ORIGINAL_INVENTORY_PART_CACHE_BYTES
     if directory is None:
@@ -138,6 +142,7 @@ def _read_verified_archived_originals(directory: Path):
     if len(manifests) > 10000:
         raise ValueError("original inventory manifest capacity exceeded")
     for manifest in manifests:
+        checkpoint()
         if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size > 8_000_000:
             raise ValueError("invalid original inventory manifest")
         wire = manifest.read_bytes()
@@ -149,6 +154,7 @@ def _read_verified_archived_originals(directory: Path):
             raise ValueError("unsupported original inventory manifest")
         manifest_names: set[str] = set()
         for part in value["parts"]:
+            checkpoint()
             digest, expected = part.get("sha256"), part.get("files")
             if (not isinstance(digest, str) or not HEX.fullmatch(digest)
                     or not isinstance(expected, dict) or len(expected) > 128):
@@ -170,6 +176,7 @@ def _read_verified_archived_originals(directory: Path):
                         raise ValueError("original inventory partition membership mismatch")
                     records = []
                     for name, checksum in expected.items():
+                        checkpoint()
                         member = archive.getinfo(name)
                         raw = archive.read(name)
                         if len(raw) > 16*1024*1024 or hashlib.sha256(raw).hexdigest() != checksum:
@@ -185,6 +192,7 @@ def _read_verified_archived_originals(directory: Path):
             if tuple(sorted(name for name, _, _, _ in cached_part)) != tuple(sorted(expected)):
                 raise ValueError("original inventory partition membership mismatch")
             for name, checksum, member_size, raw in cached_part:
+                checkpoint()
                 group, separator, leaf = name.partition("/")
                 if (name in manifest_names or not isinstance(checksum, str) or not HEX.fullmatch(checksum)
                         or expected.get(name) != checksum or member_size > 16*1024*1024
@@ -220,7 +228,7 @@ def _archive_directory_signature(directory: Path):
     return info.st_mtime_ns, info.st_ctime_ns, info.st_size
 
 
-def _verified_archived_originals(directory: Path, *, allow_cold=False):
+def _verified_archived_originals(directory: Path, *, allow_cold=False, checkpoint=lambda: None):
     """Reuse a process-local verified position snapshot for unchanged archives.
 
     The content-addressed Mistral files are verified on a cold read. The
@@ -258,33 +266,42 @@ def _verified_archived_originals(directory: Path, *, allow_cold=False):
         yield from cache[2]
         return
     retained, retained_bytes = [], 0
-    cacheable = True
     # Verify away from the core-path lock. Only publish a whole verified
     # snapshot; no partial manifests, changed bytes or local retirement.
     try:
-        for name, raw in _read_verified_archived_originals(directory):
+        for name, raw in _read_verified_archived_originals(directory, checkpoint=checkpoint):
             if name.startswith("journal/") or name.startswith("ack.json:"):
-                retained.append((name, raw))
-                retained_bytes += len(raw)
+                # Bound the snapshot itself as well as the separate partition
+                # cache. Never retain an arbitrarily large uncached inventory.
+                retained_bytes += len(raw) + 128
                 if retained_bytes > MAX_ARCHIVE_POSITION_CACHE_BYTES:
-                    cacheable = False
+                    raise ArchivePositionCacheCapacityDeferred("verified original inventory position cache capacity exceeded")
+                retained.append((name, raw))
         if _archive_directory_signature(directory) != signature:
             raise OSError("original inventory changed during verification")
-    except ValueError:
-        # An actually detected integrity conflict invalidates the old projection.
+    except (ValueError, MemoryError):
+        # Do not advertise a complete old snapshot after a failed capacity or integrity check.
         with _ORIGINAL_INVENTORY_CACHE_LOCK:
             if _ORIGINAL_INVENTORY_CACHE is not None and _ORIGINAL_INVENTORY_CACHE[0] == directory:
                 _ORIGINAL_INVENTORY_CACHE = None
         raise
     with _ORIGINAL_INVENTORY_CACHE_LOCK:
-        _ORIGINAL_INVENTORY_CACHE = (directory, signature, tuple(retained)) if cacheable else None
+        _ORIGINAL_INVENTORY_CACHE = (directory, signature, tuple(retained), retained_bytes)
     yield from retained
 
 
-def prepare_original_inventory_archive(directory: Path | None = None):
+def prepare_original_inventory_archive(directory: Path | None = None, *, checkpoint=lambda: None):
     """Warm the existing verified position snapshot from the optional worker."""
     directory = Path(directory or _ORIGINAL_INVENTORY_ARCHIVE)
-    return tuple(_verified_archived_originals(directory, allow_cold=True))
+    return tuple(_verified_archived_originals(directory, allow_cold=True, checkpoint=checkpoint))
+
+
+def original_inventory_cache_usage():
+    """Compact readback for the existing capacity warning; no archive IO."""
+    with _ORIGINAL_INVENTORY_CACHE_LOCK:
+        used = _ORIGINAL_INVENTORY_CACHE[3] if _ORIGINAL_INVENTORY_CACHE is not None else None
+    return {"archive_position_cache_bytes": used,
+            "archive_position_cache_limit_bytes": MAX_ARCHIVE_POSITION_CACHE_BYTES}
 
 
 def _ack_ids(ack_file: Path, series_id: str, archived=()) -> set[str]:
@@ -410,7 +427,7 @@ def active_followup_candidates(inventory, series_id, model_reservations, now):
     return pending - historical
 
 
-def position_inventory(journal: Path, series_id: str, ack_file: Path) -> dict:
+def position_inventory(journal: Path, series_id: str, ack_file: Path, *, checkpoint=lambda: None) -> dict:
     """Extend the AP2 inventory: a complete journal fold, not a follow-up list.
 
     Invalid trade lineage is quarantined per candidate; no such candidate can
@@ -422,7 +439,7 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path) -> dict:
     original_history_available = True
     try:
         archived = list(_verified_archived_originals(_ORIGINAL_INVENTORY_ARCHIVE)) if _ORIGINAL_INVENTORY_ARCHIVE else []
-    except OSError:
+    except (OSError, MemoryError):
         # Open positions and their transitions remain local. Historical accounting
         # is explicitly incomplete until the existing Mistral path returns.
         archived = []
@@ -437,6 +454,7 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path) -> dict:
         raise ValueError("active journal exceeds bounded capacity")
     originals = {name.split("/", 1)[1]: raw for name, raw in archived if name.startswith("journal/")}
     for path in local_paths:
+        checkpoint()
         raw = path.read_bytes()
         previous = originals.get(path.name)
         if previous is not None and previous != raw:
@@ -445,6 +463,7 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path) -> dict:
     if len(originals) > 1_000_000:
         raise ValueError("verified historical journal capacity exceeded")
     for filename, raw in sorted(originals.items()):
+        checkpoint()
         path_stem = Path(filename).stem
         if len(raw) > MAX_RECEIPT_BYTES:
             raise ValueError("receipt too large")
@@ -470,6 +489,7 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path) -> dict:
     research = {cid for cid in pending if len(completed[cid]) < 3}
     positions, conflicts, closed, accounting = {}, {}, set(), {}
     for cid, rows in by.items():
+        checkpoint()
         if not any(r["phase"] in TRADE_PHASES for r in rows):
             continue
         try:

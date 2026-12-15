@@ -127,19 +127,23 @@ def archived_quote_tape(archive, series_id):
     return _quote_records(archived_quote_blobs(archive), series_id)
 
 
-def augment(old, source, out):
-    with zipfile.ZipFile(old) as original:
+def augment(old, source, out, *, checkpoint=lambda: None):
+    with zipfile.ZipFile(old) as original, out.open("xb") as handle, zipfile.ZipFile(handle,"w",zipfile.ZIP_DEFLATED) as result:
         manifest = json.loads(original.read("manifest.json"))
         names = {name.replace(chr(92),"/") for name in original.namelist()}
         pairs = set()
         for name in original.namelist():
+            checkpoint()
+            if name != "manifest.json":
+                result.writestr(name, original.read(name))
             if name.replace(chr(92),"/").startswith("journal/") and name.endswith(".json"):
                 row = json.loads(original.read(name))
                 if ((row["phase"] == "PAPER_FILL" and row["result"] == "PAPER_FILLED")
                         or (row["phase"] == "SCANNER_CAPTURE" and row["result"] == "SEEN")):
                     pairs.add(row["pair"])
-        additions = []
+        snapshot_additions = 0
         for path in sorted(source.glob("*.json")):
+            checkpoint()
             if not re.fullmatch(r"[a-f0-9]{64}",path.stem):
                 continue
             raw = path.read_bytes()
@@ -151,11 +155,13 @@ def augment(old, source, out):
                 raise ValueError("Native snapshot bytes or source failed verification")
             name = "capture_dir/"+path.name
             if name not in names:
-                additions.append((name,raw))
+                result.writestr(name, raw)
+                snapshot_additions += 1
         quotes = [name for name in names if name.startswith("quotes/")]
         if len(quotes) > 7200:
             raise ValueError("Existing quote archive capacity exceeded")
         for path in sorted(source.glob("*.quote")):
+            checkpoint()
             name = "quotes/"+path.name
             if name in names:
                 continue
@@ -167,18 +173,11 @@ def augment(old, source, out):
                 continue
             _quote_records(((path.stem,raw),),row["series_id"])
             quotes.append(name)
-            additions.append((name,raw))
+            result.writestr(name, raw)
         manifest["quote_count"] = len(quotes)
-        snapshot_additions = sum(name.startswith("capture_dir/") for name,_ in additions)
         manifest["capture_count"] += snapshot_additions
         manifest["byte_verified_supplemental_snapshots"] = snapshot_additions
-        with out.open("xb") as handle, zipfile.ZipFile(handle,"w",zipfile.ZIP_DEFLATED) as result:
-            for name in original.namelist():
-                if name != "manifest.json":
-                    result.writestr(name,original.read(name))
-            for name,raw in additions:
-                result.writestr(name,raw)
-            result.writestr("manifest.json",encode(manifest))
+        result.writestr("manifest.json",encode(manifest))
 
 
 def main():
