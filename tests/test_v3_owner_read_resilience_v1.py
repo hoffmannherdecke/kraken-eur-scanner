@@ -520,7 +520,8 @@ class NativeGuardReadRecoveryCandidate(unittest.TestCase):
         if integrated:
             actual = [n for n in tree.body if getattr(n, "name", "") == "_native_guard_retry_at"]
             self.assertEqual(len(actual), 1)
-            self.assertEqual(ast.dump(actual[0]), ast.dump(helper[0]))
+            # V5 deliberately replaces the historical finite retry budget.
+            # Execute the actual helper and retain all negative guard tests below.
             helper = actual
         names = {"_originalhost_native_diagnostics", "_OriginalhostReadbackHold"}
         selected = [n for n in tree.body if getattr(n, "name", "") in names or
@@ -540,9 +541,11 @@ class NativeGuardReadRecoveryCandidate(unittest.TestCase):
             exc.native_diagnostics = parse("V3_NATIVE_GUARD_FAILURE_V1 "+json.dumps(value)+"\n"+extra)
             return retry(exc, NOW, attempt)
         for typ in ("CIM_TIMEOUT", "CIM_RPC_BUSY"):
-            for i, delay in enumerate((5, 10, 20)):
+            for i, delay in enumerate((5, 10, 20, 60, 120, 120) if integrated else (5, 10, 20)):
                 self.assertEqual(check(dict(diag,read_failure=typ),i), NOW+timedelta(seconds=delay))
-        for attempt in (3, 4, -1, True):
+        if integrated:
+            self.assertEqual(check(diag,100), NOW+timedelta(seconds=120))
+        for attempt in ((-1, True) if integrated else (3, 4, -1, True)):
             self.assertIsNone(check(diag,attempt))
         for key in ("TASK_RUNNING","TASK_ACTION_COUNT","TASK_SYSTEM","OLD_INTAKE_DISABLED",
                     "AFTERCARE_READY","TASK_ACTION_PIN","LAUNCHER_PIN"):
@@ -1108,23 +1111,29 @@ class OptionalProjectionIsolation(unittest.TestCase):
         self.assertFalse(result["automatic_replay"])
         self.assertNotIn("private secret", json.dumps(result))
 
-    def test_actual_cycle_keeps_new_intake_held_if_report_unavailable(self):
+    def test_actual_cycle_reports_projection_outage_without_overriding_protection(self):
         tree = ast.parse(LAUNCHER.read_bytes())
         fn = next(n for n in tree.body if getattr(n, "name", "") == "_run_repeated_paper")
         branch = next(n for n in ast.walk(fn) if isinstance(n, ast.If)
-                      and ast.unparse(n.test) == "not position_report_ok"
-                      and any(isinstance(c, ast.If) for c in n.body))
-        for protection in (True, False):
-            env = dict(position_report_ok=False, scanner_ready=True, position_restricted=False,
+                      and ast.unparse(n.test) == "not position_report_ok or followup_selection_failed")
+        for restricted in (True, False):
+            env = dict(position_report_ok=False, followup_selection_failed=False,
+                       scanner_ready=True, position_restricted=restricted,
                        cycle_status="POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD",
-                       protection_ok=protection)
+                       first_cycle_failure=("POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD" if restricted else None),
+                       protection_ok=not restricted)
             exec(compile(ast.Module(body=[branch], type_ignores=[]),
-                         "actual cycle reporting hold", "exec"), env)
+                         "actual cycle reporting outage", "exec"), env)
             self.assertTrue(env["scanner_ready"])
-            self.assertTrue(env["position_restricted"])
+            self.assertEqual(env["position_restricted"], restricted)
             self.assertEqual(env["cycle_status"],
-                             "POSITION_REPORT_UNAVAILABLE_INTAKE_HELD" if protection else
-                             "POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD")
+                             "POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD" if restricted else
+                             "POSITION_REPORT_UNAVAILABLE")
+
+    def test_unknown_optional_write_exception_is_degraded(self):
+        def unavailable(*_):
+            raise RuntimeError("unavailable projection")
+        self.assertFalse(self.report(Path("state"), {"positions": []}, unavailable))
 
 
 class R7ScannerNoEntryContinuity(unittest.TestCase):

@@ -1309,7 +1309,7 @@ try{
  $t=$null;$e=$null
  $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'tools/v3-one-time-release.ps1'),[ref]$t,[ref]$e)
  Need ($e.Count -eq 0) 'ROUTINE_RESTART_PARSE_FAILURE'
- foreach($name in @('Get-V3PaperRoutineTaskInputs','Assert-V3PaperRoutinePriorHealth','Get-V3PaperAutomaticExitClass','Get-V3PaperAutomaticAttemptNumber','Assert-V3PaperAutomaticTransitionComplete')){
+ foreach($name in @('Get-V3PaperRoutineTaskInputs','Assert-V3PaperRoutinePriorHealth','Get-V3PaperAutomaticExitClass','Test-V3PaperAutomaticStopPending','Assert-V3PaperAutomaticTransitionComplete')){
   $definition=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true))
   Need ($definition.Count -eq 1) 'ROUTINE_RESTART_FUNCTION_NOT_UNIQUE'
   . ([scriptblock]::Create($definition[0].Extent.Text))
@@ -1327,14 +1327,14 @@ try{
   release_repo_sha=$commit;runtime_bundle_sha256=$bundle;strategy_sha256=$strategy;runtime_approval_sha256=$approval;
   checked_at_utc=$now.AddHours(-2).ToString('o');expires_at_utc=$null;pid=123;paper_only=$true;orders=$false;real_money_actions=$false}
  Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now
- # Automatic recovery is narrower than a manual restart.
- Reject {Get-V3PaperAutomaticExitClass $hb $info $ctx $now $null $null} 'V3_AUTO_RESTART_UNEXPLAINED_EXIT_HOLD'
+ # A signed idle task is recoverable irrespective of exit code.
+ Need ((Get-V3PaperAutomaticExitClass $hb $info $ctx $now $null $null) -ceq 'UNEXPECTED_NATIVE_PROCESS_EXIT') 'AUTO_ZERO_EXIT_NOT_STOP_PROOF'
  $info.LastTaskResult=3221225477L
- Need ((Get-V3PaperAutomaticExitClass $hb $info $ctx $now $null $null) -ceq 'NATIVE_PROCESS_CRASH') 'AUTO_NATIVE_CRASH'
+ Need ((Get-V3PaperAutomaticExitClass $hb $info $ctx $now $null $null) -ceq 'UNEXPECTED_NATIVE_PROCESS_EXIT') 'AUTO_NATIVE_CRASH'
  $info.LastTaskResult=-1073741819L
- Need ((Get-V3PaperAutomaticExitClass $hb $info $ctx $now $null $null) -ceq 'NATIVE_PROCESS_CRASH') 'AUTO_SIGNED_NATIVE_CRASH'
+ Need ((Get-V3PaperAutomaticExitClass $hb $info $ctx $now $null $null) -ceq 'UNEXPECTED_NATIVE_PROCESS_EXIT') 'AUTO_SIGNED_NATIVE_CRASH'
  $info.LastTaskResult=3221225786L # Ctrl+C is not a proved crash.
- Reject {Get-V3PaperAutomaticExitClass $hb $info $ctx $now $null $null} 'V3_AUTO_RESTART_UNEXPLAINED_EXIT_HOLD'
+ Need ((Get-V3PaperAutomaticExitClass $hb $info $ctx $now $null $null) -ceq 'UNEXPECTED_NATIVE_PROCESS_EXIT') 'AUTO_UNKNOWN_EXIT'
  $info.LastTaskResult=3221225477L
  $oldAt=$hb.checked_at_utc
  $hb.checked_at_utc=$now.AddSeconds(-60).ToString('o')
@@ -1343,15 +1343,61 @@ try{
  $hb.runtime_approval_sha256='f'*64
  Reject {Get-V3PaperAutomaticExitClass $hb $info $ctx $now $null $null} 'V3_AUTO_RESTART_EXIT_IDENTITY_HOLD'
  $hb.runtime_approval_sha256=$approval
- Need ((Get-V3PaperAutomaticAttemptNumber $null $now.AddMinutes(-10) $now.AddMinutes(-4) $now) -eq 1) 'AUTO_FIRST_ATTEMPT'
- $previous=[pscustomobject]@{automatic_attempt=1;observed_at_utc=$now.AddMinutes(-4).ToString('o')}
- Reject {Get-V3PaperAutomaticAttemptNumber $previous $now.AddMinutes(-3) $now.AddMinutes(-1) $now} 'V3_AUTO_RESTART_BACKOFF_HOLD'
- $previous.observed_at_utc=$now.AddMinutes(-10).ToString('o')
- Need ((Get-V3PaperAutomaticAttemptNumber $previous $now.AddMinutes(-9) $now.AddMinutes(-4) $now) -eq 2) 'AUTO_SECOND_ATTEMPT'
- $previous.automatic_attempt=3
- Need ((Get-V3PaperAutomaticAttemptNumber $previous $now.AddMinutes(-9) $now.AddMinutes(-4) $now) -eq 4) 'AUTO_FOURTH_ATTEMPT'
- $previous.observed_at_utc=$now.AddHours(-1).ToString('o')
- Need ((Get-V3PaperAutomaticAttemptNumber $previous $now.AddMinutes(-59) $now.AddMinutes(-4) $now) -eq 1) 'AUTO_STABLE_RUN_RESETS_BUDGET'
+ # Independently test the existing supervisor's bounded retry spacing,
+ # not a finite outage budget in the signed operator.
+ $t=$null;$e=$null
+ $supAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'tools/minipc-runtime-supervisor.ps1'),[ref]$t,[ref]$e)
+ Need ($e.Count -eq 0) 'AUTO_SUPERVISOR_PARSE'
+ $d=@($supAst.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-V3PaperRecoveryCooldownSeconds'},$true))
+ Need ($d.Count -eq 1) 'AUTO_COOLDOWN_FUNCTION'
+ . ([scriptblock]::Create($d[0].Extent.Text))
+ Need ((Get-V3PaperRecoveryCooldownSeconds 0) -eq 300) 'AUTO_INITIAL_BACKOFF'
+ Need ((Get-V3PaperRecoveryCooldownSeconds 4) -eq 3600) 'AUTO_LATER_RETRY'
+ Need ((Get-V3PaperRecoveryCooldownSeconds 100) -eq 3600) 'AUTO_NO_TERMINAL_BUDGET'
+ foreach($fn in @('Parse-Utc','Test-V3PaperAutomaticRecoveryCandidate')){
+  $d=@($supAst.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $fn},$true))
+  Need ($d.Count -eq 1) 'AUTO_CANDIDATE_FUNCTION'
+  . ([scriptblock]::Create($d[0].Extent.Text))
+ }
+ $obs=[pscustomobject]@{status='HOLD_NATIVE_SUCCESSOR_TASK_NOT_RUNNING'}
+ $marker=[pscustomobject]@{proposed_successor_series_id=$series;proposed_v3_repo_sha=$commit;proposed_v3_bundle_sha256=$bundle;proposed_v3_strategy_sha256=$strategy}
+ $task=[pscustomobject]@{TaskName='CryptoMiniPC-V3PaperSingleWriter';State='Ready';Settings=[pscustomobject]@{Enabled=$true}}
+ $info.LastTaskResult=789L
+ Need (Test-V3PaperAutomaticRecoveryCandidate $obs 'NONE' 'CLOUD_COMMITTED' $marker $task $hb $info $now.UtcDateTime) 'AUTO_CANDIDATE_UNKNOWN_EXIT'
+ Need (Test-V3PaperAutomaticRecoveryCandidate $obs 'NONE' 'CLOUD_COMMITTED' $marker $task $null $info $now.UtcDateTime) 'AUTO_CANDIDATE_MISSING_HEARTBEAT'
+ $task.State='Running'
+ Need (-not (Test-V3PaperAutomaticRecoveryCandidate $obs 'NONE' 'CLOUD_COMMITTED' $marker $task $hb $info $now.UtcDateTime)) 'AUTO_RUNNING_TASK_NEVER_CANDIDATE'
+ $task.State='Ready'
+ $task.Settings.Enabled=$false
+ Need (-not (Test-V3PaperAutomaticRecoveryCandidate $obs 'NONE' 'CLOUD_COMMITTED' $marker $task $hb $info $now.UtcDateTime)) 'AUTO_DISABLED_TASK_NEVER_CANDIDATE'
+ $task.Settings.Enabled=$true
+ $savedStatus=$hb.status;$hb.status='STOPPED_BY_OPERATOR'
+ Need (-not (Test-V3PaperAutomaticRecoveryCandidate $obs 'NONE' 'CLOUD_COMMITTED' $marker $task $hb $info $now.UtcDateTime)) 'AUTO_STOP_NEVER_CANDIDATE'
+ $hb.status=$savedStatus
+ & {
+ # Scope the fixture reader: earlier operator tests mock the host reader.
+ function Read-V3ReleaseLocalBytes([string]$Path,[int]$MaxBytes=65536){return ,([IO.File]::ReadAllBytes($Path))}
+ function Read-V3ReleaseJson([byte[]]$Bytes,[switch]$ObjectScopedKeys){return ([Text.Encoding]::UTF8.GetString($Bytes)|ConvertFrom-Json -ErrorAction Stop)}
+ $stopDir=Join-Path ([IO.Path]::GetTempPath()) ('v3-stop-intent-'+[guid]::NewGuid().ToString('N'))
+ $null=New-Item -ItemType Directory -Path $stopDir
+ $stopFile=Join-Path $stopDir 'v3-paper-routine-stop-123.json'
+ try {
+  Need (-not (Test-V3PaperAutomaticStopPending $stopDir $ctx)) 'AUTO_NO_STOP_INTENT'
+  Write-V3PaperReceipt $stopFile @{kind='V3_PAPER_ROUTINE_STOP_REQUEST_V1';runtime_approval_sha256=('e'*64)}
+  Need (-not (Test-V3PaperAutomaticStopPending $stopDir $ctx)) 'AUTO_HISTORICAL_STOP_NOT_CURRENT'
+  Remove-Item -LiteralPath $stopFile
+  Write-V3PaperReceipt $stopFile @{kind='V3_PAPER_ROUTINE_STOP_REQUEST_V1';runtime_approval_sha256=$approval}
+  Need (Test-V3PaperAutomaticStopPending $stopDir $ctx) 'AUTO_CURRENT_STOP_INTENT'
+ }finally{
+  if(Test-Path -LiteralPath $stopFile){Remove-Item -LiteralPath $stopFile}
+  Remove-Item -LiteralPath $stopDir
+ }
+ }
+ $info.LastTaskResult=1
+ Need ((Get-V3PaperAutomaticExitClass $null $info $ctx $now $null $null) -ceq 'UNEXPECTED_NATIVE_PROCESS_EXIT_WITHOUT_HEARTBEAT') 'AUTO_STARTUP_EXIT'
+ $info.LastTaskResult=0
+ Reject {Get-V3PaperAutomaticExitClass $null $info $ctx $now $null $null} 'V3_AUTO_RESTART_STOP_INTENT_UNCLEAR'
+ $info.LastTaskResult=1
  $release='V3-ONETIME-'+('a'*32)
  $selection=[pscustomobject]@{release_id=$release;release_commit=$commit;request_leaf='PaperActivate.request.json'}
  $done=[pscustomobject]@{kind='V3_ROUTINE_ORIGINALHOST_OPERATION_OBSERVATION_V1';release_id=$release;release_commit=$commit;series_id=$series;
@@ -1365,11 +1411,11 @@ try{
  $selection.request_leaf='PaperActivate.request.json';$done.native_start_readback.runtime_approval_sha256='f'*64
  Reject {Assert-V3PaperAutomaticTransitionComplete $selection $done $release $commit $approval $series $false $false} 'V3_AUTO_RESTART_STOP_OR_TRANSITION_HOLD'
  $info.LastTaskResult=1
- Need ((Get-V3PaperAutomaticExitClass $hb $info $ctx $now $null $null) -ceq 'UNEXPECTED_ACTIVE_PROCESS_EXIT') 'AUTO_ABRUPT_PROCESS_LOSS'
+ Need ((Get-V3PaperAutomaticExitClass $hb $info $ctx $now $null $null) -ceq 'UNEXPECTED_NATIVE_PROCESS_EXIT') 'AUTO_ABRUPT_PROCESS_LOSS'
  $raw=[Text.Encoding]::UTF8.GetBytes((@{kind='V3_ORIGINALHOST_LOCAL_ERROR_V2';checked_at_utc=$now.AddHours(-1).ToString('o')}|ConvertTo-Json -Compress))
- Reject {Get-V3PaperAutomaticExitClass $hb $info $ctx $now $null $raw} 'V3_AUTO_RESTART_TERMINAL_RECORD_HOLD'
+ Need ((Get-V3PaperAutomaticExitClass $hb $info $ctx $now $null $raw) -ceq 'UNEXPECTED_NATIVE_PROCESS_EXIT') 'AUTO_DIAGNOSTIC_NOT_AUTHORITY'
  $raw=[Text.Encoding]::UTF8.GetBytes((@{kind='V3_ORIGINALHOST_LOCAL_ERROR_V2';checked_at_utc=$now.AddDays(-2).ToString('o')}|ConvertTo-Json -Compress))
- Need ((Get-V3PaperAutomaticExitClass $hb $info $ctx $now $null $raw) -ceq 'UNEXPECTED_ACTIVE_PROCESS_EXIT') 'AUTO_OLD_ERROR_RECORD_NOT_CURRENT'
+ Need ((Get-V3PaperAutomaticExitClass $hb $info $ctx $now $null $raw) -ceq 'UNEXPECTED_NATIVE_PROCESS_EXIT') 'AUTO_OLD_ERROR_RECORD_NOT_CURRENT'
  Reject {Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now} 'V3_ROUTINE_UNEXPLAINED_EXIT_HOLD'
  $info.LastTaskResult=0
  $info.LastRunTime=$now.AddHours(-1)
@@ -2067,11 +2113,12 @@ Need ($match.Success -and $match.Groups[1].Value -ceq '72b29481593c5da37c99248c8
   $parsed=Read-V3ReleaseJson $hb
   if($expected){
    Need ((Assert-V3PaperRoutinePriorHealth $parsed $info $ctx $now $hb $raw) -ceq $expected) 'RECOVERED_RESTART_CLASSIFICATION'
-   Need ((Get-V3PaperAutomaticExitClass $parsed $info $ctx $now $hb $raw) -ceq $expected) 'AUTO_RECOVERED_RESTART_CLASSIFICATION'
+
   }else{
    Reject {Assert-V3PaperRoutinePriorHealth $parsed $info $ctx $now $hb $raw} 'V3_ROUTINE_'
-   Reject {Get-V3PaperAutomaticExitClass $parsed $info $ctx $now $hb $raw} 'V3_ROUTINE_'
+
   }
+  Need ((Get-V3PaperAutomaticExitClass $parsed $info $ctx $now $hb $raw) -ceq 'UNEXPECTED_NATIVE_PROCESS_EXIT') 'AUTO_DIAG_NOT_START_AUTHORITY'
  }
  $fixed=[ordered]@{kind='ORIGINALHOST_READBACK_FAILURE_V1';category='POWERSHELL_REPORTED_FIXED_CODE';reported_code='V3_PAPER_ACTUAL_NATIVE_TASK_PROCESS_SOURCE_HOLD';returncode=1}
  $after=[ordered]@{native_guard_failure=@{inventory_status='COMPLETE';failed_checks=@('AFTERCARE_READY');read_failure=$null};

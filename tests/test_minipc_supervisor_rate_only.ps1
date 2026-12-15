@@ -1944,7 +1944,7 @@ if($parseFn.Count -ne 1){throw 'AUTO_RECOVERY_CLOCK_POLICY_NOT_UNIQUE'}
 & {
  $h=$heartV3.PSObject.Copy();$h.status='HEALTHY';$h.checked_at_utc=$nowV3.AddMinutes(-4).ToString('o')
  $t=[pscustomobject]@{TaskName='CryptoMiniPC-V3PaperSingleWriter';State='Ready';Settings=[pscustomobject]@{Enabled=$true}}
- $i=[pscustomobject]@{LastTaskResult=1}
+ $i=[pscustomobject]@{LastTaskResult=1;LastRunTime=$nowV3.AddMinutes(-5)}
  $o=[pscustomobject]@{status='HOLD_NATIVE_SUCCESSOR_TASK_NOT_RUNNING'}
  function Candidate($maint='NONE',$fence='CLOUD_COMMITTED'){
   Test-V3PaperAutomaticRecoveryCandidate $o $maint $fence $markerV3 $t $h $i $nowV3
@@ -1953,7 +1953,10 @@ if($parseFn.Count -ne 1){throw 'AUTO_RECOVERY_CLOCK_POLICY_NOT_UNIQUE'}
  $t.State='Running';if(Candidate){throw 'AUTO_RECOVERY_RESTARTED_LIVE_WRITER'}
  $t.State='Ready';$t.Settings.Enabled=$false;if(Candidate){throw 'AUTO_RECOVERY_REARMED_DISABLED_WRITER'}
  $t.Settings.Enabled=$true;$h.status='STOPPED_BY_OPERATOR';if(Candidate){throw 'AUTO_RECOVERY_IGNORED_OPERATOR_STOP'}
- $h.status='HEALTHY';$i.LastTaskResult=0;if(Candidate){throw 'AUTO_RECOVERY_CLEAN_EXIT'}
+ $h.status='HEALTHY';$i.LastTaskResult=0;if(-not (Candidate)){throw 'AUTO_RECOVERY_ZERO_EXIT_NOT_STOP_PROOF'}
+ $original=$h;$h=$null;if(Candidate){throw 'AUTO_RECOVERY_AMBIGUOUS_ZERO_EXIT'};$h=$original
+ $i.LastTaskResult=789;if(-not (Candidate)){throw 'AUTO_RECOVERY_UNKNOWN_EXIT_REJECTED'}
+ $i.LastRunTime=$nowV3.AddSeconds(-30);if(Candidate){throw 'AUTO_RECOVERY_RECENT_START'};$i.LastRunTime=$nowV3.AddMinutes(-5)
  $i.LastTaskResult=1;if(Candidate 'ACTIVE'){throw 'AUTO_RECOVERY_MAINTENANCE'}
  if(Candidate 'NONE' 'QUIESCED'){throw 'AUTO_RECOVERY_DURING_CUTOVER'}
  $h.checked_at_utc=$nowV3.AddSeconds(-60).ToString('o');if(Candidate){throw 'AUTO_RECOVERY_STILL_FRESH'}

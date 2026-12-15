@@ -91,6 +91,14 @@ def _transient_transport_error(exc: OSError) -> bool:
     )
 
 
+def _read_transport_retry_eligible(exc: OSError) -> bool:
+    # Any unavailable read can be retried without inventing authority. Explicit
+    # HTTP denial and TLS trust errors retain their existing hard failure path.
+    if isinstance(exc, urllib.error.HTTPError):
+        return _transient_transport_error(exc)
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return not isinstance(reason, ssl.SSLError)
+
 def read_active_paper_series(*,series_id:str,token:str,
         relay_url:str=ENDPOINT,post=None)->dict[str,Any]:
     """One authenticated, read-only live Supabase source through SAME relay.
@@ -108,7 +116,7 @@ def read_active_paper_series(*,series_id:str,token:str,
     try:
         reply = (post or _post_to_existing_relay)(relay_url, token, payload)
     except OSError as exc:
-        if not _transient_transport_error(exc):
+        if not _read_transport_retry_eligible(exc):
             raise ValueError("authenticated original Cloud readback unavailable") from exc
         # Repeat only the read-only action. Keep the extra wait short and
         # leave the original reply validation and writer gates in place.
@@ -119,7 +127,7 @@ def read_active_paper_series(*,series_id:str,token:str,
             else:
                 reply = post(relay_url, token, payload)
         except OSError as retry_exc:
-            if _transient_transport_error(retry_exc):
+            if _read_transport_retry_eligible(retry_exc):
                 raise TransientCloudReadUnavailable(
                     "temporary active Paper series readback unavailable"
                 ) from retry_exc

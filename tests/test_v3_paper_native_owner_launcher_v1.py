@@ -2059,10 +2059,10 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             "V3_NATIVE_AFTERCARE_DIAGNOSTIC_V1 " + json.dumps(diag))
         return exc
 
-    def test_strict_marker_only_and_bounded_attempts(self):
+    def test_strict_marker_only_and_capped_retry_spacing(self):
         from datetime import timedelta
         now = datetime(2026, 12, 1, 7, 45, tzinfo=timezone.utc)
-        for i, delay in enumerate((5, 15, 30, 45)):
+        for i, delay in enumerate((5, 15, 30, 60, 120, 120)):
             self.assertEqual(launcher._aftercare_guard_retry_at(self.failure(), now, i),
                              now + timedelta(seconds=delay))
         self.assertEqual(launcher._aftercare_guard_retry_at(self.failure("HEARTBEAT_WAIT"), now, 0),
@@ -2075,7 +2075,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 self.failure("HISTORICAL_DELAY", "RESTART_WAIT"),
                 self.failure(checks=["AFTERCARE_READY", "TASK_ACTION_PIN"])):
             self.assertIsNone(launcher._aftercare_guard_retry_at(bad, now, 0))
-        self.assertIsNone(launcher._aftercare_guard_retry_at(self.failure(), now, 4))
+        self.assertEqual(launcher._aftercare_guard_retry_at(self.failure(), now, 100), now + timedelta(seconds=120))
         duplicate = launcher._originalhost_native_diagnostics(
             'V3_NATIVE_AFTERCARE_DIAGNOSTIC_V1 {"lifecycle":"RESTART_WAIT","cloudsync":"READY"}\n'
             'V3_NATIVE_AFTERCARE_DIAGNOSTIC_V1 {"lifecycle":"READY","cloudsync":"READY"}')
@@ -2085,6 +2085,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         self.assertNotIn("aftercare_diagnostic", malformed)
         # Also prove preservation of terminal evidence in the selected stage test.
         self.exercise_loop([self.failure(), self.failure("UNKNOWN")])
+        self.exercise_loop([self.failure(), "late", "ok"], expect_effect=True)
         self.assert_degraded_heartbeat_level_contract()
         self.assert_combined_temporary_readback_recovery()
         self.assert_kraken_public_budget_deferral()
@@ -2109,7 +2110,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
              {"exception_class": "URLError", "reason_class": "SSLCertVerificationError", "errno": 1}),
             (HTTPError("https://secret.invalid", 403, "secret fixture", {}, None), False,
              {"exception_class": "HTTPError", "http_status": 403}),
-            (OSError(errno.EINVAL, "secret fixture"), False,
+            (OSError(errno.EINVAL, "secret fixture"), True,
              {"exception_class": "OSError", "reason_class": "OSError", "errno": errno.EINVAL}),
         )
         for original, transient, expected in cases:
@@ -2245,17 +2246,20 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 trace, statuses, calls, elapsed = self.exercise_loop(
                     [self.failure(), second, "ok", "ok"], expect_effect=True)
                 self.assertEqual([x[0] for x in calls], [False, True, True, True])
-                self.assertIsNone(calls[2][1])
+                self.assertTrue(all(x[1] is None for x in calls))
                 self.assertLess(elapsed, 180)
                 self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
         for second in (http(401), http(403, remaining=1),
-
                        self.failure(checks=["AFTERCARE_READY", "TASK_ACTION_PIN"])):
             with self.subTest(rejected=second.detail):
                 trace, statuses, calls, elapsed = self.exercise_loop([self.failure(), second])
                 self.assertFalse(any(row[0] == "phase_effect" for row in trace))
                 self.assertEqual(statuses[-1][0], "HOLD")
                 self.assertEqual(len(calls), 2)
+        trace, statuses, calls, elapsed = self.exercise_loop(
+            [self.failure(), http(429, retry_after=180), "ok", "ok"], expect_effect=True)
+        self.assertGreaterEqual(elapsed, 180)
+        self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
         mixed = http()
         mixed.native_diagnostics.update(cim.native_diagnostics)
         self.assertIsNone(launcher._combined_aftercare_read_retry_at(
@@ -2493,7 +2497,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             [self.failure(), self.failure("READY", "RESTART_WAIT"), "ok", "ok"],
             expect_effect=True)
         self.assertEqual([x[0] for x in calls], [False, True, True, True])
-        self.assertTrue(all(x[1] is None for x in calls[1:3]))
+        self.assertTrue(all(x[1] is None for x in calls))
         self.assertIsNone(calls[3][1])
         self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
         self.assertEqual(sum(row[0] == "inventory" for row in trace), 2)
@@ -2508,11 +2512,12 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         self.assertIn(("DEGRADED_AUTHORITY_READ", "WAITING_FOR_AFTERCARE_RESTART_RECOVERY"), statuses)
         self.assertEqual(elapsed, 5)
 
-    def test_long_read_outage_recovers_only_after_fresh_authorization(self):
+    def test_persistent_restart_recovers_after_old_attempt_and_time_limits(self):
         trace, statuses, calls, elapsed = self.exercise_loop(
-            [self.failure()] * 9 + ["ok", "ok"], expect_effect=True)
+            [self.failure() for _ in range(9)] + ["ok", "ok"], expect_effect=True)
+        self.assertEqual(len(calls), 11)
         self.assertGreater(elapsed, 180)
-        self.assertTrue(all(fresh for fresh, _ in calls[1:]))
+        self.assertTrue(all(x[0] for x in calls[1:]))
         self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
 
     def test_security_violation_during_wait_cannot_switch_recovery_path(self):
@@ -2529,8 +2534,11 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         self.assertFalse(any(row[0] == "phase_effect" for row in trace))
         self.assertEqual(statuses[-1][0], "HOLD")
 
-    def test_delayed_fresh_readback_recovers(self):
-        trace, _, _, _ = self.exercise_loop([self.failure(), "late", "ok"], expect_effect=True)
+    def test_late_success_after_readback_still_requires_fresh_phase_authority(self):
+        trace, statuses, calls, _ = self.exercise_loop(
+            [self.failure(), "late", "ok"], expect_effect=True)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([x[0] for x in calls], [False, True, True])
         self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
 
     def test_readback_provider_passes_explicit_pinned_package_root_in_both_modes(self):
