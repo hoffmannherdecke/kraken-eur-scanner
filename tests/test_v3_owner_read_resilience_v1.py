@@ -227,7 +227,12 @@ class WriterControlFlow(unittest.TestCase):
                 ["FOLLOWUP_6H24H72H","CLOUD_RECEIPT_ACK"] if stop_requested and not ack_backlog else
                 ["FOLLOWUP_6H24H72H","CLOUD_RECEIPT_ACK","FOLLOWUP_6H24H72H","CLOUD_RECEIPT_ACK"])
             self.assertTrue(all(t >= attempts[7] for t,_ in actions))
-            waiting = [(t,h) for t,h in heartbeats if t < attempts[7] and h["status"] != "STARTING"]
+            startup = [(t,h) for t,h in heartbeats if h["status"] == "STARTING_UNVERIFIED"]
+            self.assertEqual(len(startup), 1)
+            self.assertEqual(startup[0][0], 0)
+            self.assertFalse(startup[0][1]["authority_verified"])
+            self.assertIsNone(startup[0][1]["runtime_approval_sha256"])
+            waiting = [(t,h) for t,h in heartbeats if t < attempts[7] and h["status"] not in ("STARTING", "STARTING_UNVERIFIED")]
             self.assertTrue(waiting)
             self.assertTrue(all(h["status"]=="DEGRADED_AUTHORITY_READ" and h["operating_level"]==3
                                 and h["expires_at_utc"] is None for _,h in waiting))
