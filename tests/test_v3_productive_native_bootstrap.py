@@ -143,7 +143,8 @@ class RepeatedPaperTests(unittest.TestCase):
 
         def observe(**kwargs):
             if revoked:
-                raise native._OriginalhostReadbackHold("APPROVAL_REVOKED")
+                raise native._OriginalhostReadbackHold("POWERSHELL_REPORTED_FIXED_CODE",
+                    reported_code="V3_RELEASE_AUTHORITY_PIN_OR_CMS_HOLD", returncode=1)
             return {"kind": "V3_PAPER_RUNTIME_BOOTSTRAP_V1" if kwargs["bootstrap"] else "live",
                     "runtime_lease": self.lease}
 
@@ -200,7 +201,8 @@ class RepeatedPaperTests(unittest.TestCase):
                 if attempted in (1, 2, 4, 5, 6, 7, 8, 9):
                     raise native._OriginalhostReadbackHold("POWERSHELL_TIMEOUT")
                 if attempted == 11:
-                    raise native._OriginalhostReadbackHold("INTEGRITY_HOLD")
+                    raise native._OriginalhostReadbackHold("POWERSHELL_REPORTED_FIXED_CODE",
+                        reported_code="V3_PAPER_PINNED_BYTES_HOLD", returncode=1)
                 self.phases.append("protected")
                 return {"position_checks_complete": True, "new_intake_allowed_before_recheck": True,
                         "positions": []}
