@@ -768,7 +768,7 @@ try{
   'reviewed_new_repo_sha','reviewed_new_bundle_sha256','reviewed_new_strategy_sha256')){$request[$key]='x'}
  $request.expected_old_candidate_count=2;$request.expected_old_trade_count=0
  $request.expected_old_last_trade_updated_at=$null
- $request.new_v3_config=@{attack="'; DROP TABLE public.paper_series; --";unicode='ü'}
+ $request.new_v3_config=@{attack="'; DROP TABLE public.paper_series; --";unicode='ÃƒÂ¼'}
  $sql=Get-V3PaperCasCallSql ([pscustomobject]$request)
  Need (-not $sql.Contains('DROP TABLE')) 'SQL_INJECTION'
  Need ($sql.Contains('NULL::timestamptz')) 'NULL_TYPED_TIMESTAMP_LOST'
@@ -1376,6 +1376,94 @@ try{
  Need (Test-V3PaperAutomaticRecoveryCandidate $obs 'NONE' 'CLOUD_COMMITTED' $marker $task $null $info $now.UtcDateTime) 'AUTO_CANDIDATE_MISSING_HEARTBEAT'
  $task.State='Running'
  Need (-not (Test-V3PaperAutomaticRecoveryCandidate $obs 'NONE' 'CLOUD_COMMITTED' $marker $task $hb $info $now.UtcDateTime)) 'AUTO_RUNNING_TASK_NEVER_CANDIDATE'
+ # The actual pure stall detector distinguishes real work, stale heartbeat,
+ # startup without a heartbeat and optional/ACK outages with useful progress.
+ $stallHb=$hb|ConvertTo-Json -Depth 10|ConvertFrom-Json
+ $stallHb.checked_at_utc=$now.AddSeconds(-10).ToString('o')
+ $stallHb|Add-Member -NotePropertyName work_progress -NotePropertyValue ([pscustomobject]@{
+  position_sweep_completed_at_utc=$now.AddMinutes(-20).ToString('o');
+  ack_cycle_completed_at_utc=$now.AddMinutes(-20).ToString('o');
+  authorized_cycle_completed_at_utc=$now.AddMinutes(-20).ToString('o')})
+ Need ((Get-V3PaperStallReason $stallHb $info $now) -ceq 'CORE_WORK_PROGRESS_STALLED') 'AUTO_FRESH_HEARTBEAT_NO_WORK'
+ Need (Test-V3PaperAutomaticRecoveryCandidate $obs 'NONE' 'CLOUD_COMMITTED' $marker $task $stallHb $info $now.UtcDateTime 'CORE_WORK_PROGRESS_STALLED') 'AUTO_RUNNING_STALLED_TASK_CANDIDATE'
+ Need (-not (Test-V3PaperAutomaticRecoveryCandidate $obs 'ACTIVE' 'CLOUD_COMMITTED' $marker $task $stallHb $info $now.UtcDateTime 'CORE_WORK_PROGRESS_STALLED')) 'AUTO_STALL_MAINTENANCE_NO_DISPATCH'
+ $stallHb.work_progress.position_sweep_completed_at_utc=$now.AddSeconds(-11).ToString('o')
+ Need (-not (Get-V3PaperStallReason $stallHb $info $now)) 'AUTO_SAFE_POSITION_PROGRESS_SURVIVES_ACK_OUTAGE'
+ $stallHb.work_progress.position_sweep_completed_at_utc=$now.AddMinutes(-20).ToString('o')
+ $stallHb.work_progress.ack_cycle_completed_at_utc=$now.AddSeconds(-12).ToString('o')
+ Need (-not (Get-V3PaperStallReason $stallHb $info $now)) 'AUTO_ACK_PROGRESS_IS_WORK'
+ Need ((Get-V3PaperStallReason $null $info $now) -ceq 'NO_STARTUP_HEARTBEAT') 'AUTO_STARTUP_FROZEN'
+ Need (-not (Get-V3PaperStallReason $null ([pscustomobject]@{LastRunTime=$now.AddMinutes(-2)}) $now)) 'AUTO_STARTUP_GRACE'
+ Need ((Get-V3PaperStallReason $hb $info $now) -ceq 'HEARTBEAT_STALLED') 'AUTO_FROZEN_HEARTBEAT'
+ & {
+  # Exercise the actual termination function with no Windows mutations.
+  $fixture=[ordered]@{stopped=$false;third=$false;stopPending=$false;drift=$false;birthDrift=$false;kill=0;free=$true;single=$false;waitFail=$false;noProcess=$false}
+  $task|Add-Member -NotePropertyName Actions -NotePropertyValue @([pscustomobject]@{Execute='fixture';Arguments='exact';WorkingDirectory='fixture'})
+  $task|Add-Member -NotePropertyName TaskPath -NotePropertyValue '\'
+  $hb=$hb|ConvertTo-Json -Depth 10|ConvertFrom-Json
+  $hb.pid=123
+  $born=$now.AddHours(-2).AddSeconds(-1)
+  $hb.checked_at_utc=$now.AddHours(-2).ToString('o')
+  $state=Join-Path $env:TEMP ('v5-stall-fixture-'+[guid]::NewGuid().ToString('n'))
+  $null=New-Item -ItemType Directory -Path $state
+  try{
+   $hbPath=Join-Path $state 'v3-paper-single-writer-heartbeat.json'
+   $raw=[Text.Encoding]::UTF8.GetBytes(($hb|ConvertTo-Json -Compress))
+   [IO.File]::WriteAllBytes($hbPath,$raw)
+   function Get-V3ReleaseLocalFixtureBytes($path){return ,([IO.File]::ReadAllBytes($path))}
+   function Read-V3ReleaseLocalBytes($path){return ,([IO.File]::ReadAllBytes($path))}
+   function Get-V3PaperTaskActionSha256($a){return [string]$a.Arguments}
+   function Get-V3PaperNativeWriterProcesses {
+    if($fixture.noProcess -or ($fixture.stopped -and $fixture.free)){return}
+    if($fixture.third){[pscustomobject]@{ProcessId=777;ExecutablePath='other'}}
+    if(-not $fixture.single){[pscustomobject]@{ProcessId=122;ExecutablePath='venv'}}
+    [pscustomobject]@{ProcessId=123;ExecutablePath='C:\Users\ADMIN\AppData\Local\Programs\Python\Python313\python.exe';
+     CreationDate=$born.UtcDateTime;CommandLine='python.exe exact'}
+   }
+   function Get-V3PaperNativeWriterIdentity {return [pscustomobject]@{worker_pid=123;launcher_pid=122;worker_started_at_utc=$born.ToString('o');launcher_started_at_utc=$born.ToString('o')}}
+   function Get-FileHash {return [pscustomobject]@{Hash='85b71d8c6ec1905935f74be0c9869aae198d00e98f39df699ec66f9c5a84cecd'}}
+   function Get-Process {
+    param($Id,$ErrorAction)
+    $proc=[pscustomobject]@{Handle=42;HasExited=$false;StartTime=if($fixture.birthDrift){$born.AddSeconds(1).UtcDateTime}else{$born.UtcDateTime}}
+    $proc|Add-Member ScriptMethod Kill {$this.HasExited=$true;$fixture.kill++}
+    $proc|Add-Member ScriptMethod WaitForExit {param($ms);return ($this.HasExited -and -not $fixture.waitFail)}
+    $proc|Add-Member ScriptMethod Dispose {}
+    return $proc
+   }
+   function Get-ScheduledTask {
+    param($TaskName,$TaskPath,$ErrorAction)
+    return [pscustomobject]@{State=if($fixture.stopped){'Ready'}else{'Running'};Actions=@([pscustomobject]@{Arguments=if($fixture.drift){'changed'}else{'exact'}})}
+   }
+   function Get-ScheduledTaskInfo {return $info}
+   function Test-V3PaperAutomaticStopPending {return $fixture.stopPending}
+   function Assert-V3PaperFence {}
+   function Assert-V3PaperNoCompetingTasks {}
+   function Assert-V3PaperDeadline {}
+   function Stop-ScheduledTask {$fixture.stopped=$true}
+   $fixture.third=$true
+   Reject {Stop-V3PaperStalledWriter $task $info $hb $ctx $state $raw} 'V3_AUTO_STALL_PROCESS_IDENTITY_HOLD'
+   $fixture.third=$false;$fixture.birthDrift=$true
+   Reject {Stop-V3PaperStalledWriter $task $info $hb $ctx $state $raw} 'V3_AUTO_STALL_PROCESS_BIRTH_HOLD'
+   $fixture.birthDrift=$false;$fixture.stopPending=$true
+   Reject {Stop-V3PaperStalledWriter $task $info $hb $ctx $state $raw} 'V3_AUTO_STALL_ORIGINAL_DRIFT_HOLD'
+   $fixture.stopPending=$false;$fixture.drift=$true
+   Reject {Stop-V3PaperStalledWriter $task $info $hb $ctx $state $raw} 'V3_AUTO_STALL_ORIGINAL_DRIFT_HOLD'
+   $fixture.drift=$false
+   Need (-not $fixture.stopped -and $fixture.kill -eq 0) 'AUTO_STALL_NO_EFFECT_BEFORE_GUARDS'
+   Stop-V3PaperStalledWriter $task $info $hb $ctx $state $raw
+   Need ($fixture.stopped -and $fixture.kill -eq 2) 'AUTO_STALL_EXACT_PROCESS_TERMINATION_CONFIRMED'
+   $fixture.stopped=$false;$fixture.kill=0;$fixture.waitFail=$true
+   Reject {Stop-V3PaperStalledWriter $task $info $hb $ctx $state $raw} 'V3_AUTO_STALL_PROCESS_EXIT_UNCONFIRMED'
+   $fixture.stopped=$false;$fixture.kill=0;$fixture.waitFail=$false;$fixture.single=$true
+   Stop-V3PaperStalledWriter $task $info $hb $ctx $state $raw
+   Need ($fixture.stopped -and $fixture.kill -eq 1) 'AUTO_STALL_EXACT_ORPHAN_TERMINATION_CONFIRMED'
+   $fixture.stopped=$false;$fixture.kill=0;$fixture.noProcess=$true
+   Stop-V3PaperStalledWriter $task $info $hb $ctx $state $raw
+   Need ($fixture.stopped -and $fixture.kill -eq 0) 'AUTO_STALL_RUNNING_TASK_WITH_NO_NATIVE_PROCESS' 
+  }finally{Remove-Item -LiteralPath $hbPath -ErrorAction SilentlyContinue;Remove-Item -LiteralPath $state -ErrorAction SilentlyContinue}
+ }
+ Write-Output 'V3_PAPER_STALLED_WORKER_RECOVERY_OFFLINE_PASS'
+
  $task.State='Ready'
  $task.Settings.Enabled=$false
  Need (-not (Test-V3PaperAutomaticRecoveryCandidate $obs 'NONE' 'CLOUD_COMMITTED' $marker $task $hb $info $now.UtcDateTime)) 'AUTO_DISABLED_TASK_NEVER_CANDIDATE'

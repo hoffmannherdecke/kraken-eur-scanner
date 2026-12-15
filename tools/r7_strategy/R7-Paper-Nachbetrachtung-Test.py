@@ -154,7 +154,14 @@ def main():
             assert warmed == baseline
             assert verification_calls["count"] == 1
             native.configure_original_inventory_archive(inventory_archive, defer_cache_miss=True)
-            cached = native.position_inventory(source[0], series, source[1])
+            archive_signature = native._archive_directory_signature
+            def unavailable_remote_metadata(_):
+                raise AssertionError("Owner touched unavailable Mistral metadata")
+            native._archive_directory_signature = unavailable_remote_metadata
+            try:
+                cached = native.position_inventory(source[0], series, source[1])
+            finally:
+                native._archive_directory_signature = archive_signature
             assert cached == baseline
             assert verification_calls["count"] == 1
         finally:
@@ -212,7 +219,8 @@ def main():
             assert str(exc) == "Active and archived original journal bytes differ"
         else:
             raise AssertionError("Replay accepted conflicting active and archived original bytes")
-        partition = next(inventory_archive.glob("*.zip"))
+        selected_digest = json.loads(inventory_manifest.read_bytes())["parts"][0]["sha256"]
+        partition = inventory_archive / f"R7-Originalbestand-{selected_digest}.zip"
         partition.write_bytes(partition.read_bytes() + b"corrupt")
         refused = root / "refused"
         try:

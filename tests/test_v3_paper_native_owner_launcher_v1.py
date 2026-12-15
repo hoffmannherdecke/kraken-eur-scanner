@@ -2364,9 +2364,11 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                     self.assertFalse(require_fresh_aftercare)
                     attempt = next(bootstrap_attempts, None)
                     if isinstance(attempt, BaseException):
-                        self.assertFalse(statuses)
+                        self.assertTrue(all(x[0] == 'STARTING_UNVERIFIED' for x in statuses))
                         self.assertFalse(trace)
                         raise attempt
+                    if isinstance(attempt, dict):
+                        return attempt
                     return dict(kind="V3_PAPER_RUNTIME_BOOTSTRAP_V1",
                                 runtime_lease=lease)
                 calls.append((require_fresh_aftercare, recovery_timeout))
@@ -2464,6 +2466,10 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             def publish(path, payload):
                 if payload.get("kind") == "V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1":
                     statuses.append((payload["status"], payload.get("cycle_status")))
+                    if payload["status"] == "STARTING_UNVERIFIED":
+                        self.assertFalse(payload["authority_verified"])
+                    if payload.get("failure_detail", {}).get("kind") == "V3_WRITER_RECOVERY_OBSERVATION_V1":
+                        self.assertNotIn("recovery_authorized", payload["failure_detail"])
                     path.write_text(json.dumps(payload), encoding="utf-8")
                     if recovery_failures is not None and not recovery_failures and payload.get("cycle_status") == "HOLD_ORIGINAL_SCANNER_HEARTBEAT":
                         self.assertIn("ack_cycle_completed_at_utc", payload["work_progress"])
@@ -2495,12 +2501,12 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 stack.enter_context(patch.object(launcher, "prepare_next_scanner_input", scanner_input))
                 stack.enter_context(patch.object(launcher, "_scanner_expiry_is_durable", return_value=cycle_case == "expired"))
                 stack.enter_context(patch.object(launcher, "_PAPER_ECONOMICS_SOURCES", {}, create=True))
-            expected = StopAfterProof if expect_effect else launcher._OriginalhostReadbackHold
+            expected = StopAfterProof if expect_effect else ((launcher.CloudReleaseGuardError if isinstance(bootstrap_outcomes[-1], dict) else type(bootstrap_outcomes[-1])) if bootstrap_outcomes else launcher._OriginalhostReadbackHold)
             with self.assertRaises(expected) as caught:
                 launcher._run_repeated_paper(args=object(), spec=spec,
                                              params=params, packet=packet, token="fixture")
             if not expect_effect and bootstrap_outcomes:
-                self.assertFalse(statuses)
+                self.assertEqual(statuses[-1], ('HOLD', 'HOLD_BOOTSTRAP_AUTHORITY'))
                 self.assertFalse(trace)
                 self.assertFalse(calls)
             elif not expect_effect:
@@ -2556,10 +2562,11 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         self.assertGreater(elapsed, 180)
         self.assertEqual(sum(row[0] == "inventory" for row in trace), 5)
         self.assertEqual(sum(status[1] == "WAITING_FOR_ORIGINAL_STATE_RECONCILIATION"
-                             for status in statuses), 4)
+                             for status in statuses), 3)
+        self.assertIn(("DEGRADED_FOLLOWUP_SOURCE", "POSITION_SWEEP_UNCONFIRMED"), statuses)
         self.assertEqual(statuses[-1][1], "HOLD_ORIGINAL_SCANNER_HEARTBEAT")
         self.assertEqual([x[1] for x in trace if x[0] == "phase"],
-                         ["FOLLOWUP_6H24H72H", "FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK",
+                         ["FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK",
                           "FOLLOWUP_6H24H72H", "CLOUD_RECEIPT_ACK", "FOLLOWUP_6H24H72H",
                           "CLOUD_RECEIPT_ACK"])
         self.assertTrue(all(not call[0] for call in calls))
@@ -2582,8 +2589,10 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             bootstrap_outcomes=[http(503)] * 6 + [http(429, 0, 360), cim])
         self.assertGreaterEqual(elapsed, 361)
         self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
-        for denied in (http(401), http(403, 1), self.failure(checks=["AFTERCARE_READY", "TASK_ACTION_PIN"])):
+        for denied in (http(401), http(403, 1), self.failure(checks=["AFTERCARE_READY", "TASK_ACTION_PIN"]),
+                       launcher.CloudReleaseGuardError("EXPECTED_RELEASE_IDENTITY_INVALID")):
             self.exercise_loop([], bootstrap_outcomes=[denied])
+        self.exercise_loop([], bootstrap_outcomes=[{"kind": "V3_PAPER_RUNTIME_BOOTSTRAP_V1", "runtime_lease": {"scope": "wrong"}}])
 
     def test_cycle_restriction_retained_and_recovered_without_restart(self):
         for case in ("scanner_failure", "expired", "position_quote_stale", "position_quote_stale_after_scan",

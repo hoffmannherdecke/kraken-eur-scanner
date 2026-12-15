@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from paper_evaluator.v3_experimental_paper_journal_v1 import (
-    KIND, clock, make_receipt, store_receipt_explicitly,
+    KIND, clock, make_receipt, store_receipt_explicitly, publish_immutable_bytes,
 )
 from paper_evaluator.v3_paper_cloud_receipt_sync_v1 import REVISION
 
@@ -107,6 +107,11 @@ def configure_original_inventory_archive(directory: Path | None, *, defer_cache_
     _ORIGINAL_INVENTORY_DEFER_CACHE_MISS = bool(defer_cache_miss)
     if directory is None:
         _ORIGINAL_INVENTORY_ARCHIVE = None
+        return
+    if defer_cache_miss:
+        # Only the existing background verifier touches the Mistral device.
+        # The local owner records the expected path without a filesystem read.
+        _ORIGINAL_INVENTORY_ARCHIVE = Path(os.path.abspath(directory))
         return
     directory = Path(directory).resolve(strict=False)
     existing = [p for p in (directory, *directory.parents) if p.exists()]
@@ -225,20 +230,35 @@ def _verified_archived_originals(directory: Path, *, allow_cold=False):
     global _ORIGINAL_INVENTORY_CACHE
     if directory is None:
         return
-    directory = Path(directory).resolve(strict=False)
+    expected = Path(os.path.abspath(directory))
+    if not allow_cold and _ORIGINAL_INVENTORY_DEFER_CACHE_MISS:
+        # No remote stat/resolve or lock held during remote IO in the Writer.
+        # A previously byte-verified, immutable snapshot is local evidence.
+        with _ORIGINAL_INVENTORY_CACHE_LOCK:
+            cache = _ORIGINAL_INVENTORY_CACHE
+        if cache is None or cache[0] != expected:
+            raise OSError("verified original inventory cache is not warm")
+        yield from cache[2]
+        return
+    directory = expected.resolve(strict=False)
+    if directory != expected:
+        with _ORIGINAL_INVENTORY_CACHE_LOCK:
+            if _ORIGINAL_INVENTORY_CACHE is not None and _ORIGINAL_INVENTORY_CACHE[0] == expected:
+                _ORIGINAL_INVENTORY_CACHE = None
+        raise ValueError("original inventory archive redirected")
     if not directory.exists():
         raise OSError("original inventory archive unavailable")
     signature = _archive_directory_signature(directory)
     with _ORIGINAL_INVENTORY_CACHE_LOCK:
         cache = _ORIGINAL_INVENTORY_CACHE
-        if (cache is not None and cache[0] == directory
-                and cache[1] == signature):
-            yield from cache[2]
-            return
-        if not allow_cold and _ORIGINAL_INVENTORY_DEFER_CACHE_MISS:
-            raise OSError("verified original inventory cache is not warm")
-        retained, retained_bytes = [], 0
-        cacheable = True
+    if cache is not None and cache[0] == directory and cache[1] == signature:
+        yield from cache[2]
+        return
+    retained, retained_bytes = [], 0
+    cacheable = True
+    # Verify away from the core-path lock. Only publish a whole verified
+    # snapshot; no partial manifests, changed bytes or local retirement.
+    try:
         for name, raw in _read_verified_archived_originals(directory):
             if name.startswith("journal/") or name.startswith("ack.json:"):
                 retained.append((name, raw))
@@ -247,16 +267,20 @@ def _verified_archived_originals(directory: Path, *, allow_cold=False):
                     cacheable = False
         if _archive_directory_signature(directory) != signature:
             raise OSError("original inventory changed during verification")
-        if cacheable:
-            _ORIGINAL_INVENTORY_CACHE = (directory, signature, tuple(retained))
-        else:
-            _ORIGINAL_INVENTORY_CACHE = None
-        yield from retained
+    except ValueError:
+        # An actually detected integrity conflict invalidates the old projection.
+        with _ORIGINAL_INVENTORY_CACHE_LOCK:
+            if _ORIGINAL_INVENTORY_CACHE is not None and _ORIGINAL_INVENTORY_CACHE[0] == directory:
+                _ORIGINAL_INVENTORY_CACHE = None
+        raise
+    with _ORIGINAL_INVENTORY_CACHE_LOCK:
+        _ORIGINAL_INVENTORY_CACHE = (directory, signature, tuple(retained)) if cacheable else None
+    yield from retained
 
 
 def prepare_original_inventory_archive(directory: Path | None = None):
     """Warm the existing verified position snapshot from the optional worker."""
-    directory = Path(directory or _ORIGINAL_INVENTORY_ARCHIVE).resolve(strict=False)
+    directory = Path(directory or _ORIGINAL_INVENTORY_ARCHIVE)
     return tuple(_verified_archived_originals(directory, allow_cold=True))
 
 
@@ -791,8 +815,7 @@ def preserve_candidate_capture(capture_dir: Path, series_id: str, candidate: dic
     raw = json.dumps(candidate, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     if not 0 < len(raw) <= 65536:
         raise ValueError("bounded candidate capture required")
-    with target.open("xb") as f:
-        f.write(raw); f.flush(); os.fsync(f.fileno())
+    publish_immutable_bytes(target, raw, conflict_message="immutable candidate capture drift")
 
 
 def _quote(raw: dict, started: str, finished: str, pair: str, max_age_seconds: int) -> dict:
@@ -1143,15 +1166,8 @@ def quote_capture_observer(capture_dir):
             raise OSError("Paper quote observation capacity exhausted")
         raw = (json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
         target = capture_dir / (hashlib.sha256(raw).hexdigest() + ".quote")
-        try:
-            with target.open("xb") as handle:
-                handle.write(raw)
-                handle.flush()
-                os.fsync(handle.fileno())
+        if publish_immutable_bytes(target, raw, conflict_message="Immutable quote digest collision"):
             remaining -= 1
-        except FileExistsError:
-            if _regular(target, 4096) != raw:
-                raise ValueError("Immutable quote digest collision")
 
     return record
 

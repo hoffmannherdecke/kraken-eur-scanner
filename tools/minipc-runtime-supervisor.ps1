@@ -370,14 +370,20 @@ function Test-V3PaperRecoveryProgress($Observation,$Heartbeat,$LastAttempt,[date
  }
  return $true
 }
-function Test-V3PaperAutomaticRecoveryCandidate($Observation,[string]$MaintenanceMode,[string]$FenceMode,$Marker,$Task,$Heartbeat,$Info,[datetime]$Now) {
- if($Observation.status -cne 'HOLD_NATIVE_SUCCESSOR_TASK_NOT_RUNNING' -or
-    $MaintenanceMode -cne 'NONE' -or $FenceMode -cne 'CLOUD_COMMITTED' -or
+function Test-V3PaperAutomaticRecoveryCandidate($Observation,[string]$MaintenanceMode,[string]$FenceMode,$Marker,$Task,$Heartbeat,$Info,[datetime]$Now,[string]$StallReason='') {
+ if($MaintenanceMode -cne 'NONE' -or
+    $FenceMode -cne 'CLOUD_COMMITTED' -or
     $null -eq $Task -or [string]$Task.TaskName -cne 'CryptoMiniPC-V3PaperSingleWriter' -or
-    [string]$Task.State -cne 'Ready' -or $Task.Settings.Enabled -ne $true -or
+    [string]$Task.State -cnotin @('Ready','Running') -or $Task.Settings.Enabled -ne $true -or
     $null -eq $Info -or $null -eq $Info.LastTaskResult){return $false}
  $last=Parse-Utc $Info.LastRunTime
  if($null -eq $last -or ($Now.ToUniversalTime()-$last).TotalSeconds -lt 180){return $false}
+ if([string]$Task.State -ceq 'Running'){
+  if(-not $StallReason){return $false}
+  if($null -eq $Heartbeat){return $true}
+  $at=Parse-Utc $Heartbeat.checked_at_utc
+  if($null -ne $at -and $at -lt $last -and [string]$Heartbeat.status -cne 'STOPPED_BY_OPERATOR'){return $true}
+ }elseif($Observation.status -cne 'HOLD_NATIVE_SUCCESSOR_TASK_NOT_RUNNING'){return $false}
  if($null -eq $Heartbeat){return $Info.LastTaskResult -ne 0}
  if([string]$Heartbeat.status -ceq 'STOPPED_BY_OPERATOR' -or
     [string]$Heartbeat.kind -cne 'V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1' -or
@@ -386,6 +392,7 @@ function Test-V3PaperAutomaticRecoveryCandidate($Observation,[string]$Maintenanc
     [string]$Heartbeat.runtime_bundle_sha256 -cne [string]$Marker.proposed_v3_bundle_sha256 -or
     [string]$Heartbeat.strategy_sha256 -cne [string]$Marker.proposed_v3_strategy_sha256 -or
     $Heartbeat.paper_only -ne $true -or $Heartbeat.orders -ne $false -or $Heartbeat.real_money_actions -ne $false){return $false}
+ if([string]$Task.State -ceq 'Running'){return $true}
  $at=Parse-Utc $Heartbeat.checked_at_utc
  return ($null -ne $at -and ($Now.ToUniversalTime()-$at).TotalSeconds -ge 180)
 }
@@ -710,7 +717,7 @@ if($v3FenceMode -eq 'CLOUD_COMMITTED' -and
    [string]$v3FenceReceipt.successor_task_name -ceq 'CryptoMiniPC-V3PaperSingleWriter'){
   $v3SuccessorTask=Get-ScheduledTask -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction SilentlyContinue
   $v3SuccessorHeartbeat=Read-Heartbeat (Join-Path $stateDir 'v3-paper-single-writer-heartbeat.json')
-  if($null -ne $v3SuccessorTask -and [string]$v3SuccessorTask.State -ceq 'Ready'){
+  if($null -ne $v3SuccessorTask -and [string]$v3SuccessorTask.State -cin @('Ready','Running')){
    $v3SuccessorTaskInfo=Get-ScheduledTaskInfo -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction SilentlyContinue
   }
 }
@@ -725,12 +732,25 @@ if(-not $attemptHistory.ContainsKey($v3TaskName)){
 }
 $v3Attempt=$attemptHistory[$v3TaskName]
 $v3Now=(Get-Date).ToUniversalTime()
+$stallReason=''
+if($null -ne $v3SuccessorTask -and [string]$v3SuccessorTask.State -ceq 'Running'){
+ try{
+  $stallReason=& {
+   . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
+   Get-V3PaperStallReason $v3SuccessorHeartbeat $v3SuccessorTaskInfo ([datetimeoffset]$v3Now)
+  }
+  if($stallReason){
+   $v3SuccessorObservation.status='HOLD_SUCCESSOR_HEARTBEAT_STALE_OR_FOREIGN'
+   $v3SuccessorObservation.heartbeat_reason=$stallReason
+  }
+ }catch{$v3Recovery.status='STALL_OBSERVATION_HOLD';$v3Recovery.error=$_.Exception.Message}
+}
 if(Test-V3PaperRecoveryProgress $v3SuccessorObservation $v3SuccessorHeartbeat $v3Attempt.last_attempt_at_utc $v3Now){
  $v3Attempt.consecutive_failures=0
 }
 $v3Cooldown=Get-V3PaperRecoveryCooldownSeconds ([int]$v3Attempt.consecutive_failures)
 $v3Allowed=(-not $v3Attempt.last_attempt_at_utc -or ($v3Now-$v3Attempt.last_attempt_at_utc).TotalSeconds -ge $v3Cooldown)
-if((Test-V3PaperAutomaticRecoveryCandidate $v3SuccessorObservation $maintenanceMode $v3FenceMode $v3FenceReceipt $v3SuccessorTask $v3SuccessorHeartbeat $v3SuccessorTaskInfo (Get-Date)) -and
+if((Test-V3PaperAutomaticRecoveryCandidate $v3SuccessorObservation $maintenanceMode $v3FenceMode $v3FenceReceipt $v3SuccessorTask $v3SuccessorHeartbeat $v3SuccessorTaskInfo (Get-Date) $stallReason) -and
    $TradingRoot -ceq 'C:\Users\ADMIN\Trading' -and $env:COMPUTERNAME -ceq 'MINI-PC' -and
    [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ceq 'S-1-5-18'){
   if(-not $v3Allowed){
