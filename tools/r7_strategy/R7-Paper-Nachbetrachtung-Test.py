@@ -397,9 +397,13 @@ def main():
         replay_component = hook["components"]("R7-Paper-Wirtschaftsreplay.py")
         compare_impl = replay_component["observations"]
         compare_calls = []
+        first_case_inputs = []
         def count_compare(*args, **kwargs):
             compare_calls.append(1)
-            return compare_impl(*args, **kwargs)
+            result = compare_impl(*args, **kwargs)
+            if args[-1] == timedelta(minutes=30):
+                first_case_inputs[:] = [(args, kwargs, result)]
+            return result
         with patch.dict(replay_component,{"observations":count_compare}):
             hook["evaluate_aftercare"].__globals__["_AFTERCARE_RESULT_CACHE"] = None
             first=hook["evaluate_aftercare"](*report_args,latest_only=True)
@@ -408,6 +412,27 @@ def main():
             second=hook["evaluate_aftercare"](*report_args,latest_only=True)
             assert second.read_bytes()==first_bytes and len(compare_calls)==6, compare_calls
         print("ECONOMICS_UNCHANGED_GENERATION_COMPARISONS_6_TO_0_PASS")
+        # An unrelated candidate changes the report generation but must not
+        # replay an already verified actual fill. A changed quote must replay.
+        args, kwargs, old_cases = first_case_inputs[0]
+        changed = list(args)
+        changed[2] = {**args[2], "unrelated-fixture": []}
+        previous = old_cases["cases"]
+        replay_calls = []
+        replay_impl = compare_impl.__globals__["replay"]
+        def count_replay(*a, **k):
+            replay_calls.append(1)
+            return replay_impl(*a, **k)
+        with patch.dict(compare_impl.__globals__, {"replay":count_replay}):
+            reused = compare_impl(*changed, **{**kwargs, "previous_cases":previous})
+            assert reused == old_cases and not replay_calls, replay_calls
+            changed[5] = {cid:[dict(row) for row in rows] for cid,rows in args[5].items()}
+            first_quote = changed[5][previous[0]["case_id"]][0]
+            first_quote["ask"] *= 1.00001
+            compare_impl(*changed, **{**kwargs, "previous_cases":previous})
+            assert replay_calls, "changed original quote reused stale replay"
+        print("ECONOMICS_UNRELATED_CASE_REPLAY_ZERO_CHANGED_CASE_REPLAY_PASS")
+
 
         # Use the exact archive/quote fixture bytes and an acknowledged terminal
         # receipt. Failed archive publication must leave original quotes intact.

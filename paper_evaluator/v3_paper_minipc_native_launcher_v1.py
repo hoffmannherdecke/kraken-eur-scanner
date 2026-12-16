@@ -276,7 +276,7 @@ from tools.v3_experimental_paper_technical_gate import (
 )
 from paper_evaluator.v3_paper_minipc_one_candidate_v1 import REVISION
 from paper_evaluator.v3_paper_position_protection_v1 import (
-    position_inventory, active_followup_candidates, configure_original_inventory_archive,
+    position_inventory, active_followup_candidates, due_purchase_followups, configure_original_inventory_archive,
 )
 from paper_evaluator.v3_paper_native_scanner_input_v1 import (prepare_next_scanner_input,
                                                              PUBLIC_READ_RESERVE_SECONDS)
@@ -518,6 +518,18 @@ def dispatch_one_owned_paper_phase(*, phase: str,
 
 
 
+def _select_followup_candidate(eligible, due_purchases, checked, resume, resume_turn, streak):
+    """Bound priority to three purchased turns before another eligible case."""
+    others = eligible - due_purchases
+    selection = (due_purchases if due_purchases and (streak < 3 or not others)
+                 else others or eligible)
+    if resume_turn and resume in selection:
+        cid, resume_turn = resume, False
+    else:
+        cid, resume_turn = min(selection, key=lambda item: (checked.get(item, 0), item)), True
+    return cid, resume_turn, streak + 1 if cid in due_purchases else 0
+
+
 def _historical_aftercare_admissible(report, unbounded_packet):
     """Historical restart evidence is not live phase authority by itself."""
     running = {role: report.get(field) for role, field in (
@@ -529,10 +541,10 @@ def _historical_aftercare_admissible(report, unbounded_packet):
         return all(running.values())
     diag = report["historical_aftercare_restart"]
     restarting = ("RESTART_WAIT", "RESTART_EVIDENCE_EXPIRED")
-    isolated = (*restarting, "HEARTBEAT_WAIT")
+    isolated = (*restarting, "HEARTBEAT_WAIT", "HISTORICAL_DELAY")
     return (unbounded_packet and isinstance(diag, dict)
             and set(diag) == set(running)
-            and all(value in ("READY", "HISTORICAL_DELAY", *isolated)
+            and all(value in ("READY", *isolated)
                     for value in diag.values())
             and any(value in isolated for value in diag.values())
             and all(running[role] or diag[role] in restarting for role in running))
@@ -2153,8 +2165,8 @@ def _aftercare_guard_retry_at(exc, now, attempt):
             or guard.get("failed_checks") != ["AFTERCARE_READY"]
             or guard.get("read_failure") is not None
             or not isinstance(diag, dict) or set(diag) != {"lifecycle", "cloudsync"}
-            or not all(v in ("READY", "RESTART_WAIT", "HEARTBEAT_WAIT", "RESTART_EVIDENCE_EXPIRED", "HEARTBEAT_HOLD") for v in diag.values())
-            or not any(v in ("RESTART_WAIT", "HEARTBEAT_WAIT", "RESTART_EVIDENCE_EXPIRED", "HEARTBEAT_HOLD") for v in diag.values())):
+            or not all(v in ("READY", "HISTORICAL_DELAY", "RESTART_WAIT", "HEARTBEAT_WAIT", "RESTART_EVIDENCE_EXPIRED", "HEARTBEAT_HOLD") for v in diag.values())
+            or not any(v in ("HISTORICAL_DELAY", "RESTART_WAIT", "HEARTBEAT_WAIT", "RESTART_EVIDENCE_EXPIRED", "HEARTBEAT_HOLD") for v in diag.values())):
         return None
     return now + timedelta(seconds=(5, 15, 30, 60, 120)[min(attempt, 4)])
 
@@ -3082,6 +3094,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     followup_retry = {}
     followup_resume = None
     followup_resume_turn = False
+    priority_followup_streak = 0
     followup_queue = {}
     intake_retry = {}
     intake_cycles_since_followup = 0
@@ -3786,12 +3799,11 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     if followup_dispatched:
                         # Alternate a bounded saved-prefix continuation with normal
                         # rotation. A slow candidate cannot monopolize followup.
-                        if followup_resume_turn and followup_resume in eligible_pending:
-                            cid = followup_resume
-                            followup_resume_turn = False
-                        else:
-                            cid = min(eligible_pending, key=lambda item: (checked.get(item, 0), item))
-                            followup_resume_turn = True
+                        due_purchases = due_purchase_followups(
+                            inventory, eligible_pending, _originalhost_wall_clock_utc())
+                        cid, followup_resume_turn, priority_followup_streak = _select_followup_candidate(
+                            eligible_pending, due_purchases, checked, followup_resume,
+                            followup_resume_turn, priority_followup_streak)
                         checked[cid] = time.monotonic()
                         try:
                             path = _scanner_candidate_capture(capture_dir, series_id, cid)
@@ -3829,11 +3841,15 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             else:
                                 followup_retry.pop(cid, None)
                                 if followup_resume == cid:followup_resume = None
+                            if followup.get("source_capture") == "FOLLOWUP_FUTURE_CAPTURE_DEFERRED":
+                                note_maintenance("FOLLOWUP_FUTURE_CAPTURE_DEFERRED",
+                                                 followup.get("source_capture_failure_class", "UNKNOWN"))
                             completed_horizons = sum(value == "IMMUTABLE_NEW_RECEIPT" for value in (followup.get("horizons") or {}).values())
                             if completed_horizons:
                                 followup_queue["new_local_final_horizons"] = followup_queue.get("new_local_final_horizons",0)+completed_horizons
                                 followup_queue["last_local_final_at_utc"] = _originalhost_wall_clock_utc().isoformat()
-                            ack_required_after_phase = True
+                            ack_required_after_phase = (ack_required_after_phase or
+                                                        followup.get("new_receipts_observed") is not False)
                         status = str(followup.get("status", "")) if followup is not None else "FOLLOWUP_CANDIDATE_DEFERRED"
                         deferred = status == (
                             "NONCANARY_FOLLOWUP_HOLD_MODEL_NOT_FINAL_NO_AUTOMATIC_SPEND_OR_FOLLOWUP"

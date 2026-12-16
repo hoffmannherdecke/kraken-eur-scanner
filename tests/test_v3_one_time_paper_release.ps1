@@ -1131,6 +1131,8 @@ try{
  }
  Need (-not (Test-V3PaperIsolatedHistoricalRestart ([pscustomobject]@{lifecycle='READY';cloudsync='READY'}))) 'R7_NO_RESTART_NOT_EXCEPTION'
  Need (Test-V3PaperIsolatedHistoricalRestart ([pscustomobject]@{lifecycle='HEARTBEAT_WAIT';cloudsync='READY'})) 'V5_VALID_HISTORICAL_WAIT_ISOLATION'
+ Need (Test-V3PaperIsolatedHistoricalRestart ([pscustomobject]@{lifecycle='HISTORICAL_DELAY';cloudsync='READY'})) 'V5_PR898_HISTORICAL_DELAY_ISOLATION'
+ Need (-not (Test-V3PaperIsolatedHistoricalRestart ([pscustomobject]@{lifecycle='HISTORICAL_DELAY';cloudsync='IDENTITY_HOLD'}))) 'V5_PR898_IDENTITY_HOLD_NOT_ISOLATED'
  $l.last_run_utc=$now.AddSeconds(-900).ToString('o')
  $d=Get-V3PaperAftercareRestartDiagnostic $observed (R7Life 200) (R7Sync 20) $series $now
  Need ($d.lifecycle -ceq 'HISTORICAL_DELAY') 'R7_HISTORICAL_CURRENT_EXECUTION_CLASSIFICATION_LOST'

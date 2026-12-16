@@ -229,8 +229,11 @@ def replay(native, api, fill, index, frames, profile, *, early_floor=False):
             "structure_price_diagnostic":structure_basis},None
 
 
-def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon, *, candle_conflicts=None):
+def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon, *, candle_conflicts=None,
+                 previous_cases=()):
     cases = []
+    previous = {case["case_id"]: case for case in previous_cases}
+    trial_digest = api["fingerprint"](trial)
     for cid, records in sorted(grouped.items()):
         entries = [(eid,row) for eid,row in records if row["phase"] == "PAPER_FILL" and row["result"] == "PAPER_FILLED"]
         if not entries:
@@ -274,6 +277,16 @@ def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon, *
             "candles":[[minute.isoformat(),captured.isoformat(),row]
                        for minute,(captured,row) in sorted(indexes.items())
                        if minute >= start and captured <= frames[-1][0]]})
+        # The previous report is supplied only after its exact bytes have
+        # been verified by the existing report-generation cache. Reuse an
+        # unchanged case, not an unchanged global journal or merely a timestamp.
+        binding = api["fingerprint"]({"trial":trial_digest,"horizon":horizon.total_seconds(),
+                                      "path":path_binding,"coverage_error":coverage_error})
+        case["replay_input_sha256"] = binding
+        old = previous.get(cid)
+        if old is not None and old.get("replay_input_sha256") == binding:
+            case.update({k:v for k,v in old.items() if k not in ("case_id","quote_quality","replay_input_sha256")})
+            continue
         for name in ARMS:
             outcome,error = replay(native,api,fill,indexes,frames,trial["exit_policies"].get(name))
             if error:
@@ -302,7 +315,7 @@ def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon, *
             case.update(complete=True,pair=fill["pair"],fill_at_utc=fill["known_at_utc"],
                         regime=arms["P1"]["first_regime"] or arms["P2"]["first_regime"] or "UNOBSERVED",
                         quote_path_sha256=path_binding,arms=arms)
-    return {"kind":"R7_MATCHED_PAPER_OBSERVATIONS_V1","trial_sha256":api["fingerprint"](trial),
+    return {"kind":"R7_MATCHED_PAPER_OBSERVATIONS_V1","trial_sha256":trial_digest,
             "horizon_minutes":horizon.total_seconds()/60,
             "ack_model":"IMMEDIATE_FOR_COUNTERFACTUAL_RECEIPTS",
             "cohort":"UNCHANGED_SCOUT_ENTRY_WITHOUT_STAGE2",

@@ -358,6 +358,26 @@ def _policy_lineage_step(data, current, previous_at, event_at):
     return digest
 
 
+def due_purchase_followups(inventory, eligible, now):
+    """Prioritize actual fills with at least one due, not yet immutable horizon."""
+    now = clock(now) if isinstance(now, str) else now
+    due = set()
+    for cid in eligible:
+        rows = inventory["by"].get(cid, ())
+        fills = [r for r in rows if r["phase"] == "PAPER_FILL" and r["result"] == "PAPER_FILLED"]
+        if len(fills) != 1:
+            continue
+        entry = clock(fills[0]["known_at_utc"])
+        minute = entry.replace(second=0, microsecond=0)
+        if minute < entry:
+            minute += timedelta(minutes=1)
+        finals = {r["phase"] for r in rows if r["result"] in ("MATURE_COMPLETE", "CENSORED")}
+        if any(f"FOLLOWUP_{hrs}H" not in finals and now >= minute + timedelta(hours=hrs)
+               for hrs in (6, 24, 72)):
+            due.add(cid)
+    return due
+
+
 def active_followup_candidates(inventory, series_id, model_reservations, now):
     """Remove expired scanner-only no-entry histories from executable followups.
 
@@ -1153,7 +1173,9 @@ def _research_capture(*, inv, series_id, capture_dir, capture, clock_now, budget
            or (at - index[pair]["captured"]).total_seconds() >= CAPTURE_CADENCE_MINUTES * 60
            or (at - index[pair]["last_closed"]).total_seconds() >= CAPTURE_CADENCE_MINUTES * 60]
     protected_pairs = {p["fill"]["pair"] for p in inv["positions"].values()}
-    due.sort(key=lambda x: (x[0] not in protected_pairs,
+    traded_pairs = {r["pair"] for cid in inv["research_pending"] for r in inv["by"][cid]
+                    if r["phase"] == "PAPER_FILL" and r["result"] == "PAPER_FILLED"}
+    due.sort(key=lambda x: (x[0] not in protected_pairs, x[0] not in traded_pairs,
                            index[x[0]]["captured"].timestamp() if x[0] in index else 0, x[0]))
     captured, failed, attempted = 0, 0, 0
     for pair, alias in due:
@@ -1195,10 +1217,14 @@ def quote_capture_observer(capture_dir):
     return record
 
 
-def _observe_closed_positions(*, inv, series_id, capture_dir, ticker, authorize_candidate,
+_LAST_CLOSED_QUOTE_PAIR = None
+
+
+def _observe_closed_positions(*, inv, series_id, capture_dir, ticker,
                               clock_now, max_quote_age_seconds, observer, monotonic, deadline,
                               quote_cache=None):
-    """Reuse open-position quotes and fetch at most one additional pair."""
+    """Reuse verified open quotes; rotate additional pairs within the same budget."""
+    global _LAST_CLOSED_QUOTE_PAIR
     now = clock(clock_now())
     groups = defaultdict(list)
     for cid in sorted(inv["closed"]):
@@ -1207,26 +1233,35 @@ def _observe_closed_positions(*, inv, series_id, capture_dir, ticker, authorize_
         rows = inv["by"][cid]
         fill = _one(rows, "PAPER_FILL")
         terminal = _one(rows, "PAPER_EXIT")
-        if not (clock(terminal["known_at_utc"]) < now <= clock(fill["known_at_utc"]) + timedelta(hours=72)):
+        if not (clock(terminal["known_at_utc"]) < now <= clock(terminal["known_at_utc"]) + timedelta(hours=72, minutes=1)):
             continue
         try:
             source = candidate_capture(capture_dir, series_id, cid, fill["pair"], fill["event_time_utc"])
-            if authorize_candidate(source).get("can_tick") is True:
-                groups[fill["pair"], source["altname"]].append(cid)
+            # The signed owner lock and position_inventory have already
+            # verified this exact CLOSED original and its position arithmetic.
+            # The open-position trade planner must not approve closed trades.
+            # This observer only writes a public quote, never a trade receipt.
+            groups[fill["pair"], source["altname"]].append(cid)
         except Exception:
             continue
     cached = quote_cache or {}
     missing = [key for key in groups if key not in cached or
                not 0 <= (now-cached[key]["observed_at"]).total_seconds() <= max_quote_age_seconds]
-    chosen = missing[int(now.timestamp() // 60) % len(missing)] if missing else None
-    for (pair, alias), candidates in groups.items():
+    # A clock modulo can repeatedly select the same pair when cycle length
+    # aligns with the number of pairs. Move the cursor even after a failure.
+    missing.sort()
+    if missing and _LAST_CLOSED_QUOTE_PAIR is not None:
+        pivot = next((i for i,key in enumerate(missing) if key > _LAST_CLOSED_QUOTE_PAIR), 0)
+        missing = missing[pivot:] + missing[:pivot]
+    extra = missing[:1] if inv["positions"] else missing
+    for key in [key for key in groups if key not in missing] + extra:
         if monotonic() >= deadline:
             return
-        key = (pair, alias)
-        if key in missing and key != chosen:
-            continue
+        pair, alias = key
+        candidates = groups[key]
         try:
-            if key == chosen:
+            if key in extra:
+                _LAST_CLOSED_QUOTE_PAIR = key
                 started = clock_now()
                 raw = ticker(alias)
                 finished = clock_now()
@@ -1482,26 +1517,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
         0 <= (moment - clock(r["last_valid_quote_at_utc"])).total_seconds() <= max_quote_age_seconds
         for r in results if r["remaining_qty"] > 0)
     research = {"status": "SKIPPED_PROTECTION_PRIORITY", "coverage_complete_not_proven": True}
-    research_deadline = monotonic() + capture_budget_seconds if observe_after_exit else None
-    if complete and capture_budget_seconds > 0:
-        try:
-            research = _research_capture(inv=after, series_id=series_id, capture_dir=capture_dir, capture=capture,
-                                         clock_now=clock_now, budget_seconds=capture_budget_seconds,
-                                         monotonic=monotonic)
-        except Exception as exc:
-            research = {"status": "RESEARCH_CAPTURE_UNKNOWN", "failure_class": type(exc).__name__,
-                        "coverage_complete_not_proven": True}
-    final = clock(clock_now())
-    complete = complete and all(r["last_valid_quote_at_utc"] is not None and
-        0 <= (final - clock(r["last_valid_quote_at_utc"])).total_seconds() <= max_quote_age_seconds
-        for r in results if r["remaining_qty"] > 0)
-    # An unacknowledged terminal is NOT a reason to perform it again. The
-    # original ACK mechanism will reconcile it; intake waits for trade ACKs.
-    trade_pending = sum(1 for rows in after["by"].values() for r in rows
-                        if r["phase"] in TRADE_PHASES and event_id(r) not in after["acked"])
-    accounting=account(after)
-    cash=accounting["spendable_cash_eur"]
-    budget_ready=not require_shared_paper_budget or (cash is not None and cash>=SCOUT_EUR*(1+FEE))
+    research_deadline = monotonic() + capture_budget_seconds
     observation_failures = 0
     if quote_observer is not None:
         for state in results:
@@ -1520,12 +1536,36 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
     if complete and quote_observer is not None and observe_after_exit and capture_budget_seconds > 0:
         try:
             _observe_closed_positions(inv=after, series_id=series_id, capture_dir=capture_dir,
-                                      ticker=ticker, authorize_candidate=authorize_candidate,
+                                      ticker=ticker,
                                       clock_now=clock_now, max_quote_age_seconds=max_quote_age_seconds,
-                                      observer=quote_observer, monotonic=monotonic, deadline=research_deadline,
+                                      observer=quote_observer, monotonic=monotonic,
+                                      deadline=min(research_deadline, monotonic()+capture_budget_seconds/2),
                                       quote_cache=cache)
         except Exception:
             observation_failures += 1
+    # The same bounded budget is shared: real trade observation precedes
+    # bulk capture. Neither an optional failure nor a slow capture can erase
+    # an already-persisted decision quote.
+    remaining = research_deadline - monotonic()
+    if complete and remaining > 0:
+        try:
+            research = _research_capture(inv=after, series_id=series_id, capture_dir=capture_dir, capture=capture,
+                                         clock_now=clock_now, budget_seconds=remaining,
+                                         monotonic=monotonic)
+        except Exception as exc:
+            research = {"status": "RESEARCH_CAPTURE_UNKNOWN", "failure_class": type(exc).__name__,
+                        "coverage_complete_not_proven": True}
+    final = clock(clock_now())
+    complete = complete and all(r["last_valid_quote_at_utc"] is not None and
+        0 <= (final - clock(r["last_valid_quote_at_utc"])).total_seconds() <= max_quote_age_seconds
+        for r in results if r["remaining_qty"] > 0)
+    # An unacknowledged terminal is NOT a reason to perform it again. The
+    # original ACK mechanism will reconcile it; intake waits for trade ACKs.
+    trade_pending = sum(1 for rows in after["by"].values() for r in rows
+                        if r["phase"] in TRADE_PHASES and event_id(r) not in after["acked"])
+    accounting=account(after)
+    cash=accounting["spendable_cash_eur"]
+    budget_ready=not require_shared_paper_budget or (cash is not None and cash>=SCOUT_EUR*(1+FEE))
     return {"kind": "V3_NATIVE_POSITION_PROTECTION_CANDIDATE_V1", "series_id": series_id,
             "checked_at_utc": final.isoformat(), "positions": results,
             "position_checks_complete": complete, "strategy_checks_complete": strategy_complete,

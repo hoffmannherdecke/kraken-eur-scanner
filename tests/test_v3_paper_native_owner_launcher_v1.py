@@ -162,6 +162,32 @@ class OptionalRetentionDispatchTests(unittest.TestCase):
         self.assertGreater(retention_status["next_due_monotonic"], 0)
 
 
+class PurchasedFollowupRotationTests(unittest.TestCase):
+    def test_pr898_realistic_backlog_priority_and_fair_rotation(self):
+        buys={f"buy-{i:02}" for i in range(18)}
+        others={f"other-{i:03}" for i in range(373)}
+        eligible=buys|others
+        checked={}
+        resume=None
+        turn=False
+        streak=0
+        processed=set()
+        for step in range(1,81):
+            cid,turn,streak=launcher._select_followup_candidate(eligible,buys,checked,resume,turn,streak)
+            checked[cid]=step
+            if cid in buys:
+                # The actual horizon is finalized and drops out of due priority.
+                buys.remove(cid)
+                eligible.remove(cid)
+                processed.add(cid)
+            else:
+                processed.add(cid)
+            if eligible-buys:
+                self.assertLessEqual(streak,3)
+        self.assertEqual(len([cid for cid in processed if cid.startswith("buy-")]),18)
+        self.assertGreaterEqual(len([cid for cid in processed if cid.startswith("other-")]),20)
+
+
 class HistoricalAftercareRestartTests(unittest.TestCase):
     def test_historical_restart_does_not_claim_current_task_readiness(self):
         for role, other in (("lifecycle", "cloudsync"), ("cloudsync", "lifecycle")):
@@ -183,6 +209,14 @@ class HistoricalAftercareRestartTests(unittest.TestCase):
             {"old_lifecycle_task_running": False, "old_cloudsync_task_running": True}, True))
         self.assertTrue(launcher._historical_aftercare_admissible(
             {"old_lifecycle_task_running": True, "old_cloudsync_task_running": True}, False))
+        # Exact PR898 original: a current historical lifecycle is late,
+        # not unauthorized; the independent Cloud relay is ready.
+        delayed = {"old_lifecycle_task_running": True, "old_cloudsync_task_running": True,
+                   "historical_aftercare_restart": {"lifecycle": "HISTORICAL_DELAY", "cloudsync": "READY"}}
+        self.assertTrue(launcher._historical_aftercare_admissible(delayed, True))
+        self.assertFalse(launcher._historical_aftercare_admissible(delayed, False))
+        self.assertFalse(launcher._historical_aftercare_admissible(
+            dict(delayed, old_lifecycle_task_running=False), True))
 
 
 class SharedCloudClockGuardTests(unittest.TestCase):
@@ -2194,12 +2228,15 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                              now + timedelta(seconds=delay))
         self.assertEqual(launcher._aftercare_guard_retry_at(self.failure("HEARTBEAT_WAIT"), now, 0),
                          now + timedelta(seconds=5))
+        for other in ("READY", "RESTART_WAIT"):
+            self.assertEqual(launcher._aftercare_guard_retry_at(
+                self.failure("HISTORICAL_DELAY", other), now, 0), now + timedelta(seconds=5))
         self.assertEqual(launcher._aftercare_guard_retry_at(
             self.failure("RESTART_EVIDENCE_EXPIRED", "HEARTBEAT_HOLD"), now, 0), now + timedelta(seconds=5))
         for bad in (
                 self.failure("UNKNOWN"),
                 self.failure("READY", "READY"),
-                self.failure("HISTORICAL_DELAY", "RESTART_WAIT"),
+                self.failure("HISTORICAL_DELAY", "IDENTITY_HOLD"),
                 self.failure(checks=["AFTERCARE_READY", "TASK_ACTION_PIN"])):
             self.assertIsNone(launcher._aftercare_guard_retry_at(bad, now, 0))
         self.assertEqual(launcher._aftercare_guard_retry_at(self.failure(), now, 100), now + timedelta(seconds=120))
