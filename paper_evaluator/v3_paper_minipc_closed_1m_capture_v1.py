@@ -7,7 +7,7 @@ a full market archive, not a scheduler. V2R4 and H3/H6 unchanged.
 from __future__ import annotations
 import hashlib,json,os,time,urllib.parse,urllib.request
 from bisect import bisect_left, bisect_right, insort
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
 from threading import Lock
 from datetime import datetime,timezone,timedelta
 from pathlib import Path
@@ -26,11 +26,21 @@ class CaptureReadBudgetExceeded(RuntimeError):
     """Optional evidence scan exhausted its time budget; no partial proof."""
 
 
+class CaptureAssemblyPending(CaptureReadBudgetExceeded):
+    """A verified native read prefix can be continued after a time slice."""
+
+
 # Process-local navigation of the existing immutable original store. Nothing
 # is written to a second data store, and offline archive/export readers continue
 # to see every original at the identical path. Only the signed native owner
 # enables this catalog; standalone/restore readers still read originals.
 _capture_catalogs = {}
+# Only unfinished native history reads are retained, never a partial result.
+# Limit in-flight work to a small bounded share of the existing writer memory.
+_assembly_work = OrderedDict()
+_MAX_ASSEMBLY_WORK = 16
+_MAX_ASSEMBLY_FILES = 30000
+
 
 
 def _snapshot_bytes(path):
@@ -302,7 +312,7 @@ def capture_public_1m(*,pair:str,altname:str,outdir:Path,
 def assemble(*,snapshots:Path,pair:str,entry_at_utc:str,
              observed_at_utc:str,max_live_capture_lag_minutes:int=15,
              deadline:float|None=None,monotonic=time.monotonic,
-             last_bar_before_utc:str|None=None)->dict[str,Any]:
+             last_bar_before_utc:str|None=None, quarantine_conflicts:bool=False)->dict[str,Any]:
     if not snapshots.is_dir() or snapshots.is_symlink():
         raise ValueError("capture folder missing or symlink")
     if type(max_live_capture_lag_minutes) is not int or not 1<=max_live_capture_lag_minutes<=60:
@@ -318,55 +328,118 @@ def assemble(*,snapshots:Path,pair:str,entry_at_utc:str,
     last_capture = min(now_at, end+timedelta(minutes=1+max_live_capture_lag_minutes)) if end else now_at
     catalog = original_capture_catalog(snapshots)
     all_rows={}
+    conflicts=set()
+    work_key=None
+    state=None
     def check_budget():
         if deadline is not None and monotonic() >= deadline:
             raise CaptureReadBudgetExceeded("capture assembly time budget exhausted")
+    def stamp(path):
+        if path.is_symlink() or getattr(path,"is_junction",lambda:False)():
+            raise ValueError("unsafe capture original")
+        st=path.stat()
+        return st.st_size,st.st_mtime_ns,st.st_ctime_ns
     check_budget()
     def files():
         if catalog is not None:
-            yield from catalog.paths(entry, last_capture, pair)
+            yield from catalog.paths(entry, last_capture, pair, maximum=_MAX_ASSEMBLY_FILES)
             return
         with os.scandir(snapshots) as entries:
             for item in entries:
                 check_budget()
                 if item.name.endswith(".json"):
                     yield Path(item.path)
-    for p in files():
-        check_budget()
-        snap=_snapshot_bytes(p)
-        if snap.get("kind")!="KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1" or snap.get("pair")!=pair:
-            continue
-        observed=timestamp(snap["observed_at_utc"])
-        captured=timestamp(snap["captured_at_utc"])
-        if observed>captured or captured>now_at:continue
-        if (snap.get("source") != "KRAKEN_SPOT_EUR_PUBLIC"
-                or snap.get("orders") is not False or snap.get("real_money_actions") is not False):
-            raise ValueError("invalid original capture source")
-        for b in snap["closed_bars"]:
+    selected=files()
+    # Resume only a bounded native historical query. Exact digest paths and
+    # the complete catalog remain authoritative; append-only new captures may
+    # extend the requested interval, but cannot replace the verified prefix.
+    if catalog is not None and deadline is not None and end is not None:
+        work_key=(str(snapshots.resolve()),pair,entry,end,max_live_capture_lag_minutes,quarantine_conflicts)
+        selected=list(selected)
+        state=_assembly_work.get(work_key)
+        if state is not None and selected[:len(state["files"])]!=state["files"]:
+            _assembly_work.pop(work_key,None)
+            state=None
+        if state is None:
+            state={"files":selected,"index":0,"rows":{},"conflicts":set(),"stamps":[]}
+            if len(_assembly_work)>=_MAX_ASSEMBLY_WORK:
+                _assembly_work.popitem(last=False)
+            _assembly_work[work_key]=state
+        else:
+            _assembly_work.move_to_end(work_key)
+            state["files"]=selected
+            for path,prior in zip(selected,state["stamps"]):
+                check_budget()
+                if stamp(path)!=prior:
+                    _assembly_work.pop(work_key,None)
+                    raise ValueError("verified capture original changed during resumed assembly")
+        all_rows=state["rows"]
+        conflicts=state["conflicts"]
+        selected=selected[state["index"]:]
+    try:
+        for p in selected:
             check_budget()
-            at=timestamp(b["start_at_utc"])
-            if at+timedelta(minutes=1)>observed:raise ValueError("open candle found in capture")
-            if at<entry or (end is not None and at>=end):continue
-            # Archive provenance: downloading older OHLC now is NOT proof
-            # that a live Paper collector witnessed it when it happened.
-            if captured-(at+timedelta(minutes=1))>timedelta(minutes=max_live_capture_lag_minutes):
-                continue
-            key=at.isoformat()
-            if key in all_rows and all_rows[key]!=b:
-                raise ValueError("different captured prices for same closed 1m")
-            all_rows[key]=b
-    check_budget()
+            before=stamp(p) if state is not None else None
+            snap=_snapshot_bytes(p)
+            # Commit a verified file as one unit. Timeouts inside it leave
+            # the preceding prefix reusable; no partially verified candles.
+            local_rows={}
+            local_conflicts=set()
+            if snap.get("kind")=="KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1" and snap.get("pair")==pair:
+                observed=timestamp(snap["observed_at_utc"])
+                captured=timestamp(snap["captured_at_utc"])
+                if observed<=captured<=now_at:
+                    if (snap.get("source") != "KRAKEN_SPOT_EUR_PUBLIC"
+                            or snap.get("orders") is not False or snap.get("real_money_actions") is not False):
+                        raise ValueError("invalid original capture source")
+                    for b in snap["closed_bars"]:
+                        check_budget()
+                        at=timestamp(b["start_at_utc"])
+                        if at+timedelta(minutes=1)>observed:raise ValueError("open candle found in capture")
+                        if at<entry or (end is not None and at>=end):continue
+                        if captured-(at+timedelta(minutes=1))>timedelta(minutes=max_live_capture_lag_minutes):continue
+                        key=at.isoformat()
+                        prior=local_rows.get(key,all_rows.get(key))
+                        if prior is not None and prior!=b:
+                            if not quarantine_conflicts:
+                                raise ValueError("different captured prices for same closed 1m")
+                            local_conflicts.add(key)
+                        if key not in conflicts and key not in local_conflicts:
+                            local_rows[key]=b
+            if state is not None and stamp(p)!=before:
+                raise ValueError("capture original changed during verification")
+            conflicts.update(local_conflicts)
+            all_rows.update(local_rows)
+            for key in local_conflicts:
+                all_rows.pop(key,None)
+            if len(all_rows)+len(conflicts)>5000 and state is not None:
+                raise ValueError("bounded historical minute path exceeded")
+            if state is not None:
+                state["stamps"].append(before)
+                state["index"]+=1
+        check_budget()
+    except CaptureReadBudgetExceeded as exc:
+        if state is not None and state["index"]:
+            raise CaptureAssemblyPending("verified capture prefix ready to resume") from exc
+        raise
+    except Exception:
+        if work_key is not None:
+            _assembly_work.pop(work_key,None)
+        raise
+    if work_key is not None:
+        _assembly_work.pop(work_key,None)
     return {"kind":"KRAKEN_CLOSED_1M_PATH_CAPTURE_V1",
             "source":"KRAKEN_SPOT_EUR_PUBLIC","pair":pair,
             "captured_at_utc":observed_at_utc,
             "closed_bars":[all_rows[k] for k in sorted(all_rows)],
-            "source_snapshots_with_conflicts":False,
+            "source_snapshots_with_conflicts":bool(conflicts),
+            **({"excluded_conflicting_minutes":sorted(conflicts)} if conflicts else {}),
             "no_future_backfill":True,
             "max_original_snapshot_lag_minutes":max_live_capture_lag_minutes,
             "historical_late_backfill_excluded":True}
 
 
-def require_prospective_assembled_path(*,assembled:dict[str,Any],pair:str)->None:
+def require_prospective_assembled_path(*,assembled:dict[str,Any],pair:str,allow_excluded_conflicts:bool=False)->None:
     """Structural provenance gate for already assembled public Kraken 1m data.
 
     This is NOT independent host/Cloud authentication. Actual exchange 1m
@@ -382,7 +455,8 @@ def require_prospective_assembled_path(*,assembled:dict[str,Any],pair:str)->None
             or assembled.get("pair")!=pair
             or assembled.get("no_future_backfill") is not True
             or assembled.get("historical_late_backfill_excluded") is not True
-            or assembled.get("source_snapshots_with_conflicts") is not False):
+            or (assembled.get("source_snapshots_with_conflicts") is not False and
+                not (allow_excluded_conflicts and assembled.get("source_snapshots_with_conflicts") is True))):
         raise ValueError("verified prospective assembled Kraken 1m capture required")
     lag=assembled.get("max_original_snapshot_lag_minutes")
     if type(lag) is not int or not 1<=lag<=15:
@@ -391,16 +465,31 @@ def require_prospective_assembled_path(*,assembled:dict[str,Any],pair:str)->None
     if not isinstance(bars,list) or len(bars)>5000:
         raise ValueError("bounded verified 1m bars required")
     captured=timestamp(assembled["captured_at_utc"])
+    excluded=assembled.get("excluded_conflicting_minutes",[])
+    if (not isinstance(excluded,list) or len(excluded)>5000
+            or bool(excluded)!=assembled.get("source_snapshots_with_conflicts")
+            or any(not isinstance(item,str) for item in excluded)):
+        raise ValueError("invalid excluded conflict evidence")
+    conflict_times={timestamp(item) for item in excluded}
+    if len(conflict_times)!=len(excluded) or any(t.second or t.microsecond or t+timedelta(minutes=1)>captured for t in conflict_times):
+        raise ValueError("invalid conflicting minute")
     previous=None
     for row in bars:
         if not isinstance(row,dict) or "start_at_utc" not in row:
             raise ValueError("invalid closed minute source row")
         moment=timestamp(row["start_at_utc"])
-        if (moment.second!=0 or moment.microsecond!=0
+        if (moment.second!=0 or moment.microsecond!=0 or moment in conflict_times
                 or moment+timedelta(minutes=1)>captured
                 or (previous is not None and moment<=previous)):
             raise ValueError("open duplicate or unordered minute evidence")
         previous=moment
+
+def conflicts_in_horizon(assembled, entry, hours):
+    first=entry.replace(second=0,microsecond=0)
+    if first<entry:first+=timedelta(minutes=1)
+    end=first+timedelta(hours=hours)
+    return any(first<=timestamp(item)<end for item in assembled.get("excluded_conflicting_minutes",[]))
+
 
 def early_path_coverage(*,assembled:dict[str,Any],entry_at_utc:str,
                         observed_at_utc:str)->dict[str,Any]:

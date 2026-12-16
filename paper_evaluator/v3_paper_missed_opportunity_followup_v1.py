@@ -13,7 +13,7 @@ from paper_evaluator.v3_experimental_paper_journal_v1 import (
     make_receipt,store_receipt_explicitly,clock,
 )
 from paper_evaluator.v3_paper_minipc_one_candidate_v1 import REVISION
-from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import require_prospective_assembled_path
+from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import require_prospective_assembled_path, conflicts_in_horizon
 
 def followup_no_buy(*,journal:Path,series_id:str,candidate_id:str,
                     captured_1m:dict[str,Any],hours:int)->dict:
@@ -31,7 +31,7 @@ def followup_no_buy(*,journal:Path,series_id:str,candidate_id:str,
     phase=f"FOLLOWUP_{hours}H"
     if any(x["phase"]==phase and x["result"] in ("CENSORED","MATURE_COMPLETE") for x in rows):
         return {"status":"NO_BUY_FOLLOWUP_ALREADY_FINAL","hours":hours}
-    require_prospective_assembled_path(assembled=captured_1m,pair=first["pair"])
+    require_prospective_assembled_path(assembled=captured_1m,pair=first["pair"],allow_excluded_conflicts=True)
     start=clock(first["event_time_utc"])
     observed=clock(captured_1m["captured_at_utc"])
     due=start+timedelta(hours=hours)
@@ -62,6 +62,8 @@ def followup_no_buy(*,journal:Path,series_id:str,candidate_id:str,
                 prices.append((hi,lo,cl))
             except (KeyError,TypeError,ValueError,OverflowError):
                 contiguous=False;break
+    conflict=conflicts_in_horizon(captured_1m,start,hours)
+    if conflict:contiguous=False
     if not contiguous and observed<due+timedelta(minutes=60):
         return {"status":"NO_BUY_1M_GAP_PENDING_RECOVERY"}
     data={"followup_source":"KRAKEN_CLOSED_1M_PATH_CAPTURE_V1",
@@ -79,7 +81,8 @@ def followup_no_buy(*,journal:Path,series_id:str,candidate_id:str,
             "position_net_return_pct":None,
         })
     else:
-        data["censor_reason"]="CENSORED_NO_CONTIGUOUS_CLOSED_KRAKEN_1M_PATH"
+        data["censor_reason"]=("CENSORED_ORIGINAL_CLOSED_1M_CONFLICT" if conflict
+                               else "CENSORED_NO_CONTIGUOUS_CLOSED_KRAKEN_1M_PATH")
     out=make_receipt(
         series_id=series_id,revision=REVISION,candidate_id=candidate_id,
         pair=first["pair"],event_time_utc=first["event_time_utc"],

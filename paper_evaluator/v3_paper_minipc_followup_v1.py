@@ -10,7 +10,7 @@ import argparse,hashlib,json
 from pathlib import Path
 from typing import Any
 from paper_evaluator.v3_experimental_paper_pathwise_economics_v1 import estimate_closed_1m_paper_path
-from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import require_prospective_assembled_path
+from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import require_prospective_assembled_path, conflicts_in_horizon
 from paper_evaluator.v3_experimental_paper_journal_v1 import (
     make_receipt,store_receipt_explicitly,clock,
 )
@@ -40,7 +40,7 @@ def record_horizon(*,journal:Path,series_id:str,candidate_id:str,
         raise ValueError("no prospective capture time")
     if fill is None:
         raise ValueError("no economic buy; use separate no-BUY opportunity observer")
-    require_prospective_assembled_path(assembled=captured_1m,pair=fill["pair"])
+    require_prospective_assembled_path(assembled=captured_1m,pair=fill["pair"],allow_excluded_conflicts=True)
     f=fill["data"]
     if (captured_1m.get("kind")!="KRAKEN_CLOSED_1M_PATH_CAPTURE_V1"
             or captured_1m.get("pair")!=fill["pair"]
@@ -69,6 +69,9 @@ def record_horizon(*,journal:Path,series_id:str,candidate_id:str,
     if status=="CENSORED_HORIZON_NOT_YET_MATURE":
         return {"status":"HORIZON_NOT_MATURE_NO_PREMATURE_FINAL",
                 "horizon_hours":horizon_hours}
+    if conflicts_in_horizon(captured_1m,entry,horizon_hours):
+        status="CENSORED_ORIGINAL_CLOSED_1M_CONFLICT"
+        data={"net_pnl_eur":None,"net_return_pct":None}
     mature=status=="MATURE_ESTIMATED_PAPER_NET_NOT_VERIFIED_FILL"
     # Allow normal source recovery time before final CENSORED: a temporary
     # missing scan cannot become an irreversible data-loss verdict.

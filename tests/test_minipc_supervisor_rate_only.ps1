@@ -1964,3 +1964,33 @@ if($parseFn.Count -ne 1){throw 'AUTO_RECOVERY_CLOCK_POLICY_NOT_UNIQUE'}
  if(Candidate){throw 'AUTO_RECOVERY_FOREIGN_HEARTBEAT'}
 }
 Write-Output 'V3_SUPERVISOR_AUTOMATIC_RECOVERY_CANDIDATE_OFFLINE_PASS'
+
+# Exercise the exact watchdog's read-only core classification with simultaneous
+# optional failures, fresh/stale work and missing authority. No production calls.
+$watchdogText=Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'tools/minipc-watchdog.ps1') -Raw
+$begin=$watchdogText.IndexOf('      if($writerBound -and $unbounded){')
+$end=$watchdogText.IndexOf('      if($ok){$localV3WriterFault=$false}',$begin)
+if($begin -lt 0 -or $end -le $begin){throw 'WATCHDOG_PROGRESS_POLICY_NOT_FOUND'}
+$policy=[scriptblock]::Create($watchdogText.Substring($begin,$end-$begin))
+function Check-WriterProgress([string]$status,[string]$reason,[int]$positionAge,[bool]$authority,[bool]$bound,[bool]$expected,[bool]$optionalWarning){
+  $stamp=[datetime]::UtcNow.AddSeconds(-1)
+  $h=[pscustomobject]@{status=$status;cycle_status=$reason;authority_verified=$authority;
+    failure_detail=[pscustomobject]@{reported_code=$reason};work_progress=[pscustomobject]@{
+      authorized_cycle_completed_at_utc=$stamp.AddSeconds(-2).ToString('o');
+      ack_cycle_completed_at_utc=$stamp.AddSeconds(-3).ToString('o');
+      position_sweep_completed_at_utc=$stamp.AddSeconds(-$positionAge).ToString('o')}}
+  $writerBound=$bound;$unbounded=$true;$level=if($status -eq 'HEALTHY'){1}else{3}
+  $ok=$writerBound -and $status -eq 'HEALTHY';$writerDetail='';$warnings=[System.Collections.Generic.List[string]]::new()
+  function Add-Check($key,$value,$detail,$severity){$warnings.Add($key)}
+  . $policy
+  if($ok -ne $expected -or $warnings.Contains('v3_paper_optional_followup') -ne $optionalWarning){throw "WATCHDOG_CORE_PROGRESS_FAILED $status $reason age=$positionAge"}
+}
+Check-WriterProgress 'HEALTHY' '' 10 $true $true $true $false
+Check-WriterProgress 'HEALTHY' '' 181 $true $true $false $false
+Check-WriterProgress 'DEGRADED_FOLLOWUP_SOURCE' 'FOLLOWUP_RECENT_CAPTURE_CAPACITY_DEFERRED' 10 $true $true $true $true
+Check-WriterProgress 'DEGRADED_FOLLOWUP_SOURCE' 'FOLLOWUP_CANDIDATE_DEFERRED' 181 $true $true $false $false
+Check-WriterProgress 'DEGRADED_FOLLOWUP_SOURCE' 'POSITION_INTAKE_HELD_BUDGET_STRATEGY_OR_ACK' 10 $true $true $false $false
+Check-WriterProgress 'DEGRADED_SCANNER_INPUT' 'SCANNER_SOURCE_UNAVAILABLE' 10 $true $true $true $false
+Check-WriterProgress 'DEGRADED_AUTHORITY_READ' 'WAITING_FOR_AUTHORITY' 10 $false $true $false $false
+Check-WriterProgress 'DEGRADED_FOLLOWUP_SOURCE' 'FOLLOWUP_CANDIDATE_DEFERRED' 10 $true $false $false $false
+Write-Output 'WATCHDOG_CORE_PROGRESS_OPTIONAL_SOURCE_8_CASES_PASS'

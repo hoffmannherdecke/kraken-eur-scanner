@@ -230,6 +230,62 @@ class HostTickTests(unittest.TestCase):
                 self.assertEqual(len(result["closed_bars"]),15)
                 self.assertEqual(result["captured_at_utc"],t(at+timedelta(days=8)))
 
+    def test_conflicting_original_is_censored_only_in_affected_horizon_and_resume_progresses(self):
+        from unittest.mock import patch
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capmod
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(capmod._capture_catalogs, clear=True), patch.dict(capmod._assembly_work, clear=True):
+            root=Path(tmp); j=root/"journal"; cap=root/"capture"; j.mkdir(); cap.mkdir()
+            seed(j)
+            # Six honest snapshots with an independently hashed conflict in
+            # exactly one minute. No source bytes are rewritten or removed.
+            for i in range(1,7):
+                tick_capture(START+timedelta(minutes=5*i))(pair="ZRO/EUR",altname="ZROEUR",outdir=cap)
+            original=next(iter(cap.glob("*.json")))
+            duplicate=json.loads(original.read_bytes())
+            bar=next(b for b in duplicate["closed_bars"] if capmod.timestamp(b["start_at_utc"])>=START)
+            conflicted_at=bar["start_at_utc"]
+            bar.update(open=3.0,high=3.1,low=2.9,close=3.0)
+            raw=json.dumps(duplicate).encode(); (cap/(hashlib.sha256(raw).hexdigest()+".json")).write_bytes(raw)
+            original_bytes={p:p.read_bytes() for p in cap.glob("*.json")}
+            catalog=capmod.enable_original_capture_catalog(cap); catalog.build()
+            args=dict(snapshots=cap,pair="ZRO/EUR",entry_at_utc=t(START),
+                      observed_at_utc=t(START+timedelta(days=4)),last_bar_before_utc=t(START+timedelta(hours=72)))
+            with self.assertRaisesRegex(ValueError,"different captured prices"):
+                assemble(**args)
+            elapsed=[0.0]; real_read=capmod._snapshot_bytes
+            def slow_read(path):
+                elapsed[0]+=1.0
+                return real_read(path)
+            attempts=0
+            with patch.object(capmod,"_snapshot_bytes",side_effect=slow_read):
+                for _ in range(12):
+                    try:
+                        result=assemble(**args,quarantine_conflicts=True,deadline=elapsed[0]+2.5,monotonic=lambda:elapsed[0])
+                        break
+                    except capmod.CaptureAssemblyPending:
+                        attempts+=1
+                else:
+                    self.fail("bounded verified prefix did not complete")
+            self.assertGreater(attempts,1)
+            self.assertTrue(result["source_snapshots_with_conflicts"])
+            self.assertIn(conflicted_at,result["excluded_conflicting_minutes"])
+            self.assertNotIn(conflicted_at,[b["start_at_utc"] for b in result["closed_bars"]])
+            with self.assertRaises(ValueError):
+                capmod.require_prospective_assembled_path(assembled=result,pair="ZRO/EUR")
+            # No public OHLC or new model is needed for expired originals;
+            # all three terminal receipts stay immutable on repeated cycles.
+            out=tick_once(candidate=candidate(),series_id=SID,journal=j,capture_dir=cap,
+                clock_now=lambda:t(START+timedelta(days=4)),capture=lambda **_:self.fail("late OHLC cannot restore originals"))
+            self.assertEqual(len(out["horizons"]),3)
+            finals=[json.loads(path.read_bytes()) for path in j.glob("*.json") if json.loads(path.read_bytes())["phase"].startswith("FOLLOWUP_")]
+            self.assertEqual(len(finals),3)
+            self.assertTrue(all(r["result"]=="CENSORED" and r["data"]["censor_reason"]=="CENSORED_ORIGINAL_CLOSED_1M_CONFLICT" for r in finals))
+            count=len(list(j.glob("*.json")))
+            tick_once(candidate=candidate(),series_id=SID,journal=j,capture_dir=cap,
+                clock_now=lambda:t(START+timedelta(days=4,minutes=1)),capture=lambda **_:self.fail("already finalized"))
+            self.assertEqual(len(list(j.glob("*.json"))),count)
+            self.assertEqual(original_bytes,{p:p.read_bytes() for p in cap.glob("*.json")})
+
     def test_assembly_budget_never_returns_partial_evidence(self):
         from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import CaptureReadBudgetExceeded
         with tempfile.TemporaryDirectory() as tmp:

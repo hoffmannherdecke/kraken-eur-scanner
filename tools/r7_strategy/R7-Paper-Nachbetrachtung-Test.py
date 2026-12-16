@@ -102,6 +102,70 @@ def main():
         baseline_grouped, baseline_bars, baseline_acks, baseline_conflicts, baseline_tape = replay_probe_values[-1]
         inventory_archive = root / "inventory-archive"
         inventory_archive.mkdir()
+        # Real concurrent immutable publications/ACK extensions using the
+        # native fixture. The background work sees a fixed generation, not
+        # a moving live directory; the next pass picks up the extension.
+        parallel = helpers["Scenario"](root/"concurrent-originals",native,capture)
+        parallel.add_fill("before","AAA"); parallel.ack_all()
+        parallel_archive = root/"concurrent-archive"; parallel_archive.mkdir()
+        namespace = hook["archive_original_inventory"].__globals__
+        previous_checkpoint = namespace["_background_checkpoint"]
+        previous_evaluate = namespace["evaluate_aftercare"]
+        selected = {path.name:path.read_bytes() for path in parallel.journal.glob("*.json")}
+        selected_ack = parallel.ack.read_bytes()
+        injected = [False]
+        def append_during_replay():
+            if not injected[0]:
+                injected[0] = True
+                parallel.add_fill("during-replay","BBB"); parallel.ack_all()
+        def inspect_replay(_native,_trial,archive,*args,**kwargs):
+            with zipfile.ZipFile(archive) as z:
+                assert z.read("ack.json") == selected_ack
+                assert {name[8:]:z.read(name) for name in z.namelist() if name.startswith("journal/")} == selected
+            return "CONSISTENT_CHECKPOINT"
+        try:
+            namespace["_background_checkpoint"] = append_during_replay
+            namespace["evaluate_aftercare"] = inspect_replay
+            assert hook["evaluate_native_aftercare"](native,trial,manifest["runtime"],parallel.journal,
+                parallel.ack,observed,parallel.snapshots,root,30) == "CONSISTENT_CHECKPOINT"
+            assert injected[0] and len(list(parallel.journal.glob("*.json"))) > len(selected)
+            before_archive = {name:path.read_bytes() for name,path in hook["_original_files"](parallel.journal,parallel.ack,parallel.snapshots).items()}
+            injected[0] = False
+            def append_during_archive():
+                if not injected[0]:
+                    injected[0] = True
+                    parallel.add_fill("during-archive","DDD"); parallel.ack_all()
+                    # An interrupted atomic-publication temp is not an original.
+                    (parallel.journal/".v3-original-interrupted.tmp").write_bytes(b"not published")
+            namespace["_background_checkpoint"] = append_during_archive
+            checkpoint = hook["archive_original_inventory"](parallel.journal,parallel.ack,parallel.snapshots,parallel_archive)
+            assert dict(hook["verified_original_inventory"](checkpoint)) == before_archive
+            namespace["_background_checkpoint"] = previous_checkpoint
+            hook["archive_original_inventory"](parallel.journal,parallel.ack,parallel.snapshots,parallel_archive)
+            restored = root/"parallel-restored"
+            hook["restore_original_inventory"](parallel_archive,restored)
+            assert native.position_inventory(restored/"journal",series,restored/"ack.json") == native.position_inventory(parallel.journal,series,parallel.ack)
+            # A real ACK regression is never accepted as harmless append.
+            valid_ack = parallel.ack.read_bytes()
+            injected[0] = False
+            def lose_ack():
+                if not injected[0]:
+                    injected[0] = True
+                    parallel.ack.write_bytes(selected_ack)
+            namespace["_background_checkpoint"] = lose_ack
+            manifests_before = set(parallel_archive.glob("*.json"))
+            try:
+                hook["archive_original_inventory"](parallel.journal,parallel.ack,parallel.snapshots,parallel_archive)
+            except ValueError as exc:
+                assert "monotone progress changed" in str(exc), exc
+            else:
+                raise AssertionError("ACK regression accepted")
+            assert set(parallel_archive.glob("*.json")) == manifests_before
+            parallel.ack.write_bytes(valid_ack)
+        finally:
+            namespace["_background_checkpoint"] = previous_checkpoint
+            namespace["evaluate_aftercare"] = previous_evaluate
+
         source = (scenario.journal, scenario.ack, scenario.snapshots)
         # A real original inventory includes the writer's non-JSON lock.
         # Preserve its bytes for restoration without treating it as a receipt.
@@ -611,9 +675,21 @@ def main():
         baseline_grouped, baseline_bars, baseline_acks, baseline_conflicts, baseline_tape = replay_probe_values[-1]
         before_retirement = {name: path.read_bytes() for name, path in hook["_original_files"](*source).items()}
         restore_impl = hook["restore_original_inventory"]
+        from contextlib import contextmanager
+        from paper_evaluator.v3_paper_minipc_selective_tick_v1 import _one_canary_owner
+        @contextmanager
+        def busy_writer():
+            raise ValueError("ANOTHER_CANARY_OWNER_RUNNING_FAIL_CLOSED")
+            yield
+        deferred = hook["maintain_original_inventory"](
+            native, *source, retention_archive, now=start+timedelta(days=1000),
+            retention_days=365, retirement_guard=busy_writer)
+        assert deferred["status"] == "VERIFIED_CHECKPOINT_RETIREMENT_DEFERRED"
+        assert before_retirement == {name:path.read_bytes() for name,path in hook["_original_files"](*source).items()}
         retired = hook["maintain_original_inventory"](
             native, *source, retention_archive,
-            now=start+timedelta(days=1000), retention_days=365)
+            now=start+timedelta(days=1000), retention_days=365,
+            retirement_guard=lambda:_one_canary_owner(source[0]))
         assert retired["status"] == "VERIFIED_ORIGINALS_RETIRED"
         assert all((str(retention_archive.resolve()), p.name) in hook["_RESTORE_VERIFIED_MANIFESTS"]
                    for p in retention_archive.glob("R7-Originalbestand-*.json"))

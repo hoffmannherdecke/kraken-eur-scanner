@@ -2395,7 +2395,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                    economics_status={"status":"UNAVAILABLE","failure_class":"OSError"},
                    original_retention_status={"status":"UNAVAILABLE","next_due_monotonic":600,
                                               "archive_position_cache_limit_bytes":512*1024*1024},
-                   work_progress={}, maintenance_events={}, owner_retry_at=None,
+                   work_progress={}, followup_queue={"status":"SELECTED","active_candidates":100,"eligible_candidates":14}, maintenance_events={}, owner_retry_at=None,
                    _originalhost_wall_clock_utc=lambda: now,
                    _replace_json=lambda path, value: rows.append(value))
         exec(compile(ast.Module(body=[fn], type_ignores=[]), "<actual-heartbeat>", "exec"), env)
@@ -2411,6 +2411,8 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 self.assertFalse(rows[-1]["orders"])
                 self.assertFalse(rows[-1]["real_money_actions"])
         env["publish"]("HEALTHY", "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL")
+        self.assertEqual(rows[-1]["followup_queue"]["active_candidates"],100)
+        self.assertEqual(rows[-1]["followup_queue"]["eligible_candidates"],14)
         self.assertEqual(rows[-1]["operating_level"], 2)
         self.assertEqual(rows[-1]["paper_economics"], env["economics_status"])
         self.assertEqual(rows[-1]["original_inventory_retention"],
