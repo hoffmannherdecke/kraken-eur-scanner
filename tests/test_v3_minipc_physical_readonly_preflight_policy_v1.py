@@ -113,6 +113,15 @@ class PhysicalReadinessPolicyTests(unittest.TestCase):
         # token; never exempt an invocation or an arbitrary path.
         if "function Read-V3PostCasCimProcess(" in s:
             raw = SCRIPT.read_bytes()
+            # V5 continuous readback omits only the two unrelated historical
+            # roles. Reverse that exact read-only delta for the original byte
+            # pin; the forbidden-effect scan still checks the current source.
+            if b"[switch]$SkipHistoricalAftercare" in raw:
+                param_delta = b" [string]$TradingRoot=(Join-Path $env:USERPROFILE 'Trading'),\n [switch]$SkipHistoricalAftercare\n"
+                skip_delta = b" if($SkipHistoricalAftercare -and $name -in @('CryptoMiniPC-V2R4PaperLifecycle','CryptoMiniPC-V2R4PaperCloudSync')){continue}\n"
+                self.assertEqual(raw.count(param_delta), 1)
+                self.assertEqual(raw.count(skip_delta), 1)
+                raw = raw.replace(param_delta, b" [string]$TradingRoot=(Join-Path $env:USERPROFILE 'Trading')\n", 1).replace(skip_delta, b"", 1)
             # R7 permits only the exact uint32 scheduler result widening
             # beyond the PR793 pinned reader. The executable-literal and
             # forbidden-effect checks below still inspect current source.
