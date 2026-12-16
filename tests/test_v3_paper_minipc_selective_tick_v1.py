@@ -244,9 +244,17 @@ class HostTickTests(unittest.TestCase):
             # exactly one minute. No source bytes are rewritten or removed.
             for i in range(1,7):
                 tick_capture(START+timedelta(minutes=5*i))(pair="ZRO/EUR",altname="ZROEUR",outdir=cap)
-            original=next(iter(cap.glob("*.json")))
+            # Filesystem enumeration order differs on Windows/Linux. Choose
+            # the earliest archived snapshot and a witnessed in-window bar,
+            # not a possibly already expired 16-minute-old observation.
+            original=min(cap.glob("*.json"),key=lambda path:
+                         capmod.timestamp(json.loads(path.read_bytes())["captured_at_utc"]))
             duplicate=json.loads(original.read_bytes())
-            bar=next(b for b in duplicate["closed_bars"] if capmod.timestamp(b["start_at_utc"])>=START)
+            captured=capmod.timestamp(duplicate["captured_at_utc"])
+            bar=next(b for b in duplicate["closed_bars"]
+                     if capmod.timestamp(b["start_at_utc"])>=START
+                     and captured-(capmod.timestamp(b["start_at_utc"])+timedelta(minutes=1))
+                         <=timedelta(minutes=15))
             conflicted_at=bar["start_at_utc"]
             bar.update(open=3.0,high=3.1,low=2.9,close=3.0)
             raw=json.dumps(duplicate).encode(); (cap/(hashlib.sha256(raw).hexdigest()+".json")).write_bytes(raw)
