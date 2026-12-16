@@ -362,19 +362,26 @@ def due_purchase_followups(inventory, eligible, now):
     """Prioritize actual fills with at least one due, not yet immutable horizon."""
     now = clock(now) if isinstance(now, str) else now
     due = set()
+    by = inventory.get("by", {})
     for cid in eligible:
-        rows = inventory["by"].get(cid, ())
-        fills = [r for r in rows if r["phase"] == "PAPER_FILL" and r["result"] == "PAPER_FILLED"]
-        if len(fills) != 1:
+        # Priority is optional. A missing/malformed candidate detail is not
+        # an authorization: leave that candidate in ordinary rotation where
+        # the existing locked exact original planner validates every effect.
+        try:
+            rows = by.get(cid, ())
+            fills = [r for r in rows if r["phase"] == "PAPER_FILL" and r["result"] == "PAPER_FILLED"]
+            if len(fills) != 1:
+                continue
+            entry = clock(fills[0]["known_at_utc"])
+            minute = entry.replace(second=0, microsecond=0)
+            if minute < entry:
+                minute += timedelta(minutes=1)
+            finals = {r["phase"] for r in rows if r["result"] in ("MATURE_COMPLETE", "CENSORED")}
+            if any(f"FOLLOWUP_{hrs}H" not in finals and now >= minute + timedelta(hours=hrs)
+                   for hrs in (6, 24, 72)):
+                due.add(cid)
+        except Exception:
             continue
-        entry = clock(fills[0]["known_at_utc"])
-        minute = entry.replace(second=0, microsecond=0)
-        if minute < entry:
-            minute += timedelta(minutes=1)
-        finals = {r["phase"] for r in rows if r["result"] in ("MATURE_COMPLETE", "CENSORED")}
-        if any(f"FOLLOWUP_{hrs}H" not in finals and now >= minute + timedelta(hours=hrs)
-               for hrs in (6, 24, 72)):
-            due.add(cid)
     return due
 
 
