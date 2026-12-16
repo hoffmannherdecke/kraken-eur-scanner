@@ -1,5 +1,6 @@
 param(
- [string]$TradingRoot=(Join-Path $env:USERPROFILE 'Trading')
+ [string]$TradingRoot=(Join-Path $env:USERPROFILE 'Trading'),
+ [switch]$SkipHistoricalAftercare
 )
 # READ ONLY physical V3 single-writer handoff preflight.
 # Does NOT start a task, import Python, alter repository, write to disk,
@@ -280,6 +281,7 @@ foreach($name in @(
  'CryptoMiniPC-V2R4PaperLifecycle',
  'CryptoMiniPC-V2R4PaperCloudSync'
 )){
+ if($SkipHistoricalAftercare -and $name -in @('CryptoMiniPC-V2R4PaperLifecycle','CryptoMiniPC-V2R4PaperCloudSync')){continue}
  $role=$v2r4OriginalRole[$name]
  $record=[ordered]@{
    task_name=$name

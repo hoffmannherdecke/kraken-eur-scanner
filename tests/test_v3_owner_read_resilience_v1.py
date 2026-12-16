@@ -557,10 +557,20 @@ class NativeGuardReadRecoveryCandidate(unittest.TestCase):
             self.assertIsNone(check(diag,attempt))
         for key in ("TASK_RUNNING","TASK_ACTION_COUNT","TASK_SYSTEM","OLD_INTAKE_DISABLED",
                     "AFTERCARE_READY","TASK_ACTION_PIN","LAUNCHER_PIN"):
-            self.assertIsNone(check(dict(diag,failed_checks=diag["failed_checks"]+[key])))
-        for val in (None,"CIM_OTHER","UNKNOWN",[],{}):
+            combined = dict(diag,failed_checks=diag["failed_checks"]+[key])
+            if integrated:
+                self.assertEqual(check(combined), NOW+timedelta(seconds=5))
+                self.assertIsNone(check(dict(combined,read_failure=None)))
+            else:
+                self.assertIsNone(check(combined))
+        for val in (None,"UNKNOWN",[],{}):
             self.assertIsNone(check(dict(diag,read_failure=val)))
-        self.assertIsNone(check(dict(diag,inventory_status="UNREADABLE")))
+        if integrated:
+            self.assertEqual(check(dict(diag,read_failure="CIM_OTHER")), NOW+timedelta(seconds=5))
+            self.assertEqual(check(dict(diag,inventory_status="UNREADABLE",read_failure=None)), NOW+timedelta(seconds=5))
+        else:
+            self.assertIsNone(check(dict(diag,read_failure="CIM_OTHER")))
+            self.assertIsNone(check(dict(diag,inventory_status="UNREADABLE")))
         self.assertIsNone(check(diag,extra="V3_NATIVE_GUARD_FAILURE_V1 "+json.dumps(diag)))
         self.assertIsNone(check(diag,category="POWERSHELL_MULTIPLE_FIXED_CODES"))
 
@@ -571,7 +581,17 @@ class NativeGuardReadRecoveryCandidate(unittest.TestCase):
         path = ROOT / "tools/check-minipc-v3-physical-writer-readiness.ps1"
         # Accept only the two exact documented source representations.
         # The R7 integrated source must already equal the PR793 target bytes.
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        raw = path.read_bytes()
+        # Reverse only the explicit V5 omission of unrelated historical task
+        # observations; the pinned V3/CIM reader must otherwise be identical.
+        projection = raw
+        if b"[switch]$SkipHistoricalAftercare" in raw:
+            param_delta = b" [string]$TradingRoot=(Join-Path $env:USERPROFILE 'Trading'),\n [switch]$SkipHistoricalAftercare\n"
+            skip_delta = b" if($SkipHistoricalAftercare -and $name -in @('CryptoMiniPC-V2R4PaperLifecycle','CryptoMiniPC-V2R4PaperCloudSync')){continue}\n"
+            self.assertEqual(raw.count(param_delta), 1)
+            self.assertEqual(raw.count(skip_delta), 1)
+            projection = raw.replace(param_delta, b" [string]$TradingRoot=(Join-Path $env:USERPROFILE 'Trading')\n", 1).replace(skip_delta, b"", 1)
+        digest = hashlib.sha256(projection).hexdigest()
         source = path.read_text(encoding="utf-8")
         target = "596306defa076402aaad1a9e52c0af5b9420185ce3a0bcecdfc9e038229c9260"
         # R7 preserves the PR793 CIM observer except for the exact widening
@@ -581,9 +601,8 @@ class NativeGuardReadRecoveryCandidate(unittest.TestCase):
         current_aftercare_delta = False
         widened = "$record.last_task_result=[long]$oldInfo.LastTaskResult"
         if digest != target and source.count(widened) == 1:
-            raw = path.read_bytes()
-            self.assertEqual(raw.count(widened.encode("utf-8")), 1)
-            predecessor = raw.replace(widened.encode("utf-8"),
+            self.assertEqual(projection.count(widened.encode("utf-8")), 1)
+            predecessor = projection.replace(widened.encode("utf-8"),
                 b"$record.last_task_result=[int]$oldInfo.LastTaskResult", 1)
             self.assertEqual(hashlib.sha256(predecessor).hexdigest(), target)
             current_aftercare_delta = True
@@ -598,7 +617,7 @@ class NativeGuardReadRecoveryCandidate(unittest.TestCase):
                              "bacc25ec08b4d743f9920cd646e34362959d067c03095e5c8c281763870ab32e")
             for hunk in self.hunks(patch):
                 source = self.apply_hunk(source,hunk)
-        historical = source.replace(widened, "$record.last_task_result=[int]$oldInfo.LastTaskResult", 1) if current_aftercare_delta else source
+        historical = predecessor.decode("utf-8") if current_aftercare_delta else (projection.decode("utf-8") if digest == target else source)
         self.assertEqual(hashlib.sha256(historical.encode("utf-8")).hexdigest(), target)
         # Six process identity queries (three outer, three Venv including
         # the two iterations of the worker/launcher reread).

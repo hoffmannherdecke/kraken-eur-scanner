@@ -527,7 +527,7 @@ foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-rele
  $l=Life;$c=Sync;$l.checked_at_utc=$c.checked_at_utc
  Need (-not (Test-V3PaperHistoricalAftercareDelay $l $c $series $now)) 'FRESH_CASE_NOT_DELAY'
  $release=(Get-Command Invoke-V3OneTimePaperRelease).ScriptBlock.ToString()
- Need ($release.Contains('if($repeated -and -not $aftercareReady)') -and $release.Contains('Assert-V3PaperTaskPins $plan -AllowDisabledIntake -AllowRunningWriter') -and $release.Contains('Assert-V3PaperProcesses $plan -Absent') -and $release.Contains("Assert-V3PaperFence " + '$ctx' + " @('CLOUD_COMMITTED')")) 'HISTORICAL_DELAY_SAFETY_CONTEXT_LOST'
+ Need ($release.Contains('if(-not $continuousPaper)') -and $release.Contains('if(-not $aftercareReady -and -not $RequireFreshAftercare') -and $release.Contains('Assert-V3PaperTaskPins $plan -AllowDisabledIntake -AllowRunningWriter') -and $release.Contains('Assert-V3PaperProcesses $plan -Absent') -and $release.Contains("Assert-V3PaperFence " + '$ctx' + " @('CLOUD_COMMITTED')")) 'HISTORICAL_DELAY_SAFETY_CONTEXT_LOST'
 }
 
 # The native module reloads authorization, so restore the caller's commands
@@ -1171,9 +1171,42 @@ try{
        $release.Contains('-not $RequireFreshAftercare') -and
        $release.Contains('V3_NATIVE_AFTERCARE_DIAGNOSTIC_V1') -and
        $release.Contains('Assert-V3PaperFence $ctx')) 'R7_RECOVERY_FULL_GUARD_SEAM_MISSING'
- Need ($release.Contains('Test-V3PaperIsolatedHistoricalRestart $aftercareDiagnostic') -and
-       $release.Contains('if(-not $aftercareReady -and -not $isolatedHistoricalRestart)') -and
-       $release.Contains('$live.historical_aftercare_restart=$aftercareDiagnostic')) 'R7_HISTORICAL_RESTART_PHASE_SEAM_MISSING'
+  Need ($release.Contains('-SkipHistoricalAftercare:$continuousPaper') -and
+        $release.Contains('if(-not $continuousPaper -and -not $aftercareReady)') -and
+        $release.Contains('$live.old_lifecycle_task_running=$null') -and
+        -not $release.Contains('$live.historical_aftercare_restart=$aftercareDiagnostic')) 'V5_CONTINUOUS_AFTERCARE_INDEPENDENCE_MISSING'
+  $readiness=Get-Content -LiteralPath (Join-Path $root 'tools/check-minipc-v3-physical-writer-readiness.ps1') -Raw
+  Need ($readiness.IndexOf('if($SkipHistoricalAftercare -and $name -in') -ge 0 -and
+        $readiness.IndexOf('if($SkipHistoricalAftercare -and $name -in') -lt $readiness.IndexOf('$oldTask=Get-ScheduledTask -TaskName $name')) 'V5_CONTINUOUS_READER_HISTORICAL_CONTACT'
+  & {
+   # No task/heartbeat access for missing historical roles, but the live
+   # Writer and fenced intake task identities remain mandatory.
+   $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'tools/v3-one-time-paper-release.ps1'),[ref]$null,[ref]$null)
+   $pins=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Assert-V3PaperTaskPins'},$false)
+   . ([scriptblock]::Create($pins.Extent.Text))
+   $seen=[Collections.Generic.List[string]]::new()
+   $broken=[pscustomobject]@{writer=$false}
+   function Get-ScheduledTask($TaskName,$TaskPath,$ErrorAction){
+    $seen.Add([string]$TaskName)
+    if($TaskName -cin @('CryptoMiniPC-V2R4PaperLifecycle','CryptoMiniPC-V2R4PaperCloudSync')){throw 'HISTORICAL_TASK_UNAVAILABLE'}
+    [pscustomobject]@{Actions=@(1);Principal=[pscustomobject]@{UserId=if($broken.writer -and $TaskName -ceq 'CryptoMiniPC-V3PaperSingleWriter'){'Wrong'}else{'SYSTEM'}};
+      Settings=[pscustomobject]@{MultipleInstances='IgnoreNew'};State='Disabled'}
+   }
+   function Export-ScheduledTask($TaskName,$TaskPath){'<Task/>'}
+   function Read-V3ReleaseLocalBytes($Path,$Limit){return ,([Text.Encoding]::UTF8.GetBytes('<Task/>'))}
+   $pin=Get-V3ReleaseSha256 ([Text.Encoding]::UTF8.GetBytes('<Task/>'))
+   $tasks=@('CryptoMiniPC-V2R4PaperCandidates','CryptoMiniPC-V2R4PaperWait','CryptoMiniPC-V2R4PaperLifecycle',
+     'CryptoMiniPC-V2R4PaperCloudSync','CryptoMiniPC-V3PaperSingleWriter') | ForEach-Object {
+      [pscustomobject]@{name=$_;xml_path='ignored';xml_sha256=$pin}
+     }
+   $plan=[pscustomobject]@{tasks=@($tasks)}
+   Assert-V3PaperTaskPins $plan -AllowDisabledIntake -AllowRunningWriter -SkipHistoricalAftercare
+   Need ($seen.Count -eq 3) ('CONTINUOUS_HISTORICAL_TASK_CONTACT_'+$seen.Count+'_'+($seen -join '|'))
+   $broken.writer=$true
+   Reject {Assert-V3PaperTaskPins $plan -AllowDisabledIntake -AllowRunningWriter -SkipHistoricalAftercare} 'V3_PAPER_NATIVE_TASK_SCOPE_HOLD'
+   $broken.writer=$false
+   Reject {Assert-V3PaperTaskPins $plan -AllowDisabledIntake -AllowRunningWriter} 'HISTORICAL_TASK_UNAVAILABLE'
+  }
  Write-Output 'V3_R7_AFTERCARE_RESTART_CLASSIFICATION_OFFLINE_PASS'
 }
 

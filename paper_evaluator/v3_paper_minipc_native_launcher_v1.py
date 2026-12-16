@@ -531,23 +531,12 @@ def _select_followup_candidate(eligible, due_purchases, checked, resume, resume_
 
 
 def _historical_aftercare_admissible(report, unbounded_packet):
-    """Historical restart evidence is not live phase authority by itself."""
-    running = {role: report.get(field) for role, field in (
-        ("lifecycle", "old_lifecycle_task_running"),
-        ("cloudsync", "old_cloudsync_task_running"))}
-    if any(type(value) is not bool for value in running.values()):
-        return False
-    if "historical_aftercare_restart" not in report:
-        return all(running.values())
-    diag = report["historical_aftercare_restart"]
-    restarting = ("RESTART_WAIT", "RESTART_EVIDENCE_EXPIRED")
-    isolated = (*restarting, "HEARTBEAT_WAIT", "HISTORICAL_DELAY")
-    return (unbounded_packet and isinstance(diag, dict)
-            and set(diag) == set(running)
-            and all(value in ("READY", *isolated)
-                    for value in diag.values())
-            and any(value in isolated for value in diag.values())
-            and all(running[role] or diag[role] in restarting for role in running))
+    """Keep the legacy finite contract; V3's continuous authority is independent."""
+    if unbounded_packet:
+        return True
+    return ("historical_aftercare_restart" not in report
+            and report.get("old_lifecycle_task_running") is True
+            and report.get("old_cloudsync_task_running") is True)
 
 
 def dispatch_after_native_release_readback(*,
@@ -2132,7 +2121,7 @@ def _owner_http_retry_at(exc, now, attempt=0, *, jitter_seconds=0.0):
 
 
 def _native_guard_retry_at(exc, now, attempt):
-    """Retry only an evidenced incomplete CIM read, never a negative guard."""
+    """An incomplete original inventory permits a fresh read, never an effect."""
     if (type(exc) is not _OriginalhostReadbackHold
             or exc.detail.get("category") != "POWERSHELL_REPORTED_FIXED_CODE"
             or exc.detail.get("reported_code") != "V3_PAPER_ACTUAL_NATIVE_TASK_PROCESS_SOURCE_HOLD"
@@ -2142,9 +2131,10 @@ def _native_guard_retry_at(exc, now, attempt):
     native = getattr(exc, "native_diagnostics", {})
     diag = native.get("native_guard_failure")
     if ("owner_http_failure" in native or not isinstance(diag, dict)
-            or diag.get("inventory_status") != "COMPLETE"
-            or diag.get("failed_checks") != ["PARENT_PROCESS", "SYSTEM_TOKEN"]
-            or diag.get("read_failure") not in ("CIM_TIMEOUT", "CIM_RPC_BUSY")):
+            or not diag.get("failed_checks")
+            or not (diag.get("inventory_status") == "UNREADABLE"
+                    or (diag.get("inventory_status") == "COMPLETE"
+                        and diag.get("read_failure") in ("CIM_TIMEOUT", "CIM_RPC_BUSY", "CIM_OTHER")))):
         return None
     return now + timedelta(seconds=(5, 10, 20, 60, 120)[min(attempt, 4)])
 
