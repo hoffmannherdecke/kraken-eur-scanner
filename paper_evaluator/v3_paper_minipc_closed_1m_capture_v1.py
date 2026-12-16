@@ -181,6 +181,28 @@ class OriginalCaptureCatalog:
                 selected.extend(entries[lo:hi])
         return (self.root/(digest+".json") for _,digest in selected)
 
+    def history_page(self, since, until, pair, cursor, seen):
+        """One bounded page of the exact chronological original interval.
+
+        The cursor's rank detects insertion/removal in an already read prefix.
+        No entire >30k selection is materialized or required before progress.
+        """
+        with self.lock:
+            if self.failure is not None:
+                if not isinstance(self.failure, ValueError):
+                    raise CaptureReadBudgetExceeded("capture inventory read unavailable")
+                raise ValueError("capture inventory integrity failure") from self.failure
+            if self.by_pair is None or self.writing:
+                raise CaptureReadBudgetExceeded("complete capture inventory pending")
+            entries = self.by_pair.get(pair, ())
+            lo = bisect_left(entries, (since, ""))
+            hi = bisect_right(entries, (until, "z"))
+            start = bisect_right(entries, cursor) if cursor is not None else lo
+            if start-lo != seen or start > hi or (cursor is not None and entries[start-1] != cursor):
+                raise ValueError("verified capture prefix changed during resumed assembly")
+            return entries[start:min(hi, start+min(128,_MAX_ASSEMBLY_FILES))]
+
+
 
 def enable_original_capture_catalog(root):
     """Called only from the existing signed, lifetime-locked native owner."""
@@ -349,35 +371,48 @@ def assemble(*,snapshots:Path,pair:str,entry_at_utc:str,
                 check_budget()
                 if item.name.endswith(".json"):
                     yield Path(item.path)
-    selected=files()
-    # Resume only a bounded native historical query. Exact digest paths and
-    # the complete catalog remain authoritative; append-only new captures may
-    # extend the requested interval, but cannot replace the verified prefix.
+    # For native history, freeze the evidence clock and retain only a cursor,
+    # bounded minute results and a streaming stamp digest. A second incremental
+    # pass validates a resumed prefix once, rather than rescanning it on every
+    # time slice. Live evidence is never claimed beyond the frozen capture clock.
     if catalog is not None and deadline is not None and end is not None:
         work_key=(str(snapshots.resolve()),pair,entry,end,max_live_capture_lag_minutes,quarantine_conflicts)
-        selected=list(selected)
         state=_assembly_work.get(work_key)
-        if state is not None and selected[:len(state["files"])]!=state["files"]:
+        if state is not None and now_at < state["observed"]:
             _assembly_work.pop(work_key,None)
             state=None
         if state is None:
-            state={"files":selected,"index":0,"rows":{},"conflicts":set(),"stamps":[]}
+            state={"observed":now_at,"observed_text":observed_at_utc,"until":last_capture,
+                   "cursor":None,"index":0,"rows":{},"conflicts":set(),
+                   "digest":hashlib.sha256(),"verify_cursor":None,"verify_index":0,
+                   "verify_digest":hashlib.sha256(),"verifying":False,"resumed":False}
             if len(_assembly_work)>=_MAX_ASSEMBLY_WORK:
                 _assembly_work.popitem(last=False)
             _assembly_work[work_key]=state
         else:
+            state["resumed"]=True
             _assembly_work.move_to_end(work_key)
-            state["files"]=selected
-            for path,prior in zip(selected,state["stamps"]):
-                check_budget()
-                if stamp(path)!=prior:
-                    _assembly_work.pop(work_key,None)
-                    raise ValueError("verified capture original changed during resumed assembly")
+        now_at=state["observed"]
+        observed_at_utc=state["observed_text"]
         all_rows=state["rows"]
         conflicts=state["conflicts"]
-        selected=selected[state["index"]:]
+    def stamp_digest(digest, row, identity):
+        digest.update(repr((row,identity)).encode("utf-8"))
+    def selected_files():
+        if state is None:
+            for path in files():
+                yield None,path
+            return
+        while not state["verifying"]:
+            check_budget()
+            page=catalog.history_page(entry,state["until"],pair,state["cursor"],state["index"])
+            if not page:
+                state["verifying"]=True
+                break
+            for row in page:
+                yield row,snapshots/(row[1]+".json")
     try:
-        for p in selected:
+        for row,p in selected_files():
             check_budget()
             before=stamp(p) if state is not None else None
             snap=_snapshot_bytes(p)
@@ -415,8 +450,23 @@ def assemble(*,snapshots:Path,pair:str,entry_at_utc:str,
             if len(all_rows)+len(conflicts)>5000 and state is not None:
                 raise ValueError("bounded historical minute path exceeded")
             if state is not None:
-                state["stamps"].append(before)
+                stamp_digest(state["digest"],row,before)
+                state["cursor"]=row
                 state["index"]+=1
+        if state is not None and state["resumed"]:
+            while True:
+                check_budget()
+                page=catalog.history_page(entry,state["until"],pair,state["verify_cursor"],state["verify_index"])
+                if not page:
+                    if (state["verify_index"] != state["index"]
+                            or state["verify_digest"].digest() != state["digest"].digest()):
+                        raise ValueError("verified capture original changed during resumed assembly")
+                    break
+                for row in page:
+                    check_budget()
+                    stamp_digest(state["verify_digest"],row,stamp(snapshots/(row[1]+".json")))
+                    state["verify_cursor"]=row
+                    state["verify_index"]+=1
         check_budget()
     except CaptureReadBudgetExceeded as exc:
         if state is not None and state["index"]:

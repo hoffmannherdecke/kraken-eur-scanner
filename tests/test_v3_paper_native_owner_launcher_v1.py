@@ -14,6 +14,24 @@ from unittest.mock import patch
 from paper_evaluator import v3_paper_minipc_native_launcher_v1 as launcher
 
 
+class MaintenanceRestartTests(unittest.TestCase):
+    def test_restart_keeps_bounded_counters_and_valid_failure_site(self):
+        site={"file":"capture.py","function":"assemble","line":432}
+        record={"series_id":"same","release_repo_sha":"a"*40,"maintenance_events":[
+            {"code":"FOLLOWUP_CANDIDATE_DEFERRED","category":"VALUEERROR","observations":181,"failure_site":site},
+            {"code":"REPORT","category":"OSERROR","observations":7},
+            {"code":"BAD_SITE","category":"VALUEERROR","observations":3,"failure_site":{"file":"../../secret","line":-1}},
+            {"code":"INVALID","category":"INVALID","observations":1000001}]}
+        recovered=launcher._restore_maintenance_events(json.loads(json.dumps(record)),"same","a"*40)
+        self.assertEqual(recovered[("FOLLOWUP_CANDIDATE_DEFERRED","VALUEERROR")]["failure_site"],site)
+        self.assertEqual(recovered[("FOLLOWUP_CANDIDATE_DEFERRED","VALUEERROR")]["observations"],181)
+        self.assertEqual(recovered[("REPORT","OSERROR")]["observations"],7)
+        self.assertNotIn("failure_site",recovered[("BAD_SITE","VALUEERROR")])
+        self.assertNotIn(("INVALID","INVALID"),recovered)
+        self.assertEqual(launcher._restore_maintenance_events(record,"other","a"*40),{})
+        self.assertEqual(launcher._restore_maintenance_events(record,"same","b"*40),{})
+
+
 class OptionalRetentionDispatchTests(unittest.TestCase):
     def test_retention_maintenance_runs_only_in_optional_worker(self):
         tree = ast.parse(Path(launcher.__file__).read_text(encoding="utf-8"))

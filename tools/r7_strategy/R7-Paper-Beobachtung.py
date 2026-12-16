@@ -134,10 +134,12 @@ def augment(old, source, out, *, checkpoint=lambda: None):
         pairs = set()
         for name in original.namelist():
             checkpoint()
-            if name != "manifest.json":
-                result.writestr(name, original.read(name))
+            if name == "manifest.json":
+                continue
+            raw = original.read(name)
+            result.writestr(name, raw)
             if name.replace(chr(92),"/").startswith("journal/") and name.endswith(".json"):
-                row = json.loads(original.read(name))
+                row = json.loads(raw)
                 if ((row["phase"] == "PAPER_FILL" and row["result"] == "PAPER_FILLED")
                         or (row["phase"] == "SCANNER_CAPTURE" and row["result"] == "SEEN")):
                     pairs.add(row["pair"])

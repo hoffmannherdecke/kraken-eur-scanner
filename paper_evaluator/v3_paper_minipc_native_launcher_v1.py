@@ -2819,6 +2819,7 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
                                status=None, run_retention=False, run_economics=True,
                                retention_status=None):
     """Run offline research on retained release bytes, outside trade decisions."""
+    global _PAPER_ORIGINAL_INVENTORY_API
     # Accounting reuses the already verified historical originals. Warm that
     # cache BEFORE the optional full catalog, retention/restore and replay.
     # This never retires an original or authorizes a trade.
@@ -2905,7 +2906,9 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
                 disk_paths.append(output)
             # Retention maintenance and replay share the already loaded verifier
             # namespace so immutable partition cache entries survive worker runs.
-            api = _PAPER_ORIGINAL_INVENTORY_API or component("R7-Paper-Nachbetrachtung.py")
+            if _PAPER_ORIGINAL_INVENTORY_API is None:
+                _PAPER_ORIGINAL_INVENTORY_API = component("R7-Paper-Nachbetrachtung.py")
+            api = _PAPER_ORIGINAL_INVENTORY_API
             api["configure_background_checkpoint"](checkpoint)
             trial = json.loads(sources[prefix + "R7-Parametervergleich-P1-P2-v1.json"])
             native = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
@@ -2990,6 +2993,33 @@ def _writer_exception_identity(exc):
                     "line": tb.tb_lineno}
         tb = tb.tb_next
     return failure_class, site
+
+
+def _restore_maintenance_events(previous, series_id, release_sha):
+    """Restore bounded diagnostic counters, never authorization or progress."""
+    restored = {}
+    if (not isinstance(previous, dict) or previous.get("series_id") != series_id
+            or previous.get("release_repo_sha") != release_sha):
+        return restored
+    rows = previous.get("maintenance_events", [])
+    if not isinstance(rows, list):
+        return restored
+    required = {"code", "category", "observations"}
+    for row in rows[:16]:
+        if (not isinstance(row, dict) or not required <= set(row) <= required | {"failure_site"}
+                or not all(isinstance(row[k], str) and re.fullmatch(r"[A-Z0-9_]{1,100}", row[k])
+                           for k in ("code", "category"))
+                or type(row["observations"]) is not int or not 0 <= row["observations"] <= 1_000_000):
+            continue
+        item = {key: row[key] for key in required}
+        site = row.get("failure_site")
+        if (isinstance(site, dict) and set(site) == {"file", "function", "line"}
+                and isinstance(site["file"], str) and re.fullmatch(r"[A-Za-z0-9_-]{1,120}\.py", site["file"])
+                and isinstance(site["function"], str) and re.fullmatch(r"[A-Za-z0-9_]{1,100}", site["function"])
+                and type(site["line"]) is int and 1 <= site["line"] <= 1_000_000):
+            item["failure_site"] = dict(site)
+        restored[(item["code"], item["category"])] = item
+    return restored
 
 
 def _terminal_writer_failure_detail(exc, phase, site, failure_class):
@@ -3388,14 +3418,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         if unbounded:
             try:
                 previous = _bounded_release_json(heartbeat)
-                if (previous.get("series_id") == series_id
-                        and previous.get("release_repo_sha") == spec["repo_sha"]):
-                    for row in previous.get("maintenance_events", [])[:16]:
-                        if (isinstance(row, dict) and set(row) == {"code", "category", "observations"}
-                                and all(isinstance(row[k], str) and re.fullmatch(r"[A-Z0-9_]{1,100}", row[k])
-                                        for k in ("code", "category"))
-                                and type(row["observations"]) is int and 0 <= row["observations"] <= 1_000_000):
-                            maintenance_events[(row["code"], row["category"])] = dict(row)
+                maintenance_events.update(_restore_maintenance_events(previous, series_id, spec["repo_sha"]))
             except Exception:
                 pass  # Existing diagnostic data is not a startup dependency.
         bootstrap_attempt = 0

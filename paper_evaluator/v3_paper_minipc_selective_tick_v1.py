@@ -200,6 +200,7 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
     if not origin or origin["pair"]!=pair or clock(origin["event_time_utc"])!=source_time:
         raise ValueError("candidate not previously journaled at true original PIT clock")
     results={"kind":"V3_PAPER_EXISTING_SUPERVISOR_SELECTIVE_TICK_V1",
+             "status":"FOLLOWUP_CYCLE_COMPLETE",
              "series_id":series_id,"candidate_id":cid,"pair":pair,
              "paper_only":True,"model_called":False,"model_attempts":0,
              "orders":False,"real_money_actions":False,
@@ -305,7 +306,11 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
     horizon_base = horizon_start.replace(second=0, microsecond=0)
     if horizon_base < horizon_start:
         horizon_base += timedelta(minutes=1)
-    horizon_end = horizon_base + timedelta(hours=72)
+    due_hours = [hrs for hrs in (6,24,72)
+                 if f"FOLLOWUP_{hrs}H" not in finals and clock(clock_now()) >= horizon_start+timedelta(hours=hrs)]
+    # Mature work need not scan beyond the largest actually due horizon.
+    # Live WAIT/reentry already has its original capture and early coverage.
+    horizon_end = horizon_base + timedelta(hours=max(due_hours, default=72))
     assembly_deadline=time.monotonic()+10.0
     capture_path=assemble(snapshots=capture_dir,pair=pair,
         entry_at_utc=origin["event_time_utc"],observed_at_utc=clock_now(),
@@ -485,7 +490,7 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
         observed_at_utc=capture_path["captured_at_utc"])
     results["horizons"]={}
     for hrs in (6,24,72):
-        if now<horizon_start+timedelta(hours=hrs):
+        if f"FOLLOWUP_{hrs}H" in finals or now<horizon_start+timedelta(hours=hrs):
             continue
         if buys:
             a=record_horizon(journal=journal,series_id=series_id,
@@ -1483,7 +1488,7 @@ def _first_enrolled_canary_tick_once_unlocked(*, preflight:dict[str,Any],
                                     capture:Callable,
                                     fetch:Callable=fetch_public_entry_evidence,
                                     ticker:Callable=evaluate.kraken_ticker)->dict[str,Any]:
-    """One existing-owner research intakeÃ¢â€ â€™witnessÃ¢â€ â€™observation handoff.
+    """One existing-owner research intakeÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢witnessÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢observation handoff.
 
     This is NOT a new service, scheduler, model executor, writer or V3
     Paper release. The ONLY eligible series is the existing CANARY namespace;
