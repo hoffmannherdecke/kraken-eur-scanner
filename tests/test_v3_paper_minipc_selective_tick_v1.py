@@ -91,7 +91,11 @@ class HostTickTests(unittest.TestCase):
             self.assertEqual(len(final),1)
             self.assertFalse(final[0]["data"]["path_contiguous_1m_verified"])
             self.assertIsNone(final[0]["data"].get("position_net_pnl_eur"))
-            self.assertEqual(out["prospective_1m_bars"],16)
+            # Later original capture is retained for 24/72h but not read
+            # into the already expired 6h interval.
+            self.assertEqual(out["prospective_1m_bars"],0)
+            self.assertTrue(list(cap.glob("*.json")))
+            self.assertEqual(out["status"],"FOLLOWUP_CYCLE_COMPLETE")
             self.assertEqual(finish_wait(journal=j,series_id=SID,candidate_id=CID,
                     now_at_utc=t(at))["status"],"WAIT_EXPIRY_ALREADY_FINAL")
 
@@ -230,6 +234,109 @@ class HostTickTests(unittest.TestCase):
                 self.assertEqual(len(result["closed_bars"]),15)
                 self.assertEqual(result["captured_at_utc"],t(at+timedelta(days=8)))
 
+    def test_conflicting_original_is_censored_only_in_affected_horizon_and_resume_progresses(self):
+        from unittest.mock import patch
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capmod
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(capmod._capture_catalogs, clear=True), patch.dict(capmod._assembly_work, clear=True):
+            root=Path(tmp); j=root/"journal"; cap=root/"capture"; j.mkdir(); cap.mkdir()
+            seed(j)
+            # Six honest snapshots with an independently hashed conflict in
+            # exactly one minute. No source bytes are rewritten or removed.
+            for i in range(1,7):
+                tick_capture(START+timedelta(minutes=5*i))(pair="ZRO/EUR",altname="ZROEUR",outdir=cap)
+            original=next(iter(cap.glob("*.json")))
+            duplicate=json.loads(original.read_bytes())
+            bar=next(b for b in duplicate["closed_bars"] if capmod.timestamp(b["start_at_utc"])>=START)
+            conflicted_at=bar["start_at_utc"]
+            bar.update(open=3.0,high=3.1,low=2.9,close=3.0)
+            raw=json.dumps(duplicate).encode(); (cap/(hashlib.sha256(raw).hexdigest()+".json")).write_bytes(raw)
+            original_bytes={p:p.read_bytes() for p in cap.glob("*.json")}
+            catalog=capmod.enable_original_capture_catalog(cap); catalog.build()
+            args=dict(snapshots=cap,pair="ZRO/EUR",entry_at_utc=t(START),
+                      observed_at_utc=t(START+timedelta(days=4)),last_bar_before_utc=t(START+timedelta(hours=72)))
+            with self.assertRaisesRegex(ValueError,"different captured prices"):
+                assemble(**args)
+            elapsed=[0.0]; real_read=capmod._snapshot_bytes
+            def slow_read(path):
+                elapsed[0]+=1.0
+                return real_read(path)
+            attempts=0
+            with patch.object(capmod,"_snapshot_bytes",side_effect=slow_read):
+                for _ in range(12):
+                    try:
+                        result=assemble(**args,quarantine_conflicts=True,deadline=elapsed[0]+2.5,monotonic=lambda:elapsed[0])
+                        break
+                    except capmod.CaptureAssemblyPending:
+                        attempts+=1
+                else:
+                    self.fail("bounded verified prefix did not complete")
+            self.assertGreater(attempts,1)
+            self.assertTrue(result["source_snapshots_with_conflicts"])
+            self.assertIn(conflicted_at,result["excluded_conflicting_minutes"])
+            self.assertNotIn(conflicted_at,[b["start_at_utc"] for b in result["closed_bars"]])
+            with self.assertRaises(ValueError):
+                capmod.require_prospective_assembled_path(assembled=result,pair="ZRO/EUR")
+            # No public OHLC or new model is needed for expired originals;
+            # all three terminal receipts stay immutable on repeated cycles.
+            out=tick_once(candidate=candidate(),series_id=SID,journal=j,capture_dir=cap,
+                clock_now=lambda:t(START+timedelta(days=4)),capture=lambda **_:self.fail("late OHLC cannot restore originals"))
+            self.assertEqual(len(out["horizons"]),3)
+            finals=[json.loads(path.read_bytes()) for path in j.glob("*.json") if json.loads(path.read_bytes())["phase"].startswith("FOLLOWUP_")]
+            self.assertEqual(len(finals),3)
+            self.assertTrue(all(r["result"]=="CENSORED" and r["data"]["censor_reason"]=="CENSORED_ORIGINAL_CLOSED_1M_CONFLICT" for r in finals))
+            count=len(list(j.glob("*.json")))
+            tick_once(candidate=candidate(),series_id=SID,journal=j,capture_dir=cap,
+                clock_now=lambda:t(START+timedelta(days=4,minutes=1)),capture=lambda **_:self.fail("already finalized"))
+            self.assertEqual(len(list(j.glob("*.json"))),count)
+            self.assertEqual(original_bytes,{p:p.read_bytes() for p in cap.glob("*.json")})
+
+    def test_native_history_pages_cross_actual_30000_capacity_and_resume_validation(self):
+        # Real catalog limit, controlled verified reader; real byte verification
+        # is tested by the adjacent honest immutable snapshot tests.
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        import stat
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capmod
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(capmod._capture_catalogs, clear=True), patch.dict(capmod._assembly_work, clear=True):
+            root=Path(tmp); at=START+timedelta(minutes=1); count=30001
+            catalog=capmod.enable_original_capture_catalog(root)
+            catalog.by_pair={"ZRO/EUR":[(at,f"{i:064x}") for i in range(count)]}
+            with self.assertRaises(capmod.CaptureReadBudgetExceeded):
+                list(catalog.paths(START,at,"ZRO/EUR",maximum=30000))
+            snapshot={"kind":"KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1","pair":"ZRO/EUR",
+                "source":"KRAKEN_SPOT_EUR_PUBLIC","orders":False,"real_money_actions":False,
+                "observed_at_utc":t(at),"captured_at_utc":t(at),"closed_bars":[{
+                    "start_at_utc":t(START),"open":2.0,"high":2.1,"low":1.9,"close":2.0}]}
+            elapsed=[0.0]; reads=[0]; stats=[0]; real_stat=Path.stat
+            def fake_stat(path,*args,**kwargs):
+                if path.parent==root and path.suffix==".json":
+                    stats[0]+=1; elapsed[0]+=0.01
+                    return SimpleNamespace(st_mode=stat.S_IFREG,st_size=100,st_mtime_ns=1,st_ctime_ns=1)
+                return real_stat(path,*args,**kwargs)
+            def verified_read(path):
+                reads[0]+=1;elapsed[0]+=1.0;return snapshot
+            old_junction=getattr(Path,"is_junction",lambda self:False)
+            def junction(path):
+                return False if path.parent==root and path.suffix==".json" else old_junction(path)
+            with patch.object(capmod,"_snapshot_bytes",new=verified_read), patch.object(Path,"stat",new=fake_stat), patch.object(Path,"is_junction",new=junction,create=True):
+                for attempt in range(40):
+                    try:
+                        result=assemble(snapshots=root,pair="ZRO/EUR",entry_at_utc=t(START),
+                            observed_at_utc=t(at+timedelta(days=4)),last_bar_before_utc=t(START+timedelta(hours=72)),
+                            deadline=elapsed[0]+3000,monotonic=lambda:elapsed[0],quarantine_conflicts=True)
+                        break
+                    except capmod.CaptureAssemblyPending:
+                        pass
+                else:
+                    self.fail("30k capture boundary permanently deferred")
+            self.assertGreater(attempt,1)
+            self.assertEqual(len(result["closed_bars"]),1)
+            self.assertGreaterEqual(reads[0],count)
+            self.assertLess(reads[0],count+40)
+            self.assertLess(stats[0],count*9)
+            self.assertFalse(capmod._assembly_work)
+            print(f"CAPTURE_30001_PROGRESS_PASS slices={attempt+1} reads={reads[0]} stamp_calls={stats[0]}")
+
     def test_assembly_budget_never_returns_partial_evidence(self):
         from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import CaptureReadBudgetExceeded
         with tempfile.TemporaryDirectory() as tmp:
@@ -363,6 +470,7 @@ class HostTickTests(unittest.TestCase):
             self.assertEqual(calls,["ZRO/EUR"])
             self.assertEqual(out["source_capture"],"CLOSED_KRAKEN_1M_SNAPSHOT_SAVED")
             self.assertNotIn("ALL_FOLLOWUP_HORIZONS_FINAL",out.get("status",""))
+            self.assertEqual(out["horizons"], {})  # final 6h is not reevaluated; 24/72h remain pending
 
     def test_15m_volume_ratio_four_previous_is_not_five_previous(self):
         from paper_evaluator.successor_coin_entry_evidence_v1 import _frame

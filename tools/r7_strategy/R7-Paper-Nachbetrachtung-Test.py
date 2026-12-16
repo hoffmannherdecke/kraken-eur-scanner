@@ -102,6 +102,70 @@ def main():
         baseline_grouped, baseline_bars, baseline_acks, baseline_conflicts, baseline_tape = replay_probe_values[-1]
         inventory_archive = root / "inventory-archive"
         inventory_archive.mkdir()
+        # Real concurrent immutable publications/ACK extensions using the
+        # native fixture. The background work sees a fixed generation, not
+        # a moving live directory; the next pass picks up the extension.
+        parallel = helpers["Scenario"](root/"concurrent-originals",native,capture)
+        parallel.add_fill("before","AAA"); parallel.ack_all()
+        parallel_archive = root/"concurrent-archive"; parallel_archive.mkdir()
+        namespace = hook["archive_original_inventory"].__globals__
+        previous_checkpoint = namespace["_background_checkpoint"]
+        previous_evaluate = namespace["evaluate_aftercare"]
+        selected = {path.name:path.read_bytes() for path in parallel.journal.glob("*.json")}
+        selected_ack = parallel.ack.read_bytes()
+        injected = [False]
+        def append_during_replay():
+            if not injected[0]:
+                injected[0] = True
+                parallel.add_fill("during-replay","BBB"); parallel.ack_all()
+        def inspect_replay(_native,_trial,archive,*args,**kwargs):
+            with zipfile.ZipFile(archive) as z:
+                assert z.read("ack.json") == selected_ack
+                assert {name[8:]:z.read(name) for name in z.namelist() if name.startswith("journal/")} == selected
+            return "CONSISTENT_CHECKPOINT"
+        try:
+            namespace["_background_checkpoint"] = append_during_replay
+            namespace["evaluate_aftercare"] = inspect_replay
+            assert hook["evaluate_native_aftercare"](native,trial,manifest["runtime"],parallel.journal,
+                parallel.ack,observed,parallel.snapshots,root,30) == "CONSISTENT_CHECKPOINT"
+            assert injected[0] and len(list(parallel.journal.glob("*.json"))) > len(selected)
+            before_archive = {name:path.read_bytes() for name,path in hook["_original_files"](parallel.journal,parallel.ack,parallel.snapshots).items()}
+            injected[0] = False
+            def append_during_archive():
+                if not injected[0]:
+                    injected[0] = True
+                    parallel.add_fill("during-archive","DDD"); parallel.ack_all()
+                    # An interrupted atomic-publication temp is not an original.
+                    (parallel.journal/".v3-original-interrupted.tmp").write_bytes(b"not published")
+            namespace["_background_checkpoint"] = append_during_archive
+            checkpoint = hook["archive_original_inventory"](parallel.journal,parallel.ack,parallel.snapshots,parallel_archive)
+            assert dict(hook["verified_original_inventory"](checkpoint)) == before_archive
+            namespace["_background_checkpoint"] = previous_checkpoint
+            hook["archive_original_inventory"](parallel.journal,parallel.ack,parallel.snapshots,parallel_archive)
+            restored = root/"parallel-restored"
+            hook["restore_original_inventory"](parallel_archive,restored)
+            assert native.position_inventory(restored/"journal",series,restored/"ack.json") == native.position_inventory(parallel.journal,series,parallel.ack)
+            # A real ACK regression is never accepted as harmless append.
+            valid_ack = parallel.ack.read_bytes()
+            injected[0] = False
+            def lose_ack():
+                if not injected[0]:
+                    injected[0] = True
+                    parallel.ack.write_bytes(selected_ack)
+            namespace["_background_checkpoint"] = lose_ack
+            manifests_before = set(parallel_archive.glob("*.json"))
+            try:
+                hook["archive_original_inventory"](parallel.journal,parallel.ack,parallel.snapshots,parallel_archive)
+            except ValueError as exc:
+                assert "monotone progress changed" in str(exc), exc
+            else:
+                raise AssertionError("ACK regression accepted")
+            assert set(parallel_archive.glob("*.json")) == manifests_before
+            parallel.ack.write_bytes(valid_ack)
+        finally:
+            namespace["_background_checkpoint"] = previous_checkpoint
+            namespace["evaluate_aftercare"] = previous_evaluate
+
         source = (scenario.journal, scenario.ack, scenario.snapshots)
         # A real original inventory includes the writer's non-JSON lock.
         # Preserve its bytes for restoration without treating it as a receipt.
@@ -326,6 +390,24 @@ def main():
         assert actual["remaining_cost_eur"] > 0 and actual["observed_mark_count"] == 30
         assert actual["capital_eur_minutes"] > 0 and actual["observed_peak_net_eur"] > 0
         assert actual["peak_completeness"] == "NOT_ASSUMED_FROM_OBSERVED_QUOTES"
+
+        # Exact verified generation: six previous comparisons, zero new
+        # economic comparisons or report changes on a subsequent identical run.
+        from unittest.mock import patch
+        replay_component = hook["components"]("R7-Paper-Wirtschaftsreplay.py")
+        compare_impl = replay_component["observations"]
+        compare_calls = []
+        def count_compare(*args, **kwargs):
+            compare_calls.append(1)
+            return compare_impl(*args, **kwargs)
+        with patch.dict(replay_component,{"observations":count_compare}):
+            hook["evaluate_aftercare"].__globals__["_AFTERCARE_RESULT_CACHE"] = None
+            first=hook["evaluate_aftercare"](*report_args,latest_only=True)
+            first_bytes=first.read_bytes()
+            assert len(compare_calls)==6, compare_calls
+            second=hook["evaluate_aftercare"](*report_args,latest_only=True)
+            assert second.read_bytes()==first_bytes and len(compare_calls)==6, compare_calls
+        print("ECONOMICS_UNCHANGED_GENERATION_COMPARISONS_6_TO_0_PASS")
 
         # Use the exact archive/quote fixture bytes and an acknowledged terminal
         # receipt. Failed archive publication must leave original quotes intact.
@@ -611,9 +693,92 @@ def main():
         baseline_grouped, baseline_bars, baseline_acks, baseline_conflicts, baseline_tape = replay_probe_values[-1]
         before_retirement = {name: path.read_bytes() for name, path in hook["_original_files"](*source).items()}
         restore_impl = hook["restore_original_inventory"]
+        from contextlib import contextmanager
+        from paper_evaluator.v3_paper_minipc_selective_tick_v1 import _one_canary_owner
+        @contextmanager
+        def busy_writer():
+            raise ValueError("ANOTHER_CANARY_OWNER_RUNNING_FAIL_CLOSED")
+            yield
+        deferred = hook["maintain_original_inventory"](
+            native, *source, retention_archive, now=start+timedelta(days=1000),
+            retention_days=365, retirement_guard=busy_writer)
+        assert deferred["status"] == "VERIFIED_CHECKPOINT_RETIREMENT_DEFERRED"
+        assert before_retirement == {name:path.read_bytes() for name,path in hook["_original_files"](*source).items()}
+        # Power loss after the first actual closed fill unlink, before ACK
+        # compaction; no productive runtime is touched, only this fixture.
+        from paper_evaluator.v3_paper_cloud_receipt_sync_v1 import batch
+        native.configure_original_inventory_archive(None)
+        crash = helpers["Scenario"](root/"retirement-crash",native,capture)
+        crash.add_fill("closed-recovery","CRAA")
+        crash.add_fill("open-survivor","OPNN")
+        crash.ack_all()
+        crash.now=start+timedelta(minutes=5)
+        crash.quotes={"CRAAEUR":(90,0),"OPNNEUR":(100,0)}
+        crash.sweep()
+        for hrs in (6,24,72):
+            receipt=native.make_receipt(series_id=series,revision=native.REVISION,
+                candidate_id="closed-recovery",pair="CRAA/EUR",event_time_utc=start.isoformat(),
+                known_at_utc=(start+timedelta(hours=hrs,minutes=60)).isoformat(),
+                phase=f"FOLLOWUP_{hrs}H",result="CENSORED",
+                data={"censor_reason":"CENSORED_NO_CONTIGUOUS_CLOSED_KRAKEN_1M_PATH"})
+            native.store_receipt_explicitly(crash.journal,receipt)
+        crash.ack_all()
+        crash_source=(crash.journal,crash.ack,crash.snapshots)
+        (crash.journal/".v3-existing-owner-cycle.lock").write_bytes(b"\0")
+        crash_archive=root/"crash-archive"
+        crash_archive.mkdir()
+        crash_baseline=crash.inventory()
+        assert "closed-recovery" in crash_baseline["closed"],crash_baseline
+        assert "closed-recovery" not in crash_baseline["research_pending"],crash_baseline
+        assert "open-survivor" in crash_baseline["positions"],crash_baseline
+        assert not crash_baseline["conflicts"],crash_baseline
+        crash_ack=crash.ack.read_bytes()
+        real_unlink=Path.unlink
+        interrupted=[]
+        def interrupted_unlink(path,*args,**kwargs):
+            if path.parent==crash.journal and path.suffix==".json" and not interrupted:
+                row=json.loads(path.read_bytes())
+                assert row["phase"]=="PAPER_FILL" and row["candidate_id"]=="closed-recovery",row
+                real_unlink(path,*args,**kwargs)
+                interrupted.append(row["candidate_id"])
+                raise OSError("simulated power loss after verified fill retirement")
+            return real_unlink(path,*args,**kwargs)
+        try:
+            with patch.object(Path,"unlink",new=interrupted_unlink):
+                hook["maintain_original_inventory"](native,*crash_source,crash_archive,
+                    now=start+timedelta(days=1000),retention_days=365,retirement_guard=lambda:_one_canary_owner(crash.journal))
+        except OSError as exc:
+            assert "simulated power loss" in str(exc), exc
+        else:
+            raise AssertionError("no fill retirement interruption exercised")
+        assert interrupted and crash.ack.read_bytes()==crash_ack
+        native.configure_original_inventory_archive(None)
+        local_after_loss=crash.inventory()
+        assert interrupted[0] not in local_after_loss["positions"]
+        assert "open-survivor" in local_after_loss["positions"]
+        assert not batch(crash.journal,series,set(json.loads(crash_ack)["acked"]))
+        hook["_RESTORE_VERIFIED_MANIFESTS"].clear()
+        native.configure_original_inventory_archive(crash_archive)
+        assert crash.inventory()==crash_baseline
+        recovered=hook["maintain_original_inventory"](native,*crash_source,crash_archive,
+            now=start+timedelta(days=1001),retention_days=365,retirement_guard=lambda:_one_canary_owner(crash.journal))
+        assert recovered["status"]=="VERIFIED_ORIGINALS_RETIRED",recovered
+        assert crash.inventory()==crash_baseline
+        hook["_RESTORE_VERIFIED_MANIFESTS"].clear()
+        cold=hook["maintain_original_inventory"](native,*crash_source,crash_archive,
+            now=start+timedelta(days=1002),retention_days=365,retirement_guard=lambda:_one_canary_owner(crash.journal))
+        assert cold["status"]=="VERIFIED_ORIGINALS_RETIRED",cold
+        assert crash.inventory()==crash_baseline
+        assert not batch(crash.journal,series,set(json.loads(crash.ack.read_bytes())["acked"]))
+        crash_restored=root/"crash-restored"
+        restore_impl(crash_archive,crash_restored)
+        assert set(json.loads(crash_ack)["acked"]) <= set(json.loads((crash_restored/"ack.json").read_bytes())["acked"])
+        print("RETIREMENT_INTERRUPTION_AND_COLD_ACK_RESTORE_PASS")
+        native.configure_original_inventory_archive(retention_archive)
         retired = hook["maintain_original_inventory"](
             native, *source, retention_archive,
-            now=start+timedelta(days=1000), retention_days=365)
+            now=start+timedelta(days=1000), retention_days=365,
+            retirement_guard=lambda:_one_canary_owner(source[0]))
         assert retired["status"] == "VERIFIED_ORIGINALS_RETIRED"
         assert all((str(retention_archive.resolve()), p.name) in hook["_RESTORE_VERIFIED_MANIFESTS"]
                    for p in retention_archive.glob("R7-Originalbestand-*.json"))
@@ -639,6 +804,14 @@ def main():
         retained_value, original_value = json.loads(retained_replay.read_bytes()), latest_local_value
         assert retained_value["journal_evidence_sha256"] == original_value["journal_evidence_sha256"]
         assert retained_value["economic_report"] == original_value["economic_report"]
+        # Cold restore following successful ACK compaction: archived superset
+        # of originals/ACKs is valid, neither duplicate relay nor lost position.
+        hook["_RESTORE_VERIFIED_MANIFESTS"].clear()
+        cold=hook["maintain_original_inventory"](native,*source,retention_archive,
+            now=start+timedelta(days=1001),retention_days=365,retirement_guard=lambda:_one_canary_owner(source[0]))
+        assert cold["status"]=="VERIFIED_ORIGINALS_RETIRED",cold
+        assert native.position_inventory(source[0],series,source[1])==baseline
+        assert not batch(source[0],series,set(json.loads(source[1].read_bytes())["acked"]))
         first_manifest_count = len(list(retention_archive.glob("R7-Originalbestand-*.json")))
         restore_calls = []
         def count_restore(target, destination):

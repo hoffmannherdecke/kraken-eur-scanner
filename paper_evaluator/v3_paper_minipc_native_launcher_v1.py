@@ -2802,9 +2802,11 @@ def _paper_original_inventory_maintenance(*, sources, params, state, native, ser
     _PAPER_ORIGINAL_INVENTORY_API["configure_background_checkpoint"](checkpoint)
     inventory_limits = _PAPER_ORIGINAL_INVENTORY_API["retention_window_for_inventory"](
         params["journal"], params["capture_dir"], native)
+    from paper_evaluator.v3_paper_minipc_selective_tick_v1 import _one_canary_owner
     result = _PAPER_ORIGINAL_INVENTORY_API["maintain_original_inventory"](
         native, params["journal"], params["ack_file"], params["capture_dir"], archive_dir,
-        retention_days=inventory_limits["retention_days"])
+        retention_days=inventory_limits["retention_days"],
+        retirement_guard=lambda: _one_canary_owner(params["journal"]))
     _replace_json(marker, {"kind": "R7_ORIGINAL_INVENTORY_RETENTION_V1",
                            "archive_directory": str(archive_dir),
                            "manifest": Path(result["manifest"]).name,
@@ -2817,6 +2819,7 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
                                status=None, run_retention=False, run_economics=True,
                                retention_status=None):
     """Run offline research on retained release bytes, outside trade decisions."""
+    global _PAPER_ORIGINAL_INVENTORY_API
     # Accounting reuses the already verified historical originals. Warm that
     # cache BEFORE the optional full catalog, retention/restore and replay.
     # This never retires an original or authorizes a trade.
@@ -2903,7 +2906,9 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
                 disk_paths.append(output)
             # Retention maintenance and replay share the already loaded verifier
             # namespace so immutable partition cache entries survive worker runs.
-            api = _PAPER_ORIGINAL_INVENTORY_API or component("R7-Paper-Nachbetrachtung.py")
+            if _PAPER_ORIGINAL_INVENTORY_API is None:
+                _PAPER_ORIGINAL_INVENTORY_API = component("R7-Paper-Nachbetrachtung.py")
+            api = _PAPER_ORIGINAL_INVENTORY_API
             api["configure_background_checkpoint"](checkpoint)
             trial = json.loads(sources[prefix + "R7-Parametervergleich-P1-P2-v1.json"])
             native = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
@@ -2939,10 +2944,11 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
                 series_id=spec["series_id"], checkpoint=checkpoint)
             if retention_status is not None:
                 retention_status.update(native_module.original_inventory_cache_usage())
-                retention_status.update(status="COMPLETE", last_success_at_utc=
+                deferred = result.get("retirement_deferred", False)
+                retention_status.update(status="CHECKPOINT_VERIFIED_RETIREMENT_DEFERRED" if deferred else "COMPLETE", last_success_at_utc=
                     _originalhost_wall_clock_utc().isoformat(),
                     last_retired_files=result.get("retired_files", 0),
-                    next_due_monotonic=time.monotonic() + 86400, failure_class=None, failure_site=None)
+                    next_due_monotonic=time.monotonic() + (3600 if deferred else 86400), failure_class=None, failure_site=None)
         except Exception as error:
             if defer_remaining_bulk(error):
                 return
@@ -2987,6 +2993,33 @@ def _writer_exception_identity(exc):
                     "line": tb.tb_lineno}
         tb = tb.tb_next
     return failure_class, site
+
+
+def _restore_maintenance_events(previous, series_id, release_sha):
+    """Restore bounded diagnostic counters, never authorization or progress."""
+    restored = {}
+    if (not isinstance(previous, dict) or previous.get("series_id") != series_id
+            or previous.get("release_repo_sha") != release_sha):
+        return restored
+    rows = previous.get("maintenance_events", [])
+    if not isinstance(rows, list):
+        return restored
+    required = {"code", "category", "observations"}
+    for row in rows[:16]:
+        if (not isinstance(row, dict) or not required <= set(row) <= required | {"failure_site"}
+                or not all(isinstance(row[k], str) and re.fullmatch(r"[A-Z0-9_]{1,100}", row[k])
+                           for k in ("code", "category"))
+                or type(row["observations"]) is not int or not 0 <= row["observations"] <= 1_000_000):
+            continue
+        item = {key: row[key] for key in required}
+        site = row.get("failure_site")
+        if (isinstance(site, dict) and set(site) == {"file", "function", "line"}
+                and isinstance(site["file"], str) and re.fullmatch(r"[A-Za-z0-9_-]{1,120}\.py", site["file"])
+                and isinstance(site["function"], str) and re.fullmatch(r"[A-Za-z0-9_]{1,100}", site["function"])
+                and type(site["line"]) is int and 1 <= site["line"] <= 1_000_000):
+            item["failure_site"] = dict(site)
+        restored[(item["code"], item["category"])] = item
+    return restored
 
 
 def _terminal_writer_failure_detail(exc, phase, site, failure_class):
@@ -3047,6 +3080,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     series_started = datetime.strptime(series_id, "PAPER-V3-%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
     checked = {}
     followup_retry = {}
+    followup_resume = None
+    followup_resume_turn = False
+    followup_queue = {}
     intake_retry = {}
     intake_cycles_since_followup = 0
     attempted = set()
@@ -3227,6 +3263,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             # A bounded, actively refreshed retry wait is not core health.
             **({"recovery_retry_at_utc": wait.isoformat()} if wait is not None else {}),
             **({"work_progress": dict(work_progress)} if work_progress else {}),
+            **({"followup_queue": dict(followup_queue)} if followup_queue else {}),
             **({"failure_site": failure_site} if failure_site is not None else {}),
             **({"failure_detail": failure_detail} if failure_detail is not None else {}),
             "kind": "V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1", "status": status,
@@ -3350,8 +3387,11 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         now = time.monotonic()
         failures = min(retry.get(cid, (0, 0))[1]+1, 5)
         retry[cid] = (now + (600 if intake else min(3600, 300 * 2**(failures-1))), failures)
-        note_maintenance("SCANNER_CANDIDATE_DEFERRED" if intake else "FOLLOWUP_CANDIDATE_DEFERRED",
-                         _writer_exception_identity(exc)[0])
+        code, site = _writer_exception_identity(exc)
+        note_maintenance("SCANNER_CANDIDATE_DEFERRED" if intake else "FOLLOWUP_CANDIDATE_DEFERRED", code)
+        if site:
+            row = maintenance_events[("SCANNER_CANDIDATE_DEFERRED" if intake else "FOLLOWUP_CANDIDATE_DEFERRED", code)]
+            row["failure_site"] = site
         return original
 
     def publish_position_projection(sweep):
@@ -3378,14 +3418,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         if unbounded:
             try:
                 previous = _bounded_release_json(heartbeat)
-                if (previous.get("series_id") == series_id
-                        and previous.get("release_repo_sha") == spec["repo_sha"]):
-                    for row in previous.get("maintenance_events", [])[:16]:
-                        if (isinstance(row, dict) and set(row) == {"code", "category", "observations"}
-                                and all(isinstance(row[k], str) and re.fullmatch(r"[A-Z0-9_]{1,100}", row[k])
-                                        for k in ("code", "category"))
-                                and type(row["observations"]) is int and 0 <= row["observations"] <= 1_000_000):
-                            maintenance_events[(row["code"], row["category"])] = dict(row)
+                maintenance_events.update(_restore_maintenance_events(previous, series_id, spec["repo_sha"]))
             except Exception:
                 pass  # Existing diagnostic data is not a startup dependency.
         bootstrap_attempt = 0
@@ -3548,11 +3581,18 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         pending = active_followup_candidates(
                             inventory, series_id, params["model_reservations"],
                             _originalhost_wall_clock_utc().isoformat())
-                    except Exception:
+                        followup_queue.update(status="SELECTED", sampled_at_utc=_originalhost_wall_clock_utc().isoformat(),
+                                              research_pending_candidates=len(inventory["research_pending"]),
+                                              active_candidates=len(pending))
+                    except Exception as exc:
                         pending = set()
+                        followup_queue.update(status="SELECTION_UNAVAILABLE", sampled_at_utc=_originalhost_wall_clock_utc().isoformat(),
+                                              research_pending_candidates=None,active_candidates=None)
+                        note_maintenance("FOLLOWUP_SELECTION_UNAVAILABLE",_writer_exception_identity(exc)[0])
                         followup_selection_failed = True
                     now_monotonic = time.monotonic()
                     followup_retry = {cid: value for cid, value in followup_retry.items() if cid in pending}
+                    if followup_resume not in pending:followup_resume = None
                     intake_retry = {cid: value for cid, value in intake_retry.items() if value[0] > now_monotonic}
                     run_retention = (unbounded and bool(sources)
                         and now_monotonic >= original_retention_status["next_due_monotonic"])
@@ -3739,11 +3779,19 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     if prepared is not None:
                         intake_cycles_since_followup += 1
                     eligible_pending = {cid for cid in pending if followup_retry.get(cid, (0, 0))[0] <= time.monotonic()}
+                    followup_queue["eligible_candidates"] = len(eligible_pending) if not followup_selection_failed else None
                     followup_dispatched = bool((not unbounded or prepared is None or
                                                 intake_cycles_since_followup >= 3) and eligible_pending and protection_ok and not optional_deferred
                                                and not stop_requested())
                     if followup_dispatched:
-                        cid = min(eligible_pending, key=lambda item: (checked.get(item, 0), item))
+                        # Alternate a bounded saved-prefix continuation with normal
+                        # rotation. A slow candidate cannot monopolize followup.
+                        if followup_resume_turn and followup_resume in eligible_pending:
+                            cid = followup_resume
+                            followup_resume_turn = False
+                        else:
+                            cid = min(eligible_pending, key=lambda item: (checked.get(item, 0), item))
+                            followup_resume_turn = True
                         checked[cid] = time.monotonic()
                         try:
                             path = _scanner_candidate_capture(capture_dir, series_id, cid)
@@ -3771,7 +3819,20 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             followup = None
                             ack_required_after_phase = False
                         else:
-                            followup_retry.pop(cid, None)
+                            if followup.get("capture_resume_pending") is True:
+                                if followup_resume is None:followup_resume = cid
+                                followup_retry.pop(cid, None)
+                            elif followup["status"] in ("FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE", "FOLLOWUP_RECENT_CAPTURE_CAPACITY_DEFERRED"):
+                                failures = min(followup_retry.get(cid, (0, 0))[1]+1, 5)
+                                followup_retry[cid] = (time.monotonic()+min(3600,300*2**(failures-1)), failures)
+                                if followup_resume == cid:followup_resume = None
+                            else:
+                                followup_retry.pop(cid, None)
+                                if followup_resume == cid:followup_resume = None
+                            completed_horizons = sum(value == "IMMUTABLE_NEW_RECEIPT" for value in (followup.get("horizons") or {}).values())
+                            if completed_horizons:
+                                followup_queue["new_local_final_horizons"] = followup_queue.get("new_local_final_horizons",0)+completed_horizons
+                                followup_queue["last_local_final_at_utc"] = _originalhost_wall_clock_utc().isoformat()
                             ack_required_after_phase = True
                         status = str(followup.get("status", "")) if followup is not None else "FOLLOWUP_CANDIDATE_DEFERRED"
                         deferred = status == (

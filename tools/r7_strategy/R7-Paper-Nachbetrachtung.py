@@ -24,6 +24,7 @@ _ORIGINAL_PART_CACHE = {}
 _ORIGINAL_PART_CACHE_BYTES = 0
 _ORIGINAL_PART_CACHE_LIMIT = 128 * 1024 * 1024
 _RESTORE_VERIFIED_MANIFESTS = set()
+_AFTERCARE_RESULT_CACHE = None
 _ORIGINAL_ARCHIVE_CACHE_LOCK = threading.RLock()
 _background_checkpoint = lambda: None
 
@@ -73,8 +74,7 @@ def evaluate_native_aftercare(native, trial, runtime_identity, journal, ack_file
         raise ValueError("Trial does not match the deployed source identity")
     series = runtime_identity["series_id"]
     ack = ack_file.read_bytes()
-    active_ack = ack
-    current_ack_value = json.loads(ack)
+    current_ack_value = _ack_checkpoint(ack)
     if current_ack_value["series_id"] != series:
         raise ValueError("ACK series mismatch")
     initial_files = sorted(journal.glob("*.json"))
@@ -83,6 +83,7 @@ def evaluate_native_aftercare(native, trial, runtime_identity, journal, ack_file
         counts = {"journal": 0, "capture_dir": 0, "quotes": 0}
         archived = {}
         archived_ack = set()
+        local_digests = {}
         with zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED) as z:
             if original_inventory is not None:
                 inventories = ([original_inventory] if Path(original_inventory).is_file() else
@@ -119,6 +120,7 @@ def evaluate_native_aftercare(native, trial, runtime_identity, journal, ack_file
             for path in initial_files:
                 _background_checkpoint()
                 raw = path.read_bytes()
+                local_digests[path] = _original_digest(raw)
                 if json.loads(raw)["series_id"] == series:
                     name = "journal/" + path.name
                     if name in archived:
@@ -127,8 +129,8 @@ def evaluate_native_aftercare(native, trial, runtime_identity, journal, ack_file
                         continue
                     z.writestr(name, raw)
                     counts["journal"] += 1
-            if ack_file.read_bytes() != active_ack or sorted(journal.glob("*.json")) != initial_files:
-                raise RuntimeError("Journal or ACK changed during aftercare read")
+            _verify_immutable_prefix(local_digests)
+            _verify_ack_progress(current_ack_value, ack_file.read_bytes())
             ack_value = json.loads(ack)
             if (ack_value.get("series_id") != series or ack_value.get("revision") != current_ack_value.get("revision")
                     or not isinstance(ack_value.get("acked"), list)):
@@ -288,7 +290,8 @@ def _original_files(journal, ack_file, capture):
     for group, directory in (("journal", journal), ("capture_dir", capture)):
         if not directory.is_dir() or directory.is_symlink():
             raise ValueError(f"Invalid original directory: {group}")
-        files.update((f"{group}/{path.name}", path) for path in sorted(directory.iterdir()))
+        files.update((f"{group}/{path.name}", path) for path in sorted(directory.iterdir())
+                     if not (path.name.startswith(".v3-original-") and path.name.endswith(".tmp")))
     if any(path.is_symlink() or not path.is_file() for path in files.values()):
         raise ValueError("Regular original files required")
     return files
@@ -296,6 +299,36 @@ def _original_files(journal, ack_file, capture):
 
 def _original_digest(raw):
     return hashlib.sha256(raw).hexdigest()
+
+
+def _ack_checkpoint(raw):
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError("Invalid ACK checkpoint")
+    ids = value.get("acked")
+    if (not isinstance(value.get("series_id"), str) or not isinstance(value.get("revision"), str)
+            or not isinstance(ids, list) or any(not isinstance(i, str) or len(i) != 64
+                or any(c not in "0123456789abcdef" for c in i) for i in ids)
+            or len(ids) != len(set(ids))):
+        raise ValueError("Invalid ACK checkpoint")
+    return value
+
+
+def _verify_ack_progress(previous, current_raw):
+    current = _ack_checkpoint(current_raw)
+    if (any(previous.get(key) != current.get(key) for key in ("schema", "series_id", "revision"))
+            or not set(previous["acked"]) <= set(current["acked"])):
+        raise ValueError("ACK checkpoint identity or monotone progress changed")
+    return current
+
+
+def _verify_immutable_prefix(digests):
+    # Only files selected at the checkpoint must be unchanged. New immutable
+    # originals are a subsequent generation, never a veto on the chosen one.
+    for path, digest in digests.items():
+        _background_checkpoint()
+        if path.is_symlink() or not path.is_file() or _original_digest(path.read_bytes()) != digest:
+            raise ValueError("Selected immutable original changed during checkpoint")
 
 
 def _original_partition(output, entries):
@@ -316,6 +349,8 @@ def _original_partition(output, entries):
 
 def archive_original_inventory(journal, ack_file, capture, output):
     """Append only new immutable originals to the existing partitioned Mistral inventory."""
+    active_ack = ack_file.read_bytes()
+    current_ack = _ack_checkpoint(active_ack)
     files = _original_files(journal, ack_file, capture)
     target = output.resolve(strict=True)
     if not target.is_dir() or any(target == p or p in target.parents or target in p.parents
@@ -323,7 +358,6 @@ def archive_original_inventory(journal, ack_file, capture, output):
         raise ValueError("Separate archive directory required")
     prior = {}
     prior_ack_digests = set()
-    current_ack = json.loads(files["ack.json"].read_bytes())
     manifests = sorted(target.glob("R7-Originalbestand-*.json"))
     for existing in manifests:
         for name, raw in verified_original_inventory(existing):
@@ -347,11 +381,16 @@ def archive_original_inventory(journal, ack_file, capture, output):
             prior[name] = digest
     parts, entries, size = [], {}, 0
     new_originals = False
+    selected_digests = {}
     limit = 16 * 1024 * 1024
     for name, path in files.items():
         _background_checkpoint()
-        with path.open("rb") as handle:
-            raw = handle.read(limit + 1)
+        if name == "ack.json":
+            raw = active_ack
+        else:
+            with path.open("rb") as handle:
+                raw = handle.read(limit + 1)
+            selected_digests[path] = _original_digest(raw)
         if len(raw) > limit:
             raise ValueError(f"Original exceeds archive member limit: {name}")
         if name != "ack.json" and name in prior:
@@ -365,17 +404,14 @@ def archive_original_inventory(journal, ack_file, capture, output):
             entries, size = {}, 0
         entries[name] = raw
         size += len(raw)
-    if entries:
-        parts.append(_original_partition(target, entries))
-    if _original_files(journal, ack_file, capture) != files or any(
-        _original_digest(files[name].read_bytes()) != digest
-        for part in parts for name, digest in part["files"].items()
-    ):
-        raise RuntimeError("Original inventory changed while archiving")
-    if not new_originals and _original_digest(files["ack.json"].read_bytes()) in prior_ack_digests:
+    _verify_immutable_prefix(selected_digests)
+    _verify_ack_progress(current_ack, ack_file.read_bytes())
+    if not new_originals and _original_digest(active_ack) in prior_ack_digests:
         if not manifests:
             raise ValueError("Original inventory has no verifiable ACK checkpoint")
         return manifests[-1]
+    if entries:
+        parts.append(_original_partition(target, entries))
     manifest = components("R7-Paper-Beobachtung.py")["encode"]({
         "kind": "R7_ORIGINALBESTAND_V1", "parts": parts,
     })
@@ -544,7 +580,7 @@ def retention_window_for_inventory(journal, capture, native):
 
 
 def maintain_original_inventory(native, journal, ack_file, capture, archive_dir, *,
-                                now=None, retention_days=365):
+                                now=None, retention_days=365, retirement_guard=None):
     """Checkpoint to the existing Mistral store, prove readback, then retire old closed originals."""
     if type(retention_days) is not int or retention_days < 90:
         raise ValueError("Paper original retention must be at least 90 days")
@@ -558,12 +594,39 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
                                                 defer_cache_miss=True)
     if has_prior_archive:
         native.prepare_original_inventory_archive(archive_dir, checkpoint=_background_checkpoint)
-    before = native.position_inventory(journal, series_id, ack_file, checkpoint=_background_checkpoint)
+    retirement_ack = _ack_checkpoint(ack_file.read_bytes())
+    retirement_paths = _original_files(journal, ack_file, capture)
     manifest = archive_original_inventory(journal, ack_file, capture, archive_dir)
     # Only new immutable parts are fetched after a checkpoint; verified old
     # partitions are reused by the native per-part and snapshot caches.
     native.configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
     native.prepare_original_inventory_archive(archive_dir, checkpoint=_background_checkpoint)
+    # A verified checkpoint is durable even if the writer has appended since
+    # the retirement snapshot. Do not compare two different live generations
+    # or delete/rewrite across them. Verify the isolated delta first.
+    def retirement_advanced():
+        current = _original_files(journal, ack_file, capture)
+        ack_now = _verify_ack_progress(retirement_ack, ack_file.read_bytes())
+        if not retirement_paths.keys() <= current.keys():
+            raise ValueError("Selected original disappeared during retention")
+        return current.keys() != retirement_paths.keys() or ack_now != retirement_ack
+
+    def deferred_retirement():
+        with tempfile.TemporaryDirectory(prefix="r7-retention-delta-") as temp:
+            restored = Path(temp) / "restored"
+            restore_original_inventory(manifest, restored)
+            recovered = _original_files(restored / "journal", restored / "ack.json", restored / "capture_dir")
+            if any(name not in recovered or recovered[name].read_bytes() != data
+                   for name, data in verified_original_inventory(manifest)):
+                raise RuntimeError("retention delta restore differs from archived originals")
+        return {"status": "VERIFIED_CHECKPOINT_RETIREMENT_DEFERRED", "manifest": str(manifest),
+                "retired_files": 0, "retirement_deferred": True, "retention_days": retention_days}
+
+    if retirement_advanced():
+        return deferred_retirement()
+    before = native.position_inventory(journal, series_id, ack_file, checkpoint=_background_checkpoint)
+    if retirement_advanced():
+        return deferred_retirement()
     # Complete isolated restore is the release condition for local retirement.
     try:
         original = _original_files(journal, ack_file, capture)
@@ -580,11 +643,19 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
         full_restore = not verified_before or not (manifest_names - {item.name for item in new_manifests}) <= verified_before
         restore_targets = [archive_dir] if full_restore else new_manifests
         archive_acks = set()
+        archived_digests = {}
         for name, data in verified_original_inventory(archive_dir):
+            digest = _original_digest(data)
             if name == "ack.json":
-                archive_acks.add(_original_digest(data))
-            elif original.get(name) is not None and original[name].read_bytes() != data:
-                raise RuntimeError("active original differs from verified archive")
+                archive_acks.add(digest)
+            else:
+                if name in archived_digests and archived_digests[name] != digest:
+                    raise RuntimeError("conflicting verified archive originals")
+                archived_digests[name] = digest
+                if original.get(name) is not None and original[name].read_bytes() != data:
+                    raise RuntimeError("active original differs from verified archive")
+        if retirement_advanced():
+            return deferred_retirement()
         if _original_digest(original["ack.json"].read_bytes()) not in archive_acks:
             raise RuntimeError("active ACK checkpoint missing from verified archive")
         for target in restore_targets:
@@ -593,9 +664,17 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
                 restore_original_inventory(target, restored)
                 recovered = _original_files(restored / "journal", restored / "ack.json", restored / "capture_dir")
                 if full_restore:
-                    if (original.keys() != recovered.keys()
-                            or any(original[name].read_bytes() != recovered[name].read_bytes() for name in original)):
+                    if retirement_advanced():
+                        return deferred_retirement()
+                    # A cold restart after any subset of local retirement may
+                    # restore MORE originals and ACKs than remain locally. Every
+                    # surviving original must match and every active ACK must
+                    # be in the restored, independently verified union.
+                    if (not original.keys() <= recovered.keys()
+                            or any(original[name].read_bytes() != recovered[name].read_bytes()
+                                   for name in original if name != "ack.json")):
                         raise RuntimeError("retention restore differs from active originals")
+                    _verify_ack_progress(retirement_ack, recovered["ack.json"].read_bytes())
                     native.configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
                     if native.position_inventory(restored / "journal", series_id, restored / "ack.json", checkpoint=_background_checkpoint) != before:
                         raise RuntimeError("retention restore changes position inventory")
@@ -613,6 +692,8 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
         raise
     native.configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
     archived_view = native.position_inventory(journal, series_id, ack_file, checkpoint=_background_checkpoint)
+    if retirement_advanced():
+        return deferred_retirement()
     if archived_view != before:
         raise RuntimeError("verified Mistral archive changes active position inventory")
 
@@ -623,50 +704,96 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
         ids = {native.event_id(row) for row in rows}
         last = max(native.clock(row["known_at_utc"]) for row in rows)
         if (candidate_id not in before["positions"]
+                and candidate_id not in before["conflicts"]
                 and candidate_id not in before["research_pending"]
                 and ids <= before["acked"] and last < cutoff):
             removable_candidates.add(candidate_id)
-    archived_digests = {name: _original_digest(data) for name, data in verified_original_inventory(archive_dir)
-                      if name != "ack.json"}
-    retired = 0
-    retired_journal = 0
-    for path in sorted(journal.glob("*.json")):
-        raw = path.read_bytes()
-        row = json.loads(raw)
-        if row.get("candidate_id") in removable_candidates:
-            if archived_digests.get("journal/" + path.name) != _original_digest(raw):
+    # Prepare the destructive subset outside the owner lock. Native retirement
+    # uses small batches, while offline isolated restore retains its full check.
+    removals = []
+    batch_limit = 128 if retirement_guard is not None else float("inf")
+    # Retire a closed candidate's fill FIRST. If power/IO fails mid-batch
+    # and Mistral is temporarily absent, remaining exit/stop receipts without
+    # a fill are quarantined, never misread as a new open position. Every
+    # selected receipt was already verified in the complete archive.
+    for cid in sorted(removable_candidates):
+        rows = sorted(before["by"][cid], key=lambda row: (row["phase"] != "PAPER_FILL", native.event_id(row)))
+        for row in rows:
+            _background_checkpoint()
+            rid = native.event_id(row)
+            name = "journal/" + rid + ".json"
+            if name not in retirement_paths:
+                continue
+            path = retirement_paths[name]
+            digest = archived_digests.get(name)
+            if digest is None or _original_digest(path.read_bytes()) != digest:
                 raise RuntimeError("journal original not present byte-for-byte in verified archive")
+            removals.append((path, digest, rid))
+            if len(removals) >= batch_limit:
+                break
+        if len(removals) >= batch_limit:
+            break
+    if len(removals) < batch_limit:
+        for path in sorted(capture.glob("*.json")):
+            _background_checkpoint()
+            raw = path.read_bytes()
+            digest = _original_digest(raw)
+            if digest != path.stem:
+                raise ValueError("capture original digest mismatch during retirement")
+            item = json.loads(raw)
+            captured = components("R7-Paper-Beobachtung.py")["instant"](item["captured_at_utc"])
+            if captured < cutoff:
+                if archived_digests.get("capture_dir/" + path.name) != digest:
+                    raise RuntimeError("capture original not present byte-for-byte in verified archive")
+                removals.append((path, digest, None))
+                if len(removals) >= batch_limit:
+                    break
+    from contextlib import ExitStack
+    retired = 0
+    retired_ids = set()
+    with ExitStack() as guard:
+        if removals and retirement_guard is not None:
+            try:
+                guard.enter_context(retirement_guard())
+            except ValueError as exc:
+                if str(exc) != "ANOTHER_CANARY_OWNER_RUNNING_FAIL_CLOSED":
+                    raise
+                return deferred_retirement()
+        # No concurrent phase may mutate the native journal or ACK while
+        # applying the verified subset. No expensive restore under this lock.
+        ack = _verify_ack_progress(retirement_ack, ack_file.read_bytes())
+        expected_journal = {name for name in retirement_paths if name.startswith("journal/") and name.endswith(".json")}
+        live_journal = {"journal/"+path.name for path in journal.glob("*.json")}
+        if ack != retirement_ack or live_journal != expected_journal:
+            # Release the native lock before the optional restore.
+            guard.close()
+            return deferred_retirement()
+        for path, digest, receipt_id in removals:
+            if path.is_symlink() or _original_digest(path.read_bytes()) != digest:
+                raise ValueError("selected original changed before retirement")
+        for path, digest, receipt_id in removals:
             path.unlink()
             retired += 1
-            retired_journal += 1
-    for path in sorted(capture.glob("*.json")):
-        raw = path.read_bytes()
-        if hashlib.sha256(raw).hexdigest() != path.stem:
-            raise ValueError("capture original digest mismatch during retirement")
-        item = json.loads(raw)
-        captured = components("R7-Paper-Beobachtung.py")["instant"](item["captured_at_utc"])
-        if captured < cutoff:
-            if archived_digests.get("capture_dir/" + path.name) != _original_digest(raw):
-                raise RuntimeError("capture original not present byte-for-byte in verified archive")
-            path.unlink()
-            retired += 1
-    # Keep only ACKs needed to skip the still-active local journal. Older ACKs
-    # remain recoverable from the verified Mistral checkpoints above.
-    ack = json.loads(ack_file.read_bytes())
-    # An archive checkpoint or capture-only retirement must not rewrite the
-    # live ACK at all. The original verified checkpoint remains unchanged.
-    if retired_journal:
-        active_ids = set()
-        for path in journal.glob("*.json"):
-            row = json.loads(path.read_bytes())
-            active_ids.add(native.event_id(row))
-        ack["acked"] = sorted(set(ack["acked"]) & active_ids)
-        publish_report(ack_file, components("R7-Paper-Beobachtung.py")["encode"](ack))
+            if receipt_id is not None:
+                retired_ids.add(receipt_id)
+        if retired_ids:
+            ack["acked"] = sorted(set(ack["acked"]) - retired_ids)
+            publish_report(ack_file, components("R7-Paper-Beobachtung.py")["encode"](ack))
+    # The complete verified archive remains the authority for retired IDs.
+    # An advancing native writer is not a failed retirement equivalence;
+    # the isolated restore and exact locked byte/ACK commit prove the subset.
     final = native.position_inventory(journal, series_id, ack_file, checkpoint=_background_checkpoint)
-    if final != before:
+    if retirement_guard is None and final != before:
         raise RuntimeError("local retirement changed the archive-backed position inventory")
+    if retirement_guard is not None:
+        retired_names = {"journal/" + path.name for path, _, rid in removals if rid is not None}
+        live_names = {"journal/" + path.name for path in journal.glob("*.json")}
+        if (_ack_checkpoint(ack_file.read_bytes()) == ack and live_names == expected_journal-retired_names
+                and final != before):
+            raise RuntimeError("local retirement changed the archive-backed position inventory")
     return {"status": "VERIFIED_ORIGINALS_RETIRED", "manifest": str(manifest),
-            "retired_files": retired, "active_journal_files": len(list(journal.glob("*.json"))),
+            "retired_files": retired, "retirement_deferred": len(removals) >= batch_limit,
+            "active_journal_files": len(list(journal.glob("*.json"))),
             "active_ack_ids": len(ack["acked"]), "archive_manifest_count": len(manifests),
             "active_capture_files": len(list(capture.glob("*.json"))),
             "retention_days": retention_days}
@@ -822,6 +949,7 @@ def actual_case_economics(native, adapter, rows, acked, quotes):
 
 
 def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, output, horizon_minutes, *, latest_only=False):
+    global _AFTERCARE_RESULT_CACHE
     adapter = components("R7-Paper-Beobachtung.py")
     api = components("R7-Originaldaten-Vergleich-v2.py")
     replay = components("R7-Paper-Wirtschaftsreplay.py")
@@ -850,6 +978,44 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
         else:
             tape = adapter["quote_tape"](observation_dir,series)
         tapes = tape["candidates"]
+        journal_digest = api["fingerprint"]({cid:sorted(rows) for cid,rows in grouped.items()})
+        quote_digest = api["fingerprint"](tapes)
+        retained_cases = sorted(p.name for p in output.glob("R7-Wirkungsfall-*.json")) if latest_only else []
+        result_key = None
+        if latest_only:
+            # Compute from ALREADY byte-verified folded inputs. Repeated
+            # snapshots with identical actual evidence do not require six
+            # economic replays. No cached report can substitute for verification.
+            bar_digests = {}
+            for pair,index in sorted(bars.items()):
+                digest = hashlib.sha256()
+                for n,(at,(captured,bar)) in enumerate(sorted(index.items())):
+                    if n % 128 == 0:
+                        _background_checkpoint()
+                    digest.update(json.dumps([at.isoformat(),captured.isoformat(),bar],sort_keys=True,
+                        separators=(",",":"),allow_nan=False).encode("utf-8"))
+                    digest.update(b"\n")
+                bar_digests[pair] = digest.hexdigest()
+            result_key = api["fingerprint"]({"trial":trial,"runtime":manifest["runtime"],
+                "horizon":horizon_minutes,"journal":journal_digest,"ack":manifest["original_sha256"]["ack"],
+                "quotes":quote_digest,"bars":bar_digests,"conflicts":manifest["conflicting_original_candles"],
+                "missing":missing_retained_quotes,"retained":retained_cases})
+            path = output/"R7-Wirkung-aktuell.json"
+            cached = _AFTERCARE_RESULT_CACHE
+            if cached is not None and cached[:2] == (str(path.resolve()),result_key) and path.is_file() and not path.is_symlink():
+                raw = path.read_bytes()
+                if _original_digest(raw) == cached[2]:
+                    result = json.loads(raw)
+                    if result["verified_supplemental_snapshots"] != manifest["byte_verified_supplemental_snapshots"]:
+                        result["verified_supplemental_snapshots"] = manifest["byte_verified_supplemental_snapshots"]
+                        raw = adapter["encode"](result)
+                        publish_report(path,raw)
+                    retention = trial.get("observation_retention")
+                    if retention and observation_dir.resolve() == snapshot_dir.resolve():
+                        retain_completed_quotes(adapter,augmented,grouped,acked,result["observations"],output,snapshot_dir,
+                            series,retention,datetime.now(timezone.utc),result["horizon_results"],result["actual_case_economics"])
+                    _AFTERCARE_RESULT_CACHE = (str(path.resolve()),result_key,_original_digest(raw))
+                    return path
         def compare(horizon):
             _background_checkpoint()
             matched = replay["observations"](native,api,grouped,bars,acked,tapes,trial,timedelta(minutes=horizon), candle_conflicts=conflicts)
@@ -862,9 +1028,9 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
         result = {"kind":"R7_PAPER_AFTERCARE_ECONOMICS_V1","series_id":series,
                   "native_git_blob":trial["native_position_module_git_blob"],
                   "source_commit":trial["source_commit"],
-                  "journal_evidence_sha256":api["fingerprint"]({cid:sorted(rows) for cid,rows in grouped.items()}),
+                  "journal_evidence_sha256":journal_digest,
                   "ack_evidence_sha256":manifest["original_sha256"]["ack"],
-                  "decision_quotes_sha256":api["fingerprint"](tapes),
+                  "decision_quotes_sha256":quote_digest,
                   "verified_supplemental_snapshots":manifest["byte_verified_supplemental_snapshots"],
                   "conflicting_original_candles":manifest["conflicting_original_candles"],
                    "retained_quote_evidence": {"status": "INCOMPLETE" if missing_retained_quotes else "VERIFIED",
@@ -879,7 +1045,7 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
             result["original_case_events"] = {}
             result["actual_case_economics"] = {}
             result["candidate_price_windows"] = {}
-            result["retained_original_cases"] = sorted(p.name for p in output.glob("R7-Wirkungsfall-*.json"))
+            result["retained_original_cases"] = retained_cases
             for cid,rows in sorted(grouped.items()):
                 _background_checkpoint()
                 events = []
@@ -911,6 +1077,8 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
         if latest_only and retention and observation_dir.resolve() == snapshot_dir.resolve():
             retain_completed_quotes(adapter,augmented,grouped,acked,matched,output,snapshot_dir,
                                     series,retention,datetime.now(timezone.utc),horizon_results,result["actual_case_economics"])
+        if latest_only:
+            _AFTERCARE_RESULT_CACHE = (str(path.resolve()),result_key,_original_digest(raw))
         return path
 
 

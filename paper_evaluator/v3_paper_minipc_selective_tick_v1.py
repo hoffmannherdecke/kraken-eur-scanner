@@ -22,7 +22,7 @@ from paper_evaluator.v3_paper_minipc_one_candidate_v1 import (
 )
 from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence
 from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import (
-    capture_public_1m,assemble,early_path_coverage,PublicOHLCDeferred,CaptureReadBudgetExceeded,
+    capture_public_1m,assemble,early_path_coverage,PublicOHLCDeferred,CaptureReadBudgetExceeded,CaptureAssemblyPending,
 )
 from paper_evaluator.v3_paper_minipc_followup_v1 import record_horizon
 from paper_evaluator.v3_paper_missed_opportunity_followup_v1 import followup_no_buy
@@ -200,6 +200,7 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
     if not origin or origin["pair"]!=pair or clock(origin["event_time_utc"])!=source_time:
         raise ValueError("candidate not previously journaled at true original PIT clock")
     results={"kind":"V3_PAPER_EXISTING_SUPERVISOR_SELECTIVE_TICK_V1",
+             "status":"FOLLOWUP_CYCLE_COMPLETE",
              "series_id":series_id,"candidate_id":cid,"pair":pair,
              "paper_only":True,"model_called":False,"model_attempts":0,
              "orders":False,"real_money_actions":False,
@@ -216,13 +217,23 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
         results["prospective_1m_bars"]=0
         results["horizons"]={}
         return results
-    # The existing Kraken rate-limited client is called ONCE for this
-    # tracked candidate, not a second scanner of all 500+ assets.
-    snapshot=capture(pair=pair,altname=altname,outdir=capture_dir)
-    if snapshot.get("status")!="CLOSED_KRAKEN_1M_SNAPSHOT_SAVED":
-        raise ValueError("no actual Kraken source capture acknowledgement")
-    results["source_capture"]=snapshot["status"]
-    results["source_closed_1m_count"]=snapshot["count"]
+    fills=[r for r in rows if r["phase"]=="PAPER_FILL" and
+           r["result"]=="PAPER_FILLED"]
+    if len(fills)>1:
+        raise ValueError("multiple independent Paper fills on one child episode")
+    buys=len(fills)==1
+    horizon_start=clock(fills[0]["known_at_utc"]) if buys else source_time
+    # Mature historical horizons can only use witnessed originals. A new
+    # public request cannot repair an expired original capture window.
+    if clock(clock_now()) >= horizon_start+timedelta(hours=73,minutes=1):
+        results["source_capture"]="SKIPPED_HISTORICAL_ORIGINAL_ONLY"
+        results["source_closed_1m_count"]=0
+    else:
+        snapshot=capture(pair=pair,altname=altname,outdir=capture_dir)
+        if snapshot.get("status")!="CLOSED_KRAKEN_1M_SNAPSHOT_SAVED":
+            raise ValueError("no actual Kraken source capture acknowledgement")
+        results["source_capture"]=snapshot["status"]
+        results["source_closed_1m_count"]=snapshot["count"]
     watch=next((r for r in rows if r["phase"]=="WAIT_WATCH" and r["result"]=="WAIT"),None)
     p4=next((r for r in rows if r["phase"]=="P4_VALIDATION"),None)
     reentry_coin=None
@@ -289,24 +300,22 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
     # Build verified archive ONCE for both original lifecycle and the later
     # P1 structural base. A new bar cannot be inferred from a late download.
     # Never mature a child position 6h after the original scanner clock.
-    fills=[r for r in rows if r["phase"]=="PAPER_FILL" and
-           r["result"]=="PAPER_FILLED"]
-    if len(fills)>1:
-        raise ValueError("multiple independent Paper fills on one child episode")
-    buys=len(fills)==1
-    horizon_start=clock(fills[0]["known_at_utc"]) if buys else source_time
     # Existing six/24/72h evidence ends at the last whole prospective
     # minute. Later originals remain available to offline research, but
     # cannot affect these immutable horizons.
     horizon_base = horizon_start.replace(second=0, microsecond=0)
     if horizon_base < horizon_start:
         horizon_base += timedelta(minutes=1)
-    horizon_end = horizon_base + timedelta(hours=72)
+    due_hours = [hrs for hrs in (6,24,72)
+                 if f"FOLLOWUP_{hrs}H" not in finals and clock(clock_now()) >= horizon_start+timedelta(hours=hrs)]
+    # Mature work need not scan beyond the largest actually due horizon.
+    # Live WAIT/reentry already has its original capture and early coverage.
+    horizon_end = horizon_base + timedelta(hours=max(due_hours, default=72))
     assembly_deadline=time.monotonic()+10.0
     capture_path=assemble(snapshots=capture_dir,pair=pair,
         entry_at_utc=origin["event_time_utc"],observed_at_utc=clock_now(),
         max_live_capture_lag_minutes=15,deadline=assembly_deadline,
-        last_bar_before_utc=horizon_end.isoformat())
+        last_bar_before_utc=horizon_end.isoformat(),quarantine_conflicts=True)
     # Existing original MODEL_RESPONSE is authoritative for setup lane.
     # Neither caller-created candidate.setup_lane nor keyword reason codes
     # are acceptable evidence that the original model decided EXTENDED.
@@ -315,7 +324,8 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
     is_extended=bool(original_model and
         original_model["data"].get("raw_setup_lane")=="EXTENDED")
     age=(clock(clock_now())-source_time).total_seconds()
-    if (p4 and p4["result"] in ("WAIT","REJECT") and is_extended
+    if (not capture_path["source_snapshots_with_conflicts"]
+            and p4 and p4["result"] in ("WAIT","REJECT") and is_extended
             and candidate.get("entry_origin","SCANNER")=="SCANNER"
             and original_model is not None
             and 0<=age<=MAX_ORIGINAL_TO_LATER_REVIEW_SECONDS):
@@ -339,7 +349,8 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
     # tick: same witnessed 1m archive, same closed Kraken PIT, one ticker,
     # same clock and original model lane. Never mint a new candidate, model
     # approval, Paper fill or new scheduler from research eligibility.
-    if (p4 and p4["result"] in ("WAIT","REJECT")
+    if (not capture_path["source_snapshots_with_conflicts"]
+            and p4 and p4["result"] in ("WAIT","REJECT")
             and original_model is not None
             and original_model["data"].get("raw_setup_lane")=="CONTINUITY"
             and candidate.get("entry_origin","SCANNER")=="SCANNER"
@@ -479,7 +490,7 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
         observed_at_utc=capture_path["captured_at_utc"])
     results["horizons"]={}
     for hrs in (6,24,72):
-        if now<horizon_start+timedelta(hours=hrs):
+        if f"FOLLOWUP_{hrs}H" in finals or now<horizon_start+timedelta(hours=hrs):
             continue
         if buys:
             a=record_horizon(journal=journal,series_id=series_id,
@@ -1345,8 +1356,9 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
                 capture_dir=capture_dir,clock_now=clock_now,capture=effective_capture,
                 fetch=fetch,ticker=ticker,
                 _released_tick_capability=_RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK)
-        except (RecentCaptureCapacityExceeded, CaptureReadBudgetExceeded):
+        except (RecentCaptureCapacityExceeded, CaptureReadBudgetExceeded) as exc:
             return {"status":"FOLLOWUP_RECENT_CAPTURE_CAPACITY_DEFERRED",
+                    "capture_resume_pending":isinstance(exc,CaptureAssemblyPending),
                     "candidate_id":candidate["candidate_id"],"paper_only":True,
                     "orders":False,"real_money_actions":False,"model_http_calls":0}
         except PublicOHLCDeferred:
@@ -1476,7 +1488,7 @@ def _first_enrolled_canary_tick_once_unlocked(*, preflight:dict[str,Any],
                                     capture:Callable,
                                     fetch:Callable=fetch_public_entry_evidence,
                                     ticker:Callable=evaluate.kraken_ticker)->dict[str,Any]:
-    """One existing-owner research intake→witness→observation handoff.
+    """One existing-owner research intakeÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢witnessÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢observation handoff.
 
     This is NOT a new service, scheduler, model executor, writer or V3
     Paper release. The ONLY eligible series is the existing CANARY namespace;

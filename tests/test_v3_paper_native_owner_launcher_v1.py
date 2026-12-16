@@ -14,6 +14,24 @@ from unittest.mock import patch
 from paper_evaluator import v3_paper_minipc_native_launcher_v1 as launcher
 
 
+class MaintenanceRestartTests(unittest.TestCase):
+    def test_restart_keeps_bounded_counters_and_valid_failure_site(self):
+        site={"file":"capture.py","function":"assemble","line":432}
+        record={"series_id":"same","release_repo_sha":"a"*40,"maintenance_events":[
+            {"code":"FOLLOWUP_CANDIDATE_DEFERRED","category":"VALUEERROR","observations":181,"failure_site":site},
+            {"code":"REPORT","category":"OSERROR","observations":7},
+            {"code":"BAD_SITE","category":"VALUEERROR","observations":3,"failure_site":{"file":"../../secret","line":-1}},
+            {"code":"INVALID","category":"INVALID","observations":1000001}]}
+        recovered=launcher._restore_maintenance_events(json.loads(json.dumps(record)),"same","a"*40)
+        self.assertEqual(recovered[("FOLLOWUP_CANDIDATE_DEFERRED","VALUEERROR")]["failure_site"],site)
+        self.assertEqual(recovered[("FOLLOWUP_CANDIDATE_DEFERRED","VALUEERROR")]["observations"],181)
+        self.assertEqual(recovered[("REPORT","OSERROR")]["observations"],7)
+        self.assertNotIn("failure_site",recovered[("BAD_SITE","VALUEERROR")])
+        self.assertNotIn(("INVALID","INVALID"),recovered)
+        self.assertEqual(launcher._restore_maintenance_events(record,"other","a"*40),{})
+        self.assertEqual(launcher._restore_maintenance_events(record,"same","b"*40),{})
+
+
 class OptionalRetentionDispatchTests(unittest.TestCase):
     def test_retention_maintenance_runs_only_in_optional_worker(self):
         tree = ast.parse(Path(launcher.__file__).read_text(encoding="utf-8"))
@@ -2395,7 +2413,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                    economics_status={"status":"UNAVAILABLE","failure_class":"OSError"},
                    original_retention_status={"status":"UNAVAILABLE","next_due_monotonic":600,
                                               "archive_position_cache_limit_bytes":512*1024*1024},
-                   work_progress={}, maintenance_events={}, owner_retry_at=None,
+                   work_progress={}, followup_queue={"status":"SELECTED","active_candidates":100,"eligible_candidates":14}, maintenance_events={}, owner_retry_at=None,
                    _originalhost_wall_clock_utc=lambda: now,
                    _replace_json=lambda path, value: rows.append(value))
         exec(compile(ast.Module(body=[fn], type_ignores=[]), "<actual-heartbeat>", "exec"), env)
@@ -2411,6 +2429,8 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 self.assertFalse(rows[-1]["orders"])
                 self.assertFalse(rows[-1]["real_money_actions"])
         env["publish"]("HEALTHY", "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL")
+        self.assertEqual(rows[-1]["followup_queue"]["active_candidates"],100)
+        self.assertEqual(rows[-1]["followup_queue"]["eligible_candidates"],14)
         self.assertEqual(rows[-1]["operating_level"], 2)
         self.assertEqual(rows[-1]["paper_economics"], env["economics_status"])
         self.assertEqual(rows[-1]["original_inventory_retention"],

@@ -496,6 +496,40 @@ try {
           [string]$h.failure_detail.reported_code -cmatch '^[A-Z0-9_]{1,100}$'){
         $writerDetail+=" cycle_failure="+[string]$h.failure_detail.reported_code
       }
+      if($writerBound -and $unbounded){
+        $coreProgress=$false
+        if($h.PSObject.Properties['authority_verified'] -and $h.authority_verified -eq $true -and
+            $h.PSObject.Properties['work_progress'] -and $null -ne $h.work_progress){
+          $coreProgress=$true
+          foreach($key in @('authorized_cycle_completed_at_utc','ack_cycle_completed_at_utc','position_sweep_completed_at_utc')){
+            $value=$h.work_progress.PSObject.Properties[$key]
+            $completed=[datetimeoffset]::MinValue
+            if(-not $value -or -not [datetimeoffset]::TryParse([string]$value.Value,[ref]$completed) -or
+                $completed.UtcDateTime -gt $stamp -or ([datetime]::UtcNow-$completed.UtcDateTime).TotalSeconds -gt 180){
+              $coreProgress=$false;break
+            }
+          }
+        }
+        $writerDetail+=" core_progress_verified="+$coreProgress
+        $ok=$ok -and $coreProgress
+        if($coreProgress -and $level -eq 3 -and $h.status -ceq 'DEGRADED_SCANNER_INPUT'){
+          # Scanner has its own existing health check; no writer failure is
+          # inferred from that independent source while protection/ACK advance.
+          $writerDetail+=" classification=SCANNER_SOURCE_ONLY"
+          $ok=$true
+        }
+        if($coreProgress -and $level -eq 3 -and $h.status -ceq 'DEGRADED_FOLLOWUP_SOURCE' -and
+            $h.PSObject.Properties['failure_detail'] -and $null -ne $h.failure_detail -and
+            $h.failure_detail.PSObject.Properties['reported_code'] -and
+            [string]$h.failure_detail.reported_code -ceq [string]$h.cycle_status -and
+            [string]$h.cycle_status -cin @('FOLLOWUP_CANDIDATE_DEFERRED','FOLLOWUP_SELECTION_UNAVAILABLE',
+              'FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE','FOLLOWUP_RECENT_CAPTURE_CAPACITY_DEFERRED','POSITION_REPORT_UNAVAILABLE')){
+          # Keep the actual warning, scoped to the optional source, rather than
+          # reporting a healthy core as a failed writer. No release authority.
+          Add-Check "v3_paper_optional_followup" $false ("isolated="+[string]$h.cycle_status) "WARNING"
+          $ok=$true
+        }
+      }
       if($ok){$localV3WriterFault=$false}
       elseif($writerBound -and $level -eq 3){
         if($h.status -ceq "DEGRADED_AUTHORITY_READ"){
