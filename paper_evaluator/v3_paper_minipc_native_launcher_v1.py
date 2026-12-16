@@ -276,7 +276,7 @@ from tools.v3_experimental_paper_technical_gate import (
 )
 from paper_evaluator.v3_paper_minipc_one_candidate_v1 import REVISION
 from paper_evaluator.v3_paper_position_protection_v1 import (
-    position_inventory, active_followup_candidates, configure_original_inventory_archive,
+    position_inventory, active_followup_candidates, due_purchase_followups, configure_original_inventory_archive,
 )
 from paper_evaluator.v3_paper_native_scanner_input_v1 import (prepare_next_scanner_input,
                                                              PUBLIC_READ_RESERVE_SECONDS)
@@ -518,24 +518,25 @@ def dispatch_one_owned_paper_phase(*, phase: str,
 
 
 
+def _select_followup_candidate(eligible, due_purchases, checked, resume, resume_turn, streak):
+    """Bound priority to three purchased turns before another eligible case."""
+    others = eligible - due_purchases
+    selection = (due_purchases if due_purchases and (streak < 3 or not others)
+                 else others or eligible)
+    if resume_turn and resume in selection:
+        cid, resume_turn = resume, False
+    else:
+        cid, resume_turn = min(selection, key=lambda item: (checked.get(item, 0), item)), True
+    return cid, resume_turn, streak + 1 if cid in due_purchases else 0
+
+
 def _historical_aftercare_admissible(report, unbounded_packet):
-    """Historical restart evidence is not live phase authority by itself."""
-    running = {role: report.get(field) for role, field in (
-        ("lifecycle", "old_lifecycle_task_running"),
-        ("cloudsync", "old_cloudsync_task_running"))}
-    if any(type(value) is not bool for value in running.values()):
-        return False
-    if "historical_aftercare_restart" not in report:
-        return all(running.values())
-    diag = report["historical_aftercare_restart"]
-    restarting = ("RESTART_WAIT", "RESTART_EVIDENCE_EXPIRED")
-    isolated = (*restarting, "HEARTBEAT_WAIT")
-    return (unbounded_packet and isinstance(diag, dict)
-            and set(diag) == set(running)
-            and all(value in ("READY", "HISTORICAL_DELAY", *isolated)
-                    for value in diag.values())
-            and any(value in isolated for value in diag.values())
-            and all(running[role] or diag[role] in restarting for role in running))
+    """Keep the legacy finite contract; V3's continuous authority is independent."""
+    if unbounded_packet:
+        return True
+    return ("historical_aftercare_restart" not in report
+            and report.get("old_lifecycle_task_running") is True
+            and report.get("old_cloudsync_task_running") is True)
 
 
 def dispatch_after_native_release_readback(*,
@@ -2120,7 +2121,7 @@ def _owner_http_retry_at(exc, now, attempt=0, *, jitter_seconds=0.0):
 
 
 def _native_guard_retry_at(exc, now, attempt):
-    """Retry only an evidenced incomplete CIM read, never a negative guard."""
+    """An incomplete original inventory permits a fresh read, never an effect."""
     if (type(exc) is not _OriginalhostReadbackHold
             or exc.detail.get("category") != "POWERSHELL_REPORTED_FIXED_CODE"
             or exc.detail.get("reported_code") != "V3_PAPER_ACTUAL_NATIVE_TASK_PROCESS_SOURCE_HOLD"
@@ -2130,9 +2131,10 @@ def _native_guard_retry_at(exc, now, attempt):
     native = getattr(exc, "native_diagnostics", {})
     diag = native.get("native_guard_failure")
     if ("owner_http_failure" in native or not isinstance(diag, dict)
-            or diag.get("inventory_status") != "COMPLETE"
-            or diag.get("failed_checks") != ["PARENT_PROCESS", "SYSTEM_TOKEN"]
-            or diag.get("read_failure") not in ("CIM_TIMEOUT", "CIM_RPC_BUSY")):
+            or not diag.get("failed_checks")
+            or not (diag.get("inventory_status") == "UNREADABLE"
+                    or (diag.get("inventory_status") == "COMPLETE"
+                        and diag.get("read_failure") in ("CIM_TIMEOUT", "CIM_RPC_BUSY", "CIM_OTHER")))):
         return None
     return now + timedelta(seconds=(5, 10, 20, 60, 120)[min(attempt, 4)])
 
@@ -2153,8 +2155,8 @@ def _aftercare_guard_retry_at(exc, now, attempt):
             or guard.get("failed_checks") != ["AFTERCARE_READY"]
             or guard.get("read_failure") is not None
             or not isinstance(diag, dict) or set(diag) != {"lifecycle", "cloudsync"}
-            or not all(v in ("READY", "RESTART_WAIT", "HEARTBEAT_WAIT", "RESTART_EVIDENCE_EXPIRED", "HEARTBEAT_HOLD") for v in diag.values())
-            or not any(v in ("RESTART_WAIT", "HEARTBEAT_WAIT", "RESTART_EVIDENCE_EXPIRED", "HEARTBEAT_HOLD") for v in diag.values())):
+            or not all(v in ("READY", "HISTORICAL_DELAY", "RESTART_WAIT", "HEARTBEAT_WAIT", "RESTART_EVIDENCE_EXPIRED", "HEARTBEAT_HOLD") for v in diag.values())
+            or not any(v in ("HISTORICAL_DELAY", "RESTART_WAIT", "HEARTBEAT_WAIT", "RESTART_EVIDENCE_EXPIRED", "HEARTBEAT_HOLD") for v in diag.values())):
         return None
     return now + timedelta(seconds=(5, 15, 30, 60, 120)[min(attempt, 4)])
 
@@ -3082,6 +3084,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     followup_retry = {}
     followup_resume = None
     followup_resume_turn = False
+    priority_followup_streak = 0
     followup_queue = {}
     intake_retry = {}
     intake_cycles_since_followup = 0
@@ -3786,12 +3789,11 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     if followup_dispatched:
                         # Alternate a bounded saved-prefix continuation with normal
                         # rotation. A slow candidate cannot monopolize followup.
-                        if followup_resume_turn and followup_resume in eligible_pending:
-                            cid = followup_resume
-                            followup_resume_turn = False
-                        else:
-                            cid = min(eligible_pending, key=lambda item: (checked.get(item, 0), item))
-                            followup_resume_turn = True
+                        due_purchases = due_purchase_followups(
+                            inventory, eligible_pending, _originalhost_wall_clock_utc())
+                        cid, followup_resume_turn, priority_followup_streak = _select_followup_candidate(
+                            eligible_pending, due_purchases, checked, followup_resume,
+                            followup_resume_turn, priority_followup_streak)
                         checked[cid] = time.monotonic()
                         try:
                             path = _scanner_candidate_capture(capture_dir, series_id, cid)
@@ -3829,11 +3831,15 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             else:
                                 followup_retry.pop(cid, None)
                                 if followup_resume == cid:followup_resume = None
+                            if followup.get("source_capture") == "FOLLOWUP_FUTURE_CAPTURE_DEFERRED":
+                                note_maintenance("FOLLOWUP_FUTURE_CAPTURE_DEFERRED",
+                                                 followup.get("source_capture_failure_class", "UNKNOWN"))
                             completed_horizons = sum(value == "IMMUTABLE_NEW_RECEIPT" for value in (followup.get("horizons") or {}).values())
                             if completed_horizons:
                                 followup_queue["new_local_final_horizons"] = followup_queue.get("new_local_final_horizons",0)+completed_horizons
                                 followup_queue["last_local_final_at_utc"] = _originalhost_wall_clock_utc().isoformat()
-                            ack_required_after_phase = True
+                            ack_required_after_phase = (ack_required_after_phase or
+                                                        followup.get("new_receipts_observed") is not False)
                         status = str(followup.get("status", "")) if followup is not None else "FOLLOWUP_CANDIDATE_DEFERRED"
                         deferred = status == (
                             "NONCANARY_FOLLOWUP_HOLD_MODEL_NOT_FINAL_NO_AUTOMATIC_SPEND_OR_FOLLOWUP"

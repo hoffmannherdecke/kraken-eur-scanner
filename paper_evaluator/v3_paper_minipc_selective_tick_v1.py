@@ -223,17 +223,29 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
         raise ValueError("multiple independent Paper fills on one child episode")
     buys=len(fills)==1
     horizon_start=clock(fills[0]["known_at_utc"]) if buys else source_time
-    # Mature historical horizons can only use witnessed originals. A new
-    # public request cannot repair an expired original capture window.
-    if clock(clock_now()) >= horizon_start+timedelta(hours=73,minutes=1):
-        results["source_capture"]="SKIPPED_HISTORICAL_ORIGINAL_ONLY"
-        results["source_closed_1m_count"]=0
-    else:
+    horizon_base = horizon_start.replace(second=0, microsecond=0)
+    if horizon_base < horizon_start:
+        horizon_base += timedelta(minutes=1)
+    moment = clock(clock_now())
+    due_hours = [hrs for hrs in (6,24,72)
+                 if f"FOLLOWUP_{hrs}H" not in finals and moment >= horizon_base+timedelta(hours=hrs)]
+    # A new public request cannot repair an expired prospective interval.
+    # Finalize the witnessed historical evidence even if live capture is
+    # currently unavailable. The regular sweep still collects newer bars.
+    history_first = bool(due_hours and moment >=
+                         horizon_base+timedelta(hours=max(due_hours),minutes=16))
+    capture_expired = moment >= horizon_start+timedelta(hours=73,minutes=1)
+    def capture_current():
         snapshot=capture(pair=pair,altname=altname,outdir=capture_dir)
         if snapshot.get("status")!="CLOSED_KRAKEN_1M_SNAPSHOT_SAVED":
             raise ValueError("no actual Kraken source capture acknowledgement")
         results["source_capture"]=snapshot["status"]
         results["source_closed_1m_count"]=snapshot["count"]
+    if capture_expired or history_first:
+        results["source_capture"]="SKIPPED_HISTORICAL_ORIGINAL_ONLY"
+        results["source_closed_1m_count"]=0
+    else:
+        capture_current()
     watch=next((r for r in rows if r["phase"]=="WAIT_WATCH" and r["result"]=="WAIT"),None)
     p4=next((r for r in rows if r["phase"]=="P4_VALIDATION"),None)
     reentry_coin=None
@@ -303,11 +315,13 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
     # Existing six/24/72h evidence ends at the last whole prospective
     # minute. Later originals remain available to offline research, but
     # cannot affect these immutable horizons.
-    horizon_base = horizon_start.replace(second=0, microsecond=0)
-    if horizon_base < horizon_start:
-        horizon_base += timedelta(minutes=1)
-    due_hours = [hrs for hrs in (6,24,72)
-                 if f"FOLLOWUP_{hrs}H" not in finals and clock(clock_now()) >= horizon_start+timedelta(hours=hrs)]
+    # Do not assemble a large future horizon repeatedly after the live
+    # WAIT/review window has expired. The prospective capture above remains.
+    if not due_hours and (clock(clock_now())-source_time).total_seconds() > max(
+            MAX_ORIGINAL_TO_LATER_REVIEW_SECONDS, 3600):
+        results["horizons"] = {}
+        results["historical_assembly"] = "NO_DUE_HORIZON"
+        return results
     # Mature work need not scan beyond the largest actually due horizon.
     # Live WAIT/reentry already has its original capture and early coverage.
     horizon_end = horizon_base + timedelta(hours=max(due_hours, default=72))
@@ -500,6 +514,15 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
             a=followup_no_buy(journal=journal,series_id=series_id,
                               candidate_id=cid,captured_1m=capture_path,hours=hrs)
         results["horizons"][f"{hrs}h"]=a["status"]
+    if history_first and not capture_expired and any(
+            f"FOLLOWUP_{hrs}H" not in finals and hrs not in due_hours for hrs in (6,24,72)):
+        # Future horizons still need prospective capture. Its independent
+        # failure cannot hide already-durable historical final receipts.
+        try:
+            capture_current()
+        except Exception as exc:
+            results["source_capture"]="FOLLOWUP_FUTURE_CAPTURE_DEFERRED"
+            results["source_capture_failure_class"]=type(exc).__name__
     return results
 
 
@@ -1350,12 +1373,31 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
         if capture is capture_public_1m:
             def effective_capture(**kw):
                 return reuse_or_capture(**kw,capture=capture,clock_now=clock_now)
+        # Only a successfully returned tick with an unchanged immutable
+        # journal can omit the redundant second ACK phase. Any unreadable
+        # inventory, new receipt or uncertain result retains the normal ACK.
+        def journal_names():
+            from paper_evaluator.v3_paper_position_protection_v1 import MAX_JOURNAL_FILES
+            try:
+                names = set()
+                with os.scandir(journal) as entries:
+                    for item in entries:
+                        if item.name.endswith(".json"):
+                            names.add(item.name)
+                            if len(names) > MAX_JOURNAL_FILES:
+                                return None
+                return names
+            except OSError:
+                return None
+        before_names = journal_names()
         try:
-            return tick_once(
+            result = tick_once(
                 candidate=candidate,series_id=series_id,journal=journal,
                 capture_dir=capture_dir,clock_now=clock_now,capture=effective_capture,
                 fetch=fetch,ticker=ticker,
                 _released_tick_capability=_RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK)
+            result["new_receipts_observed"] = before_names is None or journal_names() != before_names
+            return result
         except (RecentCaptureCapacityExceeded, CaptureReadBudgetExceeded) as exc:
             return {"status":"FOLLOWUP_RECENT_CAPTURE_CAPACITY_DEFERRED",
                     "capture_resume_pending":isinstance(exc,CaptureAssemblyPending),
@@ -1488,7 +1530,7 @@ def _first_enrolled_canary_tick_once_unlocked(*, preflight:dict[str,Any],
                                     capture:Callable,
                                     fetch:Callable=fetch_public_entry_evidence,
                                     ticker:Callable=evaluate.kraken_ticker)->dict[str,Any]:
-    """One existing-owner research intakeÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢witnessÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢observation handoff.
+    """One existing-owner research intakeÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢witnessÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢observation handoff.
 
     This is NOT a new service, scheduler, model executor, writer or V3
     Paper release. The ONLY eligible series is the existing CANARY namespace;

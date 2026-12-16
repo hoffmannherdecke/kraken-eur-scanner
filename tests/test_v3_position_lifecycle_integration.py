@@ -77,6 +77,71 @@ class LedgerLifecycle(unittest.TestCase):
         inventory = pos.position_inventory(self.j, SERIES, self.ack)
         self.assertEqual(pos.active_followup_candidates(inventory, SERIES, self.m, self.clock()), {A[0], B[0]})
 
+    def test_pr898_due_actual_fill_finalizes_despite_future_capture_failure(self):
+        from paper_evaluator import v3_paper_minipc_selective_tick_v1 as tick
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as cap
+        from unittest.mock import patch
+        self.fill(A); self.ack_all()
+        entry = journal.clock(A[3])
+        first = entry.replace(second=0, microsecond=0) + timedelta(minutes=1)
+        self.when = first + timedelta(hours=9)
+        self.assertEqual(pos.due_purchase_followups(
+            pos.position_inventory(self.j, SERIES, self.ack), {A[0], B[0]}, self.when), {A[0]})
+        # 360 real fixture minute bars, each witnessed immediately.
+        for start in range(0, 360, 10):
+            observed = first + timedelta(minutes=start+10)
+            def loader(_, start=start):
+                return {"error": [], "result": {"ALGOEUR": [
+                    [int((first+timedelta(minutes=i)).timestamp()), ".06867", ".069",
+                     ".0685", ".0688", ".0688", "10", 2]
+                    for i in range(start, start+10)], "last": 1}}
+            cap.capture_public_1m(pair=A[1], altname="ALGOEUR", outdir=self.c,
+                                 loader=loader, clock=lambda:observed)
+        candidate = pos.candidate_capture(self.c, SERIES, A[0], A[1], A[2])
+        class UnknownCaptureFailure(Exception): pass
+        def unavailable(**kw): raise UnknownCaptureFailure()
+        with patch.dict(cap._capture_catalogs, clear=True):
+            catalog = cap.enable_original_capture_catalog(self.c); catalog.build()
+            result = tick.tick_once(candidate=candidate, series_id=SERIES, journal=self.j,
+                capture_dir=self.c, clock_now=self.clock, capture=unavailable,
+                _released_tick_capability=tick._RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK)
+        self.assertEqual(result["horizons"], {"6h":"IMMUTABLE_NEW_RECEIPT"})
+        self.assertEqual(result["source_capture"], "FOLLOWUP_FUTURE_CAPTURE_DEFERRED")
+        inv=pos.position_inventory(self.j, SERIES, self.ack)
+        final=[r for r in inv["by"][A[0]] if r["phase"]=="FOLLOWUP_6H" and r["result"]=="MATURE_COMPLETE"]
+        self.assertEqual(len(final),1)
+        self.assertEqual(pos.due_purchase_followups(inv, {A[0]}, self.when), set())
+        self.ack_all()
+        self.assertFalse(pos.position_inventory(self.j,SERIES,self.ack)["pending_trade_event_ids"])
+
+    def test_pr898_closed_observation_precedes_bulk_and_does_not_use_open_planner(self):
+        from unittest.mock import patch
+        self.fill(A); self.ack_all()
+        self.when = journal.clock(A[3])+timedelta(minutes=10)
+        self.quotes["ALGOEUR"]={"bid":A[5]*.9,"ask":A[5]*.901}
+        self.assertEqual(self.sweep(initial_budget_eur=800)["open_positions_after"],0)
+        self.ack_all()
+        # Last 72h horizon is measured from the actual exit, not the fill.
+        self.when += timedelta(hours=72, seconds=30)
+        quotes, called = [], []
+        def forbid_open_planner(_): raise AssertionError("closed original is not an open position")
+        def bulk(**kw):
+            self.assertEqual(len(quotes),1)
+            called.append("bulk")
+            return {"status":"FIXTURE"}
+        with patch.object(pos,"_research_capture",side_effect=bulk):
+            result=pos.run_position_sweep(series_id=SERIES,journal=self.j,capture_dir=self.c,
+                ack_file=self.ack,clock_now=self.clock,ticker=self.ticker,capture=self.no_capture,
+                authorize_candidate=forbid_open_planner,_capability=pos._LOCKED_SWEEP_CAPABILITY,
+                initial_budget_eur=800,capture_budget_seconds=10,quote_observer=quotes.append,
+                observe_after_exit=True)
+        self.assertTrue(result["position_checks_complete"])
+        self.assertEqual(result["new_receipts"],0)
+        self.assertEqual(result["pending_trade_acks"],0)
+        self.assertEqual(len(quotes),1)
+        self.assertEqual(quotes[0]["candidate_id"],A[0])
+        self.assertEqual(called,["bulk"])
+
     def test_expired_research_window_does_not_scan_or_capture_again(self):
         self.emit(A, "SCANNER_CAPTURE", "SEEN", "FIRST",
                   {"candidate_origin":"SCANNER"}, A[2])

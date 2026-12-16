@@ -162,25 +162,43 @@ class OptionalRetentionDispatchTests(unittest.TestCase):
         self.assertGreater(retention_status["next_due_monotonic"], 0)
 
 
+class PurchasedFollowupRotationTests(unittest.TestCase):
+    def test_pr898_realistic_backlog_priority_and_fair_rotation(self):
+        buys={f"buy-{i:02}" for i in range(18)}
+        others={f"other-{i:03}" for i in range(373)}
+        eligible=buys|others
+        checked={}
+        resume=None
+        turn=False
+        streak=0
+        processed=set()
+        for step in range(1,81):
+            cid,turn,streak=launcher._select_followup_candidate(eligible,buys,checked,resume,turn,streak)
+            checked[cid]=step
+            if cid in buys:
+                # The actual horizon is finalized and drops out of due priority.
+                buys.remove(cid)
+                eligible.remove(cid)
+                processed.add(cid)
+            else:
+                processed.add(cid)
+            if eligible-buys:
+                self.assertLessEqual(streak,3)
+        self.assertEqual(len([cid for cid in processed if cid.startswith("buy-")]),18)
+        self.assertGreaterEqual(len([cid for cid in processed if cid.startswith("other-")]),20)
+
+
 class HistoricalAftercareRestartTests(unittest.TestCase):
-    def test_historical_restart_does_not_claim_current_task_readiness(self):
-        for role, other in (("lifecycle", "cloudsync"), ("cloudsync", "lifecycle")):
-            for state in ("RESTART_WAIT", "RESTART_EVIDENCE_EXPIRED"):
-                report = {f"old_{role}_task_running": False,
-                          f"old_{other}_task_running": True,
-                          "historical_aftercare_restart": {role: state, other: "READY"}}
+    def test_continuous_authority_does_not_depend_on_any_historical_state(self):
+        reports = [{}, {"old_lifecycle_task_running": False, "old_cloudsync_task_running": False}]
+        for state in ("READY", "HISTORICAL_DELAY", "RESTART_WAIT", "RESTART_EVIDENCE_EXPIRED",
+                      "HEARTBEAT_WAIT", "UNKNOWN", "IDENTITY_HOLD", "TASK_STATE_HOLD", "TIME_HOLD"):
+            reports.append({"old_lifecycle_task_running": False, "old_cloudsync_task_running": False,
+                            "historical_aftercare_restart": {"lifecycle": state, "cloudsync": "UNKNOWN"}})
+        for report in reports:
+            with self.subTest(report=report):
                 self.assertTrue(launcher._historical_aftercare_admissible(report, True))
                 self.assertFalse(launcher._historical_aftercare_admissible(report, False))
-                for blocked in ("UNKNOWN", "IDENTITY_HOLD", "TASK_STATE_HOLD",
-                                "HEARTBEAT_HOLD", "TIME_HOLD"):
-                    bad = dict(report, historical_aftercare_restart={role: state, other: blocked})
-                    self.assertFalse(launcher._historical_aftercare_admissible(bad, True))
-                self.assertTrue(launcher._historical_aftercare_admissible(
-                    dict(report, historical_aftercare_restart={role: state, other: "HEARTBEAT_WAIT"}), True))
-                self.assertFalse(launcher._historical_aftercare_admissible(
-                    dict(report, **{f"old_{other}_task_running": False}), True))
-        self.assertFalse(launcher._historical_aftercare_admissible(
-            {"old_lifecycle_task_running": False, "old_cloudsync_task_running": True}, True))
         self.assertTrue(launcher._historical_aftercare_admissible(
             {"old_lifecycle_task_running": True, "old_cloudsync_task_running": True}, False))
 
@@ -2194,12 +2212,15 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                              now + timedelta(seconds=delay))
         self.assertEqual(launcher._aftercare_guard_retry_at(self.failure("HEARTBEAT_WAIT"), now, 0),
                          now + timedelta(seconds=5))
+        for other in ("READY", "RESTART_WAIT"):
+            self.assertEqual(launcher._aftercare_guard_retry_at(
+                self.failure("HISTORICAL_DELAY", other), now, 0), now + timedelta(seconds=5))
         self.assertEqual(launcher._aftercare_guard_retry_at(
             self.failure("RESTART_EVIDENCE_EXPIRED", "HEARTBEAT_HOLD"), now, 0), now + timedelta(seconds=5))
         for bad in (
                 self.failure("UNKNOWN"),
                 self.failure("READY", "READY"),
-                self.failure("HISTORICAL_DELAY", "RESTART_WAIT"),
+                self.failure("HISTORICAL_DELAY", "IDENTITY_HOLD"),
                 self.failure(checks=["AFTERCARE_READY", "TASK_ACTION_PIN"])):
             self.assertIsNone(launcher._aftercare_guard_retry_at(bad, now, 0))
         self.assertEqual(launcher._aftercare_guard_retry_at(self.failure(), now, 100), now + timedelta(seconds=120))
@@ -2889,6 +2910,24 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             [self.failure(), unknown, malformed, "ok", "ok"], expect_effect=True)
         self.assertEqual([x[0] for x in calls], [False, True, True, True, False])
         self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
+
+    def test_combined_incomplete_guard_reads_recover_without_effect_or_restart(self):
+        failures = []
+        for inventory, read_error, checks in (
+                ("UNREADABLE", None, ["TASK_RUNNING", "PARENT_PROCESS", "SYSTEM_TOKEN"]),
+                ("COMPLETE", "CIM_OTHER", ["OLD_INTAKE_DISABLED", "PARENT_PROCESS", "SYSTEM_TOKEN"]),
+                ("COMPLETE", "CIM_TIMEOUT", ["PARENT_PROCESS", "SYSTEM_TOKEN", "TASK_ACTION_PIN"])):
+            exc = launcher._OriginalhostReadbackHold("POWERSHELL_REPORTED_FIXED_CODE",
+                reported_code="V3_PAPER_ACTUAL_NATIVE_TASK_PROCESS_SOURCE_HOLD", returncode=1)
+            exc.native_diagnostics = launcher._originalhost_native_diagnostics(
+                "V3_NATIVE_GUARD_FAILURE_V1 " + json.dumps(dict(inventory_status=inventory,
+                    read_failure=read_error, failed_checks=checks)))
+            failures.append(exc)
+        trace, statuses, calls, elapsed = self.exercise_loop(failures + ["ok"], expect_effect=True)
+        self.assertTrue(all(not call[0] for call in calls))
+        self.assertGreaterEqual(elapsed, 35)
+        self.assertEqual(sum(row[0] == "phase_effect" for row in trace), 1)
+        self.assertIn(("DEGRADED_AUTHORITY_READ", "WAITING_FOR_NATIVE_GUARD_READ_RECOVERY"), statuses)
 
     def test_failed_heartbeat_publication_is_not_writer_veto(self):
         trace, statuses, _, _ = self.exercise_loop(

@@ -982,6 +982,7 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
         quote_digest = api["fingerprint"](tapes)
         retained_cases = sorted(p.name for p in output.glob("R7-Wirkungsfall-*.json")) if latest_only else []
         result_key = None
+        previous_result = {}
         if latest_only:
             # Compute from ALREADY byte-verified folded inputs. Repeated
             # snapshots with identical actual evidence do not require six
@@ -1002,10 +1003,12 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
                 "missing":missing_retained_quotes,"retained":retained_cases})
             path = output/"R7-Wirkung-aktuell.json"
             cached = _AFTERCARE_RESULT_CACHE
-            if cached is not None and cached[:2] == (str(path.resolve()),result_key) and path.is_file() and not path.is_symlink():
+            if cached is not None and cached[0] == str(path.resolve()) and path.is_file() and not path.is_symlink():
                 raw = path.read_bytes()
                 if _original_digest(raw) == cached[2]:
-                    result = json.loads(raw)
+                    previous_result = json.loads(raw)
+                if previous_result and cached[1] == result_key:
+                    result = previous_result
                     if result["verified_supplemental_snapshots"] != manifest["byte_verified_supplemental_snapshots"]:
                         result["verified_supplemental_snapshots"] = manifest["byte_verified_supplemental_snapshots"]
                         raw = adapter["encode"](result)
@@ -1018,7 +1021,9 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
                     return path
         def compare(horizon):
             _background_checkpoint()
-            matched = replay["observations"](native,api,grouped,bars,acked,tapes,trial,timedelta(minutes=horizon), candle_conflicts=conflicts)
+            previous_cases = previous_result.get("horizon_results", {}).get(str(horizon), {}).get("observations", {}).get("cases", ())
+            matched = replay["observations"](native,api,grouped,bars,acked,tapes,trial,timedelta(minutes=horizon),
+                                              candle_conflicts=conflicts, previous_cases=previous_cases)
             return {"observations":matched,"economic_report":scorer["evaluate"](matched),
                     "quote_quality_report":replay["quality_report"](matched),
                     "early_cost_floor_sensitivity":replay["sensitivity_report"](matched,scorer),

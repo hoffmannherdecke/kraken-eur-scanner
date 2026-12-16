@@ -657,12 +657,15 @@ function Invoke-V3PaperControlledStop($Task,$Info,$Heartbeat,$Plan,[string]$Appr
  return @{kind='V3_PAPER_ROUTINE_STOP_READBACK_V1';release_commit=$Plan.repo_sha;series_id=$Plan.series_id;
   status='STOPPED_BY_OPERATOR';journal_ack_drained=$true;new_personal_signature=$false;cloud_rebind_performed=$false}
 }
-function Assert-V3PaperTaskPins([object]$Plan,[switch]$AllowDisabledIntake,[switch]$AllowRunningWriter,[switch]$ObserveAftercareRestart) {
+function Assert-V3PaperTaskPins([object]$Plan,[switch]$AllowDisabledIntake,[switch]$AllowRunningWriter,[switch]$ObserveAftercareRestart,[switch]$SkipHistoricalAftercare) {
  $names=@('CryptoMiniPC-V2R4PaperCandidates','CryptoMiniPC-V2R4PaperWait',
   'CryptoMiniPC-V2R4PaperLifecycle','CryptoMiniPC-V2R4PaperCloudSync','CryptoMiniPC-V3PaperSingleWriter')
  if(@($Plan.tasks).Count -ne 5 -or
    (@($Plan.tasks.name|Sort-Object)-join '|') -cne (@($names|Sort-Object)-join '|')){throw 'V3_PAPER_EXACT_EXISTING_TASK_SET_REQUIRED'}
  foreach($row in $Plan.tasks){
+  # A continuous V3 readback verifies the actual V3 writer and disabled
+  # competing intake, not the availability of unrelated historical work.
+  if($SkipHistoricalAftercare -and $row.name -cin @('CryptoMiniPC-V2R4PaperLifecycle','CryptoMiniPC-V2R4PaperCloudSync')){continue}
   $task=Get-ScheduledTask -TaskName $row.name -TaskPath '\' -ErrorAction Stop
   if(@($task.Actions).Count -ne 1 -or [string]$task.Principal.UserId -notin @('SYSTEM','NT AUTHORITY\SYSTEM','S-1-5-18') -or
      [string]$task.Settings.MultipleInstances -cne 'IgnoreNew'){throw 'V3_PAPER_NATIVE_TASK_SCOPE_HOLD'}
@@ -821,7 +824,7 @@ function Test-V3PaperIsolatedHistoricalRestart($Diagnostic) {
  if($null -eq $Diagnostic -or @($Diagnostic.PSObject.Properties).Count -ne 2){return $false}
  $states=@([string]$Diagnostic.lifecycle,[string]$Diagnostic.cloudsync)
  return (@($states|Where-Object {$_ -cnotin @('READY','HISTORICAL_DELAY','RESTART_WAIT','RESTART_EVIDENCE_EXPIRED','HEARTBEAT_WAIT')}).Count -eq 0 -and
-         @($states|Where-Object {$_ -cin @('RESTART_WAIT','RESTART_EVIDENCE_EXPIRED','HEARTBEAT_WAIT')}).Count -gt 0)
+         @($states|Where-Object {$_ -cin @('HISTORICAL_DELAY','RESTART_WAIT','RESTART_EVIDENCE_EXPIRED','HEARTBEAT_WAIT')}).Count -gt 0)
 }
 function Get-V3PaperAftercareRestartDiagnosticOnHost($Observed,[string]$Successor,[datetimeoffset]$NotBefore=[datetimeoffset]::MinValue) {
  $life=$null;$sync=$null
@@ -1842,6 +1845,7 @@ function Invoke-V3OneTimePaperRelease {
   $auth=Assert-V3OneTimeReleaseAuthorization -Payload $approvalBytes -Cms $approvalSignature `
    -ReviewedAuthorityCertificateSha256 $pin -Scope $scope -ExpectedReleaseCommit $ExpectedReleaseCommit -ExpectedArtifacts $inventory
   Assert-V3PaperRoutineAdmissionCmsBinding $admission $auth $ExpectedAuthorityAdmissionSha256
+   $continuousPaper=($repeated -and [string]$auth.claims.scope -ceq 'V3_PAPER_RUNTIME_UNTIL_REVOKED')
   if($Mode -cin @('PaperSameSeriesStop','PaperSameSeriesRebind','PaperSameSeriesRestore')){
    if(-not $inventory.ContainsKey('tools/v3-one-time-paper-same-series.ps1') -or
       -not $inventory.ContainsKey('supabase/v3-cas-audit-same-series-runtime-rebind-INACTIVE.sql')){
@@ -1890,7 +1894,7 @@ function Invoke-V3OneTimePaperRelease {
       [string]$receipt.release_repo_sha -cne $ExpectedReleaseCommit){throw 'V3_PAPER_HOST_RECEIPT_KIND_HOLD'}
    Import-Module (Join-Path $PSScriptRoot 'v3-one-time-originalhost-release.psm1') -Force
    Import-Module (Join-Path $PSScriptRoot 'v3-one-time-release-authorization.psm1') -Scope Local
-   if($Mode -eq 'PaperHostReadback'){Assert-V3PaperTaskPins $plan -AllowDisabledIntake -AllowRunningWriter -ObserveAftercareRestart:$repeated}
+    if($Mode -eq 'PaperHostReadback'){Assert-V3PaperTaskPins $plan -AllowDisabledIntake -AllowRunningWriter -ObserveAftercareRestart:$repeated -SkipHistoricalAftercare:$continuousPaper}
    Assert-V3PaperProcesses $plan -Absent
    $null=Assert-V3PaperFence $ctx @('CLOUD_COMMITTED')
    if($repeated){Assert-V3PaperNoCompetingTasks}
@@ -2053,37 +2057,25 @@ function Invoke-V3OneTimePaperRelease {
    # Actual independently executing PowerShell observer, not caller JSON.
    # It observes its invoking Python PID/birth only AFTER the Task starts,
    # avoiding a demand to sign a not-yet-existing process in advance.
-   $wire=@(& (Join-Path $PSScriptRoot 'check-minipc-v3-physical-writer-readiness.ps1') -TradingRoot 'C:\Users\ADMIN\Trading')
+    $wire=@(& (Join-Path $PSScriptRoot 'check-minipc-v3-physical-writer-readiness.ps1') -TradingRoot 'C:\Users\ADMIN\Trading' -SkipHistoricalAftercare:$continuousPaper)
    $observed=($wire -join "`n")|ConvertFrom-Json
    $local=$observed.physical_v3_postcas_local_inventory
-   $aftercareReady=($local.protected_old_aftercare_running -eq $true)
+    $aftercareReady=$false
    $aftercareDiagnostic=$null
-   $isolatedHistoricalRestart=$false
-   if($repeated){
-    # All signed task XML pins were checked above. A pre-restart heartbeat
-    # cannot authorize a phase, even if it is still within the old age limit.
-    $aftercareDiagnostic=Get-V3PaperAftercareRestartDiagnosticOnHost $observed ([string]$plan.series_id)
-    $aftercareReady=($aftercareReady -and $aftercareDiagnostic.lifecycle -ceq 'READY' -and
-     $aftercareDiagnostic.cloudsync -ceq 'READY')
-   }
-   if($repeated -and -not $aftercareReady){
-    # Preserve the existing narrow historical-completion exception only for
-    # current task executions, never for a pending restart or a recovery recheck.
-    if(-not $RequireFreshAftercare -and
-       $aftercareDiagnostic.lifecycle -cin @('READY','HISTORICAL_DELAY') -and
-       $aftercareDiagnostic.cloudsync -cin @('READY','HISTORICAL_DELAY')){
-     $aftercareReady=Test-V3PaperHistoricalAftercareDelayOnHost $observed ([string]$plan.series_id)
+    # Historical readiness belongs to the legacy transition/finite contract.
+    # The continuous post-CAS V3 writer has independent signed authority,
+    # process identity, disabled competing intake, fence and Cloud ownership.
+    if(-not $continuousPaper){
+     $aftercareReady=($local.protected_old_aftercare_running -eq $true)
+     if($repeated){
+      $aftercareDiagnostic=Get-V3PaperAftercareRestartDiagnosticOnHost $observed ([string]$plan.series_id)
+      $aftercareReady=($aftercareReady -and $aftercareDiagnostic.lifecycle -ceq 'READY' -and $aftercareDiagnostic.cloudsync -ceq 'READY')
+      if(-not $aftercareReady -and -not $RequireFreshAftercare -and
+         $aftercareDiagnostic.lifecycle -cin @('READY','HISTORICAL_DELAY') -and
+         $aftercareDiagnostic.cloudsync -cin @('READY','HISTORICAL_DELAY')){
+       $aftercareReady=Test-V3PaperHistoricalAftercareDelayOnHost $observed ([string]$plan.series_id)
+      }
     }
-   }
-    # A complete fresh readback can prove the historical restart is isolated
-    # even during a recovery recheck. Requiring a new historical heartbeat in
-    # that case makes the old lifecycle a permanent dependency of V3. The
-    # exact identity, fence, Cloud and competing-process checks still follow.
-    if($repeated -and -not $aftercareReady -and
-      [string]$auth.claims.scope -ceq 'V3_PAPER_RUNTIME_UNTIL_REVOKED' -and
-      [string]$local.status -ceq 'NOT_INDEPENDENT_RELEASE_EVIDENCE' -and
-      (Test-V3PaperIsolatedHistoricalRestart $aftercareDiagnostic)){
-    $isolatedHistoricalRestart=$true
    }
    # Preserve the original predicates; disclose only fixed failed check names.
    $failed=@()
@@ -2093,7 +2085,7 @@ function Invoke-V3OneTimePaperRelease {
    if($local.native_python_parent_matches_task_action_hint -ne $true){$failed+='PARENT_PROCESS'}
    if($local.native_powershell_process_token_is_system -ne $true){$failed+='SYSTEM_TOKEN'}
    if($local.old_intake_tasks_disabled -ne $true){$failed+='OLD_INTAKE_DISABLED'}
-   if(-not $aftercareReady -and -not $isolatedHistoricalRestart){$failed+='AFTERCARE_READY'}
+    if(-not $continuousPaper -and -not $aftercareReady){$failed+='AFTERCARE_READY'}
    if([string]$local.native_task_action_sha256 -cne [string]$receipt.native_task_action_sha256){$failed+='TASK_ACTION_PIN'}
    if([string]$local.native_task_launcher_file_sha256 -cne [string]$receipt.native_task_launcher_file_sha256){$failed+='LAUNCHER_PIN'}
    if($failed.Count){
@@ -2144,12 +2136,10 @@ function Invoke-V3OneTimePaperRelease {
      release_bundle_sha256=$plan.bundle_sha256;release_strategy_sha256=$plan.strategy_sha256
      runtime_lease=$runtimeLease
     }
-    if($isolatedHistoricalRestart){
-     # Do not misreport historical readiness or the actual scheduler state.
-     $roles=@($observed.physical_v2r4_paper_task_readback)
-     $live.old_lifecycle_task_running=(@($roles|Where-Object {$_.task_name -ceq 'CryptoMiniPC-V2R4PaperLifecycle' -and $_.state -ceq 'Running'}).Count -eq 1)
-     $live.old_cloudsync_task_running=(@($roles|Where-Object {$_.task_name -ceq 'CryptoMiniPC-V2R4PaperCloudSync' -and $_.state -ceq 'Running'}).Count -eq 1)
-     $live.historical_aftercare_restart=$aftercareDiagnostic
+     if($continuousPaper){
+      # Intentionally unobserved, not a claim that either old task is stopped.
+      $live.old_lifecycle_task_running=$null
+      $live.old_cloudsync_task_running=$null
     }
     foreach($field in $live.Keys){$receipt|Add-Member -NotePropertyName $field -NotePropertyValue $live[$field] -Force}
    }
