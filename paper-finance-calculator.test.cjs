@@ -37,9 +37,9 @@ const fs=require('node:fs'),path=require('node:path');
 const tradeSource=fs.readFileSync(path.join(__dirname,'trade-view.js'),'utf8');
 const calcSource=fs.readFileSync(path.join(__dirname,'paper-finance-calculator.js'),'utf8');
 const htmlSource=fs.readFileSync(path.join(__dirname,'index.html'),'utf8');
-function el(tag,txt,cls){return {tag,txt,className:cls||'',children:[],append(...x){this.children.push(...x);}};}
+function el(tag,txt,cls){return {tag,txt,className:cls||'',children:[],append(...x){this.children.push(...x);},replaceChildren(...x){this.children=x;}};}
 function panel(...c){const x=el('div',undefined,'panel');x.append(...c);return x;}
-const ui=new Function('el','panel','time','detail',calcSource+'\n'+tradeSource+'\nreturn {paperFinanceSummary,paperFinancePositionView,resetPaperFinanceCache,paperFinanceOverview};')(el,panel,x=>x,(l,t)=>el(l,t));
+const ui=new Function('el','panel','time','detail',calcSource+'\n'+tradeSource+'\nreturn {paperFinanceSummary,paperFinancePositionView,resetPaperFinanceCache,paperFinanceOverview,paperReceiptAccountingContext,paperReceiptAccountingMatch,paperTradeReceiptCard};')(el,panel,x=>x,(l,t)=>el(l,t));
 beforeEach(()=>ui.resetPaperFinanceCache());
 const flatten=x=>[x,...x.children.flatMap(flatten)];
 const texts=x=>flatten(x).map(n=>n.txt).filter(Boolean);
@@ -54,7 +54,7 @@ test('invalid purchase remainder stays unknown',()=>{for(const x of [null,undefi
 test('no canonical adapter means all position results remain unknown',()=>{const s=snapshot();s.ledger=base().ledger;s.valuation=base().valuation;s.paper_positions={verified:true};assert.ok(Object.values(ui.paperFinancePositionView(s,true)).every(x=>x===null));const view=ui.paperFinanceSummary(s,true,purchases);const cells=flatten(view).filter(x=>x.className==='paper-finance-unknown-item');assert.equal(cells.length,11);assert.ok(cells.slice(1).every(x=>x.children[1].txt===unknownText));});
 test('stale Cloud snapshot cannot produce current positions',()=>{assert.equal(ui.paperFinancePositionView(snapshot(),false),null);assert.ok(uiText(snapshot(),false).some(t=>t.includes('nicht aktuell')));});
 test('existing purchase display survives missing budget',()=>{const s=snapshot();delete s.paper_budget;const t=uiText(s);assert.ok(t.some(v=>v.includes('251,50')));assert.ok(t.includes('Budgetkonfiguration fehlt oder ist ungültig'));});
-test('production loads calculator before trade view and never test file',()=>{const a=htmlSource.indexOf('src="./paper-finance-calculator.js?v=0.18.33"'),b=htmlSource.indexOf('src="./trade-view.js?v=0.18.33"');assert.ok(a>=0&&b>a);assert.ok(htmlSource.includes('Version 0.18.33'));assert.ok(!/<script[^>]+(?:test\.cjs|fixture)/i.test(htmlSource));});
+test('production loads calculator before trade view and never test file',()=>{const a=htmlSource.indexOf('src="./paper-finance-calculator.js?v=0.18.33"'),b=htmlSource.indexOf('src="./trade-view.js?v=0.18.34"');assert.ok(a>=0&&b>a);assert.ok(htmlSource.includes('Version 0.18.34'));assert.ok(!/<script[^>]+(?:test\.cjs|fixture)/i.test(htmlSource));});
 
 const {paperEntryMark}=require('./paper-finance-calculator.js');
 const quoteAt=new Date(100000).toISOString(),entry={pair:'TEST/EUR',qty:100,ask_eur:.5,fee_eur:.3},bid={pair:'TEST/EUR',available:true,bid:.55};
@@ -68,7 +68,7 @@ const receiptSource=fs.readFileSync(path.join(__dirname,'receipt-overview.js'),'
 const quoteApi=new Function('$','document',quoteSource+'\nreturn {quotePairs,quoteRows};')(()=>({addEventListener(){}}),{querySelectorAll:()=>[]});
 test('receipt pairs prioritized and bounded, market behavior preserved',()=>{const s={series:[{status:'active'}],decisions:[{pair:'OLD/EUR'}]};assert.deepEqual(quoteApi.quotePairs(s),['BTC/EUR','ETH/EUR','SOL/EUR','OLD/EUR']);const p=Array.from({length:20},(_,i)=>'C'+i+'/EUR');assert.deepEqual(quoteApi.quotePairs(s,['INVALID',p[0],...p]),p.slice(0,15));});
 test('quote data rejects crossed bid and ask',()=>{const map=new Map([['TEST/EUR','TESTEUR']]);assert.equal(quoteApi.quoteRows({error:[],result:{TESTEUR:{c:['.5'],b:['.55'],a:['.54']}}},['TEST/EUR'],map)[0].available,false);});
-test('both receipt views use current state, one shared quote feed and no tests loaded',()=>{assert.ok(tradeSource.includes('paperTradeReceiptCard(d,finance,current)'));assert.ok(receiptSource.includes('paperTradeReceiptCard(d,finance,current)'));assert.ok(quoteSource.includes('paperEntryMark(s.entry,q,cache.at,Date.now())'));assert.ok(quoteSource.includes("krakenPublic('Ticker'"));assert.ok(htmlSource.includes('quotes-view.js?v=0.18.27'));assert.ok(htmlSource.includes('receipt-overview.js?v=0.18.23'));});
+test('both receipt views use current state, one shared quote feed and no tests loaded',()=>{assert.ok(tradeSource.includes('paperTradeReceiptCard(d,finance,current,accounting)'));assert.ok(receiptSource.includes('paperTradeReceiptCard(d,finance,current,accounting)'));assert.ok(!quoteSource.includes('paperEntryMark('));assert.ok(quoteSource.includes('paperFinanceRefreshVisible()'));assert.ok(quoteSource.includes("krakenPublic('Ticker'"));assert.ok(htmlSource.includes('quotes-view.js?v=0.18.34'));assert.ok(htmlSource.includes('receipt-overview.js?v=0.18.34'));});
 
 // Native original-journal accounting contract fixtures; never production data.
 const {nativePaperAccountingLedger:nativeLedger}=require('./paper-finance-calculator.js');
@@ -370,4 +370,62 @@ test('cold start displays retained original without pretending current inventory
  ui.resetPaperFinanceCache();e.freshness='UNKNOWN';
  assert.ok(texts(ui.paperFinanceSummary(s,true,purchases,null,231500)).includes('Portfolio · Offene Positionen (nicht belegt)'));
  e.freshness='LAST_CONFIRMED';assert.ok(texts(ui.paperFinanceSummary(s,true,purchases,null,276000)).includes('Portfolio · Offene Positionen (nicht belegt)'));
+});
+
+
+// PR: identical validated position rows in both receipt views; no old hypothetical mark.
+const receipt=(id='open',phase='PAPER_FILL',pair='TEST/EUR',at=8000)=>({candidate_id:id,event_id:id+'-'+phase,pair,phase,result:phase==='PAPER_FILL'?'PAPER_FILLED':'CLOSED',source_known_at:new Date(at).toISOString()});
+function receiptContext(s=nativeTransport(),cache=nativeCache(),now=10000,current=true){
+ const m=fullFinance(s,cache,now,policy);
+ return ui.paperReceiptAccountingContext(s,current,{model:m,previous:false});
+}
+function cardText(d,c){return texts(ui.paperTradeReceiptCard(d,null,true,c));}
+function closePosition(s,net){
+ const a=s.paper_position_accounting.accounting,p=a.positions.open;
+ Object.assign(p,{position_status:'CLOSED',remaining_qty:0,remaining_cost_eur:0,cash_released_eur:p.buy_cost_eur+net,realized_net_pnl_eur:net});
+ Object.assign(a,{open_cost_eur:0,cash_released_eur:p.cash_released_eur,realized_net_pnl_eur:net,available_cash_eur:800+net,spendable_cash_eur:800+net});
+ return s;
+}
+test('entry and exit of a closed candidate show actual cumulative net and percentage, never current price',()=>{
+ for(const [net,percent,tone] of [[10.06,'+10,00','finance-profit'],[-10.06,'-10,00','finance-loss'],[0,'0,00','']]){
+  const c=receiptContext(closePosition(nativeTransport(),net));
+  for(const phase of ['PAPER_FILL','PAPER_EXIT']){
+   const card=ui.paperTradeReceiptCard(receipt('open',phase),null,true,c),t=texts(card);
+   assert.ok(t.some(x=>x.startsWith('Kaufkosten inkl. Kaufgebühren:')&&x.includes('100,60')));
+   assert.ok(t.some(x=>x.startsWith('Nettoverkaufserlöse nach Verkaufsgebühren:')));
+   assert.ok(flatten(card).some(n=>n.txt?.startsWith('Realisiertes Nettoergebnis:')&&n.txt.includes(percent)&&n.className===tone));
+   assert.ok(!t.some(x=>x.includes('Unrealisiertes Nettoergebnis')||x.includes('Aktueller Geldkurs')));
+  }
+ }
+});
+test('partial sales distinguish realized return on sold cost and unrealized on remaining quantity',()=>{
+ const c=receiptContext(),t=cardText(receipt(),c);
+ assert.ok(t.some(x=>x.includes('Restmenge: 25')));
+ assert.ok(t.some(x=>x.startsWith('Realisiertes Nettoergebnis:')&&x.includes('-0,60')&&x.includes('-1,19')));
+ assert.ok(t.some(x=>x.startsWith('Unrealisiertes Nettoergebnis:')&&x.includes('+9,29')));
+ assert.ok(cardText(receipt('open','PAPER_EXIT'),c).some(x=>x.includes('Positionsabrechnung nicht belegt')));
+});
+test('same pair never substitutes for candidate and mismatched pair or newer receipt are excluded',()=>{
+ const c=receiptContext();
+ for(const d of [receipt('wrong'),receipt('open','PAPER_FILL','OTHER/EUR'),receipt('open','PAPER_FILL','TEST/EUR',9600)])assert.ok(cardText(d,c).some(x=>x.includes('Positionsabrechnung nicht belegt')));
+});
+test('missing quotes or delayed evidence preserve actual realized numbers without current valuation',()=>{
+ const s=nativeTransport(),noQuote=receiptContext(s,null);
+ assert.ok(cardText(receipt(),noQuote).includes('Unrealisiertes Nettoergebnis: Nicht belegt'));
+ const m=fullFinance(s,nativeCache(),10000,policy),old=ui.paperReceiptAccountingContext(s,true,{model:m,previous:true});
+ const t=cardText(receipt(),old);
+ assert.ok(t.includes('Unrealisiertes Nettoergebnis: Nicht belegt'));
+ assert.ok(t.some(x=>x.includes('Letzter bestätigter Originalbestand')));
+ assert.ok(t.some(x=>x.includes('-0,60')));
+ const absent=ui.paperReceiptAccountingContext(s,true,{model:null,previous:false});
+ assert.ok(cardText(receipt(),absent).some(x=>x.includes('Positionsabrechnung nicht belegt')));
+});
+test('multiple historical receipts for one candidate resolve to same position, another candidate with same market resolves separately',()=>{
+ const s=closePosition(nativeTransport(),10.06),a=s.paper_position_accounting.accounting;
+ a.positions.other={...a.positions.open,buy_cost_eur:20,realized_net_pnl_eur:-2,cash_released_eur:18};
+ Object.assign(a,{total_buy_cost_eur:120.6,realized_net_pnl_eur:8.06,cash_released_eur:128.66,available_cash_eur:808.06,spendable_cash_eur:808.06});
+ const c=receiptContext(s);
+ assert.ok(cardText(receipt(),c).some(x=>x.includes('+10,06')));
+ assert.ok(cardText({...receipt(),event_id:'stage2'},c).some(x=>x.includes('+10,06')));
+ assert.ok(cardText(receipt('other','PAPER_EXIT'),c).some(x=>x.includes('-2,00')));
 });

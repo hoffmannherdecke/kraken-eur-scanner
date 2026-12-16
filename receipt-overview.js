@@ -33,9 +33,10 @@ function receiptDetailPanel(v,key,current){
  if(key==='journal')p.append(el('small','Die sichtbaren Einträge sind jeweils der letzte übermittelte Entscheidungsbeleg, kein vollständiger Journalexport.'));
  if(!m.rows.length)p.append(el('p',m.total===0?'Keine entsprechenden Cloud-Belege im abgefragten Zeitraum.':'Einzelbelege fehlen in der aktuellen Cloud-Liste.','muted'));
  const finance=key==='entries'||key==='exits'?paperFinanceModel(v):null;
+ const accounting=key==='entries'||key==='exits'?paperReceiptAccountingContext(v,current):null;
  for(const d of m.rows){
   if(key==='entries'||key==='exits'){
-   p.append(paperTradeReceiptCard(d,finance,current));
+   p.append(paperTradeReceiptCard(d,finance,current,accounting));
   }else p.append(candidate(d));
  }
  return p;

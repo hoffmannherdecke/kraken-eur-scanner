@@ -113,7 +113,11 @@ function paperFinanceHistoryChart(points,seriesStart){
 }
 function paperFinancePositionRow(a,mark,previous=false){
  const item=el('div',undefined,'paper-finance-position-row');
- item.append(el('strong',a.pair+' · '+(a.status==='OPEN'?'Offen':'Geschlossen')+(a.stage2Filled?' · Stage2':'')+(a.partialFilled?' · Teilverkauf':'')),el('small','Kaufkosten inkl. Kaufgebühren: '+paperFinanceEur(a.buyCostEur)),el('small','Restmenge: '+new Intl.NumberFormat('de-DE',{maximumFractionDigits:12}).format(a.remainingQty)+' · gebunden: '+paperFinanceEur(a.remainingCostEur)),el('small','Nettoverkaufserlöse nach Verkaufsgebühren: '+paperFinanceEur(a.cashReleasedEur)+' · realisiert: '+paperFinanceEur(a.realizedNetEur)));
+ item.append(el('strong',a.pair+' · '+(a.status==='OPEN'?'Offen':'Geschlossen')+(a.stage2Filled?' · Stage2':'')+(a.partialFilled?' · Teilverkauf':'')),el('small','Kaufkosten inkl. Kaufgebühren: '+paperFinanceEur(a.buyCostEur)),el('small','Restmenge: '+new Intl.NumberFormat('de-DE',{maximumFractionDigits:12}).format(a.remainingQty)+' · gebunden: '+paperFinanceEur(a.remainingCostEur)),el('small','Nettoverkaufserlöse nach Verkaufsgebühren: '+paperFinanceEur(a.cashReleasedEur)));
+ const realizedCost=a.buyCostEur-a.remainingCostEur;
+ const realizedCents=Math.sign(a.realizedNetEur)*Math.round(Math.abs(a.realizedNetEur)*100);
+ const realizedPct=realizedCost>0?a.realizedNetEur/realizedCost*100:null;
+ item.append(el('strong','Realisiertes Nettoergebnis: '+paperFinanceSigned(realizedCents)+(realizedPct!==null?' ('+paperFinancePercent(realizedPct)+')':''),paperFinanceTone(realizedCents).trim()));
  if(typeof mark?.bid==='number'&&Number.isFinite(mark.bid))item.append(el('small',(previous?'Letzter belegter Geldkurs: ':'Aktueller Geldkurs beim Abruf: ')+new Intl.NumberFormat('de-DE',{maximumSignificantDigits:9}).format(mark.bid)+' €'));
  else if(a.status==='OPEN')item.append(el('small','Geldkurs: nicht belegt'));
  const net=typeof mark?.netEur==='number'&&Number.isFinite(mark.netEur)?mark.netEur:null;
@@ -255,13 +259,52 @@ function paperFinanceRefreshVisible(){
   for(const d of replacement.querySelectorAll('.paper-finance-details'))d.open=!!open.get(detailKind(d));
   n.replaceWith(replacement);
  }
+ refreshPaperReceiptAccounting();
 }
-function paperTradeReceiptCard(d,finance=null,current=true){
+// Belege are events; the economic result belongs to the whole position.
+const paperReceiptAccountingSources=new WeakMap();
+function paperReceiptAccountingContext(v,current,display=paperFinanceDisplayModel(v,current,typeof quotesLast==='undefined'?null:quotesLast,Date.now())){
+ const m=display.model,series=v?.series?.length===1&&v.series[0]?.status==='active'?v.series[0].series_id:null;
+ const valid=!!series&&m?.ledger.seriesId===series;
+ return {v,current,observedAt:valid?m.observedAt:null,quoteAt:valid&&!display.previous&&current?m.quoteAt:null,previous:display.previous||!current,
+  positions:new Map(valid?m.ledger.positionRows.map(p=>[p.candidateId,p]):[]),
+  marks:new Map(valid&&!display.previous&&current?m.marks.map(p=>[p.candidateId,p]):[])};
+}
+function paperReceiptAccountingMatch(d,c){
+ const a=c?.positions.get(d.candidate_id),observed=Date.parse(c?.observedAt),known=Date.parse(d.source_known_at);
+ if(!a||a.pair!==d.pair||!Number.isFinite(observed)||!Number.isFinite(known)||known>observed||d.phase==='PAPER_EXIT'&&a.status!=='CLOSED')return null;
+ return a;
+}
+function paintPaperReceiptAccounting(node,d,c){
+ const a=paperReceiptAccountingMatch(d,c),mark=a?.status==='OPEN'?c.marks.get(a.candidateId):null;
+ const signature=JSON.stringify([a,mark,c?.observedAt,c?.previous,c?.quoteAt]);
+ const source=paperReceiptAccountingSources.get(node);
+ if(source.signature===signature)return;
+ source.signature=signature;
+ const heading=el('h3','Handelsergebnis der gesamten Position');
+ if(!a){node.replaceChildren(heading,el('p','Positionsabrechnung nicht belegt. Keine Ergebnisberechnung aus Einzelbelegen.','finance-unavailable'));return;}
+ node.replaceChildren(heading,paperFinancePositionRow(a,mark,c.previous),el('small',(c.previous?'Letzter bestätigter Originalbestand: ':'Bestätigter Originalbestand: ')+time(c.observedAt)+(a.status==='OPEN'&&c.quoteAt?' · Geldkurs: '+time(c.quoteAt):''),'paper-receipt-meta'));
+ if(a.status==='OPEN')node.append(el('small',c.previous?'Aktueller Bestand und aktuelle Nettowertentwicklung nicht belegt.':'Unrealisiert: Bewertung der Restmenge zum Geldkurs abzüglich geschätzter Verkaufskosten nach bestätigter Kostenregel; kein Verkaufserlös.','paper-receipt-meta'));
+ node.append(el('small','Positionsgesamtwerte inklusive aller belegten Käufe und Verkäufe; nicht je Beleg addieren.','paper-receipt-meta'));
+}
+function refreshPaperReceiptAccounting(){
+ const contexts=new Map();
+ for(const node of document.querySelectorAll('.paper-receipt-accounting')){
+  if(node.closest('[hidden]'))continue;
+  const s=paperReceiptAccountingSources.get(node);if(!s)continue;
+  const current=s.current&&typeof healthConnected!=='undefined'&&healthConnected;
+  if(!contexts.has(s.v))contexts.set(s.v,paperReceiptAccountingContext(s.v,current));
+  paintPaperReceiptAccounting(node,s.d,contexts.get(s.v));
+ }
+}
+function paperTradeReceiptCard(d,finance=null,current=true,accounting=null){
  const buy=d.phase==="PAPER_FILL",e=buy?finance?.byId.get(d.event_id):null;
  const p=panel(el('h3',d.pair),el('p',buy?'Paper-Kauf belegt':'Paper-Verkauf belegt',buy?'good':'muted'));
- if(e){p.append(el('p','Kaufbetrag: '+paperFinanceEur(e.qty*e.ask_eur)),el('p','Kaufkurs: '+paperFinanceEur(e.ask_eur,12)),el('p','Kaufmenge: '+new Intl.NumberFormat('de-DE',{maximumFractionDigits:12}).format(e.qty)),el('p','Kaufgebühr: '+paperFinanceEur(e.fee_eur,6)),el('p','Kaufkosten inkl. Gebühr: '+paperFinanceEur(e.qty*e.ask_eur+e.fee_eur)),el('small','Aktuelle Restmenge: nicht belegt','paper-receipt-meta'));}
- else p.append(el('p',buy?'Kaufbetrag: nicht belegt':'Verkaufserlös: nicht belegt'),el('small',buy?'Kaufkurs, Menge und Gebühr: nicht belegt':'Verkaufskurs, Gebühr und Restmenge: nicht belegt','paper-receipt-meta'));
- if(e&&typeof makeReceiptQuoteCard==='function')p.append(makeReceiptQuoteCard(e,current));
+ if(e){p.append(el('p','Kaufbetrag: '+paperFinanceEur(e.qty*e.ask_eur)),el('p','Kaufkurs: '+paperFinanceEur(e.ask_eur,12)),el('p','Kaufmenge: '+new Intl.NumberFormat('de-DE',{maximumFractionDigits:12}).format(e.qty)),el('p','Kaufgebühr: '+paperFinanceEur(e.fee_eur,6)),el('p','Kaufkosten inkl. Gebühr: '+paperFinanceEur(e.qty*e.ask_eur+e.fee_eur)),el('small','Einzelner Einstiegsbeleg','paper-receipt-meta'));}
+ else if(buy)p.append(el('p','Kaufbetrag, Kaufkurs, Menge und Gebühr dieses Einzelbelegs: nicht belegt'));
+ const outcome=el('div',undefined,'paper-receipt-accounting');
+ paperReceiptAccountingSources.set(outcome,{v:accounting?.v,d,current,signature:null});
+ paintPaperReceiptAccounting(outcome,d,accounting);p.append(outcome);
  p.append(el('small','Belegt: '+time(d.source_known_at),'paper-receipt-meta'),detail('Originalbeleg',d.phase+' · '+d.result+' · '+d.candidate_id+' · '+d.event_id));
  return p;
 }
@@ -280,7 +323,8 @@ function renderTrade(v,current=true){
  metrics.append(metric(m.fillCount,'Paper-Einstiege · 180 Tage'),metric(m.exitCount,'Paper-Abschlüsse · 180 Tage'),metric(m.entryTotal,'Einstiege seit Serienbeginn'),metric(m.exitTotal,'Abschlüsse seit Serienbeginn'));
  const cards=[panel(el('h3',m.current?'Handelsbelege der aktiven Serie':'Letzter erfolgreicher Abruf',m.current?'blue':'warn'),el('p','Zeitraum: letzte 180 Tage · '+time(m.windowStart)+' bis '+time(m.readAt)),el('small','Serie: '+m.series),el('small','Alle Werte betreffen simulierten Handel.')),metrics,summary];
  cards.push(el('h2','Handelsereignisse · letzte 180 Tage'));
- if(m.events.length)cards.push(...m.events.map(d=>paperTradeReceiptCard(d,finance,current)));else cards.push(panel(el('p','Keine entsprechenden Cloud-Belege in den letzten 180 Tagen.','muted')));
+ const accounting=paperReceiptAccountingContext(v,current,display);
+ if(m.events.length)cards.push(...m.events.map(d=>paperTradeReceiptCard(d,finance,current,accounting)));else cards.push(panel(el('p','Keine entsprechenden Cloud-Belege in den letzten 180 Tagen.','muted')));
  cards.push(panel(el('small','Eigenständige Handelsereignisse der aktiven Serie; nicht auf 30 Kandidaten begrenzt. Noch nicht synchronisierte Vorgänge fehlen.')));
  put('trade-info',...cards,...economicPanels(v,current),...opportunityPanels(v,current));
 }
