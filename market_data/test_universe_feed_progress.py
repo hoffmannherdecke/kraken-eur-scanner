@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 
 class UniverseProgressTests(unittest.TestCase):
-    def run_feed(self, sequences, seconds=100, refresh_seconds=900, universes=None):
+    def run_feed(self, sequences, seconds=100, refresh_seconds=900, universes=None, file_failures=0):
         path = Path(__file__).resolve().parents[1] / "tools/minipc-kraken-universe-feed.py"
         spec = importlib.util.spec_from_file_location("universe_feed_fixture", path)
         feed = importlib.util.module_from_spec(spec)
@@ -32,6 +32,10 @@ class UniverseProgressTests(unittest.TestCase):
         atomic = feed.atomic_json
 
         def record(path, payload):
+            nonlocal file_failures
+            if file_failures and path.name == "kraken-eur-ticker-latest.json":
+                file_failures -= 1
+                raise PermissionError("temporarily locked snapshot")
             if path.name == "kraken-eur-ticker-latest.json":
                 snapshot_times.append(clock[0]-1000.0)
             atomic(path, payload)
@@ -164,6 +168,16 @@ class UniverseProgressTests(unittest.TestCase):
         self.assertEqual(result, 2)
         self.assertEqual(hb["ticker_rows"], 0)
         self.assertEqual(snapshots, [])
+
+    def test_local_publication_failure_does_not_reconnect_or_publish_stale_data(self):
+        result, hb, log, snapshots = self.run_feed([[(5, self.tick())] * 8],
+                                                 seconds=40, file_failures=2)
+        self.assertEqual(result, 0)
+        self.assertEqual(hb["connections_started"], 1)
+        self.assertEqual(hb["local_io_errors"], 2)
+        self.assertFalse(hb["snapshot_publish_pending"])
+        self.assertTrue(snapshots)
+        self.assertNotIn("reconnect PermissionError", log)
 
 
 

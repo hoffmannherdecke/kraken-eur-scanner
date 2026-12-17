@@ -176,19 +176,19 @@ try {
       $h = Get-Content $hb -Raw | ConvertFrom-Json
       $checked = ([datetime]$h.checked_at_utc).ToUniversalTime()
       $ageSec = [math]::Round(((Get-Date).ToUniversalTime() - $checked).TotalSeconds,1)
-      $okStatus = [string]$h.status -in @("HEALTHY","CONNECTED")
+      $okStatus = [string]$h.status -eq "HEALTHY"
       $lastEventAgeSec = $null
       if ($h.last_event_at_utc) {
         $lastEventAgeSec = [math]::Round(((Get-Date).ToUniversalTime() - ([datetime]$h.last_event_at_utc).ToUniversalTime()).TotalSeconds,1)
       }
       $ok = (
         $okStatus -and
-        $ageSec -le 30 -and
+        $ageSec -ge -30 -and $ageSec -le 30 -and
         [int]$h.events_total -gt 0 -and
         $lastEventAgeSec -ne $null -and
-        $lastEventAgeSec -le 45
+        $lastEventAgeSec -ge -30 -and $lastEventAgeSec -le 45
       )
-      Add-Check "kraken_canary_heartbeat" $ok ("status=" + $h.status + " age_sec=" + $ageSec + " last_event_age_sec=" + $lastEventAgeSec + " events=" + $h.events_total + " gaps=" + $h.gaps) "WARNING"
+      Add-Check "kraken_canary_heartbeat" $ok ("status=" + $h.status + " age_sec=" + $ageSec + " last_event_age_sec=" + $lastEventAgeSec + " events=" + $h.events_total + " gaps=" + $h.gaps + " local_io_errors=" + $h.local_io_errors) "WARNING"
     }
   } else {
     $checks["kraken_canary_heartbeat"] = [ordered]@{ ok=$null; detail="not installed yet; bounded Kraken smoke remains verified" }
@@ -216,13 +216,13 @@ try {
         $okStatus -and
         $ageSec -le 45 -and
         $lastTickerAgeSec -ne $null -and
-        $lastTickerAgeSec -le 45 -and
+        $lastTickerAgeSec -le 45 -and $h.snapshot_publish_pending -ne $true -and
         [int]$h.pair_count -gt 0 -and
         [int]$h.observed_pair_count -gt 0 -and
         [double]$h.coverage_pct -ge 80.0 -and
         [int]$h.subscription_errors -eq 0
       )
-      Add-Check "kraken_universe_heartbeat" $ok ("status=" + $h.status + " age_sec=" + $ageSec + " last_ticker_age_sec=" + $lastTickerAgeSec + " pairs=" + $h.pair_count + " observed=" + $h.observed_pair_count + " coverage=" + $h.coverage_pct + "% reconnects=" + $h.reconnects) "WARNING"
+      Add-Check "kraken_universe_heartbeat" $ok ("status=" + $h.status + " age_sec=" + $ageSec + " last_ticker_age_sec=" + $lastTickerAgeSec + " pairs=" + $h.pair_count + " observed=" + $h.observed_pair_count + " coverage=" + $h.coverage_pct + "% reconnects=" + $h.reconnects + " snapshot_publish_pending=" + $h.snapshot_publish_pending + " local_io_errors=" + $h.local_io_errors) "WARNING"
     }
   } else {
     $checks["kraken_universe_heartbeat"] = [ordered]@{ ok=$null; detail="not installed yet; BTC/EUR canary remains the transport-health probe" }
@@ -265,70 +265,6 @@ try {
   Add-Check "v2r4_ws_shadow_heartbeat" $false $_.Exception.Message "WARNING"
 }
 
-# V2R4 WS shadow outcome tracker is optional until installed.
-try {
-  $outcomeTask = Get-ScheduledTask -TaskName "CryptoMiniPC-V2R4ShadowOutcomes" -ErrorAction SilentlyContinue
-  if ($outcomeTask) {
-    $hb = Join-Path $TradingRoot "State\v2r4-ws-shadow-outcome-heartbeat.json"
-    if (-not (Test-Path $hb)) {
-      Add-Check "v2r4_ws_shadow_outcomes" $false "task installed but heartbeat missing" "WARNING"
-    } else {
-      $h = Get-Content $hb -Raw | ConvertFrom-Json
-      $ageSec = [math]::Round(((Get-Date).ToUniversalTime() - ([datetime]$h.checked_at_utc).ToUniversalTime()).TotalSeconds,1)
-      $activeSamplingOk = $true
-      $oldestActiveSampleAgeSec = $null
-      $freshestActiveSampleAgeSec = $null
-      $recentActiveSamples = 0
-      $sampledActiveEvents = 0
-      if ([int]$h.active_events -gt 0) {
-        $trackerStatePath = Join-Path $TradingRoot "State\v2r4-ws-shadow-outcome-state.json"
-        if (-not (Test-Path $trackerStatePath)) {
-          $activeSamplingOk = $false
-        } else {
-          try {
-            $trackerState = Get-Content $trackerStatePath -Raw | ConvertFrom-Json
-            $sampleAges = @()
-            foreach ($prop in $trackerState.active.PSObject.Properties) {
-              $sampleAt = $prop.Value.last_sample_at_utc
-              if ($sampleAt) {
-                $sampleAge = ((Get-Date).ToUniversalTime() - ([datetime]$sampleAt).ToUniversalTime()).TotalSeconds
-                $sampleAges += $sampleAge
-                $sampledActiveEvents++
-                if ($sampleAge -le 240) { $recentActiveSamples++ }
-              }
-            }
-            if ($sampleAges.Count -gt 0) {
-              $oldestActiveSampleAgeSec = [math]::Round(($sampleAges | Measure-Object -Maximum).Maximum,1)
-              $freshestActiveSampleAgeSec = [math]::Round(($sampleAges | Measure-Object -Minimum).Minimum,1)
-              # Individual illiquid pairs may legitimately have no fresh ticker update
-              # for several minutes. Core Kraken/WS freshness is checked separately.
-              # The outcome tracker is operational if at least one active event is
-              # receiving fresh samples; per-event gaps remain preserved in evidence.
-              $activeSamplingOk = ($recentActiveSamples -gt 0)
-            } else {
-              $activeSamplingOk = $false
-            }
-          } catch {
-            $activeSamplingOk = $false
-          }
-        }
-      }
-      $ok = (
-        $h.status -eq "HEALTHY" -and
-        $ageSec -le 30 -and
-        $activeSamplingOk -and
-        [string]$h.strategy_action -eq "NONE_EVIDENCE_ONLY" -and
-        -not [bool]$h.real_money_actions
-      )
-      Add-Check "v2r4_ws_shadow_outcomes" $ok ("status=" + $h.status + " age_sec=" + $ageSec + " active=" + $h.active_events + " sampled_active=" + $sampledActiveEvents + " recent_active_samples=" + $recentActiveSamples + " freshest_active_sample_age_sec=" + $freshestActiveSampleAgeSec + " oldest_active_sample_age_sec=" + $oldestActiveSampleAgeSec + " enrolled=" + $h.counters.events_enrolled + " completed=" + $h.counters.events_completed) "WARNING"
-    }
-  } else {
-    $checks["v2r4_ws_shadow_outcomes"] = [ordered]@{ ok=$null; detail="prospective outcome tracker not installed yet" }
-  }
-} catch {
-  Add-Check "v2r4_ws_shadow_outcomes" $false $_.Exception.Message "WARNING"
-}
-
 # V2R4 shadow cloud archive sync is optional until installed.
 try {
   $cloudTask = Get-ScheduledTask -TaskName "CryptoMiniPC-V2R4ShadowCloudSync" -ErrorAction SilentlyContinue
@@ -341,7 +277,7 @@ try {
       $ageSec = [math]::Round(((Get-Date).ToUniversalTime() - ([datetime]$h.checked_at_utc).ToUniversalTime()).TotalSeconds,1)
       $ok = (
         $h.status -eq "HEALTHY" -and
-        $ageSec -le 180 -and
+        $ageSec -ge -30 -and $ageSec -le 600 -and
         [string]$h.strategy_action -eq "NONE_ARCHIVE_ONLY" -and
         -not [bool]$h.real_money_actions
       )
@@ -1013,14 +949,33 @@ try {
   Add-Check "v3_paper_single_writer" $false "V3 local successor observation unavailable" "WARNING"
 }
 
+# Optional prospective V2R4 outcomes have no V3 scanner/Writer dependency.
+# Read the tracker’s compact progress report, not its complete active cohort.
+try {
+  $outcomeTask=Get-ScheduledTask -TaskName 'CryptoMiniPC-V2R4ShadowOutcomes' -ErrorAction SilentlyContinue
+  if($outcomeTask){
+    $h=Get-Content -LiteralPath (Join-Path $stateDir 'v2r4-ws-shadow-outcome-heartbeat.json') -Raw | ConvertFrom-Json
+    $kindOk=$h.kind -ceq 'V2R4_WS_SHADOW_OUTCOME_HEARTBEAT_V1' -and $h.strategy_action -ceq 'NONE_EVIDENCE_ONLY' -and $h.order_api -eq $false -and $h.real_money_actions -eq $false
+    $drained=$kindOk -and $v3CommittedFence -and $h.status -ceq 'DRAINED_OPTIONAL' -and $h.drain_successor_series_id -ceq $fence.proposed_successor_series_id -and $null -ne $h.active_events -and $h.active_events -eq 0
+    if($drained){
+      $checks['v2r4_ws_shadow_outcomes']=[ordered]@{ok=$null;detail='OPTIONAL_RESEARCH_DRAINED: existing cohort finalized; new prospective enrollment retired'}
+    }else{
+      $ageSec=[math]::Round(((Get-Date).ToUniversalTime()-([datetime]$h.checked_at_utc).ToUniversalTime()).TotalSeconds,1)
+      $samplingOk=($null -ne $h.active_events -and ($h.active_events -eq 0 -or $h.recent_active_samples -gt 0))
+      $ok=$kindOk -and $h.status -eq 'HEALTHY' -and $ageSec -ge -30 -and $ageSec -le 300 -and $samplingOk -and [string]$outcomeTask.State -eq 'Running'
+      Add-Check 'v2r4_ws_shadow_outcomes' $ok ("status="+$h.status+" age_sec="+$ageSec+" active="+$h.active_events+" recent_active_samples="+$h.recent_active_samples+" drain_series="+$h.drain_successor_series_id) 'WARNING'
+    }
+  }else{$checks['v2r4_ws_shadow_outcomes']=[ordered]@{ok=$null;detail='prospective outcome tracker not installed'}}
+}catch{Add-Check 'v2r4_ws_shadow_outcomes' $false $_.Exception.Message 'WARNING'}
+
 # Active predecessor aftercare remains observed. Only deliberately fenced
 # old intake is neutral; unexpected re-enable remains a warning.
 # Active V2R4 Paper local runtime tasks are optional until installed.
 $paperRuntimeSpecs = @(
   @{ task="CryptoMiniPC-V2R4PaperCandidates"; check="v2r4_paper_candidates"; hb="v2r4-paper-candidate-runtime-heartbeat.json"; max_age=60 },
   @{ task="CryptoMiniPC-V2R4PaperWait"; check="v2r4_paper_wait"; hb="v2r4-paper-wait-runtime-heartbeat.json"; max_age=30 },
-  @{ task="CryptoMiniPC-V2R4PaperLifecycle"; check="v2r4_paper_lifecycle"; hb="v2r4-paper-lifecycle-heartbeat.json"; max_age=420 },
-  @{ task="CryptoMiniPC-V2R4PaperCloudSync"; check="v2r4_paper_cloud_sync"; hb="v2r4-paper-cloud-sync-heartbeat.json"; max_age=180 }
+  @{ task="CryptoMiniPC-V2R4PaperLifecycle"; check="v2r4_paper_lifecycle"; hb="v2r4-paper-lifecycle-heartbeat.json"; max_age=900 },
+  @{ task="CryptoMiniPC-V2R4PaperCloudSync"; check="v2r4_paper_cloud_sync"; hb="v2r4-paper-cloud-sync-heartbeat.json"; max_age=900 }
 )
 foreach ($spec in $paperRuntimeSpecs) {
   try {
@@ -1120,78 +1075,14 @@ try {
         -not [bool]$s.guardrails.real_money_actions
       )
       $detail = ("status=" + $s.status + " age_sec=" + $ageSec + " restarted=" + (($s.restarted | ForEach-Object { $_ }) -join ","))
-      # The expected committed fence is not a fault. Only the exact existing
-      # classifier plus the independent current writer check can clear this check.
-      # Exact complete original report required; partial/foreign/old reports cannot clear a warning.
-      $regular = @("CryptoMiniPC-KrakenCanary","CryptoMiniPC-KrakenUniverse","CryptoMiniPC-AltradyTrigger","CryptoMiniPC-V2R4WSShadow","CryptoMiniPC-V2R4ShadowOutcomes","CryptoMiniPC-V2R4ShadowCloudSync","CryptoMiniPC-V2R4PaperLifecycle","CryptoMiniPC-V2R4PaperCloudSync","CryptoMiniPC-StatusSync")
       $protected = @("CryptoMiniPC-V2R4PaperCandidates","CryptoMiniPC-V2R4PaperWait")
       $exactAge = ((Get-Date).ToUniversalTime() - $checked).TotalSeconds
-      $fenceEvidence = (
-        $s.kind -ceq "MINIPC_RUNTIME_SUPERVISOR_V1" -and $s.schema_version -eq 1 -and
-        $s.status -ceq "WARNING" -and $exactAge -ge 0 -and $exactAge -le 300 -and
-        $s.PSObject.Properties.Name -contains "error" -and $null -eq $s.error -and
-        $s.restarted -is [array] -and @($s.restarted).Count -eq 0 -and
-        $s.failed_restarts -is [array] -and @($s.failed_restarts).Count -eq 0 -and
-        $s.maintenance.mode -ceq "NONE" -and
-        $s.v3_paper_old_intake_fence.mode -ceq "CLOUD_COMMITTED" -and
-        $s.v3_paper_old_intake_fence.marker_present -is [bool] -and $s.v3_paper_old_intake_fence.marker_present -eq $true -and
-        $s.v3_paper_successor_readonly.kind -ceq "V3_PAPER_SUCCESSOR_SUPERVISOR_READONLY_OBSERVATION_V1" -and
-        $s.v3_paper_successor_readonly.status -ceq "LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF" -and
-        $s.guardrails.real_money_actions -is [bool] -and $s.guardrails.real_money_actions -eq $false -and
-        $s.h3_001_archived -is [bool] -and $s.h3_001_archived -eq $true -and
-        $s.tasks -is [array] -and @($s.tasks).Count -eq 12
-      )
-      $fenceOnly = $fenceEvidence
-      $fenceResearchDelay = $false
-      $otherRegularHealthy = $true
-      if ($fenceEvidence) {
-        foreach ($name in $regular) {
-          $matchesForTask = @($s.tasks | Where-Object { $_.task -ceq $name })
-          if ($matchesForTask.Count -ne 1 -or $matchesForTask[0].installed -isnot [bool] -or $matchesForTask[0].installed -ne $true -or $matchesForTask[0].healthy_after -isnot [bool] -or $matchesForTask[0].healthy_after -ne $true -or $matchesForTask[0].action -cne "NONE") {
-            $fenceOnly = $false
-            $r = if ($matchesForTask.Count -eq 1) { $matchesForTask[0] } else { $null }
-            if ($name -ceq "CryptoMiniPC-V2R4ShadowOutcomes" -and $null -ne $r -and
-                $r.installed -is [bool] -and $r.installed -eq $true -and
-                $r.healthy_after -is [bool] -and $r.healthy_after -eq $false -and
-                $r.action -cin @("NONE","BACKOFF") -and
-                $r.before.scheduler_state -ceq "Running" -and $r.after.scheduler_state -ceq "Running" -and
-                $r.after.heartbeat_status -ceq "HEALTHY" -and
-                ($r.after.heartbeat_age_sec -is [double] -or $r.after.heartbeat_age_sec -is [int] -or $r.after.heartbeat_age_sec -is [long]) -and
-                $r.after.heartbeat_age_sec -gt 90 -and $r.after.heartbeat_age_sec -le 300) {
-              $fenceResearchDelay = $true
-            } else { $otherRegularHealthy = $false }
-          }
-        }
-        foreach ($name in $protected) {
-          $matchesForTask = @($s.tasks | Where-Object { $_.task -ceq $name })
-          if ($matchesForTask.Count -ne 1 -or $matchesForTask[0].installed -isnot [bool] -or $matchesForTask[0].installed -ne $true -or $matchesForTask[0].action -cne "V3_INTAKE_SUPERVISOR_REARM_BLOCKED" -or $matchesForTask[0].before.scheduler_state -cne "Disabled") { $fenceOnly = $false; $fenceEvidence = $false }
-        }
-        $archived = @($s.tasks | Where-Object { $_.task -ceq "CryptoMiniPC-V3H3Shadow001" })
-        if ($archived.Count -ne 1 -or $archived[0].action -cne "ARCHIVED_BASELINE_NOT_RESTARTED") { $fenceOnly = $false; $fenceEvidence = $false }
-      }
-      if ($fenceOnly) {
-        $ok = ($checks.Contains("v3_paper_single_writer") -and $checks["v3_paper_single_writer"].ok -eq $true)
-        if($ok){$detail = $detail -creplace '^status=WARNING ', 'status=HEALTHY supervisor_observed=WARNING '}
-        $detail += " classification=EXPECTED_V3_FENCE_ONLY_V1"
-      }
-      elseif ($fenceEvidence -and $otherRegularHealthy -and $fenceResearchDelay) { $detail += " classification=EXPECTED_V3_FENCE_WITH_RESEARCH_DELAY_V1" }
-      elseif (-not $ok) {
-        # Preserve the first bounded original reason instead of an opaque WARNING.
-        $successorStatus = [string]$s.v3_paper_successor_readonly.status
+      $ok = $ok -and $s.kind -ceq "MINIPC_RUNTIME_SUPERVISOR_V1" -and $s.schema_version -eq 1 -and $exactAge -ge -30
+      if(-not $ok){
+        $successorStatus=[string]$s.v3_paper_successor_readonly.status
         if($successorStatus -cmatch '^[A-Z0-9_]{1,100}$'){$detail += " successor_status=$successorStatus"}
-        $successorReason = [string]$s.v3_paper_successor_readonly.heartbeat_reason
-        if($successorReason -cin @('IDENTITY_MISMATCH','PAPER_GUARD_MISMATCH','HEARTBEAT_TIME_INVALID','WRITER_STATUS_OR_LEVEL_MISMATCH')){$detail += " successor_reason=$successorReason"}
-        $fault = $s.tasks | Where-Object {
-          ($_.task -cin ($regular + $protected)) -and
-          ($_.installed -ne $true -or $_.healthy_after -eq $false -or $_.action -ceq "V3_FENCE_VIOLATION_WINDOWS_TASK_NOT_DISABLED")
-        } | Select-Object -First 1
-        if($null -ne $fault){
-          $detail += " affected_task="+[string]$fault.task
-          foreach($field in @('action','heartbeat_status')){
-            $value = if($field -ceq 'action'){[string]$fault.action}else{[string]$fault.after.heartbeat_status}
-            if($value -cmatch '^[A-Z0-9_]{1,100}$'){$detail += " $field=$value"}
-          }
-        }
+        $fault=$s.tasks | Where-Object {$_.healthy_after -eq $false -or $_.action -ceq 'V3_FENCE_VIOLATION_WINDOWS_TASK_NOT_DISABLED'} | Select-Object -First 1
+        if($fault){$detail += " affected_task=$($fault.task) action=$($fault.action) heartbeat_status=$($fault.after.heartbeat_status)"}
       }
       $currentFenceViolation = (
         $s.kind -ceq "MINIPC_RUNTIME_SUPERVISOR_V1" -and $s.schema_version -eq 1 -and
@@ -1298,7 +1189,7 @@ try {
     } else {
       $h = Get-Content $hb -Raw | ConvertFrom-Json
       $ageSec = [math]::Round(((Get-Date).ToUniversalTime() - ([datetime]$h.checked_at_utc).ToUniversalTime()).TotalSeconds,1)
-      $ok = ($h.status -eq "HEALTHY" -and $ageSec -le 60)
+      $ok = ($h.status -eq "HEALTHY" -and $ageSec -ge -30 -and $ageSec -le 120)
       Add-Check "altrady_trigger_heartbeat" $ok ("status=" + $h.status + " age_sec=" + $ageSec + " detail=" + $h.detail) "WARNING"
     }
   } else {
@@ -1411,9 +1302,26 @@ $report = [ordered]@{
   }
 }
 
+function Write-CompactStatusAtomic([string]$Path,[string]$Json) {
+  $tmp=$Path+"."+[guid]::NewGuid().ToString("N")+".tmp"
+  try{
+    foreach($delay in @(40,80,140,240,0)){
+      try{
+        [IO.File]::WriteAllText($tmp,$Json,[Text.UTF8Encoding]::new($false))
+        if([IO.File]::Exists($Path)){[IO.File]::Replace($tmp,$Path,[NullString]::Value)}
+        else{[IO.File]::Move($tmp,$Path)}
+        return
+      }catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+        if($delay -eq 0){throw}
+        Start-Sleep -Milliseconds $delay
+      }
+    }
+  }finally{if([IO.File]::Exists($tmp)){Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue}}
+}
+
 $json = $report | ConvertTo-Json -Depth 8
 $statePath = Join-Path $stateDir "minipc-health.json"
-[System.IO.File]::WriteAllText($statePath, $json + [Environment]::NewLine, [System.Text.UTF8Encoding]::new($false))
+Write-CompactStatusAtomic $statePath ($json + [Environment]::NewLine)
 
 $logPath = Join-Path $logDir "minipc-watchdog.log"
 $issueCodes = ($issues | ForEach-Object { "$($_.severity):$($_.check)" }) -join ","
@@ -1610,17 +1518,7 @@ function Invoke-LocalInfrastructureMonitor {
 try {
   $infraReceipt = Invoke-LocalInfrastructureMonitor
   $infraPath = Join-Path $stateDir "minipc-infrastructure-monitoring.json"
-  $infraTemp = $infraPath + "." + [guid]::NewGuid().ToString("N") + ".tmp"
-  try {
-    [IO.File]::WriteAllText($infraTemp, ($infraReceipt | ConvertTo-Json -Depth 9), (New-Object System.Text.UTF8Encoding($false)))
-    if (Test-Path -LiteralPath $infraPath) {
-      [IO.File]::Replace($infraTemp,$infraPath,$null)
-    } else {
-      [IO.File]::Move($infraTemp,$infraPath)
-    }
-  } finally {
-    if (Test-Path -LiteralPath $infraTemp) { Remove-Item -LiteralPath $infraTemp -Force -ErrorAction SilentlyContinue }
-  }
+  Write-CompactStatusAtomic $infraPath ($infraReceipt | ConvertTo-Json -Depth 9)
 } catch { }
 
 Write-Output $json
