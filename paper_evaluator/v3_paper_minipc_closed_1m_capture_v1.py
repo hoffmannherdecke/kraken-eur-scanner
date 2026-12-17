@@ -89,6 +89,8 @@ class OriginalCaptureCatalog:
         self.by_pair = None
         self.failure = None
         self.building = False
+        self.recent_since = None
+        self.keys = {}
 
     def before_write(self, path):
         with self.lock:
@@ -108,13 +110,14 @@ class OriginalCaptureCatalog:
             if self.by_pair is None:
                 self.added[digest] = key
                 return
+            self.keys[digest] = (at, pair)
             row = (at, digest)
             entries = self.by_pair[pair]
             i = bisect_left(entries, row)
             if i == len(entries) or entries[i] != row:
                 entries.insert(i, row)
 
-    def build(self, *, checkpoint=lambda: None):
+    def build(self, *, checkpoint=lambda: None, recent_since=None):
         with self.lock:
             if self.building or (self.by_pair is not None and self.failure is None):
                 return
@@ -122,6 +125,8 @@ class OriginalCaptureCatalog:
             # or read. Do not permanently cache a failure or expose a partial
             # index; a real hash/identity conflict still fails the full pass.
             self.by_pair = None
+            self.recent_since = recent_since
+            self.keys.clear()
             self.added.clear()
             self.failure = None
             self.building = True
@@ -131,6 +136,11 @@ class OriginalCaptureCatalog:
                 for entry in entries:
                     checkpoint()
                     if not entry.name.endswith(".json"):
+                        continue
+                    # File-clock selection is only a navigation hint. The
+                    # exact original time, bytes and SHA of every chosen file
+                    # are still verified; older optional history is not claimed.
+                    if recent_since is not None and entry.stat(follow_symlinks=False).st_mtime < recent_since.timestamp():
                         continue
                     path = Path(entry.path)
                     with self.lock:
@@ -153,6 +163,7 @@ class OriginalCaptureCatalog:
                     if digest not in records:
                         insort(by_pair[pair], (at,digest))
                 self.by_pair = by_pair
+                self.keys = {digest: (at, pair) for pair, entries in by_pair.items() for at, digest in entries}
                 self.added.clear()
                 self.failure = None
         except Exception as exc:
@@ -171,6 +182,8 @@ class OriginalCaptureCatalog:
                 raise ValueError("capture inventory integrity failure") from self.failure
             if self.by_pair is None or self.writing:
                 raise CaptureReadBudgetExceeded("complete capture inventory pending")
+            if self.recent_since is not None and since < self.recent_since:
+                raise CaptureReadBudgetExceeded("optional historical inventory outside retained coverage")
             groups = self.by_pair.values() if pair is None else (self.by_pair.get(pair, ()),)
             selected = []
             for entries in groups:
@@ -180,6 +193,17 @@ class OriginalCaptureCatalog:
                     raise CaptureReadBudgetExceeded("recent capture index capacity exceeded")
                 selected.extend(entries[lo:hi])
         return (self.root/(digest+".json") for _,digest in selected)
+
+    def discard(self, path):
+        """After verified archive retirement under the existing native owner."""
+        with self.lock:
+            self.added.pop(path.stem, None)
+            key = self.keys.pop(path.stem, None)
+            if key is not None and self.by_pair is not None:
+                at, pair = key
+                self.by_pair[pair].remove((at, path.stem))
+                if self.recent_since is not None:
+                    self.recent_since = max(self.recent_since, at + timedelta(microseconds=1))
 
     def history_page(self, since, until, pair, cursor, seen):
         """One bounded page of the exact chronological original interval.
@@ -194,6 +218,8 @@ class OriginalCaptureCatalog:
                 raise ValueError("capture inventory integrity failure") from self.failure
             if self.by_pair is None or self.writing:
                 raise CaptureReadBudgetExceeded("complete capture inventory pending")
+            if self.recent_since is not None and since < self.recent_since:
+                raise CaptureReadBudgetExceeded("optional historical inventory outside retained coverage")
             entries = self.by_pair.get(pair, ())
             lo = bisect_left(entries, (since, ""))
             hi = bisect_right(entries, (until, "z"))
