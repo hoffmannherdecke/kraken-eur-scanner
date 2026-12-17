@@ -77,6 +77,21 @@ class LedgerLifecycle(unittest.TestCase):
         inventory = pos.position_inventory(self.j, SERIES, self.ack)
         self.assertEqual(pos.active_followup_candidates(inventory, SERIES, self.m, self.clock()), {A[0], B[0]})
 
+    def test_optional_final_no_buy_waits_for_due_horizon_without_mutation(self):
+        self.fill(A)
+        origin = journal.clock(B[2])
+        self.emit(B, "SCANNER_CAPTURE", "SEEN", "FIRST", {"candidate_origin":"SCANNER"}, B[2])
+        self.emit(B, "P4_VALIDATION", "REJECT", "FIRST", {})
+        self.ack_all()
+        inventory = pos.position_inventory(self.j, SERIES, self.ack)
+        original = {p.name:p.read_bytes() for p in self.j.iterdir()}
+        self.when = origin + timedelta(hours=2)
+        self.assertEqual(pos.active_followup_candidates(inventory, SERIES, self.m, self.clock()), {A[0]})
+        self.when = origin + timedelta(hours=7)
+        self.assertEqual(pos.active_followup_candidates(inventory, SERIES, self.m, self.clock()), {A[0], B[0]})
+        self.assertEqual(original, {p.name:p.read_bytes() for p in self.j.iterdir()})
+        self.assertEqual(inventory["research_pending"], {A[0], B[0]})
+
     def test_pr898_due_actual_fill_finalizes_despite_future_capture_failure(self):
         from paper_evaluator import v3_paper_minipc_selective_tick_v1 as tick
         from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as cap

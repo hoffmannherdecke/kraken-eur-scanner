@@ -1994,3 +1994,25 @@ Check-WriterProgress 'DEGRADED_SCANNER_INPUT' 'SCANNER_SOURCE_UNAVAILABLE' 10 $t
 Check-WriterProgress 'DEGRADED_AUTHORITY_READ' 'WAITING_FOR_AUTHORITY' 10 $false $true $false $false
 Check-WriterProgress 'DEGRADED_FOLLOWUP_SOURCE' 'FOLLOWUP_CANDIDATE_DEFERRED' 10 $true $false $false $false
 Write-Output 'WATCHDOG_CORE_PROGRESS_OPTIONAL_SOURCE_8_CASES_PASS'
+
+# Combined Universe-source and Supervisor progress/recovery policy. Never
+# call a live task, socket, or scheduled restart.
+foreach($name in @('Parse-Utc','Test-UniverseTickerProgress','Test-UniverseSelfRecovery')){
+ $definition=@($ast.FindAll({param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name},$true))
+ if($definition.Count -ne 1){throw "missing $name"}
+ . ([Scriptblock]::Create($definition[0].Extent.Text))
+}
+$now=([datetime]'2026-12-17T08:20:27Z').ToUniversalTime()
+$hb=[pscustomobject]@{status='HEALTHY'; checked_at_utc=$now.ToString('o');last_ticker_at_utc=$now.AddSeconds(-192).ToString('o');started_at_utc=$now.AddHours(-2).ToString('o')}
+if(Test-UniverseTickerProgress $hb $now){throw 'fresh heartbeat cannot certify stale Universe ticker'}
+$hb.last_ticker_at_utc=$now.AddSeconds(-10).ToString('o')
+if(-not (Test-UniverseTickerProgress $hb $now)){throw 'fresh ticker rejected'}
+$hb.status='RECONNECTING';$hb.last_ticker_at_utc=$now.AddSeconds(-60).ToString('o')
+if(Test-UniverseTickerProgress $hb $now){throw 'reconnecting is not healthy'}
+if(-not (Test-UniverseSelfRecovery $hb $now $true)){throw 'live short source recovery must not cause external restart'}
+if(Test-UniverseSelfRecovery $hb $now $false){throw 'stopped task must not be protected'}
+$hb.last_ticker_at_utc=$now.AddSeconds(-181).ToString('o')
+if(Test-UniverseSelfRecovery $hb $now $true){throw 'unbounded lack of progress must not protect from recovery'}
+$hb.last_ticker_at_utc=$now.AddSeconds(-60).ToString('o');$hb.checked_at_utc=$now.AddSeconds(-91).ToString('o')
+if(Test-UniverseSelfRecovery $hb $now $true){throw 'stale heartbeat cannot protect from recovery'}
+Write-Output 'SUPERVISOR_UNIVERSE_PROGRESS_AND_RECOVERY_PASS'

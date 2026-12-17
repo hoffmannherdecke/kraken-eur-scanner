@@ -1019,7 +1019,7 @@ try {
 $paperRuntimeSpecs = @(
   @{ task="CryptoMiniPC-V2R4PaperCandidates"; check="v2r4_paper_candidates"; hb="v2r4-paper-candidate-runtime-heartbeat.json"; max_age=60 },
   @{ task="CryptoMiniPC-V2R4PaperWait"; check="v2r4_paper_wait"; hb="v2r4-paper-wait-runtime-heartbeat.json"; max_age=30 },
-  @{ task="CryptoMiniPC-V2R4PaperLifecycle"; check="v2r4_paper_lifecycle"; hb="v2r4-paper-lifecycle-heartbeat.json"; max_age=180 },
+  @{ task="CryptoMiniPC-V2R4PaperLifecycle"; check="v2r4_paper_lifecycle"; hb="v2r4-paper-lifecycle-heartbeat.json"; max_age=420 },
   @{ task="CryptoMiniPC-V2R4PaperCloudSync"; check="v2r4_paper_cloud_sync"; hb="v2r4-paper-cloud-sync-heartbeat.json"; max_age=180 }
 )
 foreach ($spec in $paperRuntimeSpecs) {
@@ -1043,7 +1043,8 @@ foreach ($spec in $paperRuntimeSpecs) {
         $ageSec = [math]::Round(((Get-Date).ToUniversalTime() - ([datetime]$h.checked_at_utc).ToUniversalTime()).TotalSeconds,1)
         $safe = (
           $h.status -eq "HEALTHY" -and
-          $ageSec -le [double]$spec.max_age -and
+          $ageSec -ge -30 -and $ageSec -le [double]$spec.max_age -and
+          [string]$task.State -eq 'Running' -and
           -not [bool]$h.order_api -and
           -not [bool]$h.real_money_actions
         )

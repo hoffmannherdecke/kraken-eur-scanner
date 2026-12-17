@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 
 class UniverseProgressTests(unittest.TestCase):
-    def run_feed(self, sequences, seconds=100):
+    def run_feed(self, sequences, seconds=100, refresh_seconds=900, universes=None):
         path = Path(__file__).resolve().parents[1] / "tools/minipc-kraken-universe-feed.py"
         spec = importlib.util.spec_from_file_location("universe_feed_fixture", path)
         feed = importlib.util.module_from_spec(spec)
@@ -21,7 +21,13 @@ class UniverseProgressTests(unittest.TestCase):
         start = datetime(2026, 12, 17, tzinfo=timezone.utc)
         feed.time = types.SimpleNamespace(monotonic=lambda: clock[0])
         feed.utc_now = lambda: (start + timedelta(seconds=clock[0]-1000.0)).isoformat().replace("+00:00", "Z")
-        feed.fetch_online_eur_universe = lambda: [{"symbol": "BTC/EUR"}]
+        universe_responses = iter(universes or [[{"symbol": "BTC/EUR"}]] * 20)
+        def fetch_universe():
+            value = next(universe_responses)
+            if isinstance(value, Exception):
+                raise value
+            return value
+        feed.fetch_online_eur_universe = fetch_universe
         snapshot_times, connections = [], []
         atomic = feed.atomic_json
 
@@ -58,7 +64,24 @@ class UniverseProgressTests(unittest.TestCase):
         async def receive(coro, timeout):
             return await coro
 
-        feed.asyncio = types.SimpleNamespace(to_thread=thread, wait_for=receive,
+        class CompletedTask:
+            def __init__(self, coro):
+                self.error = None
+                try:
+                    coro.send(None)
+                except StopIteration as done:
+                    self.value = done.value
+                except Exception as error:
+                    self.error = error
+            def done(self):
+                return True
+            def result(self):
+                if self.error is not None:
+                    raise self.error
+                return self.value
+            def cancel(self):
+                pass
+        feed.asyncio = types.SimpleNamespace(to_thread=thread, wait_for=receive, create_task=CompletedTask,
                                               sleep=sleep, TimeoutError=asyncio.TimeoutError,
                                               CancelledError=asyncio.CancelledError)
         client = types.ModuleType("websockets.asyncio.client")
@@ -67,7 +90,7 @@ class UniverseProgressTests(unittest.TestCase):
                    "websockets.asyncio": types.ModuleType("websockets.asyncio"),
                    "websockets.asyncio.client": client}
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, modules):
-            coroutine = feed.run_feed(Path(tmp), seconds, 900)
+            coroutine = feed.run_feed(Path(tmp), seconds, refresh_seconds)
             # All I/O awaits are in-memory fixtures and complete synchronously.
             # Drive the coroutine without opening a real Windows event-loop socket.
             with self.assertRaises(StopIteration) as done:
@@ -101,6 +124,47 @@ class UniverseProgressTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(hb["connections_started"], 1)
         self.assertNotIn("reconnect TimeoutError", log)
+
+    def test_unchanged_universe_and_failed_rest_refresh_do_not_disconnect(self):
+        rows = [{"symbol": "BTC/EUR"}]
+        result, hb, log, _ = self.run_feed([[(5, self.tick())] * 20],
+            refresh_seconds=20, universes=[rows, RuntimeError("temporary REST"), rows, rows, rows])
+        self.assertEqual(result, 0)
+        self.assertEqual(hb["connections_started"], 1)
+        self.assertIn("universe_refresh_failed", log)
+        self.assertNotIn("universe_membership_changed", log)
+
+    def test_changed_membership_reconnects_and_rebuilds_coverage(self):
+        result, hb, log, _ = self.run_feed([
+            [(5, self.tick())] * 6,
+            [(5, self.tick("ETH/EUR"))] * 9,
+        ], seconds=65, refresh_seconds=20, universes=[
+            [{"symbol": "BTC/EUR"}], [{"symbol": "ETH/EUR"}],
+            [{"symbol": "ETH/EUR"}]] * 3)
+        self.assertEqual(result, 0)
+        self.assertEqual(hb["connections_started"], 2)
+        self.assertEqual(hb["observed_pair_count"], 1)
+        self.assertIn("universe_membership_changed", log)
+
+    def test_subscription_error_recovers_without_lifetime_poison(self):
+        result, hb, log, _ = self.run_feed([
+            [(1, {"success": False, "error": "temporary subscription error"})],
+            [(10, self.tick())] * 10,
+        ])
+        self.assertEqual(result, 0)
+        self.assertEqual(hb["subscription_errors"], 0)
+        self.assertEqual(hb["subscription_errors_total"], 1)
+        self.assertEqual(hb["connections_started"], 2)
+        self.assertIn("subscription_error", log)
+
+    def test_invalid_price_does_not_count_as_progress_or_smoke_success(self):
+        invalid = self.tick()
+        invalid["data"][0]["last"] = 0
+        result, hb, _, snapshots = self.run_feed([[(5, invalid)] * 5], seconds=25)
+        self.assertEqual(result, 2)
+        self.assertEqual(hb["ticker_rows"], 0)
+        self.assertEqual(snapshots, [])
+
 
 
 if __name__ == "__main__":

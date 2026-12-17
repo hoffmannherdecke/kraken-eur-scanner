@@ -2766,7 +2766,7 @@ def _background_memory_available():
     return info.avail_phys >= 1024**3 and info.load < 90
 
 
-def _background_checkpoint(*, disk_paths=(), memory_available=_background_memory_available, delay=0.02):
+def _background_checkpoint(*, disk_paths=(), memory_available=_background_memory_available, delay=0.02, source_ready=lambda: True):
     """Bound the optional worker's demand; resume the same traversal after a short pause."""
     import shutil
     checks = 0
@@ -2786,6 +2786,8 @@ def _background_checkpoint(*, disk_paths=(), memory_available=_background_memory
             else:
                 raise _BackgroundResourceDeferred("optional work deferred for available RAM")
         if checks == 1 or checks % 256 == 0:
+            if not source_ready():
+                raise _BackgroundResourceDeferred("optional work deferred while original scanner input unavailable")
             for path in disk_paths:
                 if shutil.disk_usage(path).free < 1024**3:
                     raise _BackgroundResourceDeferred("optional work deferred for free disk space")
@@ -2818,6 +2820,19 @@ def _paper_original_inventory_maintenance(*, sources, params, state, native, ser
     return {**result, "inventory_limits": inventory_limits}
 
 
+def _original_scanner_ready(state):
+    try:
+        scanner = _bounded_release_json(state / "v2r4-ws-shadow-heartbeat.json")
+        return (scanner.get("kind") == "V2R4_WS_SHADOW_HEARTBEAT_V1"
+                and scanner.get("status") in ("HEALTHY", "DUPLICATE_SKIPPED")
+                and scanner.get("paper_only") is True
+                and scanner.get("real_money_actions") is False
+                and 0 <= (_originalhost_wall_clock_utc()
+                          - utc(scanner["checked_at_utc"])).total_seconds() <= 45)
+    except Exception:
+        return False
+
+
 def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_identity=None,
                                status=None, run_retention=False, run_economics=True,
                                retention_status=None):
@@ -2839,7 +2854,8 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
     delay = 0.02 if priority_error else 0.001
     warm_checkpoint = _background_checkpoint(delay=delay)
     disk_paths = [tempfile.gettempdir()]
-    checkpoint = _background_checkpoint(disk_paths=disk_paths, delay=delay)
+    checkpoint = _background_checkpoint(disk_paths=disk_paths, delay=delay,
+        source_ready=lambda: state is None or _original_scanner_ready(state))
 
     def defer_remaining_bulk(error):
         # Resource pressure applies to the whole worker, not just its current
@@ -3640,18 +3656,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     protection_ok = protection_ok and not quotes_expired
                     intake_ok = intake_ok and protection_ok
                     cycle_status = "WAITING_FOR_FRESH_ELIGIBLE_SCANNER_INPUT"
-                    scanner_ready = False
-                    try:
-                        scanner = _bounded_release_json(state / "v2r4-ws-shadow-heartbeat.json")
-                        scanner_ready = (
-                            scanner.get("kind") == "V2R4_WS_SHADOW_HEARTBEAT_V1"
-                            and scanner.get("status") in ("HEALTHY", "DUPLICATE_SKIPPED")
-                            and scanner.get("paper_only") is True
-                            and scanner.get("real_money_actions") is False
-                            and 0 <= (_originalhost_wall_clock_utc()
-                                      - utc(scanner["checked_at_utc"])).total_seconds() <= 45)
-                    except Exception:
-                        scanner_ready = False
+                    scanner_ready = _original_scanner_ready(state)
 
                     prepared = None
                     optional_deferred = False

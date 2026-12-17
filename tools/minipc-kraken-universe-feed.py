@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import math
 import time
 import urllib.request
 import urllib.error
@@ -41,7 +42,16 @@ def atomic_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", "utf-8")
-    tmp.replace(path)
+    # Windows readers briefly holding the destination open must not tear
+    # down an otherwise productive WebSocket. Keep atomic replacement.
+    for attempt in range(4):
+        try:
+            tmp.replace(path)
+            break
+        except PermissionError as error:
+            if getattr(error, "winerror", None) not in (5, 32, 33) or attempt == 3:
+                raise
+            time.sleep(0.025 * (attempt + 1))
 
 
 def append_log(path: Path, message: str) -> None:
@@ -119,6 +129,7 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
         "ticker_rows": 0,
         "ticker_updates": 0,
         "subscription_errors": 0,
+        "subscription_errors_total": 0,
         "pair_count": 0,
         "requested_pair_count": 0,
         "observed_pair_count": 0,
@@ -139,7 +150,9 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
     last_snapshot_write = 0.0
     snapshot_dirty = False
     last_accepted_ticker = None
-    ever_healthy = False
+    universe = None
+    refresh_at = 0.0
+    refresh_task = None
 
     def remaining() -> float | None:
         if stop_at is None:
@@ -191,18 +204,23 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
 
     while stop_at is None or time.monotonic() < stop_at:
         try:
-            universe = await asyncio.to_thread(fetch_online_eur_universe)
+            if universe is None:
+                universe = await asyncio.to_thread(fetch_online_eur_universe)
+                refresh_at = time.monotonic() + refresh_seconds
+                stats["last_universe_refresh_at_utc"] = utc_now()
             symbols = [row["symbol"] for row in universe]
             stats["pair_count"] = len(symbols)
             stats["requested_pair_count"] = len(symbols)
             stats["universe_sha256"] = universe_hash(symbols)
-            stats["last_universe_refresh_at_utc"] = utc_now()
             allowed = set(symbols)
 
-            # Remove pairs that are no longer in the current REST online-EUR universe.
-            for stale in [symbol for symbol in latest if symbol not in allowed]:
-                del latest[stale]
-                snapshot_dirty = True
+            # Coverage must be established by this connection, not historical
+            # observations from a disconnected socket. Preserve the prior disk
+            # snapshot until genuinely new observations arrive.
+            latest.clear()
+            snapshot_dirty = False
+            last_accepted_ticker = None
+            stats["subscription_errors"] = 0
 
             stats["connection"] = int(stats["connection"]) + 1
             stats["connections_started"] = int(stats["connections_started"]) + 1
@@ -222,6 +240,7 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
                 open_timeout=15,
                 ping_interval=10,
                 ping_timeout=10,
+                close_timeout=3,
                 max_size=8 * 1024 * 1024,
             ) as ws:
                 for batch in chunks(symbols, SUBSCRIBE_CHUNK):
@@ -234,13 +253,31 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
                             "snapshot": True,
                         },
                     }
-                    await ws.send(json.dumps(payload))
+                    await asyncio.wait_for(ws.send(json.dumps(payload)), timeout=10)
                 stats["status"] = "CONNECTED"
                 write_heartbeat(True)
 
                 last_ticker_progress = time.monotonic()
-                reconnect_at = last_ticker_progress + refresh_seconds
-                while (stop_at is None or time.monotonic() < stop_at) and time.monotonic() < reconnect_at:
+                while stop_at is None or time.monotonic() < stop_at:
+                    # Refresh membership without interrupting wire reads. Only
+                    # actual changed membership requires a fresh subscription.
+                    if refresh_task is not None and refresh_task.done():
+                        try:
+                            refreshed = refresh_task.result()
+                        except Exception as error:
+                            append_log(log_path, f"universe_refresh_failed {type(error).__name__}: {str(error)[:160]}")
+                        else:
+                            stats["last_universe_refresh_at_utc"] = utc_now()
+                            if {row["symbol"] for row in refreshed} != allowed:
+                                universe = refreshed
+                                append_log(log_path, "universe_membership_changed")
+                                break
+                            universe = refreshed
+                        finally:
+                            refresh_task = None
+                            refresh_at = time.monotonic() + refresh_seconds
+                    if refresh_task is None and time.monotonic() >= refresh_at:
+                        refresh_task = asyncio.create_task(asyncio.to_thread(fetch_online_eur_universe))
                     if time.monotonic() - last_ticker_progress >= TICKER_PROGRESS_TIMEOUT:
                         raise TimeoutError("Kraken Universe: no accepted ticker progress for 45 seconds")
                     timeout = 1.0
@@ -266,12 +303,19 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
                         continue
 
                     if msg.get("success") is False:
-                        stats["subscription_errors"] = int(stats["subscription_errors"]) + 1
+                        stats["subscription_errors"] += 1
+                        stats["subscription_errors_total"] += 1
                         stats["status"] = "DEGRADED"
                         stats["last_error"] = str(msg.get("error") or "subscription failed")[:240]
                         append_log(log_path, "subscription_error " + stats["last_error"])
                         write_heartbeat(True)
-                        continue
+                        # Re-resolve membership on the next attempt; a previous
+                        # subscription failure cannot poison later connections.
+                        universe = None
+                        if refresh_task is not None:
+                            refresh_task.cancel()
+                            refresh_task = None
+                        raise RuntimeError("Kraken subscription failed: " + stats["last_error"])
 
                     if msg.get("channel") != "ticker":
                         write_heartbeat(False)
@@ -291,7 +335,11 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
                         symbol = str(row.get("symbol") or "")
                         if symbol not in allowed:
                             continue
-                        latest[symbol] = ticker_record(row, received_at)
+                        record = ticker_record(row, received_at)
+                        price = record["last_eur"]
+                        if price is None or not math.isfinite(price) or price <= 0:
+                            continue
+                        latest[symbol] = record
                         stats["ticker_rows"] = int(stats["ticker_rows"]) + 1
                         snapshot_dirty = True
                         accepted = True
@@ -310,7 +358,7 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
                         and int(stats["subscription_errors"]) == 0
                     ):
                         stats["status"] = "HEALTHY"
-                        ever_healthy = True
+                        stats["last_error"] = None
                     elif stats["status"] != "DEGRADED":
                         stats["status"] = "CONNECTED"
 
@@ -329,6 +377,8 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
                     write_heartbeat(True)
 
         except asyncio.CancelledError:
+            if refresh_task is not None:
+                refresh_task.cancel()
             raise
         except Exception as exc:
             stats["status"] = "RECONNECTING"
@@ -342,13 +392,17 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
                 break
             await asyncio.sleep(5 if rem is None else min(5, rem))
 
+    if refresh_task is not None:
+        refresh_task.cancel()
     write_snapshot(True)
     recalc_coverage()
     if seconds is not None:
         enough_pairs = int(stats["pair_count"]) > 0
         enough_coverage = float(stats["coverage_pct"]) >= HEALTHY_COVERAGE * 100.0
         no_sub_errors = int(stats["subscription_errors"]) == 0
-        if ever_healthy and enough_pairs and enough_coverage and no_sub_errors:
+        fresh_progress = (last_accepted_ticker is not None and
+                          time.monotonic() - last_accepted_ticker < TICKER_PROGRESS_TIMEOUT)
+        if stats["status"] == "HEALTHY" and fresh_progress and enough_pairs and enough_coverage and no_sub_errors:
             stats["status"] = "HEALTHY"
             write_heartbeat(True)
             return 0
@@ -379,7 +433,7 @@ def main() -> int:
         "--universe-refresh-seconds",
         type=int,
         default=900,
-        help="re-read REST AssetPairs and refresh subscriptions on this cadence",
+        help="re-read REST AssetPairs; reconnect only on changed membership",
     )
     args = parser.parse_args()
     if args.seconds is not None and not 15 <= args.seconds <= 180:

@@ -410,8 +410,33 @@ def active_followup_candidates(inventory, series_id, model_reservations, now):
     if not pending:
         return pending
     historical = set()
+    dormant_optional = set()
+    now = clock(now) if isinstance(now, str) else now
     for cid in pending:
         rows = inventory["by"][cid]
+        # The existing native CENSORED policy already returns without work
+        # for old non-buy cases between due horizons. Do not spend a locked
+        # phase/Cloud read on those known no-op cases. Preserve WAIT, actual
+        # trading lineage, ambiguity, and every due original for normal review.
+        try:
+            decisions = [r for r in rows if r["phase"] == "P4_VALIDATION"]
+            origins = [r for r in rows if r["phase"] in ORIGINS and r["result"] == "SEEN"]
+            if (len(decisions) == len(origins) == 1
+                    and decisions[0]["result"] in ("REJECT", "UNKNOWN")
+                    and not any(r["phase"] in TRADE_PHASES | {"WAIT_WATCH", "FRESH_SECOND_LEG"} for r in rows)
+                    and _same_position(origins[0], decisions[0])):
+                origin_at = clock(origins[0]["event_time_utc"])
+                base = origin_at.replace(second=0, microsecond=0)
+                if base < origin_at:
+                    base += timedelta(minutes=1)
+                finals = {r["phase"] for r in rows if r["result"] in ("MATURE_COMPLETE", "CENSORED")}
+                if (now-origin_at > timedelta(hours=1)
+                        and not any(f"FOLLOWUP_{hrs}H" not in finals and now >= base+timedelta(hours=hrs)
+                                    for hrs in (6, 24, 72))):
+                    dormant_optional.add(cid)
+                    continue
+        except (ValueError, KeyError, TypeError, OverflowError):
+            pass  # uncertain cases stay on the existing validation path
         by_key = {(r["phase"], r["event_key"]): r for r in rows}
         origin = by_key.get(("SCANNER_CAPTURE", "FIRST"))
         source = by_key.get(("SOURCE_INPUT", "FRESHRECHECK"))
@@ -425,8 +450,8 @@ def active_followup_candidates(inventory, series_id, model_reservations, now):
                     ("SOURCE_INPUT", "FRESHRECHECK"),
                     ("FULL_REVIEW_ELIGIBILITY", "FRESHRECHECK")}
                 or not all(_same_position(origin, r) for r in rows)
-                or (clock(now) - clock(origin["event_time_utc"])).total_seconds() <= 600
-                or not all(clock(r["known_at_utc"]) <= clock(now) for r in rows)):
+                or (now - clock(origin["event_time_utc"])).total_seconds() <= 600
+                or not all(clock(r["known_at_utc"]) <= now for r in rows)):
             continue
         admitted = by_key.get(("FULL_REVIEW_ELIGIBILITY", "FIRST"))
         if (not admitted or admitted["result"] not in {"PASS", "UNKNOWN"}
@@ -453,7 +478,7 @@ def active_followup_candidates(inventory, series_id, model_reservations, now):
             except (ValueError, TypeError, KeyError, OverflowError):
                 continue
     if not historical:
-        return pending
+        return pending - dormant_optional
     if not model_reservations.is_dir() or model_reservations.is_symlink():
         raise ValueError("isolated model reservation directory required")
     for path in model_reservations.glob("*.reserved.json"):
@@ -464,7 +489,7 @@ def active_followup_candidates(inventory, series_id, model_reservations, now):
                     or not isinstance(item.get("candidate_id"), str)):
                 raise ValueError("model reservation provenance conflict")
             historical.discard(item["candidate_id"])
-    return pending - historical
+    return pending - historical - dormant_optional
 
 
 def position_inventory(journal: Path, series_id: str, ack_file: Path, *, checkpoint=lambda: None) -> dict:
