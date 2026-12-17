@@ -25,6 +25,14 @@ def record_horizon(*,journal:Path,series_id:str,candidate_id:str,
         obj=json.loads(p.read_text("utf-8"))
         if obj.get("series_id")==series_id and obj.get("candidate_id")==candidate_id:
             rows.append(obj)
+    return _record_horizon_from_rows(journal=journal,series_id=series_id,
+        candidate_id=candidate_id,captured_1m=captured_1m,horizon_hours=horizon_hours,rows=rows)
+
+def _record_horizon_from_rows(*,journal:Path,series_id:str,candidate_id:str,
+        captured_1m:dict[str,Any],horizon_hours:int,rows:list[dict])->dict:
+    """Reuse originals already read under the existing native owner lock."""
+    if horizon_hours not in (6,24,72):
+        raise ValueError("known horizon only")
     if not rows:raise ValueError("original immutable candidate receipt missing")
     initial=next((r for r in rows if r["phase"] in (
         "SCANNER_CAPTURE","P1_CHILD_ENROLLMENT")),None)

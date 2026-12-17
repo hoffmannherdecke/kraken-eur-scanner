@@ -997,7 +997,12 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
                         separators=(",",":"),allow_nan=False).encode("utf-8"))
                     digest.update(b"\n")
                 bar_digests[pair] = digest.hexdigest()
-            result_key = api["fingerprint"]({"trial":trial,"runtime":manifest["runtime"],
+            # The observation clock records the current read, not economic
+            # evidence or release identity. A fresh clock alone must not force
+            # six full replays after all original evidence was reverified.
+            runtime_identity = {key: value for key, value in manifest["runtime"].items()
+                                if key != "sampled_at_utc"}
+            result_key = api["fingerprint"]({"trial":trial,"runtime":runtime_identity,
                 "horizon":horizon_minutes,"journal":journal_digest,"ack":manifest["original_sha256"]["ack"],
                 "quotes":quote_digest,"bars":bar_digests,"conflicts":manifest["conflicting_original_candles"],
                 "missing":missing_retained_quotes,"retained":retained_cases})
@@ -1009,8 +1014,10 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
                     previous_result = json.loads(raw)
                 if previous_result and cached[1] == result_key:
                     result = previous_result
-                    if result["verified_supplemental_snapshots"] != manifest["byte_verified_supplemental_snapshots"]:
+                    if (result["verified_supplemental_snapshots"] != manifest["byte_verified_supplemental_snapshots"]
+                            or result["runtime_identity_at_report"] != manifest["runtime"]):
                         result["verified_supplemental_snapshots"] = manifest["byte_verified_supplemental_snapshots"]
+                        result["runtime_identity_at_report"] = manifest["runtime"]
                         raw = adapter["encode"](result)
                         publish_report(path,raw)
                     retention = trial.get("observation_retention")

@@ -24,8 +24,8 @@ from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_
 from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import (
     capture_public_1m,assemble,early_path_coverage,PublicOHLCDeferred,CaptureReadBudgetExceeded,CaptureAssemblyPending,
 )
-from paper_evaluator.v3_paper_minipc_followup_v1 import record_horizon
-from paper_evaluator.v3_paper_missed_opportunity_followup_v1 import followup_no_buy
+from paper_evaluator.v3_paper_minipc_followup_v1 import record_horizon, _record_horizon_from_rows
+from paper_evaluator.v3_paper_missed_opportunity_followup_v1 import followup_no_buy, _followup_no_buy_from_rows
 from paper_evaluator.v3_paper_wait_observer_v1 import (
     candidate_receipts,observe_wait,finish_wait,_wait_setup,
 )
@@ -503,16 +503,24 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
         assembled=economic_path,entry_at_utc=horizon_start.isoformat(),
         observed_at_utc=capture_path["captured_at_utc"])
     results["horizons"]={}
+    # The released owner lock covers the original read, prospective capture
+    # and every distinct horizon publication. WAIT/shadow work never creates
+    # a fill; the origin, fill and existing horizon receipts are immutable.
+    # Reuse this scoped read only in that locked path, not in standalone ticks.
+    locked_rows = (_released_tick_capability is _RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK)
+    buy_followup = _record_horizon_from_rows if locked_rows else record_horizon
+    no_buy_followup = _followup_no_buy_from_rows if locked_rows else followup_no_buy
+    original_rows = {"rows": rows} if locked_rows else {}
     for hrs in (6,24,72):
         if f"FOLLOWUP_{hrs}H" in finals or now<horizon_start+timedelta(hours=hrs):
             continue
         if buys:
-            a=record_horizon(journal=journal,series_id=series_id,
-                             candidate_id=cid,captured_1m=economic_path,
-                             horizon_hours=hrs)
+            a=buy_followup(journal=journal,series_id=series_id,
+                           candidate_id=cid,captured_1m=economic_path,
+                           horizon_hours=hrs,**original_rows)
         else:
-            a=followup_no_buy(journal=journal,series_id=series_id,
-                              candidate_id=cid,captured_1m=capture_path,hours=hrs)
+            a=no_buy_followup(journal=journal,series_id=series_id,
+                              candidate_id=cid,captured_1m=capture_path,hours=hrs,**original_rows)
         results["horizons"][f"{hrs}h"]=a["status"]
     if history_first and not capture_expired and any(
             f"FOLLOWUP_{hrs}H" not in finals and hrs not in due_hours for hrs in (6,24,72)):

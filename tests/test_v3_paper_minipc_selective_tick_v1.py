@@ -724,6 +724,59 @@ class ReleasedNonCanaryFollowupTests(unittest.TestCase):
             self.assertEqual(out["new_schedules"],0)
             self.assertFalse(out["v2r4_changed"])
 
+    def test_locked_horizons_reuse_original_candidate_rows_without_rescans(self):
+        from unittest.mock import patch
+        from paper_evaluator import v3_paper_minipc_selective_tick_v1 as tick
+        self.AT = self.ORIGINAL + timedelta(hours=74)
+        with tempfile.TemporaryDirectory() as tmp:
+            c,j,cap=self.seeded(Path(tmp))
+            with patch.object(tick,"followup_no_buy",side_effect=AssertionError("per-horizon full journal scan")), \
+                    patch.object(tick,"_followup_no_buy_from_rows",wraps=tick._followup_no_buy_from_rows) as reused:
+                out=self.call(c,j,cap,lambda _:self.context(),lambda **_:self.fail("expired source request"))
+            self.assertEqual(out["horizons"],{f"{h}h":"IMMUTABLE_NEW_RECEIPT" for h in (6,24,72)})
+            self.assertEqual(reused.call_count,3)
+            self.assertIs(reused.call_args_list[0].kwargs["rows"],reused.call_args_list[2].kwargs["rows"])
+            final=[json.loads(path.read_text()) for path in j.glob("*.json")]
+            self.assertEqual(len([r for r in final if r["phase"].startswith("FOLLOWUP_") and r["result"]=="CENSORED"]),3)
+            self.assertTrue(out["new_receipts_observed"])
+            self.assertFalse(any(r["phase"]=="PAPER_FILL" for r in final))
+
+    def test_locked_buy_horizons_reuse_same_originals_and_match_standalone(self):
+        from unittest.mock import patch
+        from paper_evaluator import v3_paper_minipc_selective_tick_v1 as tick
+        self.AT = self.ORIGINAL + timedelta(hours=74)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            journals=[]
+            outcomes=[]
+            for name in ("locked", "standalone"):
+                base=root/name; base.mkdir()
+                c,j,cap=self.seeded(base,final_model=False)
+                store_receipt_explicitly(j,make_receipt(series_id=self.SERIES,revision=REVISION,
+                    candidate_id=c["candidate_id"],pair=c["pair"],event_time_utc=c["event_time_utc"],
+                    known_at_utc=t(self.ORIGINAL+timedelta(seconds=30)),phase="PAPER_FILL",result="PAPER_FILLED",
+                    data={"paper_entry_ask_eur":2.1,"validated_stop_eur":1.9,"validated_stage2_eur":2.3,
+                          "stage2_ttl_minutes":30},event_key="FIRST"))
+                # Both fixture variants are explicitly locked; the first uses
+                # the released snapshot, the reference uses the original public
+                # reader independently for every horizon on the same evidence.
+                with tick._one_canary_owner(j):
+                    if name=="locked":
+                        with patch.object(tick,"record_horizon",side_effect=AssertionError("per-horizon scan")):
+                            out=tick.tick_once(candidate=c,series_id=self.SERIES,journal=j,capture_dir=cap,
+                                clock_now=lambda:t(self.AT),capture=lambda **_:self.fail("expired source request"),
+                                _released_tick_capability=tick._RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK)
+                        outcomes.append(out["horizons"])
+                    else:
+                        assembled=assemble(snapshots=cap,pair=c["pair"],entry_at_utc=c["event_time_utc"],
+                            observed_at_utc=t(self.AT),max_live_capture_lag_minutes=15,quarantine_conflicts=True)
+                        outcomes.append({f"{h}h":tick.record_horizon(journal=j,series_id=self.SERIES,
+                            candidate_id=c["candidate_id"],captured_1m=assembled,horizon_hours=h)["status"] for h in (6,24,72)})
+                journals.append({p.name:p.read_bytes() for p in j.glob("*.json")})
+            self.assertEqual(outcomes[0],outcomes[1])
+            self.assertEqual(outcomes[0],{f"{h}h":"IMMUTABLE_NEW_RECEIPT" for h in (6,24,72)})
+            self.assertEqual(journals[0],journals[1])
+
     def test_unreleased_noncanary_direct_tick_is_rejected_before_kraken(self):
         with tempfile.TemporaryDirectory() as tmp:
             c,j,cap=self.seeded(Path(tmp))
