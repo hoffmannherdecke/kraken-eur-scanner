@@ -402,7 +402,12 @@ class LedgerLifecycle(unittest.TestCase):
         old = (now-timedelta(days=2)).timestamp(); os.utime(original,(old,old))
         ack = self.a/"cloud.json"; ack.write_text(json.dumps({"schema":"test","series_id":SERIES,"revision":REV,"acked":[]}))
         before=ack.read_bytes()
-        with patch.object(pos,"prepare_original_inventory_archive"):
+        lock=self.j/".v3-existing-owner-cycle.lock";lock.write_bytes(b"\0")
+        read_bytes=Path.read_bytes
+        def read_original(path):
+            if path==lock: raise PermissionError("native exclusive lock is not original data")
+            return read_bytes(path)
+        with patch.object(pos,"prepare_original_inventory_archive"), patch.object(Path,"read_bytes",read_original):
             result=hook["_retire_optional_captures"](pos,self.j,ack,self.c,archive,now=now,retention_hours=12,retirement_guard=contextlib.nullcontext)
         self.assertEqual(result["retired_files"],1)
         self.assertFalse(original.exists()); self.assertEqual(before,ack.read_bytes())

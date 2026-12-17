@@ -223,6 +223,19 @@ def _read_verified_archived_originals(directory: Path, *, checkpoint=lambda: Non
                             yield name, raw
 
 
+def verified_archive_partition_metadata(path, digest, expected):
+    """Share existing verified archive metadata, not unverified original bytes."""
+    if path.is_symlink() or not path.is_file():
+        return None
+    st = path.stat()
+    key = (str(path.resolve()), digest, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    with _ORIGINAL_INVENTORY_CACHE_LOCK:
+        cached = _ORIGINAL_INVENTORY_PART_CACHE.get(key)
+    if cached is None or {name: checksum for name, checksum, _, _ in cached} != expected:
+        return None
+    return cached
+
+
 def _archive_directory_signature(directory: Path):
     info = directory.stat()
     return info.st_mtime_ns, info.st_ctime_ns, info.st_size

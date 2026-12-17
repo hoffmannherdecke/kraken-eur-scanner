@@ -363,22 +363,49 @@ def _verified_archive_index(target, current_ack):
         if manifest.is_symlink() or manifest.name != f"R7-Originalbestand-{_original_digest(raw)}.json":
             raise ValueError("Original inventory manifest digest mismatch")
         value = json.loads(raw)
+        if value.get("kind") != "R7_ORIGINALBESTAND_V1" or not isinstance(value.get("parts"), list):
+            raise ValueError("unsupported original inventory manifest")
         signature = []
         locations = {}
         for part in value["parts"]:
-            packed = target / f"R7-Originalbestand-{part['sha256']}.zip"
+            part_sha = part["sha256"]
+            if (not isinstance(part_sha, str) or len(part_sha) != 64
+                    or any(ch not in "0123456789abcdef" for ch in part_sha)
+                    or not isinstance(part.get("files"), dict) or len(part["files"]) > 1024):
+                raise ValueError("invalid original inventory partition")
+            packed = target / f"R7-Originalbestand-{part_sha}.zip"
             st = packed.stat()
             if packed.is_symlink():
                 raise ValueError("Invalid original partition path")
             signature.append((part["sha256"], st.st_size, st.st_mtime_ns, st.st_ctime_ns))
             for name in part["files"]:
+                if name in locations:
+                    raise ValueError("duplicate original archive member")
                 locations[name] = (packed, part["sha256"])
+        if "ack.json" not in locations:
+            raise ValueError("Original ACK missing")
         key = (str(manifest), tuple(signature), current_ack["series_id"], current_ack["revision"])
         cached = _VERIFIED_ARCHIVE_INDEX.get(key)
         if cached is None:
             records, acks = {}, set()
-            for name, data in verified_original_inventory(manifest):
-                digest = _original_digest(data)
+            native = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
+            cached_parts = []
+            if native is not None:
+                for part in value["parts"]:
+                    packed = target / f"R7-Originalbestand-{part['sha256']}.zip"
+                    cached_part = native.verified_archive_partition_metadata(packed, part["sha256"], part["files"])
+                    if cached_part is None:
+                        cached_parts = []
+                        break
+                    cached_parts.extend(cached_part)
+            if cached_parts:
+                # Same content-addressed partition and metadata identity was
+                # independently verified by the accounting cache. Capture raw
+                # bytes are not retained there and are re-read before deletion.
+                members = ((name, checksum, data) for name, checksum, _, data in cached_parts)
+            else:
+                members = ((name, _original_digest(data), data) for name, data in verified_original_inventory(manifest))
+            for name, digest, data in members:
                 if name == "ack.json":
                     ack = _ack_checkpoint(data)
                     if (ack["series_id"], ack["revision"]) != (current_ack["series_id"], current_ack["revision"]):
@@ -629,7 +656,10 @@ def _retire_optional_captures(native, journal, ack_file, capture, archive_dir, *
     cutoff = now - timedelta(hours=retention_hours)
     files = _original_files(journal, ack_file, capture)
     # Journal/ACK is preserved in the checkpoint; scanner identities remain local.
-    selected = {name: path for name, path in files.items() if not name.startswith("capture_dir/")}
+    selected = {name: path for name, path in files.items()
+                if name == "ack.json" or (name.startswith("journal/") and path.suffix == ".json")}
+    # The mutable native owner lock is neither a receipt nor archive evidence.
+    # Windows may deny reads while it is actually locked; never read it here.
     candidates = []
     for name, path in files.items():
         if not name.startswith("capture_dir/") or path.suffix not in {".json", ".quote"}:
