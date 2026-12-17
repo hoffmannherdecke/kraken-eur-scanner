@@ -745,6 +745,35 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertTrue(r["strategy_checks_complete"])
         self.assertEqual([row["strategy_status"] for row in r["positions"]],["TIGHTEN","TIGHTEN"])
 
+    def test_optional_analysis_uses_freshness_slack_and_rotates_each_sweep(self):
+        from unittest.mock import patch
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capture
+        self.fill(A); self.fill(B); self.ack_all()
+        self.quotes["ALGOEUR"]={"bid":A[4],"ask":A[4]*1.001}
+        self.quotes["NIGHTEUR"]={"bid":B[4],"ask":B[4]*1.001}
+        policies={A[0]:self.exit_policy(A),B[0]:self.exit_policy(B)}
+        elapsed=[0.0]; calls=[]; duration=[12.0]
+        def assemble(**kw):
+            calls.append(kw["pair"]); elapsed[0]+=duration[0]
+            return {}
+        with patch.object(capture,"assemble",side_effect=assemble), \
+             patch.object(pos,"strategic_protection",return_value={"status":"HOLD"}):
+            result=self.sweep(exit_policies=policies,monotonic=lambda:elapsed[0])
+            self.assertTrue(result["position_checks_complete"])
+            self.assertTrue(result["strategy_checks_complete"])
+            self.assertEqual(len(calls),2)  # two 12s analyses, no fixed shared 10s cap
+            duration[0]=30.0
+            first=[]
+            for _ in range(2):
+                calls.clear(); elapsed[0]=0.0
+                result=self.sweep(exit_policies=policies,monotonic=lambda:elapsed[0])
+                self.assertTrue(result["position_checks_complete"])
+                self.assertTrue(result["new_intake_allowed_before_recheck"])
+                self.assertFalse(result["strategy_checks_complete"])
+                self.assertEqual(len(calls),1)
+                first.append(calls[0])
+            self.assertEqual(set(first),{A[1],B[1]})
+
     def test_duration_is_not_a_standalone_exit(self):
         self.fill(A); self.ack_all(); p={A[0]:self.exit_policy(A)}
         self.witnessed_fixture(A,[A[4]*k for k in (1.008,1.007,1.006,1.005)])

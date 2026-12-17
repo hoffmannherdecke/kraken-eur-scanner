@@ -29,6 +29,8 @@ from paper_evaluator.v3_experimental_paper_journal_v1 import (
 from paper_evaluator.v3_paper_cloud_receipt_sync_v1 import REVISION
 
 _LOCKED_SWEEP_CAPABILITY = object()
+# Process-local rotation only; never an authority, journal or additional task.
+_LAST_STRATEGY_FIRST = None
 TRADE_PHASES = {"PAPER_FILL", "PAPER_STAGE2", "PAPER_PARTIAL_EXIT", "PAPER_STOP_UPDATE", "PAPER_EXIT"}
 FINAL_HORIZONS = {"FOLLOWUP_6H", "FOLLOWUP_24H", "FOLLOWUP_72H"}
 ORIGINS = {"SCANNER_CAPTURE", "P1_CHILD_ENROLLMENT", "SOURCE_CATALYST"}
@@ -1661,15 +1663,29 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
 
     # Second pass: optional risk-reducing partial sales, after all hard stop
     # attempts. Existing policy and individual ACK requirements still apply.
-    analysis_started = monotonic()
+    global _LAST_STRATEGY_FIRST
+    # Quote freshness, not a rigid shared analysis budget, determines the
+    # available window. Preserve room for the original maximum ticker read
+    # and its Kraken slot; optional work must not consume the admission window.
+    from paper_evaluator.evaluate import HTTP_JSON_TIMEOUT_SECONDS, KRAKEN_PUBLIC_SLOT_WAIT_SECONDS
+    margin = min((max_quote_age_seconds - (clock(clock_now())-q["observed_at"]).total_seconds()
+                  for _, _, q, _ in eligible), default=0.0)
+    analysis_deadline = monotonic() + max(0, margin - HTTP_JSON_TIMEOUT_SECONDS - KRAKEN_PUBLIC_SLOT_WAIT_SECONDS - 2)
     # Identical pair/minute windows in one sweep consume the same original
     # evidence. Reuse only an already authenticated, earlier observation;
     # never refresh its timestamp or reuse it between sweeps.
     assembled_paths = {}
-    # Fairness without a new cursor/state store: rotate only optional strategy
-    # analysis on the current minute. A slow old position cannot monopolize it.
-    offset = int(clock(clock_now()).timestamp() // 60) % max(1, len(eligible))
+    # Each sweep advances the first analysis in actual processing order.
+    # A slow analysis may use remaining safe slack, but cannot always be
+    # first (including multiple sweeps within the same wall-clock minute).
+    ids = [cid for cid, _, _, _ in eligible]
+    scope = (series_id, str(journal))
+    previous = _LAST_STRATEGY_FIRST
+    offset = ((ids.index(previous[1]) + 1) % len(ids)
+              if ids and previous and previous[0] == scope and previous[1] in ids else 0)
     analysis_order = eligible[offset:] + eligible[:offset]
+    if analysis_order:
+        _LAST_STRATEGY_FIRST = (scope, analysis_order[0][0])
     for cid, p, q, state in analysis_order:
         policy = (partial_policies or {}).get(cid)
         strategy = (exit_policies or {}).get(cid)
@@ -1699,7 +1715,11 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                     optional_strategy_pending.add(cid)
                     strategy_complete = False
                     continue
-                if monotonic()-analysis_started>=10.0: raise ValueError("bounded optional analysis budget")
+                if monotonic() >= analysis_deadline:
+                    state["strategy_status"] = "STRATEGIC_ANALYSIS_DEFERRED_PROTECTION_WINDOW"
+                    optional_strategy_pending.add(cid)
+                    strategy_complete = False
+                    continue
                 from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import assemble
                 # Enforce the existing analysis time budget inside the full
                 # integrity-checked scan; never use incomplete evidence.
@@ -1711,10 +1731,10 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                     minute += timedelta(minutes=1)
                 key=(p["fill"]["pair"],minute)
                 if key not in assembled_paths:
-                    assembled_paths[key]=assemble(snapshots=capture_dir,pair=p["fill"]["pair"],entry_at_utc=minute.isoformat(),observed_at_utc=decision_at,max_live_capture_lag_minutes=CAPTURE_LAG_MINUTES,deadline=analysis_started+10.0,monotonic=monotonic)
+                    assembled_paths[key]=assemble(snapshots=capture_dir,pair=p["fill"]["pair"],entry_at_utc=minute.isoformat(),observed_at_utc=decision_at,max_live_capture_lag_minutes=CAPTURE_LAG_MINUTES,deadline=analysis_deadline,monotonic=monotonic)
                 path=assembled_paths[key]
                 decision_at=clock_now()
-                if monotonic()-analysis_started>=10.0 or not fresh(q,decision_at): raise ValueError("optional analysis budget or quote age exceeded")
+                if monotonic() >= analysis_deadline or not fresh(q,decision_at): raise ValueError("optional protection window or quote age exceeded")
                 result=strategic_protection(p,q,decision_at,strategy,path)
                 state["strategy_status"]=result["status"]
                 if "evidence" in result: state["market_phase_evidence"]=result["evidence"]

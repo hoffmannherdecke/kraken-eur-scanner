@@ -2570,7 +2570,8 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             candidate = {"candidate_id": "fixture-pending"}
             cycle_rows = []
             phase_calls = []
-            backlog = cycle_case in ("candidate_backlog", "candidate_fault_backlog", "open_position_backlog")
+            backlog = cycle_case in ("candidate_backlog", "candidate_fault_backlog", "open_position_backlog", "empty_fast_backlog", "slow_core_backlog")
+            fast_backlog = cycle_case in ("open_position_backlog", "empty_fast_backlog", "slow_core_backlog")
             open_position = cycle_case == "open_position_backlog"
             pending_trade = [False]
             faults = cycle_case == "candidate_fault_backlog"
@@ -2595,13 +2596,13 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                     (event_dir / f"{stamp:%Y%m%dT%H%M%S.%fZ}-C{i}-EUR.json").write_text(json.dumps(event))
                 public_reads = [0]
                 def public_call(*args, **kwargs):
-                    clock[0] += 1 if open_position else 4
+                    clock[0] += 1 if fast_backlog else 4
                     public_reads[0] += 1
                     if faults and public_reads[0] == 4:
                         raise OSError("simulated Kraken read outage")
                     return {"error": [], "result": {}}
                 def ticker(*args, **kwargs):
-                    clock[0] += 1 if open_position else 4
+                    clock[0] += 1 if fast_backlog else 4
                     return {}
                 def plan(**kwargs):
                     return {"review_preflights":[{"eligible_for_full_model_review":True}],
@@ -2668,16 +2669,16 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                     phase_calls.append(kwargs["phase"])
                     if backlog:
                         if kwargs.get("position_sweep"):
-                            clock[0] += 1 if open_position else 4
+                            clock[0] += 50 if cycle_case == "slow_core_backlog" else (1 if fast_backlog else 4)
                         elif kwargs["phase"] == "CLOUD_RECEIPT_ACK":
-                            clock[0] += 1 if open_position else 4
+                            clock[0] += 1 if fast_backlog else 4
                             pending_trade[0] = False
                             scanner_path = root / "State/v2r4-ws-shadow-heartbeat.json"
                             current = json.loads(scanner_path.read_text())
                             current["checked_at_utc"] = (now+timedelta(seconds=clock[0])).isoformat()
                             scanner_path.write_text(json.dumps(current))
                         elif kwargs["phase"] == "FIRST_SCANNER_MODEL_P4":
-                            clock[0] += 1 if open_position else 10
+                            clock[0] += 1 if fast_backlog else 10
                             original = kwargs["candidate"]
                             cid = original["candidate_id"]
                             self.assertNotIn(cid, seen_backlog)
@@ -2827,14 +2828,19 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 self.assertTrue(all("ack_cycle_completed_at_utc" in row["work_progress"] for row in cycle_rows))
                 if fresh_readbacks:
                     self.assertGreater(len(phase_calls), len(calls)*2)
-                    self.assertTrue(any(row["cycle_timing"]["scanner_dispatches"] > 1 for row in cycle_rows))
+                    if fast_backlog:
+                        self.assertTrue(any(row["cycle_timing"]["scanner_dispatches"] > 1 for row in cycle_rows))
+                    else:
+                        # Slower requests must yield rather than assume the
+                        # next full public timeout fits the heartbeat window.
+                        self.assertTrue(all(row["cycle_timing"]["seconds"] < 100 for row in cycle_rows))
                     self.assertTrue(all(row["cycle_timing"]["authenticated_host_reads"] <= 2
                                         for row in cycle_rows))
                     # Between every two scanner effects is a verified ACK.
                     scan_indices = [i for i, phase in enumerate(phase_calls) if phase == "FIRST_SCANNER_MODEL_P4"]
                     self.assertTrue(all("CLOUD_RECEIPT_ACK" in phase_calls[a+1:b]
                                         for a,b in zip(scan_indices, scan_indices[1:])))
-                    self.assertLess(admitted[0][1], 60)  # actual freshest input, not oldest queue member
+                    self.assertLess(admitted[0][1], 100 if cycle_case == "slow_core_backlog" else 60)  # freshest original
                     if open_position:
                         self.assertIn("FOLLOWUP_6H24H72H",phase_calls[scan_indices[0]+1:scan_indices[1]])
                         self.assertFalse(pending_trade[0])
@@ -2919,6 +2925,12 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
 
     def test_valid_scanner_backlog_preserves_deadlines_and_wait_rotation(self):
         self.exercise_loop(["ok"] * 100, expect_effect=True, cycle_case="candidate_backlog", fresh_readbacks=True)
+
+    def test_empty_position_fast_backlog_allows_multiple_serial_decisions(self):
+        self.exercise_loop(["ok"] * 100, expect_effect=True, cycle_case="empty_fast_backlog", fresh_readbacks=True)
+
+    def test_slow_verified_empty_core_publishes_progress_and_does_not_starve_intake(self):
+        self.exercise_loop(["ok"] * 100, expect_effect=True, cycle_case="slow_core_backlog", fresh_readbacks=True)
 
     def test_open_positions_and_new_fill_allow_serial_acknowledged_scanner_decisions(self):
         self.exercise_loop(["ok"] * 100, expect_effect=True, cycle_case="open_position_backlog", fresh_readbacks=True)
