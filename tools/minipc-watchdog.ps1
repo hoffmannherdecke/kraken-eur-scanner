@@ -1072,7 +1072,8 @@ try {
       $ok = (
         $s.status -eq "HEALTHY" -and
         $ageSec -le 300 -and
-        -not [bool]$s.guardrails.real_money_actions
+        $s.guardrails.real_money_actions -is [bool] -and
+        $s.guardrails.real_money_actions -eq $false
       )
       $detail = ("status=" + $s.status + " age_sec=" + $ageSec + " restarted=" + (($s.restarted | ForEach-Object { $_ }) -join ","))
       $protected = @("CryptoMiniPC-V2R4PaperCandidates","CryptoMiniPC-V2R4PaperWait")
