@@ -452,7 +452,7 @@ class OriginalScannerTests(unittest.TestCase):
         seen, events = set(), {}
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp)
-            # A large seen prefix must not hide an unreviewed valid original.
+            # Two unseen signals: the freshest must win, regardless of the older backlog.
             for i in range(121):
                 observed = now-timedelta(seconds=400-i)
                 stamp = observed.isoformat().replace("+00:00", "Z")
@@ -464,7 +464,7 @@ class OriginalScannerTests(unittest.TestCase):
                     last_eur=1.0, returns={}, reasons=[])
                 path = source/(observed.strftime("%Y%m%dT%H%M%S.%fZ")+"-SCOR-EUR.json")
                 path.touch(); events[path]=event
-                if i < 120:
+                if 0 < i < 120:
                     seen.add(scanner.original_candidate(event, observed=now,
                         series_started=now-timedelta(hours=1))["candidate_id"])
             old = source/"20261201T080000.000000Z-SCOR-EUR.json"
@@ -485,7 +485,8 @@ class OriginalScannerTests(unittest.TestCase):
                     seen=seen,attempted=set(),clock=lambda:now.astimezone(timezone(timedelta(hours=1))),read_json=read)
                 self.assertNotIn(candidate["candidate_id"],seen)
                 self.assertNotIn(old,reads)
-                self.assertEqual(len(reads),121)
+                self.assertEqual(reads, [max(events)])
+                self.assertEqual(candidate["event_time_utc"], events[max(events)]["observed_at_utc"])
                 public.assert_called_once()
 
 

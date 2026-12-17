@@ -86,10 +86,13 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
     # not let the first 100 already-seen records hide newer fresh originals.
     earliest = (observed - timedelta(seconds=600)).strftime("%Y%m%dT%H%M%S.%fZ")
     latest = observed.strftime("%Y%m%dT%H%M%S.%fZ")
+    # Signals have a short useful lifetime. Do not spend the only intake
+    # slot on the oldest surviving input while fresher signals expire.
     with os.scandir(source) as entries:
-        fresh = sorted(entry.name for entry in entries
-                       if earliest <= entry.name[:23] <= latest
-                       and re.fullmatch(r"\d{8}T\d{6}\.\d{6}Z-[A-Z0-9]+-EUR\.json", entry.name))
+        fresh = sorted((entry.name for entry in entries
+                        if earliest <= entry.name[:23] <= latest
+                        and re.fullmatch(r"\d{8}T\d{6}\.\d{6}Z-[A-Z0-9]+-EUR\.json", entry.name)),
+                       reverse=True)
     for name in fresh:
         path = source / name
         try:

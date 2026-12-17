@@ -1311,11 +1311,46 @@ def _require_running_originalhost_source_hint(report: dict[str, Any]) -> None:
     _observed_originalhost_parent_identity(report)
 
 
+class _CycleOriginalhostReadback:
+    """Reuse only actual host observations within one unbounded writer cycle.
+
+    The timestamps are never renewed. The per-phase stage, release contract,
+    journal fence and fresh locked Cloud authority remain mandatory.
+    """
+    def __init__(self):
+        self._physical = None
+        self._authority = None
+        self.native_reads = 0
+        self.authority_reads = 0
+
+    @staticmethod
+    def fresh(report):
+        if not isinstance(report, dict):
+            return False
+        try:
+            now = _originalhost_wall_clock_utc()
+            stamp = _read_only_snapshot_time(report.get("observed_at_utc"),
+                                             source="cycle originalhost", now=now)
+            return 0 <= (now - stamp).total_seconds() <= 60
+        except (ValueError, TypeError, OverflowError):
+            return False
+
+    def observe(self):
+        if not self.fresh(self._physical):
+            self._physical = read_originalhost_readonly()
+            self.native_reads += 1
+        return self._physical
+
+    def invalidate(self):
+        self._physical = self._authority = None
+
+
 def dispatch_from_original_windows_one_shot(*,
         originalhost_release_readback: Callable[[], dict[str, Any]] | None = None,
         release_root: Path | None = None,
         release_packet: dict[str, Any] | None = None,
         original_cloud_relay_token: str | None = None,
+        _cycle_originalhost: _CycleOriginalhostReadback | None = None,
         **phase_args: Any) -> dict[str, Any]:
     """Windows-only handoff to the ONE existing native V3 Paper dispatcher.
 
@@ -1353,7 +1388,16 @@ def dispatch_from_original_windows_one_shot(*,
     # A valid Task Action and on-disk launcher are insufficient if Python has
     # imported core modules from a different checkout or stale stage.
     _require_one_loaded_release_module_root()
-    observed = read_originalhost_readonly()
+    if _cycle_originalhost is not None and (
+            type(_cycle_originalhost) is not _CycleOriginalhostReadback
+            or not isinstance(release_packet, dict)
+            or not isinstance(release_packet.get("bounded_research_scope"), dict)
+            or any(key not in release_packet["bounded_research_scope"]
+                   or release_packet["bounded_research_scope"][key] is not None
+                   for key in ("max_observation_days", "max_candidates"))):
+        raise ValueError("cycle host readback requires unbounded writer")
+    observed = (_cycle_originalhost.observe() if _cycle_originalhost is not None
+                else read_originalhost_readonly())
     _require_running_originalhost_source_hint(observed)
     observed_parent = _observed_originalhost_parent_identity(observed)
     # The existing originalhost PowerShell inspector is a CHILD of the
@@ -3131,6 +3175,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     parameter_selection = None
     work_progress = {}
     maintenance_events = {}
+    cycle_originalhost = None
+    phase_seconds = {}
+    cycle_timing = {}
 
     def note_maintenance(code, category):
         # A bounded summary in the existing heartbeat, not a new log stream.
@@ -3168,8 +3215,16 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             # Each individual child call remains bounded; no overall expiry
             # of the safe read-only retry episode.
             options["require_fresh_aftercare"] = True
-        report = authenticated_originalhost_release_provider(
-            args=args, repeated=True, bootstrap=bootstrap, **options)
+        reuse = cycle_originalhost is not None and not bootstrap
+        if reuse and options:
+            cycle_originalhost.invalidate()
+        if reuse and cycle_originalhost.fresh(cycle_originalhost._authority):
+            report = cycle_originalhost._authority
+        else:
+            report = authenticated_originalhost_release_provider(
+                args=args, repeated=True, bootstrap=bootstrap, **options)
+            if reuse:
+                cycle_originalhost.authority_reads += 1
         if bootstrap and report.get("kind") != "V3_PAPER_RUNTIME_BOOTSTRAP_V1":
             raise CloudReleaseGuardError("BOOTSTRAP_AUTHORITY_REPORT_INVALID")
         lease = report.get("runtime_lease")
@@ -3197,6 +3252,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         if unbounded and approval_sha is not None and approval_sha != lease["approval_sha256"]:
             raise CloudReleaseGuardError("RUNTIME_APPROVAL_CHANGED")
         approval_sha = lease["approval_sha256"]
+        if reuse:
+            cycle_originalhost._authority = report
         # Recovery is complete when its own fresh signed read succeeds.
         # An unrelated candidate or report must not keep this mode latched.
         aftercare_recheck_pending = False
@@ -3292,6 +3349,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             **({"recovery_retry_at_utc": wait.isoformat()} if wait is not None else {}),
             **({"work_progress": dict(work_progress)} if work_progress else {}),
             **({"followup_queue": dict(followup_queue)} if followup_queue else {}),
+            **({"cycle_timing": dict(cycle_timing)} if cycle_timing else {}),
             **({"failure_site": failure_site} if failure_site is not None else {}),
             **({"failure_detail": failure_detail} if failure_detail is not None else {}),
             "kind": "V3_PAPER_SINGLE_WRITER_HEARTBEAT_V1", "status": status,
@@ -3381,12 +3439,22 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 report = {**report, "position_parameter_selection": parameter_selection}
             return report
 
-        result = dispatch_from_original_windows_one_shot(
-            originalhost_release_readback=phase_readback,
-            release_root=Path(spec["release_root"]), release_packet=packet,
-            original_cloud_relay_token=token, candidate=candidate,
-            preflight=preflight, **{**params, "phase": phase,
-                **({"position_sweep": True, "observe_position_quotes": unbounded} if position_sweep else {})})
+        started = time.monotonic()
+        try:
+            result = dispatch_from_original_windows_one_shot(
+                originalhost_release_readback=phase_readback,
+                release_root=Path(spec["release_root"]), release_packet=packet,
+                original_cloud_relay_token=token, candidate=candidate,
+                preflight=preflight, **{**params, "phase": phase,
+                    **({"_cycle_originalhost": cycle_originalhost} if cycle_originalhost is not None else {}),
+                    **({"position_sweep": True, "observe_position_quotes": unbounded} if position_sweep else {})})
+        except Exception:
+            if cycle_originalhost is not None:
+                cycle_originalhost.invalidate()
+            raise
+        finally:
+            label = "POSITION_SWEEP" if position_sweep else phase
+            phase_seconds[label] = round(phase_seconds.get(label, 0) + time.monotonic() - started, 3)
         if phase == "CLOUD_RECEIPT_ACK":
             if not isinstance(result, dict):
                 raise ValueError("Paper ACK result missing")
@@ -3522,6 +3590,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         continue
                 owner_retry_at = None
                 cycle_started = time.monotonic()
+                cycle_originalhost = _CycleOriginalhostReadback() if unbounded else None
+                phase_seconds = {}
+                cycle_timing = {}
                 try:
                     if aftercare_recheck_pending:
                         # No phase, candidate capture or journal operation before
@@ -3604,61 +3675,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         publish("DEGRADED_CLOUD_ACK", "WAITING_TO_RECONCILE_PAPER_RECEIPTS")
                         time.sleep(30)
                         continue
-                    # Follow-up selection is read-only research. Its failure
-                    # cannot preempt the protection sweep or mandatory ACK.
-                    followup_selection_failed = False
-                    try:
-                        pending = active_followup_candidates(
-                            inventory, series_id, params["model_reservations"],
-                            _originalhost_wall_clock_utc().isoformat())
-                        followup_queue.update(status="SELECTED", sampled_at_utc=_originalhost_wall_clock_utc().isoformat(),
-                                              research_pending_candidates=len(inventory["research_pending"]),
-                                              active_candidates=len(pending))
-                    except Exception as exc:
-                        pending = set()
-                        followup_queue.update(status="SELECTION_UNAVAILABLE", sampled_at_utc=_originalhost_wall_clock_utc().isoformat(),
-                                              research_pending_candidates=None,active_candidates=None)
-                        note_maintenance("FOLLOWUP_SELECTION_UNAVAILABLE",_writer_exception_identity(exc)[0])
-                        followup_selection_failed = True
+                    new_pending = set()
                     now_monotonic = time.monotonic()
-                    followup_retry = {cid: value for cid, value in followup_retry.items() if cid in pending}
-                    if followup_resume not in pending:followup_resume = None
                     intake_retry = {cid: value for cid, value in intake_retry.items() if value[0] > now_monotonic}
-                    run_retention = (unbounded and bool(sources)
-                        and now_monotonic >= original_retention_status["next_due_monotonic"])
-                    closed_cases = frozenset(inventory.get("closed", ()))
-                    run_economics = (unbounded and bool(sources) and now_monotonic >= economics_due
-                        and (closed_cases != economics_last_closed or economics_status["status"] != "COMPLETE"))
-                    if ((run_retention or run_economics)
-                            and (economics_worker is None or not economics_worker.is_alive())):
-                        if run_economics:
-                            economics_due = now_monotonic + 6*3600
-                            economics_last_closed = closed_cases
-                        if run_retention:
-                            # Publish a retry deadline before dispatch; the optional
-                            # worker shortens it to one hour on failure or one day on success.
-                            original_retention_status["next_due_monotonic"] = now_monotonic + 3600
-                        try:
-                            from threading import Thread
-                            if run_economics:
-                                economics_status.update(status="RUNNING",last_attempt_at_utc=_originalhost_wall_clock_utc().isoformat(),failure_class=None)
-                            identity = None
-                            if run_economics:
-                                identity = {"repo_sha":spec["repo_sha"],"series_id":spec["series_id"],
-                                            "strategy_sha256":spec["strategy_sha256"],
-                                            "sampled_at_utc":economics_status["last_attempt_at_utc"],
-                                            "parameter_selection":parameter_selection}
-                            economics_worker = Thread(target=_paper_economics_aftercare,
-                                kwargs={"sources":sources,"spec":spec,"params":params,"state":state,
-                                        "runtime_identity":identity,"status":economics_status,
-                                        "run_retention":run_retention,
-                                        "run_economics":run_economics,
-                                        "retention_status":original_retention_status},
-                                name="v3-paper-economics",daemon=True)
-                            economics_worker.start()
-                        except Exception as error:
-                            economics_status.update(status="UNAVAILABLE",failure_class=type(error).__name__)
-                            economics_worker = None
                     quotes_expired = protection_ok and not sweep_quotes_fresh(sweep)
                     protection_ok = protection_ok and not quotes_expired
                     intake_ok = intake_ok and protection_ok
@@ -3737,6 +3756,13 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             cycle_status = "HOLD_ORIGINAL_SCANNER_CAPTURE"
                     if prepared is not None and not stop_requested():
                         try:
+                            if unbounded:
+                                try:
+                                    stamp = datetime.fromisoformat(candidate["event_time_utc"].replace("Z", "+00:00"))
+                                    cycle_timing["scanner_source_age_seconds"] = round(
+                                        (_originalhost_wall_clock_utc() - stamp).total_seconds(), 3)
+                                except (KeyError, ValueError, TypeError, AttributeError):
+                                    pass
                             scan = run_phase("FIRST_SCANNER_MODEL_P4", candidate, preflight)
                             if not isinstance(scan, dict):
                                 raise ValueError("unverified scanner result")
@@ -3770,7 +3796,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         else:
                             if scan.get("status") != "FIRST_SCANNER_FREE_RULE_P4_DURABLE_WAIT_FOR_FOLLOWUP":
                                 raise ValueError("V3 Paper Scanner phase requires reconciliation")
-                            pending.add(cid)
+                            new_pending.add(cid)
                             cycle_status = "SCANNER_FREE_RULE_P4_COMPLETE"
                             if scan.get("paper_entry_receipt_verified_local") is True:
                                 # Immediately protect the new fill (and recheck existing
@@ -3784,6 +3810,25 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                                 run_phase("CLOUD_RECEIPT_ACK")
                                 ack_required_after_phase = False
 
+                    # Follow-up selection is read-only research. Its failure
+                    # cannot delay the protection sweep, ACK or current scanner intake.
+                    followup_selection_failed = False
+                    try:
+                        pending = active_followup_candidates(
+                            inventory, series_id, params["model_reservations"],
+                            _originalhost_wall_clock_utc().isoformat())
+                        followup_queue.update(status="SELECTED", sampled_at_utc=_originalhost_wall_clock_utc().isoformat(),
+                                              research_pending_candidates=len(inventory["research_pending"]),
+                                              active_candidates=len(pending))
+                    except Exception as exc:
+                        pending = set()
+                        followup_queue.update(status="SELECTION_UNAVAILABLE", sampled_at_utc=_originalhost_wall_clock_utc().isoformat(),
+                                              research_pending_candidates=None,active_candidates=None)
+                        note_maintenance("FOLLOWUP_SELECTION_UNAVAILABLE",_writer_exception_identity(exc)[0])
+                        followup_selection_failed = True
+                    pending.update(new_pending)
+                    followup_retry = {cid: value for cid, value in followup_retry.items() if cid in pending}
+                    if followup_resume not in pending:followup_resume = None
                     # Bound work to one follow-up per cycle, rotating even across
                     # WAIT candidates. The captured original survives task restart.
                     # A slow scanner or ACK must not start more optional work
@@ -3881,6 +3926,43 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     if ack_required_after_phase:
                         run_phase("CLOUD_RECEIPT_ACK")
                     _check_runtime_deadline(deadline)
+                    # Launch existing optional background work only after core work and ACK.
+                    now_monotonic = time.monotonic()
+                    run_retention = (unbounded and bool(sources)
+                        and now_monotonic >= original_retention_status["next_due_monotonic"])
+                    closed_cases = frozenset(inventory.get("closed", ()))
+                    run_economics = (unbounded and bool(sources) and now_monotonic >= economics_due
+                        and (closed_cases != economics_last_closed or economics_status["status"] != "COMPLETE"))
+                    if ((run_retention or run_economics)
+                            and (economics_worker is None or not economics_worker.is_alive())):
+                        if run_economics:
+                            economics_due = now_monotonic + 6*3600
+                            economics_last_closed = closed_cases
+                        if run_retention:
+                            # Publish a retry deadline before dispatch; the optional
+                            # worker shortens it to one hour on failure or one day on success.
+                            original_retention_status["next_due_monotonic"] = now_monotonic + 3600
+                        try:
+                            from threading import Thread
+                            if run_economics:
+                                economics_status.update(status="RUNNING",last_attempt_at_utc=_originalhost_wall_clock_utc().isoformat(),failure_class=None)
+                            identity = None
+                            if run_economics:
+                                identity = {"repo_sha":spec["repo_sha"],"series_id":spec["series_id"],
+                                            "strategy_sha256":spec["strategy_sha256"],
+                                            "sampled_at_utc":economics_status["last_attempt_at_utc"],
+                                            "parameter_selection":parameter_selection}
+                            economics_worker = Thread(target=_paper_economics_aftercare,
+                                kwargs={"sources":sources,"spec":spec,"params":params,"state":state,
+                                        "runtime_identity":identity,"status":economics_status,
+                                        "run_retention":run_retention,
+                                        "run_economics":run_economics,
+                                        "retention_status":original_retention_status},
+                                name="v3-paper-economics",daemon=True)
+                            economics_worker.start()
+                        except Exception as error:
+                            economics_status.update(status="UNAVAILABLE",failure_class=type(error).__name__)
+                            economics_worker = None
                     # Classify freshness once after the last possible work/ACK,
                     # including cycles without a pending follow-up. Admission checks
                     # above never authorize work with expired quotes.
@@ -3898,6 +3980,12 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             cycle_status = first_cycle_failure
                     if protection_ok:
                         work_progress["authorized_cycle_completed_at_utc"] = _originalhost_wall_clock_utc().isoformat()
+                    if cycle_originalhost is not None:
+                        cycle_timing.update(
+                            seconds=round(time.monotonic() - cycle_started, 3),
+                            phase_seconds=dict(phase_seconds),
+                            native_host_reads=cycle_originalhost.native_reads,
+                            authenticated_host_reads=cycle_originalhost.authority_reads)
                     # Keep the existing operating levels: a position/followup
                     # restriction is not evidence of a broken scanner.
                     publish("DEGRADED_FOLLOWUP_SOURCE" if position_restricted or not position_report_ok or followup_selection_failed or cycle_status in ("FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE", "FOLLOWUP_RECENT_CAPTURE_CAPACITY_DEFERRED") else
@@ -3924,7 +4012,15 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         if remaining:
                             pause(_originalhost_wall_clock_utc() + timedelta(seconds=remaining))
                         continue
-                    if (unbounded or quotes_expired or optional_deferred) and time.monotonic() - cycle_started >= 30:
+                    if unbounded:
+                        # Keep idle pacing, but do not add a 30s sleep after
+                        # useful intake work or a slow already completed cycle.
+                        period = 10 if prepared is not None else 30
+                        remaining = max(0, period - (time.monotonic() - cycle_started))
+                        if remaining:
+                            pause(_originalhost_wall_clock_utc() + timedelta(seconds=remaining))
+                        continue
+                    if (quotes_expired or optional_deferred) and time.monotonic() - cycle_started >= 30:
                         continue
                 except TransientCloudReadUnavailable as exc:
                     _check_runtime_deadline(deadline)
