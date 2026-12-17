@@ -404,7 +404,7 @@ def _horizon_base(stamp):
 
 
 def _expired_pre_model_research(rows, now):
-    """Prove an expired scanner-only original, not a P4 or a trade outcome.
+    """Prove an expired optional scanner original without any trade or live watch.
 
     No model reservation, response, WAIT, reentry or trade may be inferred away.
     The caller separately verifies the existing reservation inventory.
@@ -416,6 +416,7 @@ def _expired_pre_model_research(rows, now):
         source = by_key.get(("SOURCE_INPUT", "FRESHRECHECK"))
         review = by_key.get(("FULL_REVIEW_ELIGIBILITY", "FRESHRECHECK"))
         request = by_key.get(("MODEL_REQUEST", "FRESHRECHECK"))
+        decision = by_key.get(("P4_VALIDATION", "FRESHRECHECK"))
         if (len(by_key) != len(rows) or not origin or not admitted
                 or origin["result"] != "SEEN"
                 or origin["data"].get("candidate_origin") != "SCANNER"
@@ -426,17 +427,30 @@ def _expired_pre_model_research(rows, now):
         allowed = {("SCANNER_CAPTURE", "FIRST"), ("FULL_REVIEW_ELIGIBILITY", "FIRST"),
                    ("SOURCE_INPUT", "FRESHRECHECK"), ("FULL_REVIEW_ELIGIBILITY", "FRESHRECHECK"),
                    ("MODEL_REQUEST", "FRESHRECHECK")}
+        if decision is not None:
+            if (decision["result"] not in {"REJECT", "UNKNOWN"}
+                    or decision["data"].get("p4_decision") != decision["result"]
+                    or decision["data"].get("rule_based_primary") is not True
+                    or decision["data"].get("model_http_requests") != 0
+                    or now < _horizon_base(clock(origin["event_time_utc"])) + timedelta(hours=6)):
+                return None
+            allowed.add(("P4_VALIDATION", "FRESHRECHECK"))
         for hrs in (6, 24, 72):
             key = (f"FOLLOWUP_{hrs}H", f"NOBUY{hrs}H")
             previous = by_key.get(key)
             if previous is not None:
-                if (previous["result"] != "CENSORED"
-                        or previous["data"].get("followup_source") != "OWNER_OPTIONAL_RESEARCH_REDUCED"
-                        or not str(previous["data"].get("censor_reason", "")).startswith(
-                            "CENSORED_EXPIRED_PRE_MODEL_")
-                        or previous["data"].get("path_contiguous_1m_verified") is not False
-                        or previous["data"].get("position_net_pnl_eur") is not None
-                        or previous["data"].get("position_net_return_pct") is not None
+                data = previous["data"]
+                censored = (previous["result"] == "CENSORED"
+                            and data.get("followup_source") == "OWNER_OPTIONAL_RESEARCH_REDUCED"
+                            and data.get("path_contiguous_1m_verified") is False
+                            and (str(data.get("censor_reason", "")).startswith("CENSORED_EXPIRED_PRE_MODEL_")
+                                 if decision is None else data.get("censor_reason") == "CENSORED_OPTIONAL_RESEARCH_BUDGET"))
+                mature_nobuy = (decision is not None and previous["result"] == "MATURE_COMPLETE"
+                                and data.get("source_status") == "NO_BUY_OPPORTUNITY_LABEL_NOT_EXECUTABLE_TRADED_PNL"
+                                and data.get("path_contiguous_1m_verified") is True)
+                if (not (censored or mature_nobuy)
+                        or data.get("position_net_pnl_eur") is not None
+                        or data.get("position_net_return_pct") is not None
                         or clock(previous["known_at_utc"]) < _horizon_base(clock(origin["event_time_utc"])) + timedelta(hours=hrs)):
                     return None
                 allowed.add(key)
@@ -460,6 +474,10 @@ def _expired_pre_model_research(rows, now):
                     or request["data"].get("model_http_attempts_reserved") != 0):
                 return None
             chain.append(request)
+        if decision is not None:
+            if request is None or source["result"] != "PASS":
+                return None
+            chain.append(decision)
         stamps = [clock(r["known_at_utc"]) for r in chain]
         if stamps != sorted(stamps) or not all(
                 _same_position(origin, r) and clock(r["known_at_utc"]) <= now
@@ -467,7 +485,8 @@ def _expired_pre_model_research(rows, now):
                     "series_id", "revision", "candidate_id", "pair", "event_time_utc",
                     "known_at_utc", "phase", "event_key", "result", "data")}) for r in rows):
             return None
-        reason = ("CENSORED_EXPIRED_PRE_MODEL_SOURCE_UNKNOWN" if source and source["result"] == "UNKNOWN"
+        reason = ("CENSORED_OPTIONAL_RESEARCH_BUDGET" if decision is not None
+                  else "CENSORED_EXPIRED_PRE_MODEL_SOURCE_UNKNOWN" if source and source["result"] == "UNKNOWN"
                   else "CENSORED_EXPIRED_PRE_MODEL_REVIEW_SKIPPED" if review and review["result"] == "SKIP"
                   else "CENSORED_EXPIRED_PRE_MODEL_NO_P4")
         return origin, reason
@@ -498,10 +517,10 @@ def _expired_pre_model_research_candidates(inventory, series_id, model_reservati
 
 
 def active_followup_candidates(inventory, series_id, model_reservations, now):
-    """Keep real P4/WAIT/fill and ambiguous histories on their original path.
+    """Keep live WAIT/P1, fills and ambiguous histories on their original path.
 
-    Proven expired pre-model research is finalized in the same locked sweep,
-    not merely excluded from the backlog. Future horizons are not due yet.
+    Proven optional pre-model and free-rule non-buy research is finalized in
+    the same locked sweep, not merely excluded from the backlog.
     """
     pending = set(inventory["research_pending"])
     now = clock(now) if isinstance(now, str) else now

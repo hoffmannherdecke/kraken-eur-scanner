@@ -2217,6 +2217,13 @@ class R7BackgroundResourceTests(unittest.TestCase):
                 with self.assertRaises(launcher._BackgroundResourceDeferred):
                     launcher._background_checkpoint(disk_paths=("fixture",), memory_available=lambda: True)()
 
+    def test_optional_checkpoint_yields_in_place_during_core_demand(self):
+        demand = iter([True, True, False])
+        with patch.object(launcher.time, "sleep") as pause:
+            launcher._background_checkpoint(memory_available=lambda: True,
+                core_busy=lambda: next(demand))()
+            self.assertEqual([c.args[0] for c in pause.call_args_list], [0.02, 0.25, 0.25])
+
     def test_optional_checkpoint_defers_stale_scanner_and_resumes(self):
         readiness = [False, True]
         with patch.object(launcher.time, "sleep"):
@@ -2601,7 +2608,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                     ("http_json", public_call), ("kraken_ticker", ticker),
                     ("online_eur_universe", lambda _: [{"symbol":f"C{i}/EUR","altname":f"C{i}EUR"} for i in range(9)]),
                     ("fetch_public_entry_evidence", lambda *a, **k: (k["loader"]("fixture", 1), k["loader"]("fixture", 5))),
-                    ("verified_spot_metadata", lambda *a: {}),
+                    ("verified_spot_metadata", lambda *a, **k: {}),
                     ("plan_writer_preflight", plan)):
                     stack.enter_context(patch.object(scanner, name, value))
             if cycle_case:
@@ -2678,7 +2685,9 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                             if faults and len(admitted) == 1:
                                 raise OSError("simulated exception after durable original")
                             return dict(status="FIRST_SCANNER_FREE_RULE_P4_DURABLE_WAIT_FOR_FOLLOWUP",
-                                        paper_entry_receipt_verified_local=False)
+                                        paper_entry_receipt_verified_local=False,
+                                        paper_entry_status="NO_BUY_NO_PAPER_FILL_AS_EXPECTED",
+                                        p4_decision="REJECT")
                         else:
                             clock[0] += 8
                             followups.append((kwargs["candidate"]["candidate_id"], len(admitted)))
@@ -2739,9 +2748,9 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                         if len(admitted) == 9 and len(cycle_rows) >= 30:
                             raise StopAfterProof()
                     elif backlog:
-                        if payload.get("cycle_status") in ("SCANNER_FREE_RULE_P4_COMPLETE", "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL"):
+                        if "cycle_timing" in payload:
                             cycle_rows.append(payload)
-                            if len(admitted) == 9:
+                            if len(admitted) == 9 and len(followups) >= 3:
                                 raise StopAfterProof()
                     elif cycle_case and payload.get("cycle_status") in (
                             "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL", "POSITION_QUOTES_STALE_RECHECK_REQUIRED",
@@ -2804,14 +2813,18 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                     repeated = [t for (cid, _), t in zip(followups, followup_times) if cid == followups[0][0]]
                     self.assertTrue(all(b-a >= 300 for a,b in zip(repeated,repeated[1:])))
                 else:
-                    self.assertEqual([n for _, n in followups[:3]], [3, 6, 9])
+                    self.assertEqual([n for _, n in followups[:3]], [9, 9, 9])
                 self.assertEqual(len({cid for cid, _ in followups[:3]}), 3)
                 self.assertTrue(all("ack_cycle_completed_at_utc" in row["work_progress"] for row in cycle_rows))
                 if fresh_readbacks:
-                    self.assertEqual(len(calls), 9)  # one signed observation per completed cycle
-                    self.assertGreater(len(phase_calls), len(calls)*3)
-                    self.assertTrue(all(row["cycle_timing"]["authenticated_host_reads"] == 1
+                    self.assertGreater(len(phase_calls), len(calls)*2)
+                    self.assertTrue(any(row["cycle_timing"]["scanner_dispatches"] > 1 for row in cycle_rows))
+                    self.assertTrue(all(row["cycle_timing"]["authenticated_host_reads"] <= 2
                                         for row in cycle_rows))
+                    # Between every two scanner effects is a verified ACK.
+                    scan_indices = [i for i, phase in enumerate(phase_calls) if phase == "FIRST_SCANNER_MODEL_P4"]
+                    self.assertTrue(all("CLOUD_RECEIPT_ACK" in phase_calls[a+1:b]
+                                        for a,b in zip(scan_indices, scan_indices[1:])))
                     self.assertLess(admitted[0][1], 60)  # actual freshest input, not oldest queue member
             elif cycle_case:
                 self.assertEqual(len(cycle_rows), 2)

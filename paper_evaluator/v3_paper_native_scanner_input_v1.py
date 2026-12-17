@@ -75,8 +75,11 @@ def original_candidate(event: dict, *, observed: datetime, series_started: datet
 
 def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: datetime,
                                seen: set[str], attempted: set[str], clock, read_json,
-                               before_public_read=lambda seconds: None):
-    """At most one new canonical original and one public-only PIT acquisition per cycle."""
+                               before_public_read=lambda seconds: None,
+                               asset_pairs_cache=None):
+    """Prepare one original per call; caller can consume several within a safe cycle."""
+    if asset_pairs_cache is None:
+        asset_pairs_cache = {}
     if (not source.is_dir() or any(p.is_symlink() or getattr(p, "is_junction", lambda: False)()
                                   for p in (source, *source.parents))):
         raise ValueError("original Scanner event directory missing or linked")
@@ -106,12 +109,17 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
             continue
         attempted.add(candidate["candidate_id"])
         pair = candidate["pair"]
-        clock()
-        before_public_read(PUBLIC_READ_RESERVE_SECONDS)
-        asset_pairs = http_json("https://api.kraken.com/0/public/AssetPairs", timeout=PUBLIC_READ_TIMEOUT_SECONDS)
-        if asset_pairs.get("error") or not isinstance(asset_pairs.get("result"), dict):
-            return None
-        matches = [row for row in online_eur_universe(asset_pairs["result"]) if row["symbol"] == pair]
+        moment = clock()
+        cached_at = asset_pairs_cache.get("observed")
+        if cached_at is None or not 0 <= (moment-cached_at).total_seconds() <= 60:
+            asset_pairs_cache.clear()
+            before_public_read(PUBLIC_READ_RESERVE_SECONDS)
+            asset_pairs = http_json("https://api.kraken.com/0/public/AssetPairs", timeout=PUBLIC_READ_TIMEOUT_SECONDS)
+            if asset_pairs.get("error") or not isinstance(asset_pairs.get("result"), dict):
+                return None
+            asset_pairs_cache.update(observed=clock(), rows=asset_pairs["result"],
+                                     universe=online_eur_universe(asset_pairs["result"]))
+        matches = [row for row in asset_pairs_cache["universe"] if row["symbol"] == pair]
         if len(matches) != 1:
             return None
         alt = matches[0]["altname"]
@@ -128,7 +136,13 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
         clock()
         before_public_read(HTTP_JSON_TIMEOUT_SECONDS + KRAKEN_PUBLIC_SLOT_WAIT_SECONDS)
         ticker = dict(kraken_ticker(alt), pair=pair, observed_at_utc=clock().isoformat())
-        metadata = dict(verified_spot_metadata(alt, pair, ticker), altname=alt)
+        # Exact alias/row, same real observation, current ask. The separate
+        # P4 decision continues to obtain its own live market input.
+        rows = asset_pairs_cache["rows"]
+        matching_raw = {key: row for key, row in rows.items()
+                        if isinstance(row, dict) and (row.get("altname") or key) == alt}
+        metadata = dict(verified_spot_metadata(alt, pair, ticker,
+            asset_pairs={"result": matching_raw}, observed_at_utc=asset_pairs_cache["observed"].isoformat()), altname=alt)
         snapshot = {"entry_evidence": evidence, "ticker": ticker, "pair_metadata": metadata}
         preflight = plan_writer_preflight(
             scanner_events=[candidate], owner_event_packets=[], h10_context=None,
