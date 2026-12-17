@@ -30,6 +30,7 @@ WS_URL = "wss://ws.kraken.com/v2"
 UA = "kraken-eur-minipc-universe/1.0-public-only"
 SUBSCRIBE_CHUNK = 80
 HEALTHY_COVERAGE = 0.80
+TICKER_PROGRESS_TIMEOUT = 45.0  # same freshness bound as the existing host watchdog
 
 
 def utc_now() -> str:
@@ -137,6 +138,7 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
     last_heartbeat_write = 0.0
     last_snapshot_write = 0.0
     snapshot_dirty = False
+    last_accepted_ticker = None
     ever_healthy = False
 
     def remaining() -> float | None:
@@ -163,8 +165,9 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
     def write_snapshot(force: bool = False) -> None:
         nonlocal last_snapshot_write, snapshot_dirty
         now = time.monotonic()
-        if not snapshot_dirty and not force:
-            return
+        if (not snapshot_dirty or last_accepted_ticker is None
+                or now - last_accepted_ticker >= TICKER_PROGRESS_TIMEOUT):
+            return  # never refresh an unchanged or already stale ticker snapshot
         if not force and now - last_snapshot_write < 2.0:
             return
         atomic_json(
@@ -235,8 +238,11 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
                 stats["status"] = "CONNECTED"
                 write_heartbeat(True)
 
-                reconnect_at = time.monotonic() + refresh_seconds
+                last_ticker_progress = time.monotonic()
+                reconnect_at = last_ticker_progress + refresh_seconds
                 while (stop_at is None or time.monotonic() < stop_at) and time.monotonic() < reconnect_at:
+                    if time.monotonic() - last_ticker_progress >= TICKER_PROGRESS_TIMEOUT:
+                        raise TimeoutError("Kraken Universe: no accepted ticker progress for 45 seconds")
                     timeout = 1.0
                     rem = remaining()
                     if rem is not None:
@@ -278,6 +284,7 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
                     data = msg.get("data") or []
                     if not isinstance(data, list):
                         data = []
+                    accepted = False
                     for row in data:
                         if not isinstance(row, dict):
                             continue
@@ -287,8 +294,12 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
                         latest[symbol] = ticker_record(row, received_at)
                         stats["ticker_rows"] = int(stats["ticker_rows"]) + 1
                         snapshot_dirty = True
-                    if data:
-                        stats["last_ticker_at_utc"] = received_at
+                        accepted = True
+                    if not accepted:
+                        write_heartbeat(False)
+                        continue
+                    last_accepted_ticker = last_ticker_progress = time.monotonic()
+                    stats["last_ticker_at_utc"] = received_at
 
                     recalc_coverage()
                     coverage_fraction = (
