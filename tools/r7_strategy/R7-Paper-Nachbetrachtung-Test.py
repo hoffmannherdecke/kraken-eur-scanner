@@ -100,6 +100,39 @@ def main():
         assert direct == report
         original_replay_value = json.loads(report.read_bytes())
         baseline_grouped, baseline_bars, baseline_acks, baseline_conflicts, baseline_tape = replay_probe_values[-1]
+        # A new read timestamp alone must not repeat all six economic replays.
+        cache_output = root / "timestamp-cache"; cache_output.mkdir()
+        first_identity = dict(manifest["runtime"], sampled_at_utc=start.isoformat())
+        next_identity = dict(first_identity, sampled_at_utc=(start+timedelta(minutes=30)).isoformat())
+        cached_path = hook["evaluate_native_aftercare"](native,trial,first_identity,scenario.journal,
+            scenario.ack,observed,scenario.snapshots,cache_output,30,latest_only=True)
+        initial_cached = json.loads(cached_path.read_bytes())
+        replay_api = hook["components"]("R7-Paper-Wirtschaftsreplay.py")
+        original_observations = replay_api["observations"]
+        def fail_replay(*args, **kwargs):
+            raise AssertionError("unchanged original evidence replays solely because of read clock")
+        replay_api["observations"] = fail_replay
+        try:
+            cached_again = hook["evaluate_native_aftercare"](native,trial,next_identity,scenario.journal,
+                scenario.ack,observed,scenario.snapshots,cache_output,30,latest_only=True)
+            repeated_cached = json.loads(cached_again.read_bytes())
+            assert repeated_cached["runtime_identity_at_report"] == next_identity
+            assert repeated_cached["horizon_results"] == initial_cached["horizon_results"]
+        finally:
+            replay_api["observations"] = original_observations
+        # All other identity fields still force a replay, even with no new prices.
+        changed_identity = dict(next_identity, strategy_sha256="f"*64)
+        replay_calls = []
+        def count_replay(*args, **kwargs):
+            replay_calls.append(True)
+            return original_observations(*args, **kwargs)
+        replay_api["observations"] = count_replay
+        try:
+            hook["evaluate_native_aftercare"](native,trial,changed_identity,scenario.journal,
+                scenario.ack,observed,scenario.snapshots,cache_output,30,latest_only=True)
+            assert len(replay_calls) == len(hook["HORIZONS"])
+        finally:
+            replay_api["observations"] = original_observations
         inventory_archive = root / "inventory-archive"
         inventory_archive.mkdir()
         # Real concurrent immutable publications/ACK extensions using the

@@ -23,6 +23,13 @@ def followup_no_buy(*,journal:Path,series_id:str,candidate_id:str,
         r=json.loads(p.read_text("utf-8"))
         if r.get("series_id")==series_id and r.get("candidate_id")==candidate_id:
             rows.append(r)
+    return _followup_no_buy_from_rows(journal=journal,series_id=series_id,
+        candidate_id=candidate_id,captured_1m=captured_1m,hours=hours,rows=rows)
+
+def _followup_no_buy_from_rows(*,journal:Path,series_id:str,candidate_id:str,
+        captured_1m:dict[str,Any],hours:int,rows:list[dict])->dict:
+    """Reuse originals already read under the existing native owner lock."""
+    if hours not in (6,24,72):raise ValueError("unsupported horizon")
     first=next((x for x in rows if x["phase"] in (
         "SCANNER_CAPTURE","P1_CHILD_ENROLLMENT")),None)
     if not first:raise ValueError("immutable scanner or P1 episode source absent")
