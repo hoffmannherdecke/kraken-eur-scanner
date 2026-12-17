@@ -84,7 +84,7 @@ class OptionalRetentionDispatchTests(unittest.TestCase):
                 params={"capture_dir":Path("unused")}, state=Path("unused-state"),
                 run_retention=True, run_economics=True, status=status,
                 retention_status=retention)
-        self.assertEqual(trace, ["warm", "catalog", "report", "archive"])
+        self.assertEqual(trace, ["catalog", "warm", "report", "archive"])
         self.assertEqual(status["status"], "UNAVAILABLE")
         self.assertEqual(retention["status"], "UNAVAILABLE")
 
@@ -137,7 +137,7 @@ class OptionalRetentionDispatchTests(unittest.TestCase):
                                       params={"capture_dir":Path("unused")}, run_retention=True,
                                       status=status, retention_status=retention)
                         launcher._paper_economics_aftercare(**kwargs)
-                        expected = ["warm", "catalog", "report", "archive"]
+                        expected = ["catalog", "warm", "report", "archive"]
                         self.assertEqual(trace, expected[:expected.index(failing)+1])
                         self.assertEqual(retention["failure_class"], type(error).__name__)
                         self.assertGreater(retention["next_due_monotonic"], launcher.time.monotonic())

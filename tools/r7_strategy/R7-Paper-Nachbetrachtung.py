@@ -12,17 +12,21 @@ import runpy
 import sys
 import tempfile
 import threading
+import time
 import zipfile
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from itertools import chain
 from pathlib import Path
+from collections import defaultdict
 
 HERE = Path(__file__).resolve().parent
 HORIZONS = (30, 60, 120, 360, 1440, 4320)
 _ORIGINAL_PART_CACHE = {}
 _ORIGINAL_PART_CACHE_BYTES = 0
 _ORIGINAL_PART_CACHE_LIMIT = 128 * 1024 * 1024
+# Verified metadata for unchanged content-addressed partitions, not a second store.
+_VERIFIED_ARCHIVE_INDEX = {}
 _RESTORE_VERIFIED_MANIFESTS = set()
 _AFTERCARE_RESULT_CACHE = None
 _ORIGINAL_ARCHIVE_CACHE_LOCK = threading.RLock()
@@ -179,7 +183,7 @@ def retain_completed_quotes(adapter, augmented, grouped, acked, matched, output,
     incomplete_hours = retention.get("maximum_incomplete_hours", max(168, minimum))
     if type(incomplete_hours) is not int or not minimum <= incomplete_hours <= 1440:
         raise ValueError("Incomplete observation retention outside bounds")
-    if type(minimum) is not int or not 72 <= minimum <= 720 or type(maximum) is not int or not 1 <= maximum <= 4096:
+    if type(minimum) is not int or not 12 <= minimum <= 720 or type(maximum) is not int or not 1 <= maximum <= 4096:
         raise ValueError("Paper research retention outside bounds")
     eligible = {}
     for case in matched["cases"]:
@@ -288,6 +292,8 @@ def publish_report(path, raw):
 def _original_files(journal, ack_file, capture):
     files = {"ack.json": ack_file}
     for group, directory in (("journal", journal), ("capture_dir", capture)):
+        if directory is None:
+            continue  # optional retention selects captures by directory-entry metadata
         if not directory.is_dir() or directory.is_symlink():
             raise ValueError(f"Invalid original directory: {group}")
         files.update((f"{group}/{path.name}", path) for path in sorted(directory.iterdir())
@@ -347,38 +353,92 @@ def _original_partition(output, entries):
     return {"sha256": digest, "files": {name: _original_digest(raw) for name, raw in entries.items()}}
 
 
-def archive_original_inventory(journal, ack_file, capture, output):
+def _verified_archive_index(target, current_ack):
+    prior, ack_digests = {}, set()
+    manifests = sorted(target.glob("R7-Originalbestand-*.json"))
+    known = {key[0] for key in _VERIFIED_ARCHIVE_INDEX if Path(key[0]).parent == target}
+    if known - {str(path) for path in manifests}:
+        raise ValueError("previously verified original archive manifest is missing")
+    for manifest in manifests:
+        _background_checkpoint()
+        raw = manifest.read_bytes()
+        if manifest.is_symlink() or manifest.name != f"R7-Originalbestand-{_original_digest(raw)}.json":
+            raise ValueError("Original inventory manifest digest mismatch")
+        value = json.loads(raw)
+        if value.get("kind") != "R7_ORIGINALBESTAND_V1" or not isinstance(value.get("parts"), list):
+            raise ValueError("unsupported original inventory manifest")
+        signature = []
+        locations = {}
+        for part in value["parts"]:
+            part_sha = part["sha256"]
+            if (not isinstance(part_sha, str) or len(part_sha) != 64
+                    or any(ch not in "0123456789abcdef" for ch in part_sha)
+                    or not isinstance(part.get("files"), dict) or len(part["files"]) > 1024):
+                raise ValueError("invalid original inventory partition")
+            packed = target / f"R7-Originalbestand-{part_sha}.zip"
+            st = packed.stat()
+            if packed.is_symlink():
+                raise ValueError("Invalid original partition path")
+            signature.append((part["sha256"], st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+            for name in part["files"]:
+                if name in locations:
+                    raise ValueError("duplicate original archive member")
+                locations[name] = (packed, part["sha256"])
+        if "ack.json" not in locations:
+            raise ValueError("Original ACK missing")
+        key = (str(manifest), tuple(signature), current_ack["series_id"], current_ack["revision"])
+        cached = _VERIFIED_ARCHIVE_INDEX.get(key)
+        if cached is None:
+            records, acks = {}, set()
+            native = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
+            cached_parts = []
+            if native is not None:
+                for part in value["parts"]:
+                    packed = target / f"R7-Originalbestand-{part['sha256']}.zip"
+                    cached_part = native.verified_archive_partition_metadata(packed, part["sha256"], part["files"])
+                    if cached_part is None:
+                        cached_parts = []
+                        break
+                    cached_parts.extend(cached_part)
+            if cached_parts:
+                # Same content-addressed partition and metadata identity was
+                # independently verified by the accounting cache. Capture raw
+                # bytes are not retained there and are re-read before deletion.
+                members = ((name, checksum, data) for name, checksum, _, data in cached_parts)
+            else:
+                members = ((name, _original_digest(data), data) for name, data in verified_original_inventory(manifest))
+            for name, digest, data in members:
+                if name == "ack.json":
+                    ack = _ack_checkpoint(data)
+                    if (ack["series_id"], ack["revision"]) != (current_ack["series_id"], current_ack["revision"]):
+                        raise ValueError("Archived ACK identity mismatch")
+                    acks.add(digest)
+                else:
+                    records[name] = (digest, *locations[name])
+            cached = (records, acks)
+            _VERIFIED_ARCHIVE_INDEX[key] = cached
+        records, acks = cached
+        ack_digests.update(acks)
+        for name, record in records.items():
+            if name in prior and prior[name][0] != record[0]:
+                raise ValueError("Archived original conflict across checkpoints")
+            prior[name] = record
+    return manifests, prior, ack_digests
+
+
+def archive_original_inventory(journal, ack_file, capture, output, *, selected=None, ack_snapshot=None):
     """Append only new immutable originals to the existing partitioned Mistral inventory."""
-    active_ack = ack_file.read_bytes()
+    active_ack = ack_file.read_bytes() if ack_snapshot is None else ack_snapshot
     current_ack = _ack_checkpoint(active_ack)
-    files = _original_files(journal, ack_file, capture)
+    files = _original_files(journal, ack_file, capture) if selected is None else selected
     target = output.resolve(strict=True)
     if not target.is_dir() or any(target == p or p in target.parents or target in p.parents
                                   for p in (journal.resolve(), capture.resolve(), ack_file.resolve())):
         raise ValueError("Separate archive directory required")
-    prior = {}
-    prior_ack_digests = set()
-    manifests = sorted(target.glob("R7-Originalbestand-*.json"))
-    for existing in manifests:
-        for name, raw in verified_original_inventory(existing):
-            _background_checkpoint()
-            if name == "ack.json":
-                previous = json.loads(raw)
-                ids = previous.get("acked")
-                if (previous.get("series_id") != current_ack.get("series_id")
-                        or previous.get("revision") != current_ack.get("revision")
-                        or not isinstance(ids, list)
-                        or any(not isinstance(x, str) or len(x) != 64
-                               or any(c not in "0123456789abcdef" for c in x) for x in ids)
-                        or len(ids) != len(set(ids))):
-                    raise ValueError("Archived ACK identity mismatch")
-                prior_ack_digests.add(_original_digest(raw))
-                continue
-            digest = _original_digest(raw)
-            old = prior.get(name)
-            if old is not None and old != digest:
-                raise ValueError("Archived original conflict across checkpoints")
-            prior[name] = digest
+    manifests, archive_index, prior_ack_digests = _verified_archive_index(target, current_ack)
+    prior = {name: record[0] for name, record in archive_index.items()}
+    if selected is not None and not {"journal/"+rid+".json" for rid in current_ack["acked"]} <= (set(prior) | set(files)):
+        raise ValueError("selected archive ACK lacks its original journal")
     parts, entries, size = [], {}, 0
     new_originals = False
     selected_digests = {}
@@ -388,6 +448,12 @@ def archive_original_inventory(journal, ack_file, capture, output):
         if name == "ack.json":
             raw = active_ack
         else:
+            # Runtime selected captures with content-addressed names will be
+            # checked against the exact Mistral member at deletion. No raw
+            # reread of all previously archived optional files is needed here.
+            if (selected is not None and name.startswith("capture_dir/")
+                    and prior.get(name) == path.stem):
+                continue
             with path.open("rb") as handle:
                 raw = handle.read(limit + 1)
             selected_digests[path] = _original_digest(raw)
@@ -399,7 +465,7 @@ def archive_original_inventory(journal, ack_file, capture, output):
             continue
         if name != "ack.json":
             new_originals = True
-        if entries and (size + len(raw) > limit or len(entries) == 128):
+        if entries and (size + len(raw) > limit or len(entries) == 1024):
             parts.append(_original_partition(target, entries))
             entries, size = {}, 0
         entries[name] = raw
@@ -463,7 +529,7 @@ def verified_original_inventory(manifest):
                 raise ValueError("Original partition digest mismatch")
             members = []
             with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-                if len(expected) > 128 or sorted(archive.namelist()) != sorted(expected):
+                if len(expected) > 1024 or sorted(archive.namelist()) != sorted(expected):
                     raise ValueError("Original partition inventory mismatch")
                 for name, checksum in expected.items():
                     _background_checkpoint()
@@ -574,13 +640,131 @@ def retention_window_for_inventory(journal, capture, native):
         raise ValueError("existing bounded inventory capacities required")
     utilization = max(journal_count / journal_limit, capture_count / capture_limit)
     days = 90 if utilization >= 0.85 else 180 if utilization >= 0.70 else 365
-    return {"retention_days": days, "journal_files": journal_count,
+    return {"retention_days": days, "capture_retention_hours": 12 if utilization >= 0.70 else 24, "journal_files": journal_count,
             "capture_files": capture_count, "journal_capacity": journal_limit,
             "capture_capacity": capture_limit, "maximum_utilization": utilization}
 
 
+def _retire_optional_captures(native, journal, ack_file, capture, archive_dir, *,
+                              now, retention_hours, retirement_guard):
+    """Existing Mistral partition format; only archive-proven optional originals.
+
+    No journal/ACK mutation. New writer receipts cannot veto retirement of
+    immutable capture bytes. Exact selected archive readback and native owner
+    lock remain mandatory. A bounded byte/time slice yields to the core.
+    """
+    ack_snapshot = ack_file.read_bytes()
+    current_ack = _ack_checkpoint(ack_snapshot)
+    cutoff = now - timedelta(hours=retention_hours)
+    # Journal/ACK is preserved in the checkpoint; scanner identities remain local.
+    selected = {name: path for name, path in _original_files(journal, ack_file, None).items()
+                if name == "ack.json" or (name.startswith("journal/") and path.suffix == ".json")}
+    # The mutable native owner lock is neither a receipt nor archive evidence.
+    # Windows may deny reads while it is actually locked; never read it here.
+    if not capture.is_dir() or capture.is_symlink():
+        raise ValueError("Invalid original directory: capture_dir")
+    candidates = []
+    # One metadata-only directory pass: on Windows DirEntry reuses the
+    # enumeration metadata, rather than issuing three stat calls per original.
+    # All selected original bytes and the archive readback are still verified.
+    cutoff_epoch = cutoff.timestamp()
+    with os.scandir(capture) as entries:
+        for entry in entries:
+            if entry.name.startswith(".v3-original-") and entry.name.endswith(".tmp"):
+                continue
+            if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                raise ValueError("Regular original files required")
+            if not entry.name.endswith((".json", ".quote")):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if st.st_mtime >= cutoff_epoch:
+                continue
+            candidates.append((st.st_mtime, "capture_dir/" + entry.name, Path(entry.path)))
+    candidates.sort()
+    # 16 MiB per archive partition, flexible throughput while protecting disk and lock time.
+    chosen = {}
+    closed = None
+    size = 0
+    more_pending = False
+    for _, name, path in candidates:
+        _background_checkpoint()
+        raw = path.read_bytes()
+        if _original_digest(raw) != path.stem:
+            raise ValueError("capture original digest mismatch during retirement")
+        item = json.loads(raw)
+        if path.suffix == ".json":
+            if item.get("kind") != "KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1":
+                continue
+            at = native.clock(item["captured_at_utc"])
+        else:
+            # Quotes are optional replay evidence, but retain those for open
+            # positions. Derive closed identities from the actual ledger once.
+            if closed is None:
+                closed = native.position_inventory(journal, current_ack["series_id"], ack_file,
+                                                   checkpoint=_background_checkpoint)["closed"]
+            if (item.get("kind") != "R7_ACCEPTED_SWEEP_QUOTE_V1"
+                    or item.get("series_id") != current_ack["series_id"]
+                    or item.get("candidate_id") not in closed):
+                continue
+            at = native.clock(item["observed_at_utc"])
+        if at >= cutoff:
+            continue
+        chosen[name] = (path, path.stem)
+        size += len(raw)
+        if size >= 32*1024*1024 or len(chosen) >= 4096:
+            more_pending = True
+            break
+    selected.update({name: row[0] for name, row in chosen.items()})
+    manifest = archive_original_inventory(journal, ack_file, capture, archive_dir, selected=selected, ack_snapshot=ack_snapshot)
+    _, index, _ = _verified_archive_index(archive_dir, current_ack)
+    # Refresh the existing accounting cache before ever deleting local bytes.
+    native.prepare_original_inventory_archive(archive_dir, checkpoint=_background_checkpoint)
+    from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import original_capture_catalog
+    catalog = original_capture_catalog(capture)
+    by_part = defaultdict(list)
+    for name, (path, digest) in chosen.items():
+        archived_digest, packed, part_sha = index[name]
+        if archived_digest != digest:
+            raise ValueError("archived capture identity mismatch")
+        by_part[(packed, part_sha)].append((name, path, digest))
+    retired = 0
+    maintenance_deadline = time.monotonic() + 8
+    # Verify a partition once, then verify every selected local file inside
+    # the short owner lease. Contention simply defers this optional work.
+    for (packed, part_sha), rows in by_part.items():
+        if time.monotonic() >= maintenance_deadline:
+            break
+        _background_checkpoint()
+        raw = packed.read_bytes()
+        if _original_digest(raw) != part_sha:
+            raise ValueError("original partition digest mismatch before retirement")
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            for name, path, digest in rows:
+                if _original_digest(archive.read(name)) != digest:
+                    raise ValueError("archive readback differs from selected capture")
+        try:
+            with retirement_guard():
+                started = time.monotonic()
+                for name, path, digest in rows:
+                    if path.is_symlink() or _original_digest(path.read_bytes()) != digest:
+                        raise ValueError("selected original changed before retirement")
+                    path.unlink()
+                    if catalog is not None and path.suffix == ".json":
+                        catalog.discard(path)
+                    retired += 1
+                    if time.monotonic()-started >= 0.5:
+                        break
+        except ValueError as exc:
+            if str(exc) != "ANOTHER_CANARY_OWNER_RUNNING_FAIL_CLOSED":
+                raise
+            break
+    return {"status":"VERIFIED_ORIGINALS_RETIRED", "manifest":str(manifest),
+            "retired_files":retired, "retirement_deferred":more_pending or retired < len(chosen),
+            "capture_retention_hours":retention_hours}
+
+
 def maintain_original_inventory(native, journal, ack_file, capture, archive_dir, *,
-                                now=None, retention_days=365, retirement_guard=None):
+                                now=None, retention_days=365, retirement_guard=None, capture_retention_hours=None):
     """Checkpoint to the existing Mistral store, prove readback, then retire old closed originals."""
     if type(retention_days) is not int or retention_days < 90:
         raise ValueError("Paper original retention must be at least 90 days")
@@ -592,6 +776,12 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
     has_prior_archive = any(archive_dir.glob("R7-Originalbestand-*.json"))
     native.configure_original_inventory_archive(archive_dir if has_prior_archive else None,
                                                 defer_cache_miss=True)
+    if (capture_retention_hours is not None and retirement_guard is not None
+            and sum(1 for _ in journal.glob("*.json")) < native.MAX_JOURNAL_FILES * 0.7):
+        if type(capture_retention_hours) is not int or capture_retention_hours < 2:
+            raise ValueError("bounded optional capture retention required")
+        return _retire_optional_captures(native, journal, ack_file, capture, archive_dir,
+            now=now, retention_hours=capture_retention_hours, retirement_guard=retirement_guard)
     if has_prior_archive:
         native.prepare_original_inventory_archive(archive_dir, checkpoint=_background_checkpoint)
     retirement_ack = _ack_checkpoint(ack_file.read_bytes())
@@ -711,7 +901,7 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
     # Prepare the destructive subset outside the owner lock. Native retirement
     # uses small batches, while offline isolated restore retains its full check.
     removals = []
-    batch_limit = 128 if retirement_guard is not None else float("inf")
+    batch_limit = 1024 if retirement_guard is not None else float("inf")
     # Retire a closed candidate's fill FIRST. If power/IO fails mid-batch
     # and Mistral is temporarily absent, remaining exit/stop receipts without
     # a fill are quarantined, never misread as a new open position. Every

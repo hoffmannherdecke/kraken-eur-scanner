@@ -2808,6 +2808,7 @@ def _paper_original_inventory_maintenance(*, sources, params, state, native, ser
     result = _PAPER_ORIGINAL_INVENTORY_API["maintain_original_inventory"](
         native, params["journal"], params["ack_file"], params["capture_dir"], archive_dir,
         retention_days=inventory_limits["retention_days"],
+        capture_retention_hours=inventory_limits["capture_retention_hours"],
         retirement_guard=lambda: _one_canary_owner(params["journal"]))
     _replace_json(marker, {"kind": "R7_ORIGINAL_INVENTORY_RETENTION_V1",
                            "archive_directory": str(archive_dir),
@@ -2835,7 +2836,7 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
     if status is not None:
         status["background_priority"] = "COOPERATIVE" if priority_error else "BACKGROUND"
     import tempfile
-    delay = 0.1 if priority_error else 0.02
+    delay = 0.02 if priority_error else 0.001
     warm_checkpoint = _background_checkpoint(delay=delay)
     disk_paths = [tempfile.gettempdir()]
     checkpoint = _background_checkpoint(disk_paths=disk_paths, delay=delay)
@@ -2855,6 +2856,24 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
                                     next_due_monotonic=time.monotonic() + 300)
         return True
 
+    if (run_retention or run_economics) and "capture_dir" in params:
+        try:
+            # The position evidence catalog must not depend on Mistral
+            # archival/analytics completing. Build it on the existing worker
+            # before optional remote work; no partial catalog is published.
+            from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import (
+                original_capture_catalog, enable_original_capture_catalog)
+            catalog = original_capture_catalog(params["capture_dir"])
+            if catalog is None:
+                catalog = enable_original_capture_catalog(params["capture_dir"])
+            catalog.build(checkpoint=warm_checkpoint, recent_since=_originalhost_wall_clock_utc()-timedelta(hours=2))
+        except Exception as error:
+            if status is not None:
+                status.update(status="UNAVAILABLE", failure_class=type(error).__name__)
+            # The catalog and economics are independent readers. Only an
+            # actual resource gate should defer another bulk job immediately.
+            if defer_remaining_bulk(error):
+                return
     if run_retention:
         try:
             native_module = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
@@ -2871,24 +2890,6 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
                 return
             if retention_status is not None:
                 retention_status.update(status="UNAVAILABLE", failure_class=type(error).__name__)
-    if run_economics:
-        try:
-            # The position evidence catalog must not depend on Mistral
-            # archival/analytics completing. Build it on the existing worker
-            # before optional remote work; no partial catalog is published.
-            from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import (
-                original_capture_catalog, enable_original_capture_catalog)
-            catalog = original_capture_catalog(params["capture_dir"])
-            if catalog is None:
-                catalog = enable_original_capture_catalog(params["capture_dir"])
-            catalog.build(checkpoint=warm_checkpoint)
-        except Exception as error:
-            if status is not None:
-                status.update(status="UNAVAILABLE", failure_class=type(error).__name__)
-            # The catalog and economics are independent readers. Only an
-            # actual resource gate should defer another bulk job immediately.
-            if defer_remaining_bulk(error):
-                return
     if run_economics:
         prefix = "tools/r7_strategy/"
         loaded = {}
@@ -2917,7 +2918,7 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
             if native is None:
                 raise RuntimeError("Native economics source unavailable")
             trial["source_commit"] = spec["repo_sha"]
-            trial.setdefault("observation_retention", {"minimum_hours": 72, "maximum_case_reports": 2048})
+            trial.setdefault("observation_retention", {"minimum_hours": 12, "maximum_incomplete_hours": 24, "maximum_case_reports": 2048})
             # The staged bootstrap already verified the full source bytes.
             raw = sources["paper_evaluator/v3_paper_position_protection_v1.py"]
             trial["native_position_module_git_blob"] = hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()
@@ -2950,7 +2951,7 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
                 retention_status.update(status="CHECKPOINT_VERIFIED_RETIREMENT_DEFERRED" if deferred else "COMPLETE", last_success_at_utc=
                     _originalhost_wall_clock_utc().isoformat(),
                     last_retired_files=result.get("retired_files", 0),
-                    next_due_monotonic=time.monotonic() + (3600 if deferred else 86400), failure_class=None, failure_site=None)
+                    next_due_monotonic=time.monotonic() + (300 if deferred else 3600), failure_class=None, failure_site=None)
         except Exception as error:
             if defer_remaining_bulk(error):
                 return
@@ -3091,7 +3092,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     attempted = set()
     next_retry = None
     economics_worker = None
-    economics_due = 0.0
+    economics_due = time.monotonic() + 6*3600
+    economics_last_closed = None
     original_retention_status = {"status":"NOT_YET_RUN", "next_due_monotonic":0.0}
     economics_status = {"status":"NOT_YET_RUN"}
     if not unbounded and (type(max_days) is not int or not 1 <= max_days <= 21):
@@ -3477,6 +3479,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             # after an interrupted retention. Never assume that all historical
             # originals are local; use the existing optional verifier to warm
             # the expected archive, while protecting locally retained positions.
+            from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import enable_original_capture_catalog
+            enable_original_capture_catalog(params["capture_dir"])
             configure_original_inventory_archive(
                 Path("D:/R7-Wirtschaft/R7-Originalbestand"), defer_cache_miss=True)
         publish("STARTING")
@@ -3599,11 +3603,14 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     intake_retry = {cid: value for cid, value in intake_retry.items() if value[0] > now_monotonic}
                     run_retention = (unbounded and bool(sources)
                         and now_monotonic >= original_retention_status["next_due_monotonic"])
-                    run_economics = unbounded and bool(sources) and now_monotonic >= economics_due
+                    closed_cases = frozenset(inventory.get("closed", ()))
+                    run_economics = (unbounded and bool(sources) and now_monotonic >= economics_due
+                        and (closed_cases != economics_last_closed or economics_status["status"] != "COMPLETE"))
                     if ((run_retention or run_economics)
                             and (economics_worker is None or not economics_worker.is_alive())):
                         if run_economics:
-                            economics_due = now_monotonic + 1800
+                            economics_due = now_monotonic + 6*3600
+                            economics_last_closed = closed_cases
                         if run_retention:
                             # Publish a retry deadline before dispatch; the optional
                             # worker shortens it to one hour on failure or one day on success.

@@ -341,6 +341,91 @@ class LedgerLifecycle(unittest.TestCase):
         catalog.build()
         self.assertEqual(list(catalog.paths(self.when-timedelta(minutes=1), self.when, B[1])), paths)
 
+    def test_owner_recent_catalog_does_not_read_58200_old_originals(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch, Mock
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as cap
+        now = self.when = journal.clock(B[3]) + timedelta(minutes=5)
+        self.witnessed_fixture(B, [B[4]] * 5)
+        recent = next(self.c.glob("*.json"))
+        class Entries:
+            def __enter__(self):
+                old = SimpleNamespace(name="old.json", stat=lambda **kw:SimpleNamespace(st_mtime=0))
+                current = SimpleNamespace(name=recent.name,path=str(recent),stat=lambda **kw:SimpleNamespace(st_mtime=now.timestamp()))
+                return iter([old]*58200+[current])
+            def __exit__(self,*args): pass
+        catalog = cap.OriginalCaptureCatalog(self.c)
+        with patch.object(cap.os,"scandir",return_value=Entries()), patch.object(cap,"_snapshot_bytes",wraps=cap._snapshot_bytes) as read:
+            catalog.build(recent_since=now-timedelta(hours=2))
+            catalog.build(recent_since=now-timedelta(hours=2))
+            self.assertEqual(read.call_count,1)
+        self.assertEqual(len(list(catalog.paths(now-timedelta(hours=1),now,B[1]))),1)
+        with self.assertRaises(cap.CaptureReadBudgetExceeded):
+            list(catalog.paths(now-timedelta(hours=3),now,B[1]))
+        with patch.object(pos,"_recent_capture_index",side_effect=pos.RecentCaptureCapacityExceeded("warming")):
+            fresh = Mock(return_value={"status":"fresh"})
+            self.assertEqual(pos.reuse_or_capture(pair=B[1],altname="NIGHTEUR",outdir=self.c,capture=fresh,clock_now=now.isoformat),{"status":"fresh"})
+            fresh.assert_called_once()
+        with patch.object(pos,"_recent_capture_index",side_effect=ValueError("corrupt")):
+            with self.assertRaises(ValueError):
+                pos.reuse_or_capture(pair=B[1],altname="NIGHTEUR",outdir=self.c,capture=fresh,clock_now=now.isoformat)
+
+    def test_owner_expired_buy_followup_is_censored_without_public_io(self):
+        from unittest.mock import patch, Mock
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as cap
+        from paper_evaluator import v3_paper_minipc_selective_tick_v1 as tick
+        self.fill(A); self.ack_all()
+        self.when = journal.clock(A[3])+timedelta(hours=8)
+        candidate=pos.candidate_capture(self.c,SERIES,A[0],A[1],A[2])
+        with patch.dict(cap._capture_catalogs, clear=True):
+            catalog=cap.enable_original_capture_catalog(self.c)
+            catalog.recent_since=self.when-timedelta(hours=2)
+            capture=Mock(side_effect=AssertionError("optional public request"))
+            result=tick.tick_once(candidate=candidate,series_id=SERIES,journal=self.j,capture_dir=self.c,
+                clock_now=self.clock,capture=capture,_released_tick_capability=tick._RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK)
+            self.assertIn("6h",result["horizons"]);capture.assert_not_called()
+        rows=tick.candidate_receipts(self.j,SERIES,A[0])
+        final=next(row for row in rows if row["phase"]=="FOLLOWUP_6H" and row["result"]=="CENSORED")
+        self.assertEqual(final["event_key"],"FINAL6H")
+        self.assertIsNone(final["data"]["position_net_pnl_eur"])
+        self.assertIn(A[0],pos.position_inventory(self.j,SERIES,self.ack)["positions"])
+
+    def test_owner_optional_archive_retirement_preserves_original_and_ack(self):
+        import contextlib, os, runpy
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        hook = runpy.run_path(str(Path(__file__).resolve().parents[1]/"tools/r7_strategy/R7-Paper-Nachbetrachtung.py"))
+        archive = self.c.parent/"mistral"; archive.mkdir()
+        now = datetime.now(timezone.utc)
+        raw = json.dumps({"kind":"KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1", "captured_at_utc":(now-timedelta(days=2)).isoformat()}).encode()
+        digest = hashlib.sha256(raw).hexdigest(); original = self.c/(digest+".json"); original.write_bytes(raw)
+        old = (now-timedelta(days=2)).timestamp(); os.utime(original,(old,old))
+        ack = self.a/"cloud.json"; ack.write_text(json.dumps({"schema":"test","series_id":SERIES,"revision":REV,"acked":[]}))
+        before=ack.read_bytes()
+        lock=self.j/".v3-existing-owner-cycle.lock";lock.write_bytes(b"\0")
+        recent = {self.c / f"recent-{i}.json" for i in range(64)}
+        for path in recent: path.write_bytes(b"not selected")
+        read_bytes, stat = Path.read_bytes, Path.stat
+        def read_original(path):
+            if path==lock: raise PermissionError("native exclusive lock is not original data")
+            if path in recent: self.fail("recent capture content read")
+            return read_bytes(path)
+        def stat_original(path, *args, **kwargs):
+            if path in recent: self.fail("redundant individual capture metadata query")
+            return stat(path, *args, **kwargs)
+        with patch.object(pos,"prepare_original_inventory_archive"), patch.object(Path,"read_bytes",read_original), patch.object(Path,"stat",stat_original):
+            result=hook["_retire_optional_captures"](pos,self.j,ack,self.c,archive,now=now,retention_hours=12,retirement_guard=contextlib.nullcontext)
+        self.assertEqual(result["retired_files"],1)
+        self.assertTrue(all(path.is_file() for path in recent))
+        self.assertFalse(original.exists()); self.assertEqual(before,ack.read_bytes())
+        recovered=dict(hook["verified_original_inventory"](archive))
+        self.assertEqual(recovered["capture_dir/"+digest+".json"],raw)
+        # Unchanged archives are not reopened to build their metadata index.
+        scope=hook["_verified_archive_index"].__globals__
+        with patch.dict(scope,{"verified_original_inventory":lambda path: self.fail("unchanged archive reread")}):
+            _,index,_=hook["_verified_archive_index"](archive,json.loads(before))
+        self.assertEqual(index["capture_dir/"+digest+".json"][0],digest)
+
     def test_unknown_quote_failure_isolated_from_other_hard_stop(self):
         class UnknownFixture(Exception):
             pass

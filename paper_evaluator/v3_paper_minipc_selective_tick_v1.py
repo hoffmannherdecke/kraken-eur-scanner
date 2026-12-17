@@ -23,6 +23,7 @@ from paper_evaluator.v3_paper_minipc_one_candidate_v1 import (
 from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence
 from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import (
     capture_public_1m,assemble,early_path_coverage,PublicOHLCDeferred,CaptureReadBudgetExceeded,CaptureAssemblyPending,
+    original_capture_catalog,
 )
 from paper_evaluator.v3_paper_minipc_followup_v1 import record_horizon, _record_horizon_from_rows
 from paper_evaluator.v3_paper_missed_opportunity_followup_v1 import followup_no_buy, _followup_no_buy_from_rows
@@ -229,6 +230,36 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
     moment = clock(clock_now())
     due_hours = [hrs for hrs in (6,24,72)
                  if f"FOLLOWUP_{hrs}H" not in finals and moment >= horizon_base+timedelta(hours=hrs)]
+    # Owner-authorized optional research reduction, only on the native
+    # recent catalog. Close expired horizons explicitly; never invent prices,
+    # a fill, or a complete path. Preserve the existing FINAL/NOBUY event keys.
+    catalog = original_capture_catalog(capture_dir)
+    if (_released_tick_capability is _RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK
+            and catalog is not None and catalog.recent_since is not None):
+        omitted = {}
+        for hrs in due_hours:
+            if (moment >= horizon_base + timedelta(hours=hrs, minutes=60)
+                    or source_time < catalog.recent_since):
+                phase = f"FOLLOWUP_{hrs}H"
+                receipt = make_receipt(series_id=series_id, revision=REVISION,
+                    candidate_id=cid, pair=pair, event_time_utc=origin["event_time_utc"],
+                    known_at_utc=moment.isoformat(), phase=phase, result="CENSORED",
+                    event_key=f"{'FINAL' if buys else 'NOBUY'}{hrs}H", data={
+                        "followup_source":"OWNER_OPTIONAL_RESEARCH_REDUCED",
+                        "path_contiguous_1m_verified":False,
+                        "position_net_pnl_eur":None, "position_net_return_pct":None,
+                        "censor_reason":"CENSORED_OPTIONAL_RESEARCH_BUDGET"})
+                omitted[f"{hrs}h"] = store_receipt_explicitly(journal, receipt)[0]
+                finals.add(phase)
+        if omitted:
+            results["horizons"] = omitted
+            results["historical_assembly"] = "OWNER_OPTIONAL_RESEARCH_REDUCED"
+            # Mature horizons are old enough that active WAIT/P1 review has
+            # expired. Return the durable final receipts before any bulk read.
+            return results
+        if (not buys and not due_hours and moment-source_time > timedelta(hours=1)):
+            results["historical_assembly"] = "OPTIONAL_NO_BUY_NOT_DUE"
+            return results
     # A new public request cannot repair an expired prospective interval.
     # Finalize the witnessed historical evidence even if live capture is
     # currently unavailable. The regular sweep still collects newer bars.

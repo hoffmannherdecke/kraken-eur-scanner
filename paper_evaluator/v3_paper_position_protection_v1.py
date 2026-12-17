@@ -157,7 +157,7 @@ def _read_verified_archived_originals(directory: Path, *, checkpoint=lambda: Non
             checkpoint()
             digest, expected = part.get("sha256"), part.get("files")
             if (not isinstance(digest, str) or not HEX.fullmatch(digest)
-                    or not isinstance(expected, dict) or len(expected) > 128):
+                    or not isinstance(expected, dict) or len(expected) > 1024):
                 raise ValueError("invalid original inventory partition")
             path = directory / f"R7-Originalbestand-{digest}.zip"
             if path.is_symlink() or not path.is_file() or path.stat().st_size > 32*1024*1024:
@@ -221,6 +221,19 @@ def _read_verified_archived_originals(directory: Path, *, checkpoint=lambda: Non
                             if raw is None:
                                 raise ValueError("Archived journal missing from verified cache")
                             yield name, raw
+
+
+def verified_archive_partition_metadata(path, digest, expected):
+    """Share existing verified archive metadata, not unverified original bytes."""
+    if path.is_symlink() or not path.is_file():
+        return None
+    st = path.stat()
+    key = (str(path.resolve()), digest, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    with _ORIGINAL_INVENTORY_CACHE_LOCK:
+        cached = _ORIGINAL_INVENTORY_PART_CACHE.get(key)
+    if cached is None or {name: checksum for name, checksum, _, _ in cached} != expected:
+        return None
+    return cached
 
 
 def _archive_directory_signature(directory: Path):
@@ -1135,7 +1148,12 @@ def _recent_capture_index(capture_dir: Path, now: str, *, pair=None, deadline=No
 
 def reuse_or_capture(*, pair, altname, outdir, capture, clock_now):
     now = clock_now()
-    row = _recent_capture_index(outdir, now, pair=pair, deadline=time.monotonic()+10).get(pair)
+    try:
+        row = _recent_capture_index(outdir, now, pair=pair, deadline=time.monotonic()+2).get(pair)
+    except RecentCaptureCapacityExceeded:
+        # Reuse is optional. A fresh, independently verified public capture
+        # does not require warming or scanning the old inventory.
+        row = None
     if (row and row["altname"] == altname
             and (clock(now) - row["captured"]).total_seconds() < CAPTURE_CADENCE_MINUTES * 60
             and (clock(now) - row["last_closed"]).total_seconds() < CAPTURE_CADENCE_MINUTES * 60):
@@ -1155,8 +1173,13 @@ def _research_capture(*, inv, series_id, capture_dir, capture, clock_now, budget
     now = clock_now()
     pairs, source_unknown = {}, 0
     open_ids = set(inv["positions"])
+    from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import original_capture_catalog
+    catalog = original_capture_catalog(capture_dir)
+    limited = catalog is not None and catalog.recent_since is not None
     for cid in inv["research_pending"] | open_ids:
         rows = inv["by"][cid]
+        if limited and cid not in open_ids and not any(r["phase"] == "PAPER_FILL" for r in rows):
+            continue  # optional no-buy observations do not compete for public reads
         origin = next((r for r in rows if r["phase"] in ORIGINS), None)
         if origin is None:
             source_unknown += 1; continue
@@ -1204,22 +1227,17 @@ def _research_capture(*, inv, series_id, capture_dir, capture, clock_now, budget
 
 def quote_capture_observer(capture_dir):
     """Write bounded immutable quote evidence alongside existing native captures."""
-    remaining = None
-
+    import shutil
+    checked = False
     def record(row):
-        nonlocal remaining
-        if remaining is None:
-            remaining = 7200
-            for _ in capture_dir.glob("*.quote"):
-                remaining -= 1
-                if remaining <= 0:
-                    break
-        if remaining <= 0:
-            raise OSError("Paper quote observation capacity exhausted")
+        nonlocal checked
+        if not checked:
+            if shutil.disk_usage(capture_dir).free < 1024**3:
+                raise OSError("Optional quote capture deferred for disk reserve")
+            checked = True
         raw = (json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
         target = capture_dir / (hashlib.sha256(raw).hexdigest() + ".quote")
-        if publish_immutable_bytes(target, raw, conflict_message="Immutable quote digest collision"):
-            remaining -= 1
+        publish_immutable_bytes(target, raw, conflict_message="Immutable quote digest collision")
 
     return record
 
@@ -1233,6 +1251,9 @@ def _observe_closed_positions(*, inv, series_id, capture_dir, ticker,
     """Reuse verified open quotes; rotate additional pairs within the same budget."""
     global _LAST_CLOSED_QUOTE_PAIR
     now = clock(clock_now())
+    from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import original_capture_catalog
+    catalog = original_capture_catalog(capture_dir)
+    horizon_hours = 12 if catalog is not None and catalog.recent_since is not None else 72
     groups = defaultdict(list)
     for cid in sorted(inv["closed"]):
         if monotonic() >= deadline:
@@ -1240,7 +1261,7 @@ def _observe_closed_positions(*, inv, series_id, capture_dir, ticker,
         rows = inv["by"][cid]
         fill = _one(rows, "PAPER_FILL")
         terminal = _one(rows, "PAPER_EXIT")
-        if not (clock(terminal["known_at_utc"]) < now <= clock(terminal["known_at_utc"]) + timedelta(hours=72, minutes=1)):
+        if not (clock(terminal["known_at_utc"]) < now <= clock(terminal["known_at_utc"]) + timedelta(hours=horizon_hours, minutes=1)):
             continue
         try:
             source = candidate_capture(capture_dir, series_id, cid, fill["pair"], fill["event_time_utc"])
