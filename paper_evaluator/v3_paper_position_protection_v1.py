@@ -398,98 +398,265 @@ def due_purchase_followups(inventory, eligible, now):
     return due
 
 
-def active_followup_candidates(inventory, series_id, model_reservations, now):
-    """Remove expired scanner-only no-entry histories from executable followups.
+def _horizon_base(stamp):
+    minute = stamp.replace(second=0, microsecond=0)
+    return minute if minute == stamp else minute + timedelta(minutes=1)
 
-    This is a selection rule, not a final P4 decision or a journal mutation.
-    Original research, ACK and accounting inventories remain untouched. Any
-    model reservation, later-phase evidence or ambiguous origin continues
-    through the existing reconciliation/quarantine path.
+
+def _expired_pre_model_research(rows, now):
+    """Prove an expired scanner-only original, not a P4 or a trade outcome.
+
+    No model reservation, response, WAIT, reentry or trade may be inferred away.
+    The caller separately verifies the existing reservation inventory.
     """
-    pending = set(inventory["research_pending"])
-    if not pending:
-        return pending
-    historical = set()
-    dormant_optional = set()
-    now = clock(now) if isinstance(now, str) else now
-    for cid in pending:
-        rows = inventory["by"][cid]
-        # The existing native CENSORED policy already returns without work
-        # for old non-buy cases between due horizons. Do not spend a locked
-        # phase/Cloud read on those known no-op cases. Preserve WAIT, actual
-        # trading lineage, ambiguity, and every due original for normal review.
-        try:
-            decisions = [r for r in rows if r["phase"] == "P4_VALIDATION"]
-            origins = [r for r in rows if r["phase"] in ORIGINS and r["result"] == "SEEN"]
-            if (len(decisions) == len(origins) == 1
-                    and decisions[0]["result"] in ("REJECT", "UNKNOWN")
-                    and not any(r["phase"] in TRADE_PHASES | {"WAIT_WATCH", "FRESH_SECOND_LEG"} for r in rows)
-                    and _same_position(origins[0], decisions[0])):
-                origin_at = clock(origins[0]["event_time_utc"])
-                base = origin_at.replace(second=0, microsecond=0)
-                if base < origin_at:
-                    base += timedelta(minutes=1)
-                finals = {r["phase"] for r in rows if r["result"] in ("MATURE_COMPLETE", "CENSORED")}
-                if (now-origin_at > timedelta(hours=1)
-                        and not any(f"FOLLOWUP_{hrs}H" not in finals and now >= base+timedelta(hours=hrs)
-                                    for hrs in (6, 24, 72))):
-                    dormant_optional.add(cid)
-                    continue
-        except (ValueError, KeyError, TypeError, OverflowError):
-            pass  # uncertain cases stay on the existing validation path
+    try:
         by_key = {(r["phase"], r["event_key"]): r for r in rows}
         origin = by_key.get(("SCANNER_CAPTURE", "FIRST"))
+        admitted = by_key.get(("FULL_REVIEW_ELIGIBILITY", "FIRST"))
         source = by_key.get(("SOURCE_INPUT", "FRESHRECHECK"))
         review = by_key.get(("FULL_REVIEW_ELIGIBILITY", "FRESHRECHECK"))
-        if (len(by_key) != len(rows) or not origin or not source
+        request = by_key.get(("MODEL_REQUEST", "FRESHRECHECK"))
+        if (len(by_key) != len(rows) or not origin or not admitted
                 or origin["result"] != "SEEN"
                 or origin["data"].get("candidate_origin") != "SCANNER"
                 or origin["data"].get("source_status") != "ORIGINAL_SELECTED_FOR_PRE_MODEL_REVIEW_ONLY"
-                or not set(by_key) <= {("SCANNER_CAPTURE", "FIRST"),
-                    ("FULL_REVIEW_ELIGIBILITY", "FIRST"),
-                    ("SOURCE_INPUT", "FRESHRECHECK"),
-                    ("FULL_REVIEW_ELIGIBILITY", "FRESHRECHECK")}
-                or not all(_same_position(origin, r) for r in rows)
-                or (now - clock(origin["event_time_utc"])).total_seconds() <= 600
-                or not all(clock(r["known_at_utc"]) <= now for r in rows)):
-            continue
-        admitted = by_key.get(("FULL_REVIEW_ELIGIBILITY", "FIRST"))
-        if (not admitted or admitted["result"] not in {"PASS", "UNKNOWN"}
-                or not clock(origin["known_at_utc"]) <= clock(admitted["known_at_utc"]) <= clock(source["known_at_utc"])):
-            continue
-        # SOURCE_INPUT UNKNOWN with no later review, or a documented
-        # fresh-check SKIP, cannot lawfully enter the P4 follow-up now.
-        if review is None:
-            terminal = source["result"] == "UNKNOWN"
-        else:
-            terminal = (source["result"] in {"PASS", "UNKNOWN"}
-                        and review["result"] == "SKIP"
-                        and review["data"].get("review_family") == "FIRST_SCANNER_EARLY_REVIEW"
-                        and review["data"].get("candidate_origin") == "SCANNER"
-                        and clock(source["known_at_utc"]) <= clock(review["known_at_utc"]))
-        if terminal:
-            # Do not use a malformed receipt as evidence of a harmless
-            # incomplete candidate. Preserve the original validation path.
-            try:
-                if all(r == make_receipt(**{k: r[k] for k in (
-                        "series_id", "revision", "candidate_id", "pair", "event_time_utc",
-                        "known_at_utc", "phase", "event_key", "result", "data")}) for r in rows):
-                    historical.add(cid)
-            except (ValueError, TypeError, KeyError, OverflowError):
-                continue
-    if not historical:
-        return pending - dormant_optional
+                or admitted["result"] not in {"PASS", "UNKNOWN"}
+                or now-clock(origin["event_time_utc"]) <= timedelta(minutes=10)):
+            return None
+        allowed = {("SCANNER_CAPTURE", "FIRST"), ("FULL_REVIEW_ELIGIBILITY", "FIRST"),
+                   ("SOURCE_INPUT", "FRESHRECHECK"), ("FULL_REVIEW_ELIGIBILITY", "FRESHRECHECK"),
+                   ("MODEL_REQUEST", "FRESHRECHECK")}
+        for hrs in (6, 24, 72):
+            key = (f"FOLLOWUP_{hrs}H", f"NOBUY{hrs}H")
+            previous = by_key.get(key)
+            if previous is not None:
+                if (previous["result"] != "CENSORED"
+                        or previous["data"].get("followup_source") != "OWNER_OPTIONAL_RESEARCH_REDUCED"
+                        or not str(previous["data"].get("censor_reason", "")).startswith(
+                            "CENSORED_EXPIRED_PRE_MODEL_")
+                        or previous["data"].get("path_contiguous_1m_verified") is not False
+                        or previous["data"].get("position_net_pnl_eur") is not None
+                        or previous["data"].get("position_net_return_pct") is not None
+                        or clock(previous["known_at_utc"]) < _horizon_base(clock(origin["event_time_utc"])) + timedelta(hours=hrs)):
+                    return None
+                allowed.add(key)
+        if not set(by_key) <= allowed:
+            return None
+        chain = [origin, admitted]
+        if source is not None:
+            if source["result"] not in {"PASS", "UNKNOWN"}:
+                return None
+            chain.append(source)
+        if review is not None:
+            if (source is None or review["result"] not in {"PASS", "SKIP", "UNKNOWN"}
+                    or review["data"].get("review_family") != "FIRST_SCANNER_EARLY_REVIEW"
+                    or review["data"].get("candidate_origin") != "SCANNER"):
+                return None
+            chain.append(review)
+        if request is not None:
+            if (source is None or review is None or review["result"] != "PASS"
+                    or request["result"] != "SKIP"
+                    or request["data"].get("source_status") != "FREE_RULE_V3_P4_NO_MODEL"
+                    or request["data"].get("model_http_attempts_reserved") != 0):
+                return None
+            chain.append(request)
+        stamps = [clock(r["known_at_utc"]) for r in chain]
+        if stamps != sorted(stamps) or not all(
+                _same_position(origin, r) and clock(r["known_at_utc"]) <= now
+                and r == make_receipt(**{k: r[k] for k in (
+                    "series_id", "revision", "candidate_id", "pair", "event_time_utc",
+                    "known_at_utc", "phase", "event_key", "result", "data")}) for r in rows):
+            return None
+        reason = ("CENSORED_EXPIRED_PRE_MODEL_SOURCE_UNKNOWN" if source and source["result"] == "UNKNOWN"
+                  else "CENSORED_EXPIRED_PRE_MODEL_REVIEW_SKIPPED" if review and review["result"] == "SKIP"
+                  else "CENSORED_EXPIRED_PRE_MODEL_NO_P4")
+        return origin, reason
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return None
+
+
+def _expired_pre_model_research_candidates(inventory, series_id, model_reservations, now):
+    plans = {
+        cid: plan for cid in inventory["research_pending"]
+        if (plan := _expired_pre_model_research(inventory["by"][cid], now)) is not None
+    }
+    if not plans:
+        return plans
     if not model_reservations.is_dir() or model_reservations.is_symlink():
         raise ValueError("isolated model reservation directory required")
     for path in model_reservations.glob("*.reserved.json"):
+        if path.is_symlink():
+            raise ValueError("model reservation provenance conflict")
         item = _json(path, 4096)
         if item.get("series_id") == series_id:
             if (item.get("kind") != "V3_PAPER_MODEL_HTTP_RESERVED_BEFORE_NETWORK_V1"
                     or item.get("no_automatic_retry") is not True
                     or not isinstance(item.get("candidate_id"), str)):
                 raise ValueError("model reservation provenance conflict")
-            historical.discard(item["candidate_id"])
-    return pending - historical - dormant_optional
+            plans.pop(item["candidate_id"], None)
+    return plans
+
+
+def active_followup_candidates(inventory, series_id, model_reservations, now):
+    """Keep real P4/WAIT/fill and ambiguous histories on their original path.
+
+    Proven expired pre-model research is finalized in the same locked sweep,
+    not merely excluded from the backlog. Future horizons are not due yet.
+    """
+    pending = set(inventory["research_pending"])
+    now = clock(now) if isinstance(now, str) else now
+    historical = _expired_pre_model_research_candidates(inventory, series_id, model_reservations, now)
+    dormant_optional = set()
+    for cid in pending - historical.keys():
+        rows = inventory["by"][cid]
+        try:
+            decisions = [r for r in rows if r["phase"] == "P4_VALIDATION"]
+            origins = [r for r in rows if r["phase"] in ORIGINS and r["result"] == "SEEN"]
+            if (len(decisions) == len(origins) == 1
+                    and not any(r["phase"] in TRADE_PHASES | {"FRESH_SECOND_LEG"} for r in rows)
+                    and _same_position(origins[0], decisions[0])):
+                watches = [r for r in rows if r["phase"] == "WAIT_WATCH"]
+                expiry = [r for r in rows if r["phase"] == "WAIT_EXPIRY"]
+                no_buy_final = decisions[0]["result"] in ("REJECT", "UNKNOWN") and not watches
+                wait_final = (decisions[0]["result"] == "WAIT" and len(watches) == len(expiry) == 1
+                              and expiry[0]["result"] in ("CLOSED", "UNKNOWN")
+                              and all(_same_position(origins[0], r) for r in watches + expiry))
+                if not (no_buy_final or wait_final):
+                    continue
+                origin_at = clock(origins[0]["event_time_utc"])
+                base = _horizon_base(origin_at)
+                finals = {r["phase"] for r in rows if r["result"] in ("MATURE_COMPLETE", "CENSORED")}
+                # A genuine EXTENDED P1 source may still have the existing
+                # later-review window, even after an original WAIT expired.
+                from paper_evaluator.v3_extended_reentry_review_v1 import MAX_ORIGINAL_TO_LATER_REVIEW_SECONDS
+                live_window = (MAX_ORIGINAL_TO_LATER_REVIEW_SECONDS
+                               if any(r["phase"] == "MODEL_RESPONSE" and r["result"] == "PASS"
+                                      and r["data"].get("raw_setup_lane") == "EXTENDED" for r in rows)
+                               else 3600)
+                if (now-origin_at > timedelta(seconds=live_window)
+                        and not any(f"FOLLOWUP_{hrs}H" not in finals and now >= base+timedelta(hours=hrs)
+                                    for hrs in (6, 24, 72))):
+                    dormant_optional.add(cid)
+        except (ValueError, KeyError, TypeError, OverflowError):
+            pass  # uncertain cases stay on the existing validation path
+    return pending - historical.keys() - dormant_optional
+
+
+def research_horizon_backlog(inventory, now, optional_plans=None):
+    """Count actual horizons, including dormant and ambiguous originals."""
+    now = clock(now) if isinstance(now, str) else now
+    fields = ("overdue", "not_due", "final", "unknown")
+    totals = dict.fromkeys(fields, 0)
+    states = {}
+    for cid, rows in inventory["by"].items():
+        origins = [r for r in rows if r["phase"] in ORIGINS and r["result"] == "SEEN"]
+        fills = [r for r in rows if r["phase"] == "PAPER_FILL" and r["result"] == "PAPER_FILLED"]
+        if not origins and not fills:
+            continue
+        p4 = [r for r in rows if r["phase"] == "P4_VALIDATION"]
+        final_phases = {r["phase"] for r in rows if r["phase"] in FINAL_HORIZONS
+                        and r["result"] in ("MATURE_COMPLETE", "CENSORED")}
+        if fills:
+            state = "ACTUAL_FILL"
+        elif len(p4) == 1:
+            state = "P4_" + p4[0]["result"]
+        elif p4:
+            state = "AMBIGUOUS_P4"
+        elif final_phases == FINAL_HORIZONS:
+            state = "NO_P4_RESEARCH_FINAL"
+        elif optional_plans is None:
+            state = "NO_P4_UNCLASSIFIED"
+        elif cid in optional_plans:
+            state = "NO_P4_EXPIRED_OPTIONAL"
+        else:
+            state = "NO_P4_RECONCILIATION_OR_NOT_YET_EXPIRED"
+        counts = states.setdefault(state, dict.fromkeys(fields, 0))
+        try:
+            base = _horizon_base(clock(fills[0]["known_at_utc"] if fills else origins[0]["event_time_utc"]))
+            if len(origins) != 1 or len(fills) > 1 or len(p4) > 1:
+                raise ValueError("ambiguous horizon origin")
+        except (ValueError, KeyError, TypeError, IndexError, OverflowError):
+            counts["unknown"] += 3
+            totals["unknown"] += 3
+            continue
+        for hrs in (6, 24, 72):
+            finals = [r for r in rows if r["phase"] == f"FOLLOWUP_{hrs}H"
+                      and r["result"] in ("MATURE_COMPLETE", "CENSORED")]
+            field = ("unknown" if len(finals) > 1 else "final" if finals
+                     else "overdue" if now >= base+timedelta(hours=hrs) else "not_due")
+            counts[field] += 1
+            totals[field] += 1
+    return {**totals, "sampled_at_utc": now.isoformat(),
+            "pre_model_classification_verified": optional_plans is not None, "by_state": states}
+
+
+def _finalize_expired_pre_model_research(*, inventory, series_id, journal, model_reservations,
+                                          clock_now, deadline, monotonic):
+    """Use existing CENSORED receipts and one existing ACK batch, no public IO.
+
+    The caller is already inside the authenticated native journal lock and
+    has completed actual positions. Stop optional writes on pressure/error;
+    no synthetic decision, price, P4, or trade is ever stored.
+    """
+    now = clock(clock_now())
+    plans = None
+    created = 0
+    status = "DEFERRED_PROTECTION_OR_ACK"
+    try:
+        if (inventory["original_history_available"] and not inventory["conflicts"]
+                and not inventory["acked_without_local"] and not inventory["pending_trade_event_ids"]):
+            plans = _expired_pre_model_research_candidates(inventory, series_id, model_reservations, now)
+            # All writes must fit the normal 30-receipt ACK batch; never delay
+            # an already-pending trade or create an optional Cloud backlog.
+            capacity = max(0, 30-len(inventory["pending_event_ids"]))
+            due = []
+            for cid, (origin, reason) in plans.items():
+                rows = inventory["by"][cid]
+                # Prior original provenance must already be durably acknowledged.
+                if any(event_id(r) not in inventory["acked"] for r in rows):
+                    continue
+                finals = {r["phase"] for r in rows if r["result"] in ("MATURE_COMPLETE", "CENSORED")}
+                base = _horizon_base(clock(origin["event_time_utc"]))
+                for hrs in (6, 24, 72):
+                    when = base + timedelta(hours=hrs)
+                    if when <= now and f"FOLLOWUP_{hrs}H" not in finals:
+                        due.append((when, cid, hrs, origin, reason))
+            status = "COMPLETE_DUE_BATCH" if not due else "DEFERRED_CAPACITY_OR_TIME"
+            if due and capacity and monotonic() < deadline:
+                # The actual active-file capacity, not archived history. Reserve
+                # room for the next mandatory receipt batch and do not read bytes.
+                with os.scandir(journal) as entries:
+                    capacity = min(capacity, max(0, MAX_JOURNAL_FILES-30-
+                        sum(item.name.endswith(".json") for item in entries)))
+            for _, cid, hrs, origin, reason in sorted(due)[:capacity]:
+                if monotonic() >= deadline:
+                    break
+                phase = f"FOLLOWUP_{hrs}H"
+                receipt = make_receipt(series_id=series_id, revision=REVISION,
+                    candidate_id=cid, pair=origin["pair"], event_time_utc=origin["event_time_utc"],
+                    known_at_utc=clock_now(), phase=phase, result="CENSORED",
+                    event_key=f"NOBUY{hrs}H", data={
+                        "followup_source":"OWNER_OPTIONAL_RESEARCH_REDUCED",
+                        "path_contiguous_1m_verified":False,
+                        "position_net_pnl_eur":None, "position_net_return_pct":None,
+                        "censor_reason":reason})
+                written, _ = store_receipt_explicitly(journal, receipt)
+                if written == "IMMUTABLE_NEW_RECEIPT":
+                    created += 1
+                    inventory["by"][cid].append(receipt)
+                    inventory["pending_event_ids"].add(event_id(receipt))
+                    if len({r["phase"] for r in inventory["by"][cid]
+                            if r["phase"] in FINAL_HORIZONS and r["result"] in ("MATURE_COMPLETE", "CENSORED")}) == 3:
+                        inventory["research_pending"].discard(cid)
+            if created == len(due):
+                status = "COMPLETE_DUE_BATCH"
+    except Exception as exc:
+        # Optional receipt I/O or reservation errors cannot undo protection.
+        # The normal ACK/fresh inventory will reconcile any partial writes.
+        status = "DEFERRED_" + type(exc).__name__.upper()
+    return {"status": status, "new_local_final_horizons": created,
+            "research_pending_candidates": len(inventory["research_pending"]),
+            "horizons": research_horizon_backlog(inventory, now, plans)}
 
 
 def position_inventory(journal: Path, series_id: str, ack_file: Path, *, checkpoint=lambda: None) -> dict:
@@ -1344,7 +1511,8 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                        stage2_policies: dict | None = None, partial_policies: dict | None = None,
                        initial_budget_eur=None, exit_policies: dict | None = None, execution_contract: dict | None = None,
                        require_shared_paper_budget: bool=False, shared_budget_projection: dict | None=None, monotonic=time.monotonic,
-                       quote_observer: Callable | None = None, observe_after_exit: bool = False) -> dict:
+                       quote_observer: Callable | None = None, observe_after_exit: bool = False,
+                       optional_research_reservations: Path | None = None) -> dict:
     """One call from the existing authenticated/locked FOLLOWUP wrapper.
 
     All positions are attempted before any research capture. No model or Cloud
@@ -1608,6 +1776,27 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
         except Exception as exc:
             research = {"status": "RESEARCH_CAPTURE_UNKNOWN", "failure_class": type(exc).__name__,
                         "coverage_complete_not_proven": True}
+    # Optional closures share the existing research deadline, after actual
+    # position protection and quote/candle observations. Never add another
+    # phase, remote read or ACK round for historical research alone.
+    if optional_research_reservations is not None:
+        try:
+            quote_margin = all(r["remaining_qty"] == 0 or (
+                r["last_valid_quote_at_utc"] is not None and
+                0 <= (clock(clock_now()) - clock(r["last_valid_quote_at_utc"])).total_seconds()
+                <= max_quote_age_seconds - 2) for r in results)
+            if complete and quote_margin and monotonic() < research_deadline:
+                research["optional_horizons"] = _finalize_expired_pre_model_research(
+                    inventory=after, series_id=series_id, journal=journal,
+                    model_reservations=optional_research_reservations, clock_now=clock_now,
+                    deadline=min(research_deadline, monotonic() + 1), monotonic=monotonic)
+            else:
+                research["optional_horizons"] = {"status": "DEFERRED_PROTECTION_PRIORITY",
+                    "new_local_final_horizons": 0, "research_pending_candidates": len(after["research_pending"]),
+                    "horizons": research_horizon_backlog(after, clock_now())}
+        except Exception as exc:
+            research["optional_horizons"] = {"status": "DEFERRED_" + type(exc).__name__.upper(),
+                "new_local_final_horizons": 0}
     final = clock(clock_now())
     complete = complete and all(r["last_valid_quote_at_utc"] is not None and
         0 <= (final - clock(r["last_valid_quote_at_utc"])).total_seconds() <= max_quote_age_seconds

@@ -76,6 +76,30 @@ class HostTickTests(unittest.TestCase):
             self.assertFalse(any(json.loads(p.read_text())["phase"]=="PAPER_FILL"
                                  for p in j.glob("*.json")))
 
+    def test_native_expired_wait_closes_before_optional_not_due_shortcut(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from paper_evaluator import v3_paper_minipc_selective_tick_v1 as native
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);j=root/"j";cap=root/"capture";j.mkdir();cap.mkdir()
+            seed(j)
+            at=START+timedelta(minutes=90)
+            def forbidden(*args, **kw): self.fail("expired WAIT must not request public source")
+            with patch.object(native,"original_capture_catalog", return_value=SimpleNamespace(
+                    recent_since=START-timedelta(days=1))):
+                args=dict(candidate=candidate(),series_id=SID,journal=j,capture_dir=cap,
+                          clock_now=lambda:t(at),capture=forbidden,fetch=forbidden,ticker=forbidden,
+                          _released_tick_capability=native._RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK)
+                out=native.tick_once(**args)
+                self.assertEqual(out["wait"]["status"],"WAIT_EXPIRED_UNKNOWN_WITH_UNPROVEN_MISSED_OPPORTUNITY")
+                self.assertEqual(out["historical_assembly"],"OPTIONAL_NO_BUY_NOT_DUE")
+                first={p.name:p.read_bytes() for p in j.glob("*.json")}
+                self.assertEqual(native.tick_once(**args)["historical_assembly"],"OPTIONAL_NO_BUY_NOT_DUE")
+                self.assertEqual(first,{p.name:p.read_bytes() for p in j.glob("*.json")})
+                finals=[json.loads(p.read_bytes()) for p in j.glob("*.json")]
+                self.assertEqual(sum(r["phase"]=="WAIT_EXPIRY" for r in finals),1)
+                self.assertFalse(any(r["phase"]=="PAPER_FILL" or r["phase"].startswith("FOLLOWUP_") for r in finals))
+
     def test_6h_missing_live_capture_is_censored_not_expost_fake_profit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);j=root/"j";cap=root/"capture";j.mkdir();cap.mkdir()

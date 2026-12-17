@@ -236,6 +236,20 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
     catalog = original_capture_catalog(capture_dir)
     if (_released_tick_capability is _RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK
             and catalog is not None and catalog.recent_since is not None):
+        # WAIT expiry is a real lifecycle fact, not an optional price replay.
+        # Finish it using the existing immutable TTL logic even when the
+        # subsequent no-buy horizon is not due or public source is absent.
+        watch_pending = (any(r["phase"] == "P4_VALIDATION" and r["result"] == "WAIT" for r in rows)
+                         and not any(r["phase"] == "WAIT_EXPIRY" for r in rows))
+        if watch_pending:
+            _, _, _, ttl, decision_at = _wait_setup(rows)
+            if moment >= decision_at + timedelta(minutes=ttl):
+                results["wait"] = finish_wait(journal=journal, series_id=series_id,
+                    candidate_id=cid, now_at_utc=clock_now())
+                watch_pending = False
+        extended_pending = (moment-source_time <= timedelta(seconds=MAX_ORIGINAL_TO_LATER_REVIEW_SECONDS)
+                            and any(r["phase"] == "MODEL_RESPONSE" and r["result"] == "PASS"
+                                    and r["data"].get("raw_setup_lane") == "EXTENDED" for r in rows))
         omitted = {}
         for hrs in due_hours:
             if (moment >= horizon_base + timedelta(hours=hrs, minutes=60)
@@ -257,7 +271,8 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
             # Mature horizons are old enough that active WAIT/P1 review has
             # expired. Return the durable final receipts before any bulk read.
             return results
-        if (not buys and not due_hours and moment-source_time > timedelta(hours=1)):
+        if (not buys and not due_hours and not watch_pending and not extended_pending
+                and moment-source_time > timedelta(hours=1)):
             results["historical_assembly"] = "OPTIONAL_NO_BUY_NOT_DUE"
             return results
     # A new public request cannot repair an expired prospective interval.
@@ -281,7 +296,8 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
     p4=next((r for r in rows if r["phase"]=="P4_VALIDATION"),None)
     reentry_coin=None
     reentry_quote=None
-    if watch and p4 and p4["result"]=="WAIT":
+    if (watch and p4 and p4["result"]=="WAIT" and "wait" not in results
+            and not any(r["phase"]=="WAIT_EXPIRY" for r in rows)):
         old=next((r for r in rows if r["phase"]=="MODEL_RESPONSE"),None)
         start=None
         if p4["data"].get("rule_based_primary") is True:
@@ -1392,6 +1408,7 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
                     _position_protection_only=True),
                 _capability=_LOCKED_SWEEP_CAPABILITY,
                 quote_observer=observer,observe_after_exit=observe_position_quotes,
+                optional_research_reservations=model_reservations if observe_position_quotes else None,
                 **({"require_shared_paper_budget":True,"shared_budget_projection":shared_paper_budget(original,series_id,clock_now())} if require_shared_paper_budget else {}),
                 **({"execution_contract":contract} if contract is not None else {}))
         # Reuse the ORIGINAL strict restart/HTTP reservation + P4 + immutable
@@ -1569,7 +1586,7 @@ def _first_enrolled_canary_tick_once_unlocked(*, preflight:dict[str,Any],
                                     capture:Callable,
                                     fetch:Callable=fetch_public_entry_evidence,
                                     ticker:Callable=evaluate.kraken_ticker)->dict[str,Any]:
-    """One existing-owner research intakeÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢witnessÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢observation handoff.
+    """One existing-owner research intakeÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¾ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢witnessÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¾ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢observation handoff.
 
     This is NOT a new service, scheduler, model executor, writer or V3
     Paper release. The ONLY eligible series is the existing CANARY namespace;

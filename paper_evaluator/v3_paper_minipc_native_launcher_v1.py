@@ -3247,6 +3247,13 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             return
         if position_sweep and report.get("position_checks_complete") is True:
             work_progress["position_sweep_completed_at_utc"] = _originalhost_wall_clock_utc().isoformat()
+            optional = (report.get("research") or {}).get("optional_horizons", {})
+            if optional:
+                followup_queue["horizon_backlog"] = optional
+                count = optional.get("new_local_final_horizons", 0)
+                if count:
+                    followup_queue["new_local_final_horizons"] = followup_queue.get("new_local_final_horizons", 0) + count
+                    followup_queue["last_local_final_at_utc"] = _originalhost_wall_clock_utc().isoformat()
         elif phase == "CLOUD_RECEIPT_ACK":
             status = report.get("status")
             count = report.get("count")
