@@ -664,6 +664,149 @@ class OriginalScannerTests(unittest.TestCase):
                 if progress.get("entries") is not None:
                     progress["entries"].close()
 
+    def test_scanner_global_priority_persistent_cache_and_new_arrival(self):
+        from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
+        from types import SimpleNamespace
+        now = datetime(2026, 12, 17, 8, 39, tzinfo=timezone.utc)
+        wall = [now]
+        progress, attempted, seen, events, reads, scans = {}, set(), set(), {}, [], []
+        class Deferred(Exception):
+            pass
+        class Entries:
+            def __init__(self, names):
+                self.iterator = iter(SimpleNamespace(name=n) for n in names)
+            def __next__(self):
+                return next(self.iterator)
+            def close(self):
+                pass
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            names = []
+            def add(seconds):
+                stamp = now-timedelta(seconds=seconds)
+                event = dict(kind="V2R4_WS_SHADOW_DISCOVERY", schema_version=1,
+                    pair="SCOR/EUR", shadow_only=True, paper_only=True, real_money_actions_enabled=False,
+                    fresh_recheck_invoked=False, next_action="SHADOW_OBSERVE_ONLY",
+                    observed_at_utc=stamp.isoformat(), source_pair_received_at_utc=stamp.isoformat(),
+                    source_snapshot_written_at_utc=stamp.isoformat(), last_eur=1.0, returns={}, reasons=[])
+                path = source/(stamp.strftime("%Y%m%dT%H%M%S.%fZ")+"-SCOR-EUR.json")
+                path.touch(); events[path] = event; names.append(path.name)
+                return path
+            older = add(60)
+            for i in range(310):
+                path = source/f"20261201T080000.{i:06d}Z-SCOR-EUR.json"
+                path.touch(); names.append(path.name)
+            newest = add(10)  # Deliberately after the former 256-entry page.
+            middle = add(30)
+            def entries(_):
+                scans.append(len(names))
+                return Entries(list(names))
+            def read(path):
+                reads.append(path)
+                return events[path]
+            args = dict(source=source, series_id="PAPER-V3-20261124T140152Z",
+                        series_started=now-timedelta(hours=1), seen=seen, attempted=attempted,
+                        clock=lambda:wall[0], read_json=read, scan_progress=progress,
+                        asset_pairs_cache={})
+            calls = [0]
+            def checkpoint():
+                calls[0]+=1
+                if calls[0]==100:
+                    raise Deferred()
+            args["before_work"]=checkpoint
+            pairs={"result":{"SCOREUR":{"status":"online","wsname":"SCOR/EUR","quote":"EUR","altname":"SCOREUR"}}}
+            with patch.object(scanner.os,"scandir",side_effect=entries), \
+                 patch.object(scanner,"http_json",return_value=pairs), \
+                 patch.object(scanner,"fetch_public_entry_evidence",return_value={}), \
+                 patch.object(scanner,"kraken_ticker",return_value={"ask":1.0}), \
+                 patch.object(scanner,"verified_spot_metadata",return_value={}), \
+                 patch.object(scanner,"plan_writer_preflight",side_effect=lambda **kw:{
+                     "selected_candidates":kw["scanner_events"],
+                     "review_preflights":[{"eligible_for_full_model_review":True}]}):
+                with self.assertRaises(Deferred):
+                    scanner.prepare_next_scanner_input(**args)
+                self.assertEqual(reads,[])  # A partial directory must not admit older.
+                self.assertEqual(len(scans),1)
+                during=add(5)  # Arrived behind the interrupted listing's cursor.
+                import os
+                before=source.stat()
+                os.utime(source,ns=(before.st_atime_ns,before.st_mtime_ns+1000000))
+                first,_=scanner.prepare_next_scanner_input(**args)
+                self.assertEqual(reads,[during])
+                seen.add(first["candidate_id"])
+                self.assertEqual(len(scans),2)  # one necessary coalesced catch-up
+                second,_=scanner.prepare_next_scanner_input(**args)
+                self.assertEqual(reads[-1],newest)
+                seen.add(second["candidate_id"])
+                third,_=scanner.prepare_next_scanner_input(**args)
+                self.assertEqual(reads[-1],middle)
+                seen.add(third["candidate_id"])
+                self.assertEqual(len(scans),2)  # unchanged index reused
+                # A new original preempts the old cached candidate, and the
+                # already-known IDs do not trigger another original JSON read.
+                arriving=add(1)
+                before=source.stat()
+                os.utime(source,ns=(before.st_atime_ns,before.st_mtime_ns+1000000))
+                fourth,_=scanner.prepare_next_scanner_input(**args)
+                self.assertEqual(reads[-1],arriving)
+                self.assertEqual(len(scans),3)
+                # Reconsider a candidate not actually dispatched (attempt
+                # revoked by the launcher) without a new full directory scan.
+                attempted.discard(fourth["candidate_id"])
+                retried,_=scanner.prepare_next_scanner_input(**args)
+                self.assertEqual(retried["candidate_id"],fourth["candidate_id"])
+                seen.add(retried["candidate_id"])
+                last,_=scanner.prepare_next_scanner_input(**args)
+                self.assertEqual(reads[-1],older)
+                seen.add(last["candidate_id"])
+                self.assertIsNone(scanner.prepare_next_scanner_input(**args))
+                self.assertEqual(len(scans),3)
+                self.assertEqual(reads,[during,newest,middle,arriving,arriving,older])
+
+    def test_scanner_changing_directory_never_restarts_indefinitely(self):
+        from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
+        import os
+        now = datetime(2026,12,17,8,39,tzinfo=timezone.utc)
+        event=dict(kind="V2R4_WS_SHADOW_DISCOVERY",schema_version=1,pair="SCOR/EUR",
+            shadow_only=True,paper_only=True,real_money_actions_enabled=False,
+            fresh_recheck_invoked=False,next_action="SHADOW_OBSERVE_ONLY",
+            observed_at_utc=now.isoformat(),source_pair_received_at_utc=now.isoformat(),
+            source_snapshot_written_at_utc=now.isoformat(),last_eur=1.0,returns={},reasons=[])
+        real_scandir=os.scandir
+        passes=[]
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)
+            path=source/(now.strftime("%Y%m%dT%H%M%S.%fZ")+"-SCOR-EUR.json")
+            path.touch()
+            class ChangingEntries:
+                def __init__(self):
+                    self.iterator=real_scandir(source)
+                    passes.append(1)
+                    if len(passes)>2:
+                        self.iterator.close()
+                        raise AssertionError("unbounded refresh before candidate admission")
+                def __next__(self):
+                    return next(self.iterator)
+                def close(self):
+                    self.iterator.close()
+                    stat=source.stat()
+                    # Model an original producer writing during every pass.
+                    os.utime(source,ns=(stat.st_atime_ns,stat.st_mtime_ns+1000000))
+            pairs={"result":{"SCOREUR":{"status":"online","wsname":"SCOR/EUR","quote":"EUR","altname":"SCOREUR"}}}
+            with patch.object(scanner.os,"scandir",side_effect=lambda _:ChangingEntries()), \
+                 patch.object(scanner,"http_json",return_value=pairs), \
+                 patch.object(scanner,"fetch_public_entry_evidence",return_value={}), \
+                 patch.object(scanner,"kraken_ticker",return_value={"ask":1.0}), \
+                 patch.object(scanner,"verified_spot_metadata",return_value={}), \
+                 patch.object(scanner,"plan_writer_preflight",side_effect=lambda **kw:{
+                     "selected_candidates":kw["scanner_events"],
+                     "review_preflights":[{"eligible_for_full_model_review":True}]}):
+                result,_=scanner.prepare_next_scanner_input(source=source,
+                    series_id="PAPER-V3-20261124T140152Z",series_started=now-timedelta(hours=1),
+                    seen=set(),attempted=set(),clock=lambda:now,read_json=lambda _:event,scan_progress={})
+                self.assertEqual(result["pair"],"SCOR/EUR")
+                self.assertEqual(len(passes),2)
+
     def test_scanner_candidate_failure_continues_to_next_original(self):
         from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
         now = datetime(2026, 12, 17, 8, 39, tzinfo=timezone.utc)

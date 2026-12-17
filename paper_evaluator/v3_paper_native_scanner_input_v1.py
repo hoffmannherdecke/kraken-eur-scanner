@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import heapq
 import math
 import os
 from pathlib import Path
@@ -79,10 +80,10 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
                                asset_pairs_cache=None, scan_progress=None,
                                before_work=lambda: None,
                                on_candidate_error=lambda cid, exc: None):
-    """Prepare one original, retaining a bounded directory page across safe cycles.
+    """Prepare the globally newest valid original from a resumable directory walk.
 
-    The caller's progress checkpoint covers even empty-position directory walks,
-    local reads and public requests. The iterator is read-only and process-local.
+    Only the existing process-local filename index and candidate IDs are cached.
+    Actual admission still reads the original and obtains fresh market evidence.
     """
     if asset_pairs_cache is None:
         asset_pairs_cache = {}
@@ -93,13 +94,19 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
         raise ValueError("original Scanner event directory missing or linked")
     observed = clock().astimezone(timezone.utc)
     earliest = (observed - timedelta(seconds=600)).strftime("%Y%m%dT%H%M%S.%fZ")
-    latest = observed.strftime("%Y%m%dT%H%M%S.%fZ")
-    # Read pages, not an uninterruptible full-directory sort. Within each
-    # page prefer newest originals; a suspended walk resumes at its exact
-    # cursor, including the candidate interrupted by a protection checkpoint.
-    pending = scan_progress.setdefault("pending", [])
-    if "entries" not in scan_progress and not scan_progress.get("exhausted"):
-        scan_progress["entries"] = os.scandir(source)
+    # Directory metadata is a change hint, not eligibility evidence. A scan
+    # already in progress is always completed, even when the producer writes
+    # new entries meanwhile. A later call refreshes that changed generation.
+    if scan_progress.get("source") != str(source):
+        if "entries" in scan_progress:
+            scan_progress["entries"].close()
+        scan_progress.clear()
+        scan_progress["source"] = str(source)
+    def directory_generation():
+        stat = source.stat()
+        return (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
+
+    generation = directory_generation()
     guard_error = None
 
     def checkpoint(fn, *args):
@@ -115,49 +122,110 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
     def checked_clock():
         return checkpoint(clock)
 
-    while True:
-        if not pending and not scan_progress.get("exhausted"):
-            try:
-                # Small implementation page, not a limit on candidates per
-                # cycle. Bound the sort/memory, and check progress per entry.
-                for _ in range(256):
-                    checkpoint(before_work)
-                    entry = next(scan_progress["entries"], None)
-                    if entry is None:
-                        scan_progress.pop("entries").close()
-                        scan_progress["exhausted"] = True
-                        break
-                    name = entry.name
-                    if (earliest <= name[:23] <= latest
-                            and re.fullmatch(r"\d{8}T\d{6}\.\d{6}Z-[A-Z0-9]+-EUR\.json", name)):
-                        pending.append(name)
-            finally:
-                pending.sort()
-        if not pending:
-            if scan_progress.get("exhausted"):
-                scan_progress.clear()
-                return None
-            continue
+    if "entries" not in scan_progress and (
+            "index" not in scan_progress or scan_progress["generation"] != generation):
         checkpoint(before_work)
-        name = pending[-1]
+        scan_progress.update(entries=os.scandir(source), building=[], build_names=set(),
+                             build_generation=generation, catchup=False)
+
+    # Build a global priority heap incrementally. Never select from a partial
+    # walk, and never restart the iterator because a protection guard yielded.
+    # Historical names do not consume heap memory. No full sort is needed.
+    while "entries" in scan_progress:
+        checkpoint(before_work)
+        try:
+            entry = next(scan_progress["entries"], None)
+        except OSError:
+            scan_progress.pop("entries").close()
+            scan_progress.pop("building")
+            scan_progress.pop("build_names")
+            scan_progress.pop("build_generation")
+            scan_progress.pop("catchup")
+            raise
+        if entry is None:
+            scan_progress.pop("entries").close()
+            current = directory_generation()
+            if current != scan_progress["build_generation"] and not scan_progress["catchup"]:
+                # An arrival during the walk may be behind its cursor. Merge
+                # one coalesced catch-up walk before admission. Continuous
+                # writes never reset this cursor or indefinitely veto intake.
+                scan_progress.update(entries=os.scandir(source), build_generation=current, catchup=True)
+                continue
+            scan_progress.pop("catchup")
+            index = scan_progress.pop("building")
+            names = scan_progress.pop("build_names")
+            scan_progress.update(index=index, pending=index.copy(),
+                                 generation=scan_progress.pop("build_generation"),
+                                 attempted=set(attempted), future_due=None)
+            scan_progress["ids"] = {name: cid for name, cid in scan_progress.get("ids", {}).items()
+                                    if name in names}
+            break
+        name = entry.name
+        if (name[:23] >= earliest
+                and re.fullmatch(r"\d{8}T\d{6}\.\d{6}Z-[A-Z0-9]+-EUR\.json", name)
+                and name not in scan_progress["build_names"]):
+            scan_progress["build_names"].add(name)
+            # Fixed-width UTC filename timestamps order chronologically.
+            # Equal timestamps have a deterministic name tie-break.
+            rank = -int(name[:8] + name[9:15] + name[16:22])
+            heapq.heappush(scan_progress["building"], (rank, name))
+
+    observed = checked_clock().astimezone(timezone.utc)
+    earliest = (observed-timedelta(seconds=600)).strftime("%Y%m%dT%H%M%S.%fZ")
+    latest = observed.strftime("%Y%m%dT%H%M%S.%fZ")
+    if (not scan_progress["pending"]
+            or bool(scan_progress["attempted"] - attempted - seen)
+            or (scan_progress["future_due"] is not None and scan_progress["future_due"] <= latest)):
+        scan_progress["pending"] = scan_progress["index"].copy()
+        scan_progress["future_due"] = None
+    scan_progress["attempted"] = set(attempted)
+    pending = scan_progress["pending"]
+    ids = scan_progress["ids"]
+
+    def consume(cid=None):
+        heapq.heappop(pending)
+        if cid is not None:
+            attempted.add(cid)
+            scan_progress["attempted"].add(cid)
+
+    while pending:
+        checkpoint(before_work)
+        _, name = pending[0]
+        if name[:23] < earliest:
+            # The heap is newest first; the entire remaining tail has expired.
+            pending.clear()
+            break
+        if name[:23] > latest:
+            due = scan_progress["future_due"]
+            scan_progress["future_due"] = name[:23] if due is None else min(due, name[:23])
+            consume()
+            continue
+        known_id = ids.get(name)
+        if known_id is not None and (known_id in seen or known_id in attempted):
+            consume()
+            continue
         path = source / name
         try:
             event = read_json(path)
         except Exception as exc:
             on_candidate_error(None, exc)
-            pending.pop()
+            consume()
             continue
         moment = checked_clock()
         try:
             candidate = original_candidate(event, observed=moment, series_started=series_started)
         except Exception as exc:
             on_candidate_error(None, exc)
-            pending.pop()
+            consume()
             continue
-        if candidate is None or candidate["candidate_id"] in seen or candidate["candidate_id"] in attempted:
-            pending.pop()
+        if candidate is None:
+            consume()
             continue
         cid, pair = candidate["candidate_id"], candidate["pair"]
+        ids[name] = cid
+        if cid in seen or cid in attempted:
+            consume()
+            continue
         # AssetPairs is shared source authority, not a candidate-only error.
         # Keep the original cursor on a failed shared read for safe recheck.
         moment = checked_clock()
@@ -173,11 +241,11 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
         try:
             matches = [row for row in asset_pairs_cache["universe"] if row["symbol"] == pair]
             if len(matches) != 1:
-                pending.pop(); attempted.add(cid)
+                consume(cid)
                 continue
             alt = matches[0]["altname"]
             if not isinstance(alt, str) or not re.fullmatch(r"[A-Za-z0-9]{2,24}", alt):
-                pending.pop(); attempted.add(cid)
+                consume(cid)
                 continue
             candidate["altname"] = alt
             candidate["scanner_candidate"]["altname"] = alt
@@ -209,7 +277,7 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
             if (len(reviews) == 1 and reviews[0]["eligible_for_full_model_review"]
                     and preflight["selected_candidates"] == [candidate]):
                 checkpoint(before_work)
-                pending.pop(); attempted.add(cid)
+                consume(cid)
                 return candidate, preflight
         except Exception as exc:
             if guard_error is not None:
@@ -217,5 +285,5 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
                 # Preserve this original for the next authorized window.
                 raise guard_error
             on_candidate_error(cid, exc)
-        pending.pop()
-        attempted.add(cid)
+        consume(cid)
+    return None
