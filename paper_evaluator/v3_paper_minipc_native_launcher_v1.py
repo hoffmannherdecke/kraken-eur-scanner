@@ -3842,6 +3842,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             elif scan.get("status") == "FIRST_SCANNER_POSITION_BUDGET_HOLD":
                                 cycle_status = "POSITION_BUDGET_HOLD"
                                 position_restricted = True
+                                ack_required_after_phase = False  # locked guard returned before journal mutation
+                            elif scan.get("status") == "FIRST_SCANNER_ALREADY_JOURNALED_NO_RULE_REPLAY" and unbounded:
+                                cycle_status = "SCANNER_ALREADY_JOURNALED_NO_REPLAY"
+                                ack_required_after_phase = False  # explicit locked original, no new effect
                             elif _scanner_expiry_is_durable(scan, candidate, series_id, params["journal"]):
                                 # The original is durably seen and expired: never
                                 # replay it, never invent a P4 decision or trade.
@@ -3901,6 +3905,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         protected_fill = (scan.get("status") == "FIRST_SCANNER_FREE_RULE_P4_DURABLE_WAIT_FOR_FOLLOWUP"
                                           and scan.get("paper_entry_receipt_verified_local") is True)
                         candidate_final = cycle_status in ("SCANNER_ORIGINAL_EXPIRED_NO_REPLAY",
+                            "SCANNER_INELIGIBLE_NO_REPLAY", "SCANNER_ALREADY_JOURNALED_NO_REPLAY",
                             "SCANNER_CANDIDATE_DATA_UNAVAILABLE_NO_REPLAY",
                             "SCANNER_CANDIDATE_TRANSPORT_UNAVAILABLE_NO_REPLAY")
                         if not (no_buy or protected_fill or candidate_final):
