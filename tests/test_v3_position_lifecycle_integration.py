@@ -123,6 +123,26 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertEqual(closed["horizons"]["final"], 12)
         self.assertEqual(self._close_optional()["new_local_final_horizons"], 0)
 
+    def test_free_rule_nonbuy_horizons_reuse_existing_batch_without_touching_wait_or_prior_final(self):
+        for record, decision in ((A,"REJECT"),(B,"WAIT")):
+            self._no_p4(record, "free_rule_interrupted")
+            self.emit(record,"P4_VALIDATION",decision,"FRESHRECHECK",
+                {"p4_decision":decision,"rule_based_primary":True,"model_http_requests":0})
+        self.when = journal.clock(B[2]) + timedelta(hours=25)
+        self.emit(A,"FOLLOWUP_6H","MATURE_COMPLETE","NOBUY6H",
+            {"source_status":"NO_BUY_OPPORTUNITY_LABEL_NOT_EXECUTABLE_TRADED_PNL", "followup_source":"KRAKEN_CLOSED_1M_PATH_CAPTURE_V1",
+             "path_contiguous_1m_verified":True,"position_net_pnl_eur":None,
+             "position_net_return_pct":None}, at=self.clock())
+        self.ack_all()
+        immutable = {p.name:p.read_bytes() for p in self.j.iterdir()}
+        self.assertEqual(self._close_optional()["new_local_final_horizons"], 1 + 1) # A 24h and 72h
+        self.assertEqual(immutable,{name:(self.j/name).read_bytes() for name in immutable})
+        new = [json.loads(p.read_bytes()) for p in self.j.iterdir() if p.name not in immutable]
+        self.assertTrue(all(r["candidate_id"] == A[0] and r["result"] == "CENSORED"
+                            and r["data"]["censor_reason"] == "CENSORED_OPTIONAL_RESEARCH_BUDGET" for r in new))
+        self.ack_all()
+        self.assertEqual(self._close_optional()["new_local_final_horizons"],0)
+
     def test_expired_no_p4_reservation_response_and_actual_trade_do_not_close(self):
         self._no_p4(A, "source_unknown")
         self._no_p4(B, "review_skip")

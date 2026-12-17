@@ -92,12 +92,21 @@ def guarded_http(journal: dict, report: Path, case: dict, real_http):
     return call
 
 
-def verified_spot_metadata(altname: str, pair: str, ticker: dict) -> dict:
-    """Do not mint 'online Spot EUR' from a suffix or cached status flag."""
-    query = urllib.parse.urlencode({"pair": altname})
-    data = evaluate.http_json(
-        "https://api.kraken.com/0/public/AssetPairs?" + query,
-        headers={"User-Agent": "v3-p3-paper-research/1"})
+def verified_spot_metadata(altname: str, pair: str, ticker: dict, *,
+                           asset_pairs=None, observed_at_utc=None) -> dict:
+    """Verify actual Kraken row and the minimum against the current ask."""
+    if asset_pairs is None:
+        query = urllib.parse.urlencode({"pair": altname})
+        data = evaluate.http_json(
+            "https://api.kraken.com/0/public/AssetPairs?" + query,
+            headers={"User-Agent": "v3-p3-paper-research/1"})
+        observed_at_utc = now_utc().isoformat()
+    else:
+        # Native preflight already obtained the real full AssetPairs response.
+        # Keep its observation time; the existing PIT gate enforces its age.
+        if not isinstance(observed_at_utc, str):
+            raise ValueError("KRAKEN_ASSET_PAIRS_OBSERVATION_REQUIRED")
+        data = asset_pairs
     entries = data.get("result") if isinstance(data, dict) and not data.get("error") else None
     if not isinstance(entries, dict) or len(entries) != 1:
         raise ValueError("KRAKEN_ASSET_PAIRS_NOT_UNIQUE")
@@ -114,7 +123,7 @@ def verified_spot_metadata(altname: str, pair: str, ticker: dict) -> dict:
             or 50.0 < costmin or 50.0 / ask < ordermin):
         raise ValueError("KRAKEN_50_EUR_ORDER_MINIMUM_NOT_PASSED")
     return {"pair": pair, "status": "online", "spot": True, "quote": "EUR",
-            "minimum_order_passed": True, "observed_at_utc": now_utc().isoformat()}
+            "minimum_order_passed": True, "observed_at_utc": observed_at_utc}
 
 
 def select_fresh_continuity(runtime: Path, control: dict, started: datetime,

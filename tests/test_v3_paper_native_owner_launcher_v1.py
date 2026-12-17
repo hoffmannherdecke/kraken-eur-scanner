@@ -14,6 +14,37 @@ from unittest.mock import patch
 from paper_evaluator import v3_paper_minipc_native_launcher_v1 as launcher
 
 
+class CycleOriginalhostReadbackTests(unittest.TestCase):
+    def test_only_live_readback_can_be_reused_and_age_never_renewed(self):
+        start = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+        now = [start]
+        def observe():
+            return {"observed_at_utc": now[0].isoformat()}
+        with patch.object(launcher, "_originalhost_wall_clock_utc", side_effect=lambda: now[0]), \
+             patch.object(launcher, "read_originalhost_readonly", side_effect=observe) as probe:
+            cycle = launcher._CycleOriginalhostReadback()
+            first = cycle.observe()
+            now[0] += timedelta(seconds=59)
+            self.assertIs(cycle.observe(), first)
+            self.assertEqual(probe.call_count, 1)
+            now[0] += timedelta(seconds=2)
+            self.assertIsNot(cycle.observe(), first)
+            self.assertEqual(probe.call_count, 2)
+            self.assertFalse(cycle.fresh(first))
+            self.assertFalse(cycle.fresh({"observed_at_utc": (now[0]+timedelta(seconds=1)).isoformat()}))
+            self.assertFalse(cycle.fresh({"observed_at_utc": "invalid"}))
+            cycle._authority = cycle.observe()
+            cycle.invalidate()
+            self.assertIsNone(cycle._authority)
+            self.assertIsNot(cycle.observe(), first)
+            self.assertEqual(probe.call_count, 3)
+            other = launcher._CycleOriginalhostReadback()
+            other.observe()
+            self.assertEqual(probe.call_count, 4)
+            self.assertEqual(cycle.native_reads, 3)
+            self.assertEqual(other.native_reads, 1)
+
+
 class MaintenanceRestartTests(unittest.TestCase):
     def test_restart_keeps_bounded_counters_and_valid_failure_site(self):
         site={"file":"capture.py","function":"assemble","line":432}
@@ -2186,6 +2217,13 @@ class R7BackgroundResourceTests(unittest.TestCase):
                 with self.assertRaises(launcher._BackgroundResourceDeferred):
                     launcher._background_checkpoint(disk_paths=("fixture",), memory_available=lambda: True)()
 
+    def test_optional_checkpoint_yields_in_place_during_core_demand(self):
+        demand = iter([True, True, False])
+        with patch.object(launcher.time, "sleep") as pause:
+            launcher._background_checkpoint(memory_available=lambda: True,
+                core_busy=lambda: next(demand))()
+            self.assertEqual([c.args[0] for c in pause.call_args_list], [0.02, 0.25, 0.25])
+
     def test_optional_checkpoint_defers_stale_scanner_and_resumes(self):
         readiness = [False, True]
         with patch.object(launcher.time, "sleep"):
@@ -2444,7 +2482,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                    economics_status={"status":"UNAVAILABLE","failure_class":"OSError"},
                    original_retention_status={"status":"UNAVAILABLE","next_due_monotonic":600,
                                               "archive_position_cache_limit_bytes":512*1024*1024},
-                   work_progress={}, followup_queue={"status":"SELECTED","active_candidates":100,"eligible_candidates":14}, maintenance_events={}, owner_retry_at=None,
+                   work_progress={}, cycle_timing={"seconds": 12}, followup_queue={"status":"SELECTED","active_candidates":100,"eligible_candidates":14}, maintenance_events={}, owner_retry_at=None,
                    _originalhost_wall_clock_utc=lambda: now,
                    _replace_json=lambda path, value: rows.append(value))
         exec(compile(ast.Module(body=[fn], type_ignores=[]), "<actual-heartbeat>", "exec"), env)
@@ -2460,6 +2498,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 self.assertFalse(rows[-1]["orders"])
                 self.assertFalse(rows[-1]["real_money_actions"])
         env["publish"]("HEALTHY", "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL")
+        self.assertEqual(rows[-1]["cycle_timing"]["seconds"],12)
         self.assertEqual(rows[-1]["followup_queue"]["active_candidates"],100)
         self.assertEqual(rows[-1]["followup_queue"]["eligible_candidates"],14)
         self.assertEqual(rows[-1]["operating_level"], 2)
@@ -2470,7 +2509,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
         self.assertEqual(rows[-1]["operating_level"], 4)
 
     def exercise_loop(self, outcomes, expect_effect=False, cycle_case=None, bootstrap_outcomes=(), recovery_failures=None,
-                      heartbeat_write_failures=0):
+                      heartbeat_write_failures=0, fresh_readbacks=False):
         from datetime import timedelta
         class StopAfterProof(BaseException):
             pass
@@ -2524,7 +2563,9 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 if outcome == "late":
                     clock[0] += 181
                 return dict(kind="V3_NATIVE_ONE_OWNER_POST_CAS_ORIGINALHOST_READBACK_V1",
-                            runtime_lease=lease)
+                            runtime_lease=lease,
+                            **({"observed_at_utc": (now+timedelta(seconds=clock[0])).isoformat()}
+                               if fresh_readbacks else {}))
 
             candidate = {"candidate_id": "fixture-pending"}
             cycle_rows = []
@@ -2538,7 +2579,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 event_dir = root / "State/v2r4-ws-shadow-events"
                 event_dir.mkdir()
                 # Nine queued originals, initially 120 seconds old at most.
-                # The actual scanner input reads canonical originals oldest-first.
+                # The actual scanner input prioritizes the freshest canonical original.
                 for i in range(9):
                     stamp = now - timedelta(seconds=120 - i*12)
                     pair = f"C{i}/EUR"
@@ -2567,7 +2608,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                     ("http_json", public_call), ("kraken_ticker", ticker),
                     ("online_eur_universe", lambda _: [{"symbol":f"C{i}/EUR","altname":f"C{i}EUR"} for i in range(9)]),
                     ("fetch_public_entry_evidence", lambda *a, **k: (k["loader"]("fixture", 1), k["loader"]("fixture", 5))),
-                    ("verified_spot_metadata", lambda *a: {}),
+                    ("verified_spot_metadata", lambda *a, **k: {}),
                     ("plan_writer_preflight", plan)):
                     stack.enter_context(patch.object(scanner, name, value))
             if cycle_case:
@@ -2644,7 +2685,9 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                             if faults and len(admitted) == 1:
                                 raise OSError("simulated exception after durable original")
                             return dict(status="FIRST_SCANNER_FREE_RULE_P4_DURABLE_WAIT_FOR_FOLLOWUP",
-                                        paper_entry_receipt_verified_local=False)
+                                        paper_entry_receipt_verified_local=False,
+                                        paper_entry_status="NO_BUY_NO_PAPER_FILL_AS_EXPECTED",
+                                        p4_decision="REJECT")
                         else:
                             clock[0] += 8
                             followups.append((kwargs["candidate"]["candidate_id"], len(admitted)))
@@ -2705,9 +2748,9 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                         if len(admitted) == 9 and len(cycle_rows) >= 30:
                             raise StopAfterProof()
                     elif backlog:
-                        if payload.get("cycle_status") in ("SCANNER_FREE_RULE_P4_COMPLETE", "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL"):
+                        if "cycle_timing" in payload:
                             cycle_rows.append(payload)
-                            if len(admitted) == 9:
+                            if len(admitted) == 9 and len(followups) >= 3:
                                 raise StopAfterProof()
                     elif cycle_case and payload.get("cycle_status") in (
                             "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL", "POSITION_QUOTES_STALE_RECHECK_REQUIRED",
@@ -2770,9 +2813,19 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                     repeated = [t for (cid, _), t in zip(followups, followup_times) if cid == followups[0][0]]
                     self.assertTrue(all(b-a >= 300 for a,b in zip(repeated,repeated[1:])))
                 else:
-                    self.assertEqual([n for _, n in followups[:3]], [3, 6, 9])
+                    self.assertEqual([n for _, n in followups[:3]], [9, 9, 9])
                 self.assertEqual(len({cid for cid, _ in followups[:3]}), 3)
                 self.assertTrue(all("ack_cycle_completed_at_utc" in row["work_progress"] for row in cycle_rows))
+                if fresh_readbacks:
+                    self.assertGreater(len(phase_calls), len(calls)*2)
+                    self.assertTrue(any(row["cycle_timing"]["scanner_dispatches"] > 1 for row in cycle_rows))
+                    self.assertTrue(all(row["cycle_timing"]["authenticated_host_reads"] <= 2
+                                        for row in cycle_rows))
+                    # Between every two scanner effects is a verified ACK.
+                    scan_indices = [i for i, phase in enumerate(phase_calls) if phase == "FIRST_SCANNER_MODEL_P4"]
+                    self.assertTrue(all("CLOUD_RECEIPT_ACK" in phase_calls[a+1:b]
+                                        for a,b in zip(scan_indices, scan_indices[1:])))
+                    self.assertLess(admitted[0][1], 60)  # actual freshest input, not oldest queue member
             elif cycle_case:
                 self.assertEqual(len(cycle_rows), 2)
                 first, recovered = cycle_rows
@@ -2853,7 +2906,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                            expect_effect=True, cycle_case="candidate_fault_backlog")
 
     def test_valid_scanner_backlog_preserves_deadlines_and_wait_rotation(self):
-        self.exercise_loop(["ok"] * 100, expect_effect=True, cycle_case="candidate_backlog")
+        self.exercise_loop(["ok"] * 100, expect_effect=True, cycle_case="candidate_backlog", fresh_readbacks=True)
 
     def test_cycle_restriction_retained_and_recovered_without_restart(self):
         for case in ("scanner_failure", "expired", "position_quote_stale", "position_quote_stale_after_scan",
