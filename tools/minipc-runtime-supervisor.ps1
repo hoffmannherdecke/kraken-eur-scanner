@@ -28,12 +28,22 @@ function Parse-Utc([object]$Value) {
 # Source progress is not equivalent to a fresh heartbeat or a working canary.
 function Test-UniverseTickerProgress([object]$Heartbeat,[datetime]$Now) {
   $Now=$Now.ToUniversalTime()
-  if(-not $Heartbeat -or [string]$Heartbeat.status -ne 'HEALTHY'){return $false}
+  if(-not $Heartbeat -or [string]$Heartbeat.status -ne 'HEALTHY' -or $Heartbeat.snapshot_publish_pending -eq $true){return $false}
   $checked=Parse-Utc $Heartbeat.checked_at_utc
   $ticker=Parse-Utc $Heartbeat.last_ticker_at_utc
   return ($null -ne $checked -and $null -ne $ticker -and
-    ($Now-$checked).TotalSeconds -ge -30 -and ($Now-$checked).TotalSeconds -le 90 -and
+    ($Now-$checked).TotalSeconds -ge -30 -and ($Now-$checked).TotalSeconds -le 45 -and
     ($Now-$ticker).TotalSeconds -ge -30 -and ($Now-$ticker).TotalSeconds -le 45)
+}
+
+function Test-CanaryMarketProgress([object]$Heartbeat,[datetime]$Now){
+  if(-not $Heartbeat -or [string]$Heartbeat.status -ne 'HEALTHY'){return $false}
+  $Now=$Now.ToUniversalTime()
+  $checked=Parse-Utc $Heartbeat.checked_at_utc
+  $market=Parse-Utc $Heartbeat.last_event_at_utc
+  return ($null -ne $checked -and $null -ne $market -and
+    ($Now-$checked).TotalSeconds -ge -30 -and ($Now-$checked).TotalSeconds -le 30 -and
+    ($Now-$market).TotalSeconds -ge -30 -and ($Now-$market).TotalSeconds -le 45)
 }
 
 function Test-UniverseSelfRecovery([object]$Heartbeat,[datetime]$Now,[bool]$Running){
@@ -51,14 +61,19 @@ function Test-UniverseSelfRecovery([object]$Heartbeat,[datetime]$Now,[bool]$Runn
 
 function Read-Heartbeat([string]$Path) {
   if (-not (Test-Path $Path)) { return $null }
-  try { return (Get-Content $Path -Raw | ConvertFrom-Json) } catch { return $null }
+  foreach($delay in @(40,80,140,240,0)){
+    try {return ([IO.File]::ReadAllText($Path) | ConvertFrom-Json -ErrorAction Stop)}
+    catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+      if($delay -eq 0){return $null}
+      Start-Sleep -Milliseconds $delay
+    }catch{return $null}
+  }
 }
 
 function Read-RestartHistory {
   $map = @{}
-  if (-not (Test-Path $historyPath)) { return $map }
   try {
-    $raw = Get-Content $historyPath -Raw | ConvertFrom-Json
+    $raw = $historyDocument
     if ($raw.tasks) {
       foreach ($prop in $raw.tasks.PSObject.Properties) {
         $map[$prop.Name] = Parse-Utc $prop.Value.last_restart_at_utc
@@ -71,9 +86,8 @@ function Read-RestartHistory {
 # Failed verifications still count as recovery attempts; old history is compatible.
 function Read-AttemptHistory {
   $map = @{}
-  if (-not (Test-Path $historyPath)) { return $map }
   try {
-    $raw = Get-Content $historyPath -Raw | ConvertFrom-Json
+    $raw = $historyDocument
     if ($raw.tasks) {
       foreach ($prop in $raw.tasks.PSObject.Properties) {
         $item = $prop.Value
@@ -82,6 +96,9 @@ function Read-AttemptHistory {
         $map[$prop.Name] = @{
           last_attempt_at_utc = Parse-Utc $item.last_attempt_at_utc
           consecutive_failures = [math]::Min(5, $count)
+          pending_since = Parse-Utc $item.pending_since
+          stall_since = Parse-Utc $item.stall_since
+          reason = [string]$item.reason
         }
       }
     }
@@ -90,16 +107,25 @@ function Read-AttemptHistory {
 }
 
 function Write-JsonAtomic([string]$Path,[object]$Payload,[int]$Depth=10) {
-  $tmp = $Path + ".tmp"
-  [System.IO.File]::WriteAllText(
-    $tmp,
-    ($Payload | ConvertTo-Json -Depth $Depth) + [Environment]::NewLine,
-    [System.Text.UTF8Encoding]::new($false)
-  )
-  Move-Item -LiteralPath $tmp -Destination $Path -Force
+  $tmp = $Path + "." + [guid]::NewGuid().ToString("N") + ".tmp"
+  try {
+    $json = ($Payload | ConvertTo-Json -Depth $Depth) + [Environment]::NewLine
+    foreach($delay in @(40,80,140,240,0)){
+      try {
+        [IO.File]::WriteAllText($tmp,$json,[Text.UTF8Encoding]::new($false))
+        if([IO.File]::Exists($Path)){[IO.File]::Replace($tmp,$Path,[NullString]::Value)}
+        else{[IO.File]::Move($tmp,$Path)}
+        return
+      }catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+        if($delay -eq 0){throw}
+        Start-Sleep -Milliseconds $delay
+      }
+    }
+  }finally{if([IO.File]::Exists($tmp)){Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue}}
 }
 
 function Save-RestartHistory([string]$ResultStatus) {
+if(-not $historyAvailable){throw 'Recovery history unavailable; do not overwrite or dispatch'}
 $historyTasks = [ordered]@{}
 foreach ($key in ($restartHistory.Keys | Sort-Object)) {
   $value = $restartHistory[$key]
@@ -108,6 +134,9 @@ foreach ($key in ($restartHistory.Keys | Sort-Object)) {
     last_restart_at_utc=$(if ($value) { $value.ToString("o") } else { $null })
     last_attempt_at_utc=$(if ($attempt -and $attempt.last_attempt_at_utc) { $attempt.last_attempt_at_utc.ToString("o") } else { $null })
     consecutive_failures=$(if ($attempt) { [int]$attempt.consecutive_failures } else { 0 })
+    pending_since=$(if($attempt.pending_since){$attempt.pending_since.ToString("o")}else{$null})
+    stall_since=$(if($attempt.stall_since){$attempt.stall_since.ToString("o")}else{$null})
+    reason=$attempt.reason
   }
 }
 # Failed attempts can precede the very first verified recovery.
@@ -118,6 +147,9 @@ foreach ($key in ($attemptHistory.Keys | Sort-Object)) {
     last_restart_at_utc=$null
     last_attempt_at_utc=$(if ($attempt.last_attempt_at_utc) { $attempt.last_attempt_at_utc.ToString("o") } else { $null })
     consecutive_failures=[int]$attempt.consecutive_failures
+    pending_since=$(if($attempt.pending_since){$attempt.pending_since.ToString("o")}else{$null})
+    stall_since=$(if($attempt.stall_since){$attempt.stall_since.ToString("o")}else{$null})
+    reason=$attempt.reason
   }
 }
 $historyPayload = [pscustomobject]@{
@@ -128,6 +160,40 @@ $historyPayload = [pscustomobject]@{
 }
 Write-JsonAtomic $historyPath $historyPayload 8
 
+}
+
+# Health deadlines remain independent of destructive recovery. Only confirmed
+# stopped tasks or a sustained lack of progress warrant a restart. Fresh
+# DEGRADED/RECONNECTING observations are evidence of a live retrying worker.
+function Get-GenericRecoveryDecision([string]$TaskState,[object]$Heartbeat,[object]$LastRun,
+    [datetime]$Now,[double]$MaxAge,[object]$StallSince,[bool]$SourceProgress,
+    [bool]$UpstreamMissing,[bool]$Universe){
+  $Now=$Now.ToUniversalTime()
+  $StallSince=Parse-Utc $StallSince
+  if($TaskState -eq 'Disabled'){return 'DISABLED_NOT_REARMED'}
+  if($TaskState -notin @('Running','Ready')){return 'TASK_STATE_OBSERVE'}
+  if($TaskState -eq 'Ready'){return 'PROCESS_STOPPED'}
+  if($SourceProgress -or $UpstreamMissing){return 'SELF_RECOVERY'}
+  $last=Parse-Utc $Heartbeat.checked_at_utc
+  $started=Parse-Utc $LastRun
+  # Universe reports transport progress separately; retain the strict
+  # 45-second health gate, but give its own reconnect loop time to recover.
+  if($Universe){$last=Parse-Utc $Heartbeat.last_ticker_at_utc}
+  if($started -and ($null -eq $last -or $started -gt $last)){$last=$started}
+  $limit=if($Universe){360}else{[math]::Max(900,3*$MaxAge)}
+  if($last -and ($Now-$last).TotalSeconds -ge -30 -and ($Now-$last).TotalSeconds -le $limit){return 'RUNNING_OBSERVE'}
+  if($null -eq $StallSince -or ($Now-$StallSince).TotalSeconds -lt 120){return 'STALL_OBSERVE'}
+  return 'SUSTAINED_NO_PROGRESS'
+}
+
+function Test-GenericRecoveryCompletion([object]$Heartbeat,[object]$LastRun,[object]$AttemptSince,[bool]$Healthy){
+  if(-not $Healthy -or -not $AttemptSince){return $false}
+  $AttemptSince=Parse-Utc $AttemptSince
+  if($null -eq $AttemptSince){return $false}
+  $start=Parse-Utc $LastRun
+  $completion=Parse-Utc $Heartbeat.checked_at_utc
+  # Windows scheduler LastRunTime has whole-second precision.
+  return ($null -ne $start -and $null -ne $completion -and $start -ge $AttemptSince.AddSeconds(-1) -and $completion -ge $start -and $completion -ge $AttemptSince)
 }
 
 function Wait-TaskNotRunning([string]$TaskName,[int]$TimeoutSeconds) {
@@ -426,12 +492,12 @@ $specs = @(
   [pscustomobject]@{ name="CryptoMiniPC-KrakenUniverse"; path=(Join-Path $stateDir "kraken-eur-universe-heartbeat.json"); max_age=90.0; good=@("HEALTHY","CONNECTED"); restart_backoff_min=$MinRestartIntervalMinutes },
   [pscustomobject]@{ name="CryptoMiniPC-AltradyTrigger"; path=(Join-Path $stateDir "altrady-trigger-heartbeat.json"); max_age=120.0; good=@("HEALTHY"); restart_backoff_min=$MinRestartIntervalMinutes },
   [pscustomobject]@{ name="CryptoMiniPC-V2R4WSShadow"; path=(Join-Path $stateDir "v2r4-ws-shadow-heartbeat.json"); max_age=45.0; good=@("HEALTHY","DUPLICATE_SKIPPED"); restart_backoff_min=2 },
-  [pscustomobject]@{ name="CryptoMiniPC-V2R4ShadowOutcomes"; path=(Join-Path $stateDir "v2r4-ws-shadow-outcome-heartbeat.json"); max_age=90.0; good=@("HEALTHY"); restart_backoff_min=$MinRestartIntervalMinutes },
-  [pscustomobject]@{ name="CryptoMiniPC-V2R4ShadowCloudSync"; path=(Join-Path $stateDir "v2r4-shadow-cloud-sync-heartbeat.json"); max_age=240.0; good=@("HEALTHY"); restart_backoff_min=$MinRestartIntervalMinutes },
+  [pscustomobject]@{ name="CryptoMiniPC-V2R4ShadowOutcomes"; path=(Join-Path $stateDir "v2r4-ws-shadow-outcome-heartbeat.json"); max_age=300.0; good=@("HEALTHY"); restart_backoff_min=$MinRestartIntervalMinutes },
+  [pscustomobject]@{ name="CryptoMiniPC-V2R4ShadowCloudSync"; path=(Join-Path $stateDir "v2r4-shadow-cloud-sync-heartbeat.json"); max_age=600.0; good=@("HEALTHY"); restart_backoff_min=$MinRestartIntervalMinutes },
   [pscustomobject]@{ name="CryptoMiniPC-V2R4PaperCandidates"; path=(Join-Path $stateDir "v2r4-paper-candidate-runtime-heartbeat.json"); max_age=60.0; good=@("HEALTHY"); restart_backoff_min=2 },
   [pscustomobject]@{ name="CryptoMiniPC-V2R4PaperWait"; path=(Join-Path $stateDir "v2r4-paper-wait-runtime-heartbeat.json"); max_age=30.0; good=@("HEALTHY"); restart_backoff_min=2 },
-  [pscustomobject]@{ name="CryptoMiniPC-V2R4PaperLifecycle"; path=(Join-Path $stateDir "v2r4-paper-lifecycle-heartbeat.json"); max_age=420.0; good=@("HEALTHY"); restart_backoff_min=5 },
-  [pscustomobject]@{ name="CryptoMiniPC-V2R4PaperCloudSync"; path=(Join-Path $stateDir "v2r4-paper-cloud-sync-heartbeat.json"); max_age=180.0; good=@("HEALTHY"); restart_backoff_min=5 },
+  [pscustomobject]@{ name="CryptoMiniPC-V2R4PaperLifecycle"; path=(Join-Path $stateDir "v2r4-paper-lifecycle-heartbeat.json"); max_age=900.0; good=@("HEALTHY"); restart_backoff_min=5 },
+  [pscustomobject]@{ name="CryptoMiniPC-V2R4PaperCloudSync"; path=(Join-Path $stateDir "v2r4-paper-cloud-sync-heartbeat.json"); max_age=900.0; good=@("HEALTHY"); restart_backoff_min=5 },
   [pscustomobject]@{ name="CryptoMiniPC-V3H3Shadow001"; path=(Join-Path $stateDir "v3-h3-shadow-001-heartbeat.json"); max_age=30.0; good=@("HEALTHY"); restart_backoff_min=5 },
   [pscustomobject]@{ name="CryptoMiniPC-StatusSync"; path=(Join-Path $stateDir "minipc-status-sync-heartbeat.json"); max_age=900.0; good=@("HEALTHY"); restart_backoff_min=$MinRestartIntervalMinutes }
 )
@@ -515,33 +581,24 @@ if(Test-Path -LiteralPath $retirementFile){
 $rows = @()
 $restarted = @()
 $failed = @()
+$historyExists=$true
+$historyAccessible=$true
+try{[void][IO.File]::GetAttributes($historyPath)}
+catch [System.IO.FileNotFoundException]{$historyExists=$false}
+catch{$historyAccessible=$false}
+$historyDocument=if($historyExists){Read-Heartbeat $historyPath}else{$null}
+$historyAvailable=($historyAccessible -and (-not $historyExists -or ($null -ne $historyDocument -and $historyDocument.schema_version -eq 1 -and $null -ne $historyDocument.tasks)))
 $restartHistory = Read-RestartHistory
 $attemptHistory = Read-AttemptHistory
 $now = (Get-Date).ToUniversalTime()
 # Only the canonical Kraken canary proves that the primary upstream is fresh.
 $krakenHb = Read-Heartbeat (Join-Path $stateDir "kraken-canary-heartbeat.json")
-$krakenSourceHealthy = $false
-if ($krakenHb) {
-  $krakenChecked = Parse-Utc $krakenHb.checked_at_utc
-  if ($krakenChecked) {
-    $krakenSourceHealthy = (
-      [string]$krakenHb.status -in @("HEALTHY","CONNECTED") -and
-      ($now - $krakenChecked).TotalSeconds -ge -30 -and
-      ($now - $krakenChecked).TotalSeconds -le 60
-    )
-  }
-}
+$krakenSourceHealthy = Test-CanaryMarketProgress $krakenHb $now
 # Lifecycle reports only completed passes: 2 x 180s bounded subprocesses
 # plus the existing 60s interval. Do not restart a legitimate ongoing pass
 # at 180s; genuine errors and missing completions remain visible.
 $universeHb = Read-Heartbeat (Join-Path $stateDir "kraken-eur-universe-heartbeat.json")
 $universeSourceHealthy = Test-UniverseTickerProgress $universeHb $now
-$krakenDependents = @(
-  "CryptoMiniPC-KrakenUniverse", "CryptoMiniPC-V2R4WSShadow",
-  "CryptoMiniPC-V2R4ShadowOutcomes", "CryptoMiniPC-V2R4PaperCandidates",
-  "CryptoMiniPC-V2R4PaperWait", "CryptoMiniPC-V2R4PaperLifecycle",
-  "CryptoMiniPC-V3H3Shadow001"
-)
 $topError = $null
 $status = "UNKNOWN"
 
@@ -594,6 +651,15 @@ try {
 
     $info = $task | Get-ScheduledTaskInfo
     $hb = Read-Heartbeat $spec.path
+    if($spec.name -eq 'CryptoMiniPC-V2R4ShadowOutcomes' -and
+       $v3FenceMode -eq 'CLOUD_COMMITTED' -and
+       $hb.kind -ceq 'V2R4_WS_SHADOW_OUTCOME_HEARTBEAT_V1' -and $hb.status -ceq 'DRAINED_OPTIONAL' -and
+       $hb.drain_successor_series_id -ceq $v3FenceReceipt.proposed_successor_series_id -and
+       $null -ne $hb.active_events -and $hb.active_events -eq 0 -and
+       $hb.order_api -eq $false -and $hb.real_money_actions -eq $false -and $hb.strategy_action -ceq 'NONE_EVIDENCE_ONLY'){
+      $rows += [pscustomobject]@{task=$spec.name;installed=$true;healthy_before=$null;action='OPTIONAL_RESEARCH_DRAINED';before=[pscustomobject]@{scheduler_state=[string]$task.State};healthy_after=$null;after=$null}
+      continue
+    }
     $hbStatus = $null
     $age = $null
     $fresh = $false
@@ -603,7 +669,7 @@ try {
       $checked = Parse-Utc $hb.checked_at_utc
       if ($checked) {
         $age = [math]::Round(($now - $checked).TotalSeconds,1)
-        $fresh = ($age -le $spec.max_age -and $hbStatus -in $spec.good)
+        $fresh = ($age -ge -30 -and $age -le $spec.max_age -and $hbStatus -in $spec.good)
       }
     }
 
@@ -613,6 +679,16 @@ try {
       $fresh = Test-UniverseTickerProgress $hb $now
       $universeRecovering = Test-UniverseSelfRecovery $hb $now $schedulerRunning
     }
+    if($spec.name -eq 'CryptoMiniPC-KrakenCanary'){$fresh=Test-CanaryMarketProgress $hb $now}
+    if($spec.name -eq 'CryptoMiniPC-V2R4WSShadow'){
+      $fresh=$fresh -and $age -le 30 -and $null -ne $hb.source_age_seconds -and $hb.source_age_seconds -ge 0 -and $hb.source_age_seconds -le 15
+    }
+    if($spec.name -eq 'CryptoMiniPC-V2R4ShadowOutcomes'){
+      $fresh=$fresh -and $null -ne $hb.active_events -and ($hb.active_events -eq 0 -or $hb.recent_active_samples -gt 0)
+    }
+    $start=Parse-Utc $info.LastRunTime
+    $completed=Parse-Utc $hb.checked_at_utc
+    if(-not $schedulerRunning -or ($start -and ($null -eq $completed -or $completed -lt $start))){$fresh=$false}
     $rateOnlyWaiting = $false
     $sourceProgressActive = $false
     if($spec.name -eq "CryptoMiniPC-V2R4PaperWait" -and $WaitSourceProgressOptIn -and
@@ -626,24 +702,18 @@ try {
     }
     # Keep the real health WARNING visible, but do NOT restart a live process
     # merely for a source-level rate-limit. Backoff is done by the source owner.
-    $needsRecovery = ((-not $fresh) -and (-not $rateOnlyWaiting) -and
-                      (-not $sourceProgressActive) -and (-not $universeRecovering)) -or (-not $schedulerRunning)
-
     if (-not $attemptHistory.ContainsKey($spec.name)) {
-      $attemptHistory[$spec.name] = @{ last_attempt_at_utc=$null; consecutive_failures=0 }
+      $attemptHistory[$spec.name] = @{ last_attempt_at_utc=$null; consecutive_failures=0; pending_since=$null; stall_since=$null; reason='' }
     }
     $attempt = $attemptHistory[$spec.name]
-    if (-not $needsRecovery -and -not $sourceProgressActive -and -not $universeRecovering) {
-      # Genuine in-progress source activity must not clear restart failures.
-      $attempt.consecutive_failures = 0
-    }
     $lastAttempt = $attempt.last_attempt_at_utc
     $exp = [math]::Min(5, [int]$attempt.consecutive_failures)
     $cooldownSeconds = [math]::Min(3600, [double]$spec.restart_backoff_min * 60 * [math]::Pow(2, $exp))
-    $restartAllowed = ([bool]$ForceRecovery -or (-not $lastAttempt) -or
-      (($now - $lastAttempt).TotalSeconds -ge $cooldownSeconds))
-    $upstreamMissing = ((-not $krakenSourceHealthy) -and $schedulerRunning -and
-      ($spec.name -in $krakenDependents))
+    $restartAllowed = ($historyAvailable -and ((-not $lastAttempt) -or
+      (($now - $lastAttempt).TotalSeconds -ge $cooldownSeconds)))
+    # A canary publication or transport outage is not proof of failure in
+    # the independent Universe connection, nor in local lifecycle/sync work.
+    $upstreamMissing = $false
 
     # A running Shadow reporting STALE_INPUT with a current heartbeat is
     # already reacting correctly to its upstream Universe outage. Do not
@@ -651,31 +721,66 @@ try {
     if($spec.name -eq 'CryptoMiniPC-V2R4WSShadow' -and -not $universeSourceHealthy -and
        $schedulerRunning -and $hbStatus -eq 'STALE_INPUT' -and $null -ne $age -and
        $age -ge -30 -and $age -le $spec.max_age){$upstreamMissing=$true}
+    $decision=Get-GenericRecoveryDecision -TaskState ([string]$task.State) -Heartbeat $hb -LastRun $info.LastRunTime -Now $now -MaxAge $spec.max_age -StallSince $attempt.stall_since -SourceProgress ($sourceProgressActive -or $rateOnlyWaiting -or $universeRecovering) -UpstreamMissing $upstreamMissing -Universe ($spec.name -eq 'CryptoMiniPC-KrakenUniverse')
+    if($fresh -and $schedulerRunning){$decision='HEALTHY'}
+    if($decision -eq 'STALL_OBSERVE'){
+      if(-not $attempt.stall_since){$attempt.stall_since=$now}
+    }elseif($decision -ne 'SUSTAINED_NO_PROGRESS'){$attempt.stall_since=$null}
+    $needsRecovery=$decision -in @('PROCESS_STOPPED','SUSTAINED_NO_PROGRESS')
     $action = $(if($sourceProgressActive){"WAIT_SOURCE_ACTIVE_NOT_HEALTHY"}
       elseif($universeRecovering){"UNIVERSE_SELF_RECOVERY_NOT_HEALTHY"}
-      elseif($rateOnlyWaiting){"KRAKEN_RATE_LIMIT_WAIT"}else{"NONE"})
-    if ($needsRecovery -and $upstreamMissing -and (-not $ForceRecovery)) {
-      $action = "WAIT_FOR_UPSTREAM"
-    } elseif ($needsRecovery -and $restartAllowed) {
-      # Record every ATTEMPT, including failures and unverified restarts.
-      # Otherwise failed 20s health probes can trigger infinite restart loops.
+      elseif($rateOnlyWaiting){"KRAKEN_RATE_LIMIT_WAIT"}
+      elseif($upstreamMissing -and -not $fresh){"WAIT_FOR_UPSTREAM"}
+      elseif($decision -ne 'HEALTHY'){$decision}else{"NONE"})
+    # Pending verification survives scheduled runs; no wait/sleep just to
+    # label a slow initialization as a failure. Never restart a disabled task.
+    if ($needsRecovery -and $restartAllowed) {
       $attempt.last_attempt_at_utc = $now
-      $attempt.consecutive_failures = [math]::Min(5, [int]$attempt.consecutive_failures + 1)
+      if($attempt.pending_since){$attempt.consecutive_failures=[math]::Min(5,[int]$attempt.consecutive_failures+1)}
+      $attempt.pending_since=$now
+      $attempt.reason=$decision
+      $attempt.stall_since=$null
       try {
-        Stop-ScheduledTask -TaskName $spec.name -ErrorAction SilentlyContinue
-        $stopped = Wait-TaskNotRunning -TaskName $spec.name -TimeoutSeconds $StopWaitSeconds
-        if (-not $stopped) {
-          throw "Task did not leave Running state within $StopWaitSeconds seconds."
+        # Persist intent before physical action; failed storage must not
+        # cause an unrecorded repeated restart on the next supervisor run.
+        Save-RestartHistory $status
+        $current=Get-ScheduledTask -TaskName $spec.name -ErrorAction SilentlyContinue
+        if(-not $current -or [string]$current.State -notin @('Ready','Running')){throw 'Task state changed before recovery'}
+        if([string]$current.State -eq 'Running'){
+          if($decision -ne 'SUSTAINED_NO_PROGRESS'){throw 'Task already running; observe next cycle'}
+          $currentInfo=$current | Get-ScheduledTaskInfo
+          $lastHeartbeat=Read-Heartbeat $spec.path
+          $recheck=Get-GenericRecoveryDecision ([string]$current.State) $lastHeartbeat $currentInfo.LastRunTime ((Get-Date).ToUniversalTime()) $spec.max_age $now $false $false ($spec.name -eq 'CryptoMiniPC-KrakenUniverse')
+          # Only the already established stall can authorize a stop; fresh
+          # activity or a different task start cancels this attempted action.
+          if($recheck -notin @('STALL_OBSERVE','SUSTAINED_NO_PROGRESS') -or $currentInfo.LastRunTime -ne $info.LastRunTime){
+            $attempt.pending_since=$null
+            $action='SELF_RECOVERY'
+            $attempt.reason='PROGRESS_BEFORE_RESTART'
+            $attempt.stall_since=$null
+          }else{
+          Stop-ScheduledTask -TaskName $spec.name -ErrorAction SilentlyContinue
+          $stopped = Wait-TaskNotRunning -TaskName $spec.name -TimeoutSeconds $StopWaitSeconds
+          if (-not $stopped) {throw "Task did not leave Running state within $StopWaitSeconds seconds."}
+          }
         }
-        Start-ScheduledTask -TaskName $spec.name
-        $restarted += $spec.name
-        $action = "RESTART_STARTED"
+        if($action -ne 'SELF_RECOVERY'){
+          $current=Get-ScheduledTask -TaskName $spec.name -ErrorAction SilentlyContinue
+          if(-not $current -or [string]$current.State -ne 'Ready'){throw 'Task no longer ready for restart'}
+          Start-ScheduledTask -TaskName $spec.name
+          $restarted += $spec.name
+          $action = "RECOVERY_PENDING"
+        }
       } catch {
+        $attempt.pending_since=$null
+        $attempt.consecutive_failures=[math]::Min(5,[int]$attempt.consecutive_failures+1)
         $failed += $spec.name
         $action = "RESTART_FAILED"
       }
     } elseif ($needsRecovery) {
-      $action = "BACKOFF"
+      $action = if($historyAvailable){"BACKOFF"}else{'RECOVERY_HISTORY_UNAVAILABLE'}
+    } elseif($attempt.pending_since) {
+      $action='RECOVERY_PENDING'
     }
 
     $rows += [pscustomobject]@{
@@ -683,6 +788,7 @@ try {
       installed=$true
       healthy_before=$fresh
       action=$action
+      recovery_reason=$decision
       before=[pscustomobject]@{
         scheduler_state=[string]$task.State
         last_run_time=$(if ($info.LastRunTime) { $info.LastRunTime.ToString("o") } else { $null })
@@ -694,12 +800,23 @@ try {
     }
   }
 
-  if ($restarted.Count -gt 0) { Start-Sleep -Seconds $PostRestartVerifySeconds }
-
   $allHealthy = $true
   foreach ($row in $rows) {
-    if($row.action -in @("MAINTENANCE_SKIP","MAINTENANCE_FAIL_CLOSED","ARCHIVED_BASELINE_NOT_RESTARTED","V3_FENCE_INVALID_FAIL_CLOSED","V3_FENCE_VIOLATION_WINDOWS_TASK_NOT_DISABLED","V3_INTAKE_SUPERVISOR_REARM_BLOCKED")){ continue }
+    if($row.action -in @("OPTIONAL_RESEARCH_DRAINED","MAINTENANCE_SKIP","MAINTENANCE_FAIL_CLOSED","ARCHIVED_BASELINE_NOT_RESTARTED","V3_FENCE_INVALID_FAIL_CLOSED","V3_FENCE_VIOLATION_WINDOWS_TASK_NOT_DISABLED","V3_INTAKE_SUPERVISOR_REARM_BLOCKED")){ continue }
     if (-not $row.installed) { continue }
+    $attempt=$attemptHistory[$row.task]
+    if(-not $attempt.pending_since){
+      # Ordinary running tasks already have a current readback. Do not
+      # reread Scheduler and heartbeat for every task on every pass.
+      $healthy=($row.healthy_before -eq $true -and $row.before.scheduler_state -eq 'Running' -and $row.action -ne 'RESTART_FAILED')
+      if($healthy){$attempt.consecutive_failures=0}
+      $row | Add-Member -NotePropertyName healthy_after -NotePropertyValue $healthy -Force
+      $row | Add-Member -NotePropertyName after -NotePropertyValue ([pscustomobject]@{
+        scheduler_state=$row.before.scheduler_state;heartbeat_status=$row.before.heartbeat_status;heartbeat_age_sec=$row.before.heartbeat_age_sec
+      }) -Force
+      if(-not $healthy){$allHealthy=$false}
+      continue
+    }
     $spec = $specs | Where-Object { $_.name -eq $row.task } | Select-Object -First 1
     $task = Get-ScheduledTask -TaskName $row.task -ErrorAction SilentlyContinue
     $hb = Read-Heartbeat $spec.path
@@ -712,19 +829,33 @@ try {
       $checked = Parse-Utc $hb.checked_at_utc
       if ($checked) {
         $age = [math]::Round(((Get-Date).ToUniversalTime() - $checked).TotalSeconds,1)
-        $healthy = ($age -le $spec.max_age -and $hbStatus -in $spec.good)
+        $healthy = ($age -ge -30 -and $age -le $spec.max_age -and $hbStatus -in $spec.good)
       }
     }
     if($row.task -eq 'CryptoMiniPC-KrakenUniverse'){
       $healthy=Test-UniverseTickerProgress $hb ((Get-Date).ToUniversalTime())
     }
-    if (-not $task -or [string]$task.State -ne "Running") { $healthy = $false }
-    # Never verify a restarted task using the previous process's heartbeat.
-    if($healthy -and $row.action -eq 'RESTART_STARTED'){
-      $start=Parse-Utc (($task | Get-ScheduledTaskInfo).LastRunTime)
-      $completion=Parse-Utc $hb.checked_at_utc
-      if($null -eq $start -or $null -eq $completion -or $completion -lt $start){$healthy=$false}
+    if($row.task -eq 'CryptoMiniPC-KrakenCanary'){$healthy=Test-CanaryMarketProgress $hb ((Get-Date).ToUniversalTime())}
+    if($row.task -eq 'CryptoMiniPC-V2R4WSShadow'){
+      $healthy=$healthy -and $age -le 30 -and $null -ne $hb.source_age_seconds -and $hb.source_age_seconds -ge 0 -and $hb.source_age_seconds -le 15
     }
+    if($row.task -eq 'CryptoMiniPC-V2R4ShadowOutcomes'){
+      $healthy=$healthy -and $null -ne $hb.active_events -and ($hb.active_events -eq 0 -or $hb.recent_active_samples -gt 0)
+    }
+    if (-not $task -or [string]$task.State -ne "Running") { $healthy = $false }
+    # Never verify with an old process heartbeat, even on a later task run.
+    if($attempt.pending_since){
+      $verified=$false
+      if($task -and $healthy){
+        $verified=Test-GenericRecoveryCompletion $hb (($task | Get-ScheduledTaskInfo).LastRunTime) $attempt.pending_since $healthy
+      }
+      if($verified){
+        $row.action='RESTART_VERIFIED'
+        $restartHistory[$row.task]=(Get-Date).ToUniversalTime()
+        $attempt.pending_since=$null
+        $attempt.consecutive_failures=0
+      }else{$healthy=$false}
+    }elseif($healthy){$attempt.consecutive_failures=0}
 
     $row | Add-Member -NotePropertyName healthy_after -NotePropertyValue $healthy -Force
     $row | Add-Member -NotePropertyName after -NotePropertyValue ([pscustomobject]@{
@@ -733,25 +864,18 @@ try {
       heartbeat_age_sec=$age
     }) -Force
 
-    if ($row.action -eq "RESTART_STARTED") {
-      if ($healthy) {
-        $row.action = "RESTART_VERIFIED"
-        $restartHistory[$row.task] = $now
-        $attemptHistory[$row.task].consecutive_failures = 0
-      } else {
-        $row.action = "RESTART_UNVERIFIED"
-        if ($row.task -notin $failed) { $failed += $row.task }
-      }
-    }
-
     if (-not $healthy) { $allHealthy = $false }
   }
 
   $v3FenceViolation=@($rows | Where-Object { $_.action -eq "V3_FENCE_VIOLATION_WINDOWS_TASK_NOT_DISABLED" }).Count -gt 0
   $status = if($v3FenceMode -eq "INVALID_FAIL_CLOSED" -or $v3FenceViolation){"CRITICAL"}
     elseif($maintenanceMode -in @("INVALID_FAIL_CLOSED","EXPIRED_FAIL_CLOSED")){"CRITICAL"}
-    elseif($v3FenceMode -ne "NONE"){"WARNING"}
+    elseif($v3FenceMode -notin @("NONE","CLOUD_COMMITTED")){"WARNING"}
     elseif ($failed.Count -gt 0) { "CRITICAL" } elseif ($allHealthy) { "HEALTHY" } else { "WARNING" }
+  if(-not $historyAvailable){
+    if($status -eq 'HEALTHY'){$status='WARNING'}
+    $topError='RECOVERY_HISTORY_UNAVAILABLE'
+  }
 } catch {
   $status = "CRITICAL"
   $topError = $_.Exception.Message
@@ -798,8 +922,10 @@ if($null -ne $v3SuccessorTask -and [string]$v3SuccessorTask.State -ceq 'Running'
 if(Test-V3PaperRecoveryProgress $v3SuccessorObservation $v3SuccessorHeartbeat $v3Attempt.last_attempt_at_utc $v3Now){
  $v3Attempt.consecutive_failures=0
 }
+if($status -eq 'HEALTHY' -and $v3FenceMode -eq 'CLOUD_COMMITTED' -and
+   $v3SuccessorObservation.status -ne 'LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'){$status='WARNING'}
 $v3Cooldown=Get-V3PaperRecoveryCooldownSeconds ([int]$v3Attempt.consecutive_failures)
-$v3Allowed=(-not $v3Attempt.last_attempt_at_utc -or ($v3Now-$v3Attempt.last_attempt_at_utc).TotalSeconds -ge $v3Cooldown)
+$v3Allowed=($historyAvailable -and (-not $v3Attempt.last_attempt_at_utc -or ($v3Now-$v3Attempt.last_attempt_at_utc).TotalSeconds -ge $v3Cooldown))
 if((Test-V3PaperAutomaticRecoveryCandidate $v3SuccessorObservation $maintenanceMode $v3FenceMode $v3FenceReceipt $v3SuccessorTask $v3SuccessorHeartbeat $v3SuccessorTaskInfo (Get-Date) $stallReason) -and
    $TradingRoot -ceq 'C:\Users\ADMIN\Trading' -and $env:COMPUTERNAME -ceq 'MINI-PC' -and
    [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ceq 'S-1-5-18'){
@@ -863,7 +989,7 @@ $report = [pscustomobject]@{
     restart_requires_task_stop_confirmation=$true
     restart_history_records_verified_recovery_only=$true
     restart_attempt_history_persisted=$true
-    max_restart_cooldown_seconds=600
+    max_restart_cooldown_seconds=3600
     wait_source_progress_opt_in=[bool]$WaitSourceProgressOptIn
     wait_source_launcher_pin_present=([bool]$WaitSourceLauncherPath -and [bool]$WaitSourceLauncherSha256)
     wait_source_progress_never_healthy=$true
@@ -875,9 +1001,10 @@ $report = [pscustomobject]@{
 }
 Write-JsonAtomic $statePath $report 10
 
-Save-RestartHistory $status
+if($historyAvailable){Save-RestartHistory $status}
 
-$line = "{0} status={1} restarted={2} failed={3} error={4}" -f (Get-Date).ToString("o"),$status,($restarted -join ","),($failed -join ","),$topError
+$recoveryNotes=@($rows | Where-Object {$_.action -in @('RECOVERY_PENDING','RESTART_VERIFIED','RESTART_FAILED','BACKOFF','STALL_OBSERVE')} | ForEach-Object {"$($_.task):$($_.action):$($_.recovery_reason)"}) -join ','
+$line = "{0} status={1} restarted={2} failed={3} error={4} recovery={5}" -f (Get-Date).ToString("o"),$status,($restarted -join ","),($failed -join ","),$topError,$recoveryNotes
 Add-Content -Path $logPath -Value $line -Encoding UTF8
 
 Write-Output ($report | ConvertTo-Json -Depth 10)

@@ -25,15 +25,13 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def atomic_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", "utf-8")
-    tmp.replace(path)
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from market_data.runtime import atomic_json, publish_local_status, retry_windows_file_access
 
 
 def load_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text("utf-8"))
+    return json.loads(retry_windows_file_access(lambda: path.read_text("utf-8")))
 
 
 def event_id(event: dict[str, Any]) -> str:
@@ -88,6 +86,8 @@ def load_state(path: Path) -> dict[str, Any]:
             raise ValueError("unexpected state schema")
         state.setdefault("sent", {})
         return state
+    except OSError:
+        raise
     except Exception:
         return {"schema_version": 1, "sent": {}}
 
@@ -248,11 +248,15 @@ def collect_records(
 
         if not need_event and not need_outcome:
             continue
-        digest = archive_digest(record)
-        if archive_index is None:
-            archive_index = archive_digests(root)
-        if digest in archive_index.get(eid, ()):
-            continue
+        # The verified archive index only contains COMPLETE outcomes. A new
+        # discovery or incomplete outcome can never match it. Do not reopen
+        # and decompress the entire historical archive for such records.
+        if outcome_status == "COMPLETE":
+            digest = archive_digest(record)
+            if archive_index is None:
+                archive_index = archive_digests(root)
+            if digest in archive_index.get(eid, ()):
+                continue
         records.append(record)
         marks[eid] = {
             "event_sent": True,
@@ -333,7 +337,8 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
     # Do not stamp the BEGINNING of a long scan as a fresh END heartbeat.
     result["cycle_duration_seconds"] = round(time.monotonic() - cycle_started, 3)
     result["checked_at_utc"] = utc_now()
-    atomic_json(heartbeat_path, result)
+    if not publish_local_status(heartbeat_path, result, result, writer=atomic_json):
+        result["status"] = "DEGRADED"
     return result
 
 def parse_args() -> argparse.Namespace:
@@ -355,11 +360,20 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     while True:
-        result = run_once(args)
+        try:
+            result = run_once(args)
+        except OSError as exc:
+            # Do not recreate an unreadable evidence/ACK state; retry next cycle.
+            result = {"kind": "V2R4_SHADOW_CLOUD_SYNC_HEARTBEAT_V1", "checked_at_utc": utc_now(),
+                      "status": "DEGRADED", "detail": f"{type(exc).__name__}: {str(exc)[:180]}",
+                      "strategy_action": "NONE_ARCHIVE_ONLY", "real_money_actions": False,
+                      "order_api": False, "evaluator_invoked": False}
+            publish_local_status(args.trading_root / "State" / "v2r4-shadow-cloud-sync-heartbeat.json", result, result)
         print(json.dumps(result, sort_keys=True), flush=True)
         if args.once:
             return 0 if result["status"] == "HEALTHY" else 2
-        time.sleep(args.interval_seconds)
+        # An idle archive check has no time-critical trading purpose.
+        time.sleep(max(args.interval_seconds, 180) if result.get("status") == "HEALTHY" and result.get("pending_records") == 0 else args.interval_seconds)
 
 
 if __name__ == "__main__":

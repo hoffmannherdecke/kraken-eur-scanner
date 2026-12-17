@@ -26,6 +26,7 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from market_data.universe import online_eur_universe, ticker_record
 from market_data.kraken_public_budget import reserve_public_request, report_public_rate_limit
+from market_data.runtime import atomic_json, append_local_log, publish_local_status
 
 WS_URL = "wss://ws.kraken.com/v2"
 UA = "kraken-eur-minipc-universe/1.0-public-only"
@@ -36,28 +37,6 @@ TICKER_PROGRESS_TIMEOUT = 45.0  # same freshness bound as the existing host watc
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
-def atomic_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", "utf-8")
-    # Windows readers briefly holding the destination open must not tear
-    # down an otherwise productive WebSocket. Keep atomic replacement.
-    for attempt in range(4):
-        try:
-            tmp.replace(path)
-            break
-        except PermissionError as error:
-            if getattr(error, "winerror", None) not in (5, 32, 33) or attempt == 3:
-                raise
-            time.sleep(0.025 * (attempt + 1))
-
-
-def append_log(path: Path, message: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(f"{utc_now()} {message}\n")
 
 
 def public_json(url: str, timeout: int = 20) -> dict[str, Any]:
@@ -165,15 +144,18 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
         stats["observed_pair_count"] = observed
         stats["coverage_pct"] = round((100.0 * observed / pair_count) if pair_count else 0.0, 2)
 
-    def write_heartbeat(force: bool = False) -> None:
+    def append_log(path: Path, message: str) -> None:
+        append_local_log(path, f"{utc_now()} {message}", stats)
+
+    def write_heartbeat(force: bool = False) -> bool:
         nonlocal last_heartbeat_write
         now = time.monotonic()
         if not force and now - last_heartbeat_write < 5.0:
-            return
+            return True
         recalc_coverage()
         stats["checked_at_utc"] = utc_now()
-        atomic_json(heartbeat_path, stats)
         last_heartbeat_write = now
+        return publish_local_status(heartbeat_path, stats, stats, writer=atomic_json)
 
     def write_snapshot(force: bool = False) -> None:
         nonlocal last_snapshot_write, snapshot_dirty
@@ -183,7 +165,8 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
             return  # never refresh an unchanged or already stale ticker snapshot
         if not force and now - last_snapshot_write < 2.0:
             return
-        atomic_json(
+        last_snapshot_write = now
+        saved = publish_local_status(
             snapshot_path,
             {
                 "schema_version": 1,
@@ -195,10 +178,11 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
                 "pairs": latest,
                 "retention": "latest_snapshot_only_no_raw_tick_archive",
                 "public_data_only": True,
-            },
+            }, stats, writer=atomic_json,
         )
-        last_snapshot_write = now
-        snapshot_dirty = False
+        stats["snapshot_publish_pending"] = not saved
+        if saved:
+            snapshot_dirty = False
 
     write_heartbeat(True)
 
@@ -402,10 +386,9 @@ async def run_feed(trading_root: Path, seconds: int | None, refresh_seconds: int
         no_sub_errors = int(stats["subscription_errors"]) == 0
         fresh_progress = (last_accepted_ticker is not None and
                           time.monotonic() - last_accepted_ticker < TICKER_PROGRESS_TIMEOUT)
-        if stats["status"] == "HEALTHY" and fresh_progress and enough_pairs and enough_coverage and no_sub_errors:
+        if stats["status"] == "HEALTHY" and fresh_progress and enough_pairs and enough_coverage and no_sub_errors and not stats.get("snapshot_publish_pending"):
             stats["status"] = "HEALTHY"
-            write_heartbeat(True)
-            return 0
+            return 0 if write_heartbeat(True) else 2
         stats["status"] = "FAILED"
         if not stats.get("last_error"):
             stats["last_error"] = (

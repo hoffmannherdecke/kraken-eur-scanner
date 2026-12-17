@@ -668,90 +668,56 @@ jobs:
           if ($h.status -ne 'HEALTHY' -or $h.active_events -ne 1 -or $h.counters.events_enrolled -ne 1) { throw 'unexpected tracker heartbeat' }
           if ($h.strategy_action -ne 'NONE_EVIDENCE_ONLY' -or $h.real_money_actions -ne $false) { throw 'outcome tracker guardrail changed' }
           Write-Host 'V2R4_SHADOW_OUTCOME_TRACKER_SMOKE_OK'
-      - name: Validate supervisor fence-only display evidence against original watchdog logic
+      - name: Validate supervisor recovery status and watchdog fence projection
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
+          $source=Get-Content -LiteralPath 'tools/minipc-runtime-supervisor.ps1' -Raw
+          $start=$source.IndexOf('  $v3FenceViolation=@($rows')
+          $end=$source.IndexOf('  if(-not $historyAvailable)', $start)
+          if($start -lt 0 -or $end -le $start){throw 'SUPERVISOR_STATUS_SOURCE_BOUNDARY_MISSING'}
+          $aggregate=[ScriptBlock]::Create($source.Substring($start,$end-$start))
           $source=Get-Content -LiteralPath 'tools/minipc-watchdog.ps1' -Raw
-          $start=$source.IndexOf('      # The expected committed fence is not a fault.')
+          # Select the actual supervisor status block, not another check.
+          $start=$source.IndexOf('      $ok = (', $source.IndexOf('$s = Get-Content $sp -Raw | ConvertFrom-Json'))
           $end=$source.IndexOf('      Add-Check "runtime_supervisor" $ok $detail "WARNING"')
-          if($start -lt 0 -or $end -le $start){throw 'FENCE_CLASSIFIER_SOURCE_BOUNDARY_MISSING'}
-          $classifier=[ScriptBlock]::Create($source.Substring($start,$end-$start))
-          $regular=@('CryptoMiniPC-KrakenCanary','CryptoMiniPC-KrakenUniverse','CryptoMiniPC-AltradyTrigger','CryptoMiniPC-V2R4WSShadow','CryptoMiniPC-V2R4ShadowOutcomes','CryptoMiniPC-V2R4ShadowCloudSync','CryptoMiniPC-V2R4PaperLifecycle','CryptoMiniPC-V2R4PaperCloudSync','CryptoMiniPC-StatusSync')
-          function New-Fixture {
-            $rows=@($regular | ForEach-Object { [pscustomobject]@{task=$_;installed=$true;healthy_after=$true;action='NONE'} })
-            $rows+=@('CryptoMiniPC-V2R4PaperCandidates','CryptoMiniPC-V2R4PaperWait' | ForEach-Object { [pscustomobject]@{task=$_;installed=$true;healthy_after=$null;action='V3_INTAKE_SUPERVISOR_REARM_BLOCKED';before=[pscustomobject]@{scheduler_state='Disabled'}} })
-            $rows+=[pscustomobject]@{task='CryptoMiniPC-V3H3Shadow001';installed=$true;action='ARCHIVED_BASELINE_NOT_RESTARTED'}
-            $state=[pscustomobject]@{
-              kind='MINIPC_RUNTIME_SUPERVISOR_V1';schema_version=1;status='WARNING';error=$null
-              restarted=@();failed_restarts=@();maintenance=[pscustomobject]@{mode='NONE'}
-              v3_paper_old_intake_fence=[pscustomobject]@{mode='CLOUD_COMMITTED';marker_present=$true}
-              v3_paper_successor_readonly=[pscustomobject]@{kind='V3_PAPER_SUCCESSOR_SUPERVISOR_READONLY_OBSERVATION_V1';status='LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'}
-              guardrails=[pscustomobject]@{real_money_actions=$false};h3_001_archived=$true;tasks=$rows
-            }
-            return ($state | ConvertTo-Json -Depth 10 | ConvertFrom-Json)
-          }
-          function Assert-Fixture([string]$name,[bool]$expected,[ScriptBlock]$mutate,[int]$age=60,[bool]$writerHealthy=$true){
-            $s=New-Fixture
-            $ok=$false
-            $checks=[ordered]@{v3_paper_single_writer=@{ok=$writerHealthy}}
+          if($start -lt 0 -or $end -le $start){throw 'FENCE_PROJECTION_SOURCE_BOUNDARY_MISSING'}
+          $projection=[ScriptBlock]::Create($source.Substring($start,$end-$start))
+          function Assert-Fixture([string]$name,[string]$expectedStatus,[bool]$expectedOK,[bool]$expectedStop,[ScriptBlock]$mutate,[int]$age=30){
+            $rows=@(
+              [pscustomobject]@{task='CryptoMiniPC-KrakenCanary';installed=$true;healthy_after=$true;action='NONE'}
+              [pscustomobject]@{task='CryptoMiniPC-V2R4PaperCandidates';installed=$true;action='V3_INTAKE_SUPERVISOR_REARM_BLOCKED';before=[pscustomobject]@{scheduler_state='Disabled'}}
+              [pscustomobject]@{task='CryptoMiniPC-V2R4ShadowOutcomes';installed=$true;healthy_after=$true;action='OPTIONAL_RESEARCH_DRAINED'}
+            )
+            $v3FenceMode='CLOUD_COMMITTED'; $maintenanceMode='NONE'; $failed=@(); $allHealthy=$true
+            $s=[pscustomobject]@{kind='MINIPC_RUNTIME_SUPERVISOR_V1';schema_version=1;status=$null;restarted=@();guardrails=[pscustomobject]@{real_money_actions=$false};v3_paper_old_intake_fence=[pscustomobject]@{mode='CLOUD_COMMITTED';marker_present=$true};v3_paper_successor_readonly=[pscustomobject]@{status='LOCAL_TASK_AND_HEARTBEAT_MATCH_NOT_RELEASE_PROOF'};tasks=$rows}
+            if($mutate){ . $mutate }
+            . $aggregate
+            if($status -cne $expectedStatus){throw "SUPERVISOR_STATUS_FAIL:$name actual=$status"}
+            $s.status=$status
+            $s.tasks=$rows
             $checked=[datetime]::UtcNow.AddSeconds(-$age)
-            $detail='status=WARNING age_sec=60 restarted='
-            if($mutate){ . $mutate }
-            . $classifier
-            $marked=$detail.EndsWith(' classification=EXPECTED_V3_FENCE_ONLY_V1')
-            if($marked -ne $expected -or $ok -ne ($expected -and $writerHealthy)){throw "FENCE_CLASSIFICATION_FAIL:$name"}
-            if($ok -ne $detail.StartsWith('status=HEALTHY supervisor_observed=WARNING ')){throw "FENCE_EFFECTIVE_STATUS_FAIL:$name"}
-            if($name -eq 'successor_hold' -and $detail -notmatch 'successor_status=HOLD_SUCCESSOR_HEARTBEAT_MISSING'){throw 'SUPERVISOR_ORIGINAL_CAUSE_MISSING'}
-            if($name -eq 'unhealthy_regular_task' -and $detail -notmatch 'affected_task=CryptoMiniPC-KrakenCanary action=NONE'){throw 'SUPERVISOR_TASK_CAUSE_MISSING'}
-            Write-Output "FENCE_CLASSIFICATION_PASS:$name"
+            $ageSec=$age
+            . $projection
+            if($ok -ne $expectedOK){throw "WATCHDOG_STATUS_FAIL:$name actual=$ok"}
+            if($detail.EndsWith(' classification=V3_SECURITY_STOP_REQUIRED_PREDECESSOR_FENCE') -ne $expectedStop){throw "WATCHDOG_FENCE_FAIL:$name"}
+            if($name -eq 'source_stalled' -and $detail -notmatch 'affected_task=CryptoMiniPC-KrakenCanary'){throw 'SUPERVISOR_ORIGINAL_CAUSE_MISSING'}
+            Write-Output "SUPERVISOR_WATCHDOG_STATUS_PASS:$name"
           }
-          Assert-Fixture 'complete' $true {}
-          Assert-Fixture 'writer_unhealthy' $true {} 60 $false
-          Assert-Fixture 'stale' $false {} 301
-          Assert-Fixture 'future' $false {} -30
-          Assert-Fixture 'missing_failed_restarts' $false {$s.PSObject.Properties.Remove('failed_restarts')}
-          Assert-Fixture 'failed_restart' $false {$s.failed_restarts=@('fixture')}
-          Assert-Fixture 'restarted' $false {$s.restarted=@('fixture')}
-          Assert-Fixture 'error' $false {$s.error='fixture'}
-          Assert-Fixture 'missing_error' $false {$s.PSObject.Properties.Remove('error')}
-          Assert-Fixture 'maintenance' $false {$s.maintenance.mode='ACTIVE'}
-          Assert-Fixture 'invalid_fence' $false {$s.v3_paper_old_intake_fence.mode='INVALID_FAIL_CLOSED'}
-          Assert-Fixture 'successor_hold' $false {$s.v3_paper_successor_readonly.status='HOLD_SUCCESSOR_HEARTBEAT_MISSING'}
-          Assert-Fixture 'unhealthy_regular_task' $false {$s.tasks[0].healthy_after=$false}
-          Assert-Fixture 'nonboolean_health' $false {$s.tasks[0].healthy_after='true'}
-          Assert-Fixture 'missing_task' $false {$s.tasks=@($s.tasks | Select-Object -Skip 1)}
-          Assert-Fixture 'duplicate_task' $false {$s.tasks[0].task=$s.tasks[1].task}
-          Assert-Fixture 'predecessor_enabled' $false {$s.tasks[9].before.scheduler_state='Running'}
-          Assert-Fixture 'archived_reactivated' $false {$s.tasks[11].action='RESTART_STARTED'}
-          Assert-Fixture 'critical' $false {$s.status='CRITICAL'}
-          Assert-Fixture 'real_money_guard_missing' $false {$s.guardrails.PSObject.Properties.Remove('real_money_actions')}
-          function Assert-ResearchDelay([string]$name,[bool]$expected,[ScriptBlock]$mutate){
-            $s=New-Fixture
-            $checked=[datetime]::UtcNow.AddSeconds(-60)
-            $detail='status=WARNING age_sec=60 restarted='
-            $row=$s.tasks | Where-Object {$_.task -ceq 'CryptoMiniPC-V2R4ShadowOutcomes'}
-            $row.healthy_after=$false
-            $row.action='BACKOFF'
-            $row | Add-Member -NotePropertyName before -NotePropertyValue ([pscustomobject]@{scheduler_state='Running'}) -Force
-            $row | Add-Member -NotePropertyName after -NotePropertyValue ([pscustomobject]@{scheduler_state='Running';heartbeat_status='HEALTHY';heartbeat_age_sec=225.4}) -Force
-            if($mutate){ . $mutate }
-            . $classifier
-            if($detail.EndsWith(' classification=EXPECTED_V3_FENCE_WITH_RESEARCH_DELAY_V1') -ne $expected){throw "RESEARCH_DELAY_CLASSIFICATION_FAIL:$name"}
-            if($detail.EndsWith(' classification=EXPECTED_V3_FENCE_ONLY_V1')){throw "RESEARCH_DELAY_MISCLASSIFIED:$name"}
-            Write-Output "RESEARCH_DELAY_CLASSIFICATION_PASS:$name"
-          }
-          Assert-ResearchDelay 'bounded_delay' $true {}
-          Assert-ResearchDelay 'other_task_unhealthy' $false {$s.tasks[0].healthy_after=$false}
-          Assert-ResearchDelay 'shadow_stopped' $false {$row.after.scheduler_state='Ready'}
-          Assert-ResearchDelay 'shadow_error' $false {$row.after.heartbeat_status='ERROR'}
-          Assert-ResearchDelay 'shadow_too_old' $false {$row.after.heartbeat_age_sec=301}
-          Assert-ResearchDelay 'shadow_age_not_numeric' $false {$row.after.heartbeat_age_sec='225'}
-          Assert-ResearchDelay 'predecessor_enabled' $false {$s.tasks[9].before.scheduler_state='Running'}
-          Assert-ResearchDelay 'supervisor_exception' $false {$s.error='fixture'}
-          Assert-ResearchDelay 'failed_restart' $false {$s.failed_restarts=@('fixture')}
-          Assert-ResearchDelay 'critical' $false {$s.status='CRITICAL'}
-          Write-Output 'SUPERVISOR_FENCE_ONLY_NATIVE_FIXTURES_PASS'
+          Assert-Fixture 'committed_fence_and_optional_drain' 'HEALTHY' $true $false {}
+          Assert-Fixture 'source_stalled' 'WARNING' $false $false {$allHealthy=$false;$rows[0].healthy_after=$false;$rows[0].action='STALL_OBSERVE'}
+          Assert-Fixture 'recovery_pending' 'WARNING' $false $false {$allHealthy=$false;$rows[0].action='RECOVERY_PENDING'}
+          Assert-Fixture 'failed_restart' 'CRITICAL' $false $false {$failed=@('fixture')}
+          Assert-Fixture 'predecessor_enabled' 'CRITICAL' $false $true {$rows[1].before.scheduler_state='Running';$rows[1].action='V3_FENCE_VIOLATION_WINDOWS_TASK_NOT_DISABLED'}
+          Assert-Fixture 'invalid_fence' 'CRITICAL' $false $false {$v3FenceMode='INVALID_FAIL_CLOSED';$s.v3_paper_old_intake_fence.mode='INVALID_FAIL_CLOSED'}
+          Assert-Fixture 'invalid_maintenance' 'CRITICAL' $false $false {$maintenanceMode='EXPIRED_FAIL_CLOSED'}
+          Assert-Fixture 'stale' 'HEALTHY' $false $false {} 301
+          Assert-Fixture 'future' 'HEALTHY' $false $false {} -31
+          Assert-Fixture 'missing_kind' 'HEALTHY' $false $false {$s.kind=$null}
+          Assert-Fixture 'real_money_guard_missing' 'HEALTHY' $false $false {$s.guardrails.PSObject.Properties.Remove('real_money_actions')}
+          Assert-Fixture 'real_money_guard_true' 'HEALTHY' $false $false {$s.guardrails.real_money_actions=$true}
+          Assert-Fixture 'real_money_guard_not_boolean' 'HEALTHY' $false $false {$s.guardrails.real_money_actions='false'}
+          Write-Output 'SUPERVISOR_WATCHDOG_NATIVE_FIXTURES_PASS'
 
       - name: Smoke watchdog report creation
         shell: powershell

@@ -10,25 +10,21 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from market_data.runtime import atomic_json, publish_local_status, retry_windows_file_access
 
 DEFAULT_ENDPOINT = "https://nlgzjmqgwueojlyqmoru.supabase.co/functions/v1/minipc-status-relay"
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
-def atomic_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", "utf-8")
-    tmp.replace(path)
 
 
 def load_token(root: Path) -> str:
@@ -39,7 +35,7 @@ def load_token(root: Path) -> str:
 
 
 def load_health(path: Path) -> dict[str, Any]:
-    payload = json.loads(path.read_text("utf-8"))
+    payload = json.loads(retry_windows_file_access(lambda: path.read_text("utf-8")))
     if payload.get("kind") != "MINIPC_LOCAL_HEALTH_V1":
         raise RuntimeError("unexpected health payload kind")
     return payload
@@ -112,7 +108,8 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
         result["status"] = "DEGRADED"
         result["detail"] = f"{type(exc).__name__}: {str(exc)[:260]}"
 
-    atomic_json(heartbeat_path, result)
+    if not publish_local_status(heartbeat_path, result, result, writer=atomic_json):
+        result["status"] = "DEGRADED"
     return result
 
 

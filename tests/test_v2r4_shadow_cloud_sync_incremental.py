@@ -81,6 +81,17 @@ class ShadowArchiveIncrementalTests(unittest.TestCase):
         self.assertEqual(self.sent_batches, [])
         self.assertTrue((self.root / "State" / "v2r4-shadow-cloud-sync-state.json").exists())
 
+    def test_new_and_incomplete_evidence_never_reopens_complete_archive(self):
+        eid, _ = self.event()
+        with mock.patch.object(MODULE, "archive_digests", side_effect=AssertionError("irrelevant archive scan")):
+            self.assertEqual(self.run_cycle()["uploaded_records"], 1)
+            self.outcome(eid, "INCOMPLETE_TIMEOUT")
+            self.assertEqual(self.run_cycle()["uploaded_records"], 1)
+        self.outcome(eid, "COMPLETE")
+        with mock.patch.object(MODULE, "archive_digests", return_value={}) as verify:
+            self.assertEqual(self.run_cycle()["uploaded_records"], 1)
+            verify.assert_called_once_with(self.root)
+
     def test_late_outcome_is_uploaded_once_and_not_missed(self):
         eid, _ = self.event()
         self.run_cycle()

@@ -27,7 +27,8 @@ def subscription_payloads(symbols):
 
 
 async def run_kraken_v2_stream(*, stop_at, symbols_provider, on_connection_start,
-                               on_subscribe, on_wire, on_connection_end, on_gap):
+                               on_subscribe, on_wire, on_connection_end, on_gap,
+                               on_idle=None):
     """Deliver raw Kraken messages in local receive order until ``stop_at``."""
     from websockets.asyncio.client import connect
 
@@ -50,6 +51,8 @@ async def run_kraken_v2_stream(*, stop_at, symbols_provider, on_connection_start
                         raw = await asyncio.wait_for(
                             ws.recv(), timeout=min(2, max(.01, stop_at - time.monotonic())))
                     except asyncio.TimeoutError:
+                        if on_idle is not None:
+                            await on_idle(connection)
                         continue
                     await on_wire(raw, connection)
                 await on_connection_end(connection, "scheduled_end")

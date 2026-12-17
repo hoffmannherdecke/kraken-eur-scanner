@@ -12,11 +12,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from market_data.runtime import atomic_json, publish_local_status, retry_windows_file_access
 
 DEFAULT_ENDPOINT = "https://nlgzjmqgwueojlyqmoru.supabase.co/functions/v1/altrady-trigger-relay"
 
@@ -49,14 +52,8 @@ def request_json(url: str, token: str, *, method: str = "GET", body=None, timeou
         return resp.status, json.loads(raw.decode("utf-8"))
 
 
-def atomic_json(path: Path, payload: dict):
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", "utf-8")
-    tmp.replace(path)
-
-
 def append_jsonl(path: Path, payload: dict):
-    with path.open("a", encoding="utf-8") as f:
+    with retry_windows_file_access(lambda: path.open("a", encoding="utf-8")) as f:
         f.write(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
 
 
@@ -113,7 +110,8 @@ def run_once(endpoint: str, token: str, state_dir: Path, log_dir: Path) -> dict:
         result["status"] = "DEGRADED"
         result["detail"] = f"{type(exc).__name__}: {exc}"
 
-    atomic_json(heartbeat, result)
+    if not publish_local_status(heartbeat, result, result, writer=atomic_json):
+        result["status"] = "DEGRADED"
     return result
 
 

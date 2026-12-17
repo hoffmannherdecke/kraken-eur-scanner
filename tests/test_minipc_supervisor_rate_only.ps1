@@ -7,6 +7,38 @@ $ast=[System.Management.Automation.Language.Parser]::ParseFile(
   $path,[ref]$tokens,[ref]$errors
 )
 if($errors.Count -ne 0){ throw ($errors | Out-String) }
+foreach($name in @('Parse-Utc','Get-GenericRecoveryDecision','Test-GenericRecoveryCompletion')){
+ $policy=@($ast.FindAll({param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name},$true))
+ if($policy.Count -ne 1){throw "Missing pure recovery policy $name"}
+ . ([Scriptblock]::Create($policy[0].Extent.Text))
+}
+$recoveryNow=[datetime]'2026-12-17T15:00:00Z'
+$recoveryHb=[pscustomobject]@{status='DEGRADED';checked_at_utc=$recoveryNow.AddSeconds(-200);last_ticker_at_utc=$recoveryNow.AddSeconds(-200)}
+function Check-Recovery($Expected,$State,$Hb,$Started,$Stall,$Source=$false,$Upstream=$false,$Universe=$false){
+ $got=Get-GenericRecoveryDecision $State $Hb $Started $recoveryNow 90 $Stall $Source $Upstream $Universe
+ if($got -cne $Expected){throw "GENERIC_RECOVERY_POLICY_FAIL expected=$Expected actual=$got"}
+}
+Check-Recovery 'RUNNING_OBSERVE' 'Running' $recoveryHb $recoveryNow.AddHours(-2) $null
+Check-Recovery 'RUNNING_OBSERVE' 'Running' $null $recoveryNow.AddSeconds(-60) $null
+Check-Recovery 'PROCESS_STOPPED' 'Ready' $recoveryHb $recoveryNow.AddHours(-2) $null
+Check-Recovery 'DISABLED_NOT_REARMED' 'Disabled' $recoveryHb $recoveryNow.AddHours(-2) $null
+Check-Recovery 'TASK_STATE_OBSERVE' 'Queued' $null $null $null
+$recoveryHb.checked_at_utc=$recoveryNow.AddHours(-1)
+Check-Recovery 'STALL_OBSERVE' 'Running' $recoveryHb $recoveryNow.AddHours(-2) $null
+Check-Recovery 'SUSTAINED_NO_PROGRESS' 'Running' $recoveryHb $recoveryNow.AddHours(-2) $recoveryNow.AddSeconds(-130)
+Check-Recovery 'SELF_RECOVERY' 'Running' $recoveryHb $recoveryNow.AddHours(-2) $recoveryNow.AddSeconds(-130) $true
+Check-Recovery 'SELF_RECOVERY' 'Running' $recoveryHb $recoveryNow.AddHours(-2) $recoveryNow.AddSeconds(-130) $false $true
+$recoveryHb.checked_at_utc=$recoveryNow
+$recoveryHb.last_ticker_at_utc=$recoveryNow.AddSeconds(-600)
+$recoveryHb.status='HEALTHY'
+Check-Recovery 'SUSTAINED_NO_PROGRESS' 'Running' $recoveryHb $recoveryNow.AddHours(-2) $recoveryNow.AddSeconds(-130) $false $false $true
+$attempt=$recoveryNow.AddSeconds(-90).AddMilliseconds(500)
+$started=$recoveryNow.AddSeconds(-90)
+if(-not (Test-GenericRecoveryCompletion $recoveryHb $started $attempt $true)){throw 'Late completion was not verified'}
+if(Test-GenericRecoveryCompletion $recoveryHb ($started.AddMinutes(-60)) $attempt $true){throw 'Old process incorrectly verified'}
+$recoveryHb.checked_at_utc=$recoveryNow.AddSeconds(-100)
+if(Test-GenericRecoveryCompletion $recoveryHb $started $attempt $true){throw 'Old heartbeat incorrectly verified'}
+Write-Output 'GENERIC_RECOVERY_PROGRESS_AND_LATE_VERIFICATION_13_CASES_PASS'
 $fn=@($ast.FindAll({
   param($a)
   $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
@@ -1804,7 +1836,7 @@ $ackFn=@($pr326Ast.FindAll({
 },$true))
 if($ackFn.Count -ne 1){throw 'PR326_ACK_RECEIPT_FUNCTION_NOT_UNIQUE'}
 . ([Scriptblock]::Create($ackFn[0].Extent.Text))
-$requested=[datetime]'2026-10-16T00:07:25.066Z'
+$requested=([datetimeoffset]'2026-10-16T00:07:25.066Z').UtcDateTime
 $prior=[pscustomobject]@{LastRunTime=[datetime]'2026-10-16T00:07:25Z';LastTaskResult=267009}
 $finished=[pscustomobject]@{LastRunTime=[datetime]'2026-10-16T00:07:25Z';LastTaskResult=0}
 $previousReport=[pscustomobject]@{checked_at_utc='2026-10-16T00:06:27Z'}
@@ -1860,9 +1892,9 @@ $succFn=@($ast.FindAll({
 },$true))
 if($succFn.Count -ne 1){throw 'Exactly one future V3 successor observation policy required'}
 . ([Scriptblock]::Create($succFn[0].Extent.Text))
-$supervisorText=Get-Content -LiteralPath $path -Raw
+$supervisorText=(Get-Content -LiteralPath $path -Raw) -replace "`r`n","`n"
 $specBegin=$supervisorText.IndexOf('$specs = @(')
-$specEnd=$supervisorText.IndexOf(')' + [Environment]::NewLine + [Environment]::NewLine + '# During an exact technical PAPER cutover',$specBegin)
+$specEnd=$supervisorText.IndexOf(')' + "`n`n" + '# During an exact technical PAPER cutover',$specBegin)
 if($specBegin -lt 0 -or $specEnd -lt 0 -or
    $supervisorText.Substring($specBegin,$specEnd-$specBegin).Contains('CryptoMiniPC-V3PaperSingleWriter')){
  throw 'V3 successor MUST NOT enter auto-restarting Supervisor specs'
@@ -1871,8 +1903,8 @@ if($specBegin -lt 0 -or $specEnd -lt 0 -or
 # verification, so the final supervisor timestamp cannot hide an old peek.
 $sampleAt=$supervisorText.IndexOf('$v3SuccessorObservation=Get-V3PaperSuccessorReadOnlyObservation')
 $reportAt=$supervisorText.IndexOf('$report = [pscustomobject]@{')
-$waitAt=$supervisorText.IndexOf('Start-Sleep -Seconds $PostRestartVerifySeconds')
-if($sampleAt -lt 0 -or $reportAt -lt 0 -or $waitAt -lt 0 -or $sampleAt -le $waitAt -or $sampleAt -ge $reportAt){
+$verifyAt=$supervisorText.IndexOf('$allHealthy = $true')
+if($sampleAt -lt 0 -or $reportAt -lt 0 -or $verifyAt -lt 0 -or $sampleAt -le $verifyAt -or $sampleAt -ge $reportAt -or $supervisorText.Contains('Start-Sleep -Seconds $PostRestartVerifySeconds')){
  throw 'V3_SUPERVISOR_SUCCESSOR_SAMPLE_NOT_AT_PUBLICATION'
 }
 $nowV3=[datetime]'2026-10-17T14:10:00Z'

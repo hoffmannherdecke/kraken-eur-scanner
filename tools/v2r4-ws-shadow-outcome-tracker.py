@@ -19,10 +19,14 @@ import hashlib
 import json
 import math
 import os
+import re
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from market_data.runtime import atomic_json, publish_local_status, retry_windows_file_access
 
 SCHEMA = 1
 HORIZONS = (
@@ -56,24 +60,17 @@ def parse_utc(value: Any) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
-def atomic_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", "utf-8")
-    tmp.replace(path)
-
-
 def append_jsonl(path: Path, payload: dict[str, Any], max_bytes: int = 20 * 1024 * 1024) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and path.stat().st_size >= max_bytes:
         stamp = utcnow().strftime("%Y%m%d-%H%M%S")
         path.replace(path.with_name(f"{path.stem}-{stamp}{path.suffix}"))
-    with path.open("a", encoding="utf-8") as fh:
+    with retry_windows_file_access(lambda: path.open("a", encoding="utf-8")) as fh:
         fh.write(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
 
 
 def load_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text("utf-8"))
+    return json.loads(retry_windows_file_access(lambda: path.read_text("utf-8")))
 
 
 def event_id(event: dict[str, Any]) -> str:
@@ -96,8 +93,8 @@ def load_state(path: Path, now: datetime) -> dict[str, Any]:
     if path.exists():
         try:
             state = load_json(path)
-            if int(state.get("schema_version", 0)) == SCHEMA:
-                state.setdefault("active", {})
+            if (int(state.get("schema_version", 0)) == SCHEMA
+                    and isinstance(state.get("active"), dict) and state.get("tracker_started_at_utc")):
                 state.setdefault("ignored_ids", [])
                 state.setdefault("counters", {})
                 for k in (
@@ -112,7 +109,8 @@ def load_state(path: Path, now: datetime) -> dict[str, Any]:
                     state["counters"].setdefault(k, 0)
                 return state
         except Exception:
-            pass
+            raise
+        raise ValueError("invalid existing outcome state; not reset")
     return {
         "schema_version": SCHEMA,
         "tracker_started_at_utc": iso(now),
@@ -322,9 +320,44 @@ def sample_active(
         state["active"].pop(eid, None)
 
 
+def committed_optional_drain(root: Path) -> str | None:
+    """V3 consumes discovery events, not this optional prospective outcome stream.
+
+    Keep the existing tracked cohort to its normal terminal outcomes. No new
+    optional enrollment or historical result fabrication after committed V3.
+    """
+    try:
+        marker = load_json(root / "State/v3-experimental-paper-old-intake-fence.json")
+    except (OSError, ValueError):
+        return None
+    if not isinstance(marker, dict) or not isinstance(marker.get("task_names"), list):
+        return None
+    series = marker.get("proposed_successor_series_id", "")
+    if (marker.get("kind") == "V3_EXPERIMENTAL_OLD_INTAKE_FENCE_V1"
+            and marker.get("phase") == "CLOUD_COMMITTED"
+            and marker.get("predecessor_series_id") == "PAPER-V2R4-20261009T110135Z"
+            and re.fullmatch(r"PAPER-V3-[0-9]{8}T[0-9]{6}Z", str(series))
+            and marker.get("successor_task_name") == "CryptoMiniPC-V3PaperSingleWriter"
+            and re.fullmatch(r"[a-f0-9]{40}", str(marker.get("proposed_v3_repo_sha", "")))
+            and all(re.fullmatch(r"[a-f0-9]{64}", str(marker.get(k, "")))
+                    for k in ("proposed_v3_bundle_sha256", "proposed_v3_strategy_sha256"))
+            and marker.get("paper_only") is True
+            and marker.get("orders_enabled") is False
+            and marker.get("real_money_actions") is False
+            and marker.get("persistent_until_explicit_owner_release") is True
+            and all(isinstance(name, str) for name in marker["task_names"])
+            and sorted(marker["task_names"]) ==
+                ["CryptoMiniPC-V2R4PaperCandidates", "CryptoMiniPC-V2R4PaperWait"]):
+        return str(series)
+    return None
+
+
 def run_once(args: argparse.Namespace, state: dict[str, Any] | None = None,
              event_cache: dict[str, tuple[int, int, str]] | None = None) -> dict[str, Any]:
     now = utcnow()
+    drain_series = committed_optional_drain(args.trading_root)
+    if drain_series and state is None and not args.state.is_file():
+        raise ValueError("original tracked cohort state missing; cannot claim drained")
     state = state or load_state(args.state, now)
     args.outcome_dir.mkdir(parents=True, exist_ok=True)
 
@@ -344,22 +377,27 @@ def run_once(args: argparse.Namespace, state: dict[str, Any] | None = None,
                     3,
                 )
 
-    enroll_events(state, args.event_dir, args.outcome_dir, now, event_cache)
-
-    snapshot = load_json(args.snapshot)
-    if snapshot.get("kind") != "MINIPC_KRAKEN_EUR_TICKER_LATEST_V1":
-        raise RuntimeError("unexpected Kraken snapshot kind")
-
-    sample_active(state, snapshot, args.outcome_dir, args.outcome_ledger, now)
+    if not drain_series:
+        enroll_events(state, args.event_dir, args.outcome_dir, now, event_cache)
+    if state["active"]:
+        snapshot = load_json(args.snapshot)
+        if snapshot.get("kind") != "MINIPC_KRAKEN_EUR_TICKER_LATEST_V1":
+            raise RuntimeError("unexpected Kraken snapshot kind")
+        sample_active(state, snapshot, args.outcome_dir, args.outcome_ledger, now)
     state["updated_at_utc"] = iso(now)
     state["last_cycle_at_utc"] = iso(now)
     atomic_json(args.state, state)
 
+    sample_ages = [(now - parse_utc(item["last_sample_at_utc"])).total_seconds()
+                   for item in state["active"].values() if item.get("last_sample_at_utc")]
     heartbeat = {
         "schema_version": SCHEMA,
         "kind": "V2R4_WS_SHADOW_OUTCOME_HEARTBEAT_V1",
         "checked_at_utc": iso(now),
-        "status": "HEALTHY",
+        "status": "DRAINED_OPTIONAL" if drain_series and not state["active"] else "HEALTHY",
+        "drain_successor_series_id": drain_series,
+        "recent_active_samples": sum(0 <= age <= 240 for age in sample_ages),
+        "sampled_active_events": len(sample_ages),
         "tracker_started_at_utc": state["tracker_started_at_utc"],
         "active_events": len(state["active"]),
         "counters": state["counters"],
@@ -368,7 +406,8 @@ def run_once(args: argparse.Namespace, state: dict[str, Any] | None = None,
         "order_api": False,
         "evaluator_invoked": False,
     }
-    atomic_json(args.heartbeat, heartbeat)
+    saved = publish_local_status(args.heartbeat, heartbeat, heartbeat, writer=atomic_json)
+    args.optional_drained = saved and heartbeat["status"] == "DRAINED_OPTIONAL"
     print("V2R4_WS_SHADOW_OUTCOME " + json.dumps(heartbeat, sort_keys=True), flush=True)
     return state
 
@@ -405,24 +444,29 @@ def main() -> int:
     while True:
         try:
             state = run_once(args, state, event_cache)
-        except FileNotFoundError as exc:
+        except (OSError, ValueError) as exc:
+            # Reload only the last durable state; never replace it with an
+            # empty cohort after a sharing failure or malformed original.
+            state = None
             now = utcnow()
             heartbeat = {
                 "schema_version": SCHEMA,
                 "kind": "V2R4_WS_SHADOW_OUTCOME_HEARTBEAT_V1",
                 "checked_at_utc": iso(now),
-                "status": "WAITING_FOR_INPUT",
+                "status": "WAITING_FOR_INPUT" if isinstance(exc, FileNotFoundError) else "DEGRADED",
                 "detail": str(exc),
                 "strategy_action": "NONE_EVIDENCE_ONLY",
                 "real_money_actions": False,
                 "order_api": False,
                 "evaluator_invoked": False,
             }
-            atomic_json(args.heartbeat, heartbeat)
+            publish_local_status(args.heartbeat, heartbeat, heartbeat, writer=atomic_json)
             print("V2R4_WS_SHADOW_OUTCOME " + json.dumps(heartbeat, sort_keys=True), flush=True)
         if args.once:
             return 0
-        time.sleep(args.interval_seconds)
+        if getattr(args, "optional_drained", False):
+            return 0
+        time.sleep(max(args.interval_seconds, 30))
 
 
 if __name__ == "__main__":
