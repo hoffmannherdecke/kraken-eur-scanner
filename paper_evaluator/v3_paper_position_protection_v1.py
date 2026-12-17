@@ -29,6 +29,8 @@ from paper_evaluator.v3_experimental_paper_journal_v1 import (
 from paper_evaluator.v3_paper_cloud_receipt_sync_v1 import REVISION
 
 _LOCKED_SWEEP_CAPABILITY = object()
+# Process-local rotation only; never an authority, journal or additional task.
+_LAST_STRATEGY_FIRST = None
 TRADE_PHASES = {"PAPER_FILL", "PAPER_STAGE2", "PAPER_PARTIAL_EXIT", "PAPER_STOP_UPDATE", "PAPER_EXIT"}
 FINAL_HORIZONS = {"FOLLOWUP_6H", "FOLLOWUP_24H", "FOLLOWUP_72H"}
 ORIGINS = {"SCANNER_CAPTURE", "P1_CHILD_ENROLLMENT", "SOURCE_CATALYST"}
@@ -1213,14 +1215,8 @@ def _trade_receipt(p: dict, quote: dict, now: str, *, stage2_policy: dict | None
                               "position_cost_eur": cost})
 
 
-def strategic_protection(p, q, now, policy, assembled):
-    """Explicit candidate policy, no defaults; only complete recent witnessed bars.
-
-    This is not owner authorization. The native wrapper must not supply a
-    policy unless the exact release and economic evidence have been approved.
-    Hard stops are checked first, even with no policy or unavailable bars.
-    """
-    from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import require_prospective_assembled_path
+def _validated_strategic_policy(p, now, policy):
+    """Validate authorization/lineage before trying optional market evidence."""
     keys={"candidate_id","break_even_r","atr_period","momentum_period","momentum_band_atr",
           "atr_multiples","time_review_minutes","partial_r","partial_fraction","min_partial_eur"}
     f=p["fill"]; t=clock(now)
@@ -1241,6 +1237,19 @@ def strategic_protection(p, q, now, policy, assembled):
     _policy_lineage_step({"exit_policy_sha256":digest, **({"exit_policy_migration":migration} if migration is not None else {})},
                          current,p.get("last_transition_at",clock(f["known_at_utc"])),t)
     migration_data={"exit_policy_migration":migration} if migration is not None else {}
+    return policy, ap, mp, tr, br, band, pr, pf, minimum, multiples, digest, migration_data
+
+
+def strategic_protection(p, q, now, policy, assembled):
+    """Explicit candidate policy, no defaults; only complete recent witnessed bars.
+
+    This is not owner authorization. The native wrapper must not supply a
+    policy unless the exact release and economic evidence have been approved.
+    Hard stops are checked first, even with no policy or unavailable bars.
+    """
+    from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import require_prospective_assembled_path
+    f=p["fill"]; t=clock(now)
+    policy, ap, mp, tr, br, band, pr, pf, minimum, multiples, digest, migration_data = _validated_strategic_policy(p, now, policy)
     require_prospective_assembled_path(assembled=assembled,pair=f["pair"])
     if clock(assembled["captured_at_utc"])>t:
         raise ValueError("future path")
@@ -1590,7 +1599,10 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
     # additional optional buy. Never recycle unacknowledged sale proceeds.
     spendable = account(inv)["spendable_cash_eur"]
     new_receipts = 0
-    strategy_complete = execution_contract is None or clock(clock_now())>=clock(execution_contract["effective_from_utc"])
+    strategy_effective = execution_contract is None or clock(clock_now())>=clock(execution_contract["effective_from_utc"])
+    strategy_complete = strategy_effective
+    strategy_authority_ok = strategy_effective
+    optional_strategy_pending = set()
 
     def commit_trade(p, state, receipt):
         nonlocal new_receipts, spendable
@@ -1651,22 +1663,63 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
 
     # Second pass: optional risk-reducing partial sales, after all hard stop
     # attempts. Existing policy and individual ACK requirements still apply.
-    analysis_started = monotonic()
+    global _LAST_STRATEGY_FIRST
+    # Quote freshness, not a rigid shared analysis budget, determines the
+    # available window. Preserve room for the original maximum ticker read
+    # and its Kraken slot; optional work must not consume the admission window.
+    from paper_evaluator.evaluate import HTTP_JSON_TIMEOUT_SECONDS, KRAKEN_PUBLIC_SLOT_WAIT_SECONDS
+    margin = min((max_quote_age_seconds - (clock(clock_now())-q["observed_at"]).total_seconds()
+                  for _, _, q, _ in eligible), default=0.0)
+    analysis_deadline = monotonic() + max(0, margin - HTTP_JSON_TIMEOUT_SECONDS - KRAKEN_PUBLIC_SLOT_WAIT_SECONDS - 2)
     # Identical pair/minute windows in one sweep consume the same original
     # evidence. Reuse only an already authenticated, earlier observation;
     # never refresh its timestamp or reuse it between sweeps.
     assembled_paths = {}
-    for cid, p, q, state in eligible:
+    # Each sweep advances the first analysis in actual processing order.
+    # A slow analysis may use remaining safe slack, but cannot always be
+    # first (including multiple sweeps within the same wall-clock minute).
+    ids = [cid for cid, _, _, _ in eligible]
+    scope = (series_id, str(journal))
+    previous = _LAST_STRATEGY_FIRST
+    offset = ((ids.index(previous[1]) + 1) % len(ids)
+              if ids and previous and previous[0] == scope and previous[1] in ids else 0)
+    analysis_order = eligible[offset:] + eligible[:offset]
+    if analysis_order:
+        _LAST_STRATEGY_FIRST = (scope, analysis_order[0][0])
+    for cid, p, q, state in analysis_order:
         policy = (partial_policies or {}).get(cid)
         strategy = (exit_policies or {}).get(cid)
         if policy is None and strategy is None:
             continue
+        # Signature/lineage errors are not optional market-data gaps.
+        if strategy is not None:
+            try:
+                _validated_strategic_policy(p, clock_now(), strategy)
+            except Exception as exc:
+                strategy_authority_ok = strategy_complete = False
+                optional_strategy_pending.add(cid)
+                state.update(strategy_status="STRATEGIC_POLICY_INTEGRITY_HOLD", strategy_failure_class=type(exc).__name__)
+                continue
         try:
             decision_at = clock_now()
             if not fresh(q, decision_at):
                 raise ValueError("quote stale before optional partial")
             if strategy is not None:
-                if monotonic()-analysis_started>=10.0: raise ValueError("bounded optional analysis budget")
+                required = max(strategy["atr_period"], strategy["momentum_period"])+1
+                first = clock(p["fill"]["known_at_utc"])
+                first_minute = first.replace(second=0, microsecond=0)
+                if first_minute < first:
+                    first_minute += timedelta(minutes=1)
+                if clock(decision_at) < first_minute + timedelta(minutes=required):
+                    state["strategy_status"] = "STRATEGIC_WARMUP_PENDING"
+                    optional_strategy_pending.add(cid)
+                    strategy_complete = False
+                    continue
+                if monotonic() >= analysis_deadline:
+                    state["strategy_status"] = "STRATEGIC_ANALYSIS_DEFERRED_PROTECTION_WINDOW"
+                    optional_strategy_pending.add(cid)
+                    strategy_complete = False
+                    continue
                 from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import assemble
                 # Enforce the existing analysis time budget inside the full
                 # integrity-checked scan; never use incomplete evidence.
@@ -1678,21 +1731,21 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                     minute += timedelta(minutes=1)
                 key=(p["fill"]["pair"],minute)
                 if key not in assembled_paths:
-                    assembled_paths[key]=assemble(snapshots=capture_dir,pair=p["fill"]["pair"],entry_at_utc=minute.isoformat(),observed_at_utc=decision_at,max_live_capture_lag_minutes=CAPTURE_LAG_MINUTES,deadline=analysis_started+10.0,monotonic=monotonic)
+                    assembled_paths[key]=assemble(snapshots=capture_dir,pair=p["fill"]["pair"],entry_at_utc=minute.isoformat(),observed_at_utc=decision_at,max_live_capture_lag_minutes=CAPTURE_LAG_MINUTES,deadline=analysis_deadline,monotonic=monotonic)
                 path=assembled_paths[key]
                 decision_at=clock_now()
-                if monotonic()-analysis_started>=10.0 or not fresh(q,decision_at): raise ValueError("optional analysis budget or quote age exceeded")
+                if monotonic() >= analysis_deadline or not fresh(q,decision_at): raise ValueError("optional protection window or quote age exceeded")
                 result=strategic_protection(p,q,decision_at,strategy,path)
                 state["strategy_status"]=result["status"]
                 if "evidence" in result: state["market_phase_evidence"]=result["evidence"]
                 r=result.get("receipt")
                 if result["status"] not in ("HOLD","TIGHTEN","PARTIAL","EXIT"):
-                    spendable=None
+                    optional_strategy_pending.add(cid)
                     strategy_complete=False
             else:
                 r = _trade_receipt(p, q, decision_at, partial_policy=policy)
         except Exception as exc:
-            spendable = None
+            optional_strategy_pending.add(cid)
             strategy_complete=False
             # The old class alone cannot distinguish a genuine candle conflict
             # from the local analysis budget or a policy lineage error.
@@ -1701,6 +1754,8 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                 tb=tb.tb_next
             site=None if tb is None else {"file":Path(tb.tb_frame.f_code.co_filename).name,
                                          "function":tb.tb_frame.f_code.co_name,"line":tb.tb_lineno}
+            if strategy is None:
+                strategy_authority_ok = False
             state.update(strategy_status="STRATEGIC_EVIDENCE_UNKNOWN", strategy_failure_class=type(exc).__name__,
                          strategy_failure_site=site)
             continue
@@ -1721,7 +1776,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             state["status"] in {"HOLD_VALID", "STAGE2_LOCAL_ACK_PENDING"} and fresh(q, moment)
             for _, _, q, state in eligible) and len(eligible) == len(results))
 
-    stage2_allowed = strategy_complete and new_receipts == 0 and not inv["pending_trade_event_ids"] and protection_clear()
+    stage2_allowed = strategy_authority_ok and new_receipts == 0 and not inv["pending_trade_event_ids"] and protection_clear()
     for cid, p, q, state in eligible:
         if state["status"] != "HOLD_VALID" or state["stage2_status"] != "PENDING":
             continue
@@ -1729,7 +1784,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
         if requested is None:
             state["stage2_status"] = "PENDING_EXECUTION_POLICY_NOT_RELEASED"
             continue
-        if not stage2_allowed or not protection_clear():
+        if not stage2_allowed or cid in optional_strategy_pending or not protection_clear():
             state["stage2_status"] = "PENDING_PROTECTION_OR_ACK_PRIORITY"
             continue
         if (require_shared_paper_budget and live_budget() is None) or spendable is None or spendable < STAGE2_EUR*(1+FEE):
@@ -1748,7 +1803,10 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             state.update(status="POSITION_CHECK_UNKNOWN", failure_class=type(exc).__name__)
     # Reconstruct after any durable write to detect interrupted/contradictory
     # trade state rather than treating an exception as an acknowledged fill.
-    after = position_inventory(journal, series_id, ack_file)
+    # No effect and no uncertain write: reuse the original validated inventory.
+    # Otherwise re-fold, even if an interrupted write did not increment the count.
+    after = (position_inventory(journal, series_id, ack_file)
+             if new_receipts or any(r["status"] == "POSITION_CHECK_UNKNOWN" for r in results) else inv)
     complete = not inv["conflicts"] and not after["conflicts"] and all(
         r["status"] in {"HOLD_VALID", "CLOSED_LOCAL_ACK_PENDING", "STAGE2_LOCAL_ACK_PENDING", "PARTIAL_LOCAL_ACK_PENDING", "PROTECTION_LOCAL_ACK_PENDING"} for r in results)
     moment = clock(clock_now())
@@ -1757,7 +1815,12 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
         0 <= (moment - clock(r["last_valid_quote_at_utc"])).total_seconds() <= max_quote_age_seconds
         for r in results if r["remaining_qty"] > 0)
     research = {"status": "SKIPPED_PROTECTION_PRIORITY", "coverage_complete_not_proven": True}
-    research_deadline = monotonic() + capture_budget_seconds
+    # Do not spend the remaining protection freshness window on optional
+    # history. Retain the original capture cadence and public limiter.
+    quote_margin = min((max_quote_age_seconds - (moment - clock(r["last_valid_quote_at_utc"])).total_seconds()
+                        for r in results if r["remaining_qty"] > 0 and r["last_valid_quote_at_utc"] is not None),
+                       default=float("inf"))
+    research_deadline = monotonic() + min(capture_budget_seconds, max(0, quote_margin-20))
     observation_failures = 0
     if quote_observer is not None:
         for state in results:
@@ -1812,7 +1875,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             else:
                 research["optional_horizons"] = {"status": "DEFERRED_PROTECTION_PRIORITY",
                     "new_local_final_horizons": 0, "research_pending_candidates": len(after["research_pending"]),
-                    "horizons": research_horizon_backlog(after, clock_now())}
+                    "horizons": None}  # No redundant full journal scan after the budget expires.
         except Exception as exc:
             research["optional_horizons"] = {"status": "DEFERRED_" + type(exc).__name__.upper(),
                 "new_local_final_horizons": 0}
@@ -1822,15 +1885,26 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
         for r in results if r["remaining_qty"] > 0)
     # An unacknowledged terminal is NOT a reason to perform it again. The
     # original ACK mechanism will reconcile it; intake waits for trade ACKs.
-    trade_pending = sum(1 for rows in after["by"].values() for r in rows
-                        if r["phase"] in TRADE_PHASES and event_id(r) not in after["acked"])
+    trade_pending = len(after["pending_trade_event_ids"])
     accounting=account(after)
     cash=accounting["spendable_cash_eur"]
     budget_ready=not require_shared_paper_budget or (cash is not None and cash>=SCOUT_EUR*(1+FEE))
+    possible_cash = accounting["available_cash_eur"]
+    after_ack_ready = (complete and strategy_authority_ok and trade_pending > 0
+                       and accounting["complete"] is True
+                       and (not require_shared_paper_budget or
+                            (possible_cash is not None and possible_cash >= SCOUT_EUR*(1+FEE))))
+    intake_reason = ("POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD" if not complete else
+                     "POSITION_STRATEGY_AUTHORIZATION_HOLD" if not strategy_authority_ok else
+                     "POSITION_TRADE_ACK_PENDING" if trade_pending else
+                     "POSITION_BUDGET_UNVERIFIED" if require_shared_paper_budget and cash is None else
+                     "POSITION_CAPITAL_EXHAUSTED" if not budget_ready else None)
     return {"kind": "V3_NATIVE_POSITION_PROTECTION_CANDIDATE_V1", "series_id": series_id,
             "checked_at_utc": final.isoformat(), "positions": results,
             "position_checks_complete": complete, "strategy_checks_complete": strategy_complete,
-            "new_intake_allowed_before_recheck": complete and strategy_complete and trade_pending == 0 and budget_ready,
+            "new_intake_allowed_before_recheck": complete and strategy_authority_ok and trade_pending == 0 and budget_ready,
+            "new_intake_requires_ack_recheck": after_ack_ready, "intake_block_reason": intake_reason,
+            "strategy_optional_pending_count": len(optional_strategy_pending),
             "open_positions_after": len(after["positions"]), "conflicts": after["conflicts"],
             "pending_trade_acks": trade_pending, "new_receipts": new_receipts,
             "research": research, "accounting": accounting,

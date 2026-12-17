@@ -685,8 +685,42 @@ class LedgerLifecycle(unittest.TestCase):
         r=pos.run_position_sweep(series_id=SERIES,journal=self.j,capture_dir=self.c,ack_file=self.ack,clock_now=self.clock,
             ticker=self.ticker,capture=capture,authorize_candidate=lambda c:{"can_tick":True},_capability=pos._LOCKED_SWEEP_CAPABILITY,exit_policies=p)
         self.assertTrue(r["position_checks_complete"]); self.assertFalse(r["strategy_checks_complete"])
-        self.assertFalse(r["new_intake_allowed_before_recheck"]); self.assertEqual(calls,["ALGO/EUR"])
+        self.assertTrue(r["new_intake_allowed_before_recheck"]); self.assertEqual(calls,["ALGO/EUR"])
+        self.assertEqual(r["strategy_optional_pending_count"], 1)
         self.quotes["ALGOEUR"]={"bid":A[5]*.99,"ask":A[5]}; self.assertEqual(self.sweep(exit_policies=p)["open_positions_after"],0)
+
+    def test_optional_warmup_and_trade_ack_are_independent_intake_gates(self):
+        self.fill(A); self.ack_all()
+        opts=dict(exit_policies={A[0]:self.exit_policy(A)}, require_shared_paper_budget=True,
+                  shared_budget_projection=self.budget_projection(800))
+        r=self.sweep(**opts)
+        self.assertTrue(r["position_checks_complete"])
+        self.assertTrue(r["new_intake_allowed_before_recheck"])
+        self.assertFalse(r["strategy_checks_complete"])
+        self.quotes["ALGOEUR"]={"bid":A[5]*.99,"ask":A[5]}
+        r=self.sweep(**opts)
+        self.assertFalse(r["new_intake_allowed_before_recheck"])
+        self.assertTrue(r["new_intake_requires_ack_recheck"])
+        self.assertEqual(r["intake_block_reason"],"POSITION_TRADE_ACK_PENDING")
+        self.ack_all()
+        self.assertTrue(self.sweep(**opts)["new_intake_allowed_before_recheck"])
+        opts["shared_budget_projection"]=None
+        r=self.sweep(**opts)
+        self.assertFalse(r["new_intake_allowed_before_recheck"])
+        self.assertFalse(r["new_intake_requires_ack_recheck"])
+        self.assertEqual(r["intake_block_reason"],"POSITION_BUDGET_UNVERIFIED")
+
+    def test_trade_receipts_precede_research_backlog_in_locked_ack(self):
+        self.fill(A)
+        # Existing ACK protocol is still bounded to 30 and content-hash checked.
+        for i in range(40):
+            self.emit(A,"FOLLOWUP_6H","PENDING",f"FIXTURE_{i}",{})
+        envelopes=sync.batch(self.j,SERIES,set(),limit=3,prioritize_trade=True)
+        self.assertEqual(len(envelopes),3)
+        self.assertEqual(json.loads(envelopes[0]["canonical_json"])["phase"],"PAPER_FILL")
+        self.assertEqual(envelopes,sync.batch(self.j,SERIES,set(),limit=3,prioritize_trade=True))
+        self.assertTrue(all(hashlib.sha256(r["canonical_json"].encode()).hexdigest()==r["sha256"]
+                            for r in envelopes))
 
     def test_equal_pair_windows_reuse_authenticated_bars_within_sweep(self):
         from unittest.mock import patch
@@ -711,6 +745,35 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertTrue(r["strategy_checks_complete"])
         self.assertEqual([row["strategy_status"] for row in r["positions"]],["TIGHTEN","TIGHTEN"])
 
+    def test_optional_analysis_uses_freshness_slack_and_rotates_each_sweep(self):
+        from unittest.mock import patch
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capture
+        self.fill(A); self.fill(B); self.ack_all()
+        self.quotes["ALGOEUR"]={"bid":A[4],"ask":A[4]*1.001}
+        self.quotes["NIGHTEUR"]={"bid":B[4],"ask":B[4]*1.001}
+        policies={A[0]:self.exit_policy(A),B[0]:self.exit_policy(B)}
+        elapsed=[0.0]; calls=[]; duration=[12.0]
+        def assemble(**kw):
+            calls.append(kw["pair"]); elapsed[0]+=duration[0]
+            return {}
+        with patch.object(capture,"assemble",side_effect=assemble), \
+             patch.object(pos,"strategic_protection",return_value={"status":"HOLD"}):
+            result=self.sweep(exit_policies=policies,monotonic=lambda:elapsed[0])
+            self.assertTrue(result["position_checks_complete"])
+            self.assertTrue(result["strategy_checks_complete"])
+            self.assertEqual(len(calls),2)  # two 12s analyses, no fixed shared 10s cap
+            duration[0]=30.0
+            first=[]
+            for _ in range(2):
+                calls.clear(); elapsed[0]=0.0
+                result=self.sweep(exit_policies=policies,monotonic=lambda:elapsed[0])
+                self.assertTrue(result["position_checks_complete"])
+                self.assertTrue(result["new_intake_allowed_before_recheck"])
+                self.assertFalse(result["strategy_checks_complete"])
+                self.assertEqual(len(calls),1)
+                first.append(calls[0])
+            self.assertEqual(set(first),{A[1],B[1]})
+
     def test_duration_is_not_a_standalone_exit(self):
         self.fill(A); self.ack_all(); p={A[0]:self.exit_policy(A)}
         self.witnessed_fixture(A,[A[4]*k for k in (1.008,1.007,1.006,1.005)])
@@ -732,7 +795,10 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertEqual(r["new_receipts"],0); self.assertEqual(r["positions"][0]["stage2_status"],"CANCELLED_AFTER_PROTECTION")
         original=pos.position_inventory(self.j,SERIES,self.ack)["positions"][A[0]]["stop"]
         altered={A[0]:{**p[A[0]],"break_even_r":2}}
-        self.assertFalse(self.sweep(exit_policies=altered)["strategy_checks_complete"])
+        held=self.sweep(exit_policies=altered)
+        self.assertFalse(held["strategy_checks_complete"])
+        self.assertFalse(held["new_intake_allowed_before_recheck"])
+        self.assertEqual(held["intake_block_reason"],"POSITION_STRATEGY_AUTHORIZATION_HOLD")
         self.assertEqual(pos.position_inventory(self.j,SERIES,self.ack)["positions"][A[0]]["stop"],original)
 
     def test_explicit_contract_budget_and_cutover_existing_positions(self):

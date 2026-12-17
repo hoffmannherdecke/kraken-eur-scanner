@@ -234,6 +234,83 @@ class RepeatedPaperTests(unittest.TestCase):
         self.assertEqual(json.loads(self.heartbeat.read_text())["status"], "HOLD")
         self.assertFalse(list(self.state.glob("v3-paper-readback-timeout-*.attempted")))
 
+    def test_ack_backlog_and_controlled_stop_drain_without_idle_sleep(self):
+        import os
+        self.spec["kind"]=native.UNBOUNDED_SPEC
+        self.lease.update(scope=native.UNBOUNDED_SCOPE,runtime_spec=self.spec.copy(),expires_at_utc=None)
+        pending=[61]; batches=[]; pauses=[]
+        stop=self.state/f"v3-paper-routine-stop-{os.getpid()}.json"
+        def inventory(*args):
+            return dict(seen=set(),positions={},conflicts={},acked_without_local=[],
+                pending_trade_event_ids=[],pending_event_ids=list(range(pending[0])),
+                research_pending=set(),original_history_available=True)
+        def observe(**kwargs):
+            return {"kind":"V3_PAPER_RUNTIME_BOOTSTRAP_V1" if kwargs.get("bootstrap") else "live",
+                    "runtime_lease":self.lease}
+        def dispatch(**kwargs):
+            kwargs["originalhost_release_readback"]()
+            self.phases.append(kwargs["phase"])
+            if kwargs.get("position_sweep"):
+                if len(batches)==1:
+                    stop.write_text(json.dumps(dict(kind="V3_PAPER_ROUTINE_STOP_REQUEST_V1",
+                        pid=os.getpid(),series_id=self.spec["series_id"],release_commit=self.spec["repo_sha"],
+                        runtime_approval_sha256=self.lease["approval_sha256"],requested_at_utc=self.now.isoformat())))
+                return dict(position_checks_complete=True,new_intake_allowed_before_recheck=True,positions=[])
+            count=min(pending[0],30); pending[0]-=count; batches.append(count)
+            return dict(status="V3_RECEIPTS_CLOUD_ACK_VERIFIED" if count else "NO_UNSYNCED_V3_RECEIPTS",count=count)
+        with patch.object(native,"ORIGINALHOST_TRADING_ROOT",str(self.root)), \
+             patch.object(native,"_originalhost_wall_clock_utc",side_effect=lambda:self.now), \
+             patch.object(native,"authenticated_originalhost_release_provider",side_effect=observe), \
+             patch.object(native,"position_inventory",side_effect=inventory), \
+             patch.object(native,"dispatch_from_original_windows_one_shot",side_effect=dispatch), \
+             patch.object(native,"prepare_next_scanner_input",return_value=None), \
+             patch.object(native.time,"sleep",side_effect=lambda seconds:pauses.append(seconds)):
+            native._run_repeated_paper(args=None,spec=self.spec,
+                params=dict(journal=self.journal,capture_dir=self.capture_dir,
+                    model_reservations=self.model_reservations,ack_file=self.ack_file),
+                packet=dict(primary_decision_route=native.FREE_RULE_ROUTE,
+                    bounded_research_scope=dict(max_observation_days=None,max_candidates=None)),token="offline")
+        self.assertEqual(batches,[30,30,1])
+        self.assertEqual(pauses,[])
+        self.assertEqual(self.phases,["FOLLOWUP_6H24H72H","CLOUD_RECEIPT_ACK"]*3)
+        self.assertEqual(json.loads(self.heartbeat.read_text())["status"],"STOPPED_BY_OPERATOR")
+        self.assertFalse(stop.exists())
+
+    def test_idle_wait_not_delaying_current_writer_stop(self):
+        import os
+        self.spec["kind"]=native.UNBOUNDED_SPEC
+        self.lease.update(scope=native.UNBOUNDED_SCOPE,runtime_spec=self.spec.copy(),expires_at_utc=None)
+        stop=self.state/f"v3-paper-routine-stop-{os.getpid()}.json"
+        pauses=[]
+        def observe(**kwargs):
+            return {"kind":"V3_PAPER_RUNTIME_BOOTSTRAP_V1" if kwargs.get("bootstrap") else "live",
+                    "runtime_lease":self.lease}
+        def dispatch(**kwargs):
+            kwargs["originalhost_release_readback"]()
+            if kwargs.get("position_sweep"):
+                return dict(position_checks_complete=True,new_intake_allowed_before_recheck=True,positions=[])
+            return dict(status="NO_UNSYNCED_V3_RECEIPTS",count=0)
+        def sleep(seconds):
+            pauses.append(seconds); self.now+=timedelta(seconds=seconds)
+            stop.write_text(json.dumps(dict(kind="V3_PAPER_ROUTINE_STOP_REQUEST_V1",pid=os.getpid(),
+                series_id=self.spec["series_id"],release_commit=self.spec["repo_sha"],
+                runtime_approval_sha256=self.lease["approval_sha256"],requested_at_utc=self.now.isoformat())))
+        with patch.object(native,"ORIGINALHOST_TRADING_ROOT",str(self.root)), \
+             patch.object(native,"_originalhost_wall_clock_utc",side_effect=lambda:self.now), \
+             patch.object(native,"authenticated_originalhost_release_provider",side_effect=observe), \
+             patch.object(native,"dispatch_from_original_windows_one_shot",side_effect=dispatch), \
+             patch.object(native,"prepare_next_scanner_input",return_value=None), \
+             patch.object(native.time,"sleep",side_effect=sleep):
+            native._run_repeated_paper(args=None,spec=self.spec,
+                params=dict(journal=self.journal,capture_dir=self.capture_dir,
+                    model_reservations=self.model_reservations,ack_file=self.ack_file),
+                packet=dict(primary_decision_route=native.FREE_RULE_ROUTE,
+                    bounded_research_scope=dict(max_observation_days=None,max_candidates=None)),token="offline")
+        self.assertEqual(len(pauses),1)
+        self.assertLessEqual(pauses[0],1.0)
+        self.assertEqual(json.loads(self.heartbeat.read_text())["status"],"STOPPED_BY_OPERATOR")
+        self.assertFalse(stop.exists())
+
     def test_multiple_cycles_expiry_and_restart_use_one_owner(self):
         def observe(**kwargs):
             if not kwargs["bootstrap"]:
@@ -528,6 +605,100 @@ class OriginalScannerTests(unittest.TestCase):
                 self.assertNotIn(old,reads)
                 self.assertEqual(reads, [max(events)])
                 self.assertEqual(candidate["event_time_utc"], events[max(events)]["observed_at_utc"])
+                public.assert_called_once()
+
+
+    def test_scanner_progress_checkpoint_resumes_large_directory_without_restarting(self):
+        from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
+        now = datetime(2026, 12, 17, 8, 39, tzinfo=timezone.utc)
+        event = dict(kind="V2R4_WS_SHADOW_DISCOVERY", schema_version=1,
+            pair="SCOR/EUR", shadow_only=True, paper_only=True, real_money_actions_enabled=False,
+            fresh_recheck_invoked=False, next_action="SHADOW_OBSERVE_ONLY",
+            observed_at_utc=now.isoformat(), source_pair_received_at_utc=now.isoformat(),
+            source_snapshot_written_at_utc=now.isoformat(), last_eur=1.0, returns={}, reasons=[])
+        class Deferred(Exception):
+            pass
+        progress, scanned, reads = {}, [0], []
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            for i in range(310):
+                (source/f"20261201T080000.{i:06d}Z-SCOR-EUR.json").touch()
+            fresh = source/(now.strftime("%Y%m%dT%H%M%S.%fZ")+"-SCOR-EUR.json")
+            fresh.touch()
+            def checkpoint():
+                scanned[0] += 1
+                if scanned[0] % 30 == 0:
+                    raise Deferred()
+            def read(path):
+                reads.append(path)
+                self.assertEqual(path, fresh)
+                return event
+            args = dict(source=source, series_id="PAPER-V3-20261124T140152Z",
+                        series_started=now-timedelta(hours=1), seen=set(), attempted=set(),
+                        clock=lambda:now, read_json=read, scan_progress=progress,
+                        before_work=checkpoint)
+            pairs={"result":{"SCOREUR":{"status":"online","wsname":"SCOR/EUR","quote":"EUR","altname":"SCOREUR"}}}
+            try:
+                with patch.object(scanner,"http_json",return_value=pairs), \
+                     patch.object(scanner,"fetch_public_entry_evidence",return_value={}), \
+                     patch.object(scanner,"kraken_ticker",return_value={"ask":1.0}), \
+                     patch.object(scanner,"verified_spot_metadata",return_value={}), \
+                     patch.object(scanner,"plan_writer_preflight",side_effect=lambda **kw:{
+                         "selected_candidates":kw["scanner_events"],
+                         "review_preflights":[{"eligible_for_full_model_review":True}]}):
+                    result = None
+                    deferred = 0
+                    for _ in range(15):
+                        try:
+                            result = scanner.prepare_next_scanner_input(**args)
+                        except Deferred:
+                            deferred += 1
+                            continue
+                        if result is not None:
+                            break
+                    self.assertIsNotNone(result)
+                    self.assertGreater(deferred,0)
+                    self.assertEqual(set(reads),{fresh})
+                    self.assertEqual(len(args["attempted"]),1)
+            finally:
+                if progress.get("entries") is not None:
+                    progress["entries"].close()
+
+    def test_scanner_candidate_failure_continues_to_next_original(self):
+        from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
+        now = datetime(2026, 12, 17, 8, 39, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp); events={}; errors=[]; attempted=set()
+            for pair, seconds in (("FAIL/EUR",1),("GOOD/EUR",2)):
+                stamp=now-timedelta(seconds=seconds)
+                event=dict(kind="V2R4_WS_SHADOW_DISCOVERY",schema_version=1,pair=pair,
+                    shadow_only=True,paper_only=True,real_money_actions_enabled=False,
+                    fresh_recheck_invoked=False,next_action="SHADOW_OBSERVE_ONLY",
+                    observed_at_utc=stamp.isoformat(),source_pair_received_at_utc=stamp.isoformat(),
+                    source_snapshot_written_at_utc=stamp.isoformat(),last_eur=1.0,returns={},reasons=[])
+                path=source/(stamp.strftime("%Y%m%dT%H%M%S.%fZ")+"-"+pair.replace("/","-")+".json")
+                path.touch(); events[path]=event
+            pairs={"result":{p+"EUR":{"status":"online","wsname":p+"/EUR","quote":"EUR","altname":p+"EUR"}
+                             for p in ("FAIL","GOOD")}}
+            def ticker(alias):
+                if alias=="FAILEUR":
+                    raise OSError("isolated candidate transport failure")
+                return {"ask":1.0}
+            with patch.object(scanner,"http_json",return_value=pairs) as public, \
+                 patch.object(scanner,"fetch_public_entry_evidence",return_value={}), \
+                 patch.object(scanner,"kraken_ticker",side_effect=ticker), \
+                 patch.object(scanner,"verified_spot_metadata",return_value={}), \
+                 patch.object(scanner,"plan_writer_preflight",side_effect=lambda **kw:{
+                     "selected_candidates":kw["scanner_events"],
+                     "review_preflights":[{"eligible_for_full_model_review":True}]}):
+                result,_=scanner.prepare_next_scanner_input(source=source,
+                    series_id="PAPER-V3-20261124T140152Z",series_started=now-timedelta(hours=1),
+                    seen=set(),attempted=attempted,clock=lambda:now,read_json=events.__getitem__,
+                    on_candidate_error=lambda cid,exc: errors.append((cid,type(exc))))
+                self.assertEqual(result["pair"],"GOOD/EUR")
+                self.assertEqual(len(attempted),2)
+                self.assertEqual(len(errors),1)
+                self.assertEqual(errors[0][1],OSError)
                 public.assert_called_once()
 
 

@@ -76,83 +76,146 @@ def original_candidate(event: dict, *, observed: datetime, series_started: datet
 def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: datetime,
                                seen: set[str], attempted: set[str], clock, read_json,
                                before_public_read=lambda seconds: None,
-                               asset_pairs_cache=None):
-    """Prepare one original per call; caller can consume several within a safe cycle."""
+                               asset_pairs_cache=None, scan_progress=None,
+                               before_work=lambda: None,
+                               on_candidate_error=lambda cid, exc: None):
+    """Prepare one original, retaining a bounded directory page across safe cycles.
+
+    The caller's progress checkpoint covers even empty-position directory walks,
+    local reads and public requests. The iterator is read-only and process-local.
+    """
     if asset_pairs_cache is None:
         asset_pairs_cache = {}
+    if scan_progress is None:
+        scan_progress = {}
     if (not source.is_dir() or any(p.is_symlink() or getattr(p, "is_junction", lambda: False)()
                                   for p in (source, *source.parents))):
         raise ValueError("original Scanner event directory missing or linked")
     observed = clock().astimezone(timezone.utc)
-    # Filename timestamps are fixed-width UTC. Filter historical names
-    # lexically before any regex, datetime parsing or Path allocation. Do
-    # not let the first 100 already-seen records hide newer fresh originals.
     earliest = (observed - timedelta(seconds=600)).strftime("%Y%m%dT%H%M%S.%fZ")
     latest = observed.strftime("%Y%m%dT%H%M%S.%fZ")
-    # Signals have a short useful lifetime. Do not spend the only intake
-    # slot on the oldest surviving input while fresher signals expire.
-    with os.scandir(source) as entries:
-        fresh = sorted((entry.name for entry in entries
-                        if earliest <= entry.name[:23] <= latest
-                        and re.fullmatch(r"\d{8}T\d{6}\.\d{6}Z-[A-Z0-9]+-EUR\.json", entry.name)),
-                       reverse=True)
-    for name in fresh:
+    # Read pages, not an uninterruptible full-directory sort. Within each
+    # page prefer newest originals; a suspended walk resumes at its exact
+    # cursor, including the candidate interrupted by a protection checkpoint.
+    pending = scan_progress.setdefault("pending", [])
+    if "entries" not in scan_progress and not scan_progress.get("exhausted"):
+        scan_progress["entries"] = os.scandir(source)
+    guard_error = None
+
+    def checkpoint(fn, *args):
+        nonlocal guard_error
+        if guard_error is not None:
+            raise guard_error
+        try:
+            return fn(*args)
+        except Exception as exc:
+            guard_error = exc
+            raise
+
+    def checked_clock():
+        return checkpoint(clock)
+
+    while True:
+        if not pending and not scan_progress.get("exhausted"):
+            try:
+                # Small implementation page, not a limit on candidates per
+                # cycle. Bound the sort/memory, and check progress per entry.
+                for _ in range(256):
+                    checkpoint(before_work)
+                    entry = next(scan_progress["entries"], None)
+                    if entry is None:
+                        scan_progress.pop("entries").close()
+                        scan_progress["exhausted"] = True
+                        break
+                    name = entry.name
+                    if (earliest <= name[:23] <= latest
+                            and re.fullmatch(r"\d{8}T\d{6}\.\d{6}Z-[A-Z0-9]+-EUR\.json", name)):
+                        pending.append(name)
+            finally:
+                pending.sort()
+        if not pending:
+            if scan_progress.get("exhausted"):
+                scan_progress.clear()
+                return None
+            continue
+        checkpoint(before_work)
+        name = pending[-1]
         path = source / name
         try:
             event = read_json(path)
-            candidate = original_candidate(event, observed=clock(), series_started=series_started)
-        except Exception:
-            # One unreadable original cannot suppress later valid candidates.
-            # Nothing from this candidate is admitted or marked as seen.
+        except Exception as exc:
+            on_candidate_error(None, exc)
+            pending.pop()
             continue
-        if candidate is None or (candidate["candidate_id"] in seen or candidate["candidate_id"] in attempted):
+        moment = checked_clock()
+        try:
+            candidate = original_candidate(event, observed=moment, series_started=series_started)
+        except Exception as exc:
+            on_candidate_error(None, exc)
+            pending.pop()
             continue
-        attempted.add(candidate["candidate_id"])
-        pair = candidate["pair"]
-        moment = clock()
+        if candidate is None or candidate["candidate_id"] in seen or candidate["candidate_id"] in attempted:
+            pending.pop()
+            continue
+        cid, pair = candidate["candidate_id"], candidate["pair"]
+        # AssetPairs is shared source authority, not a candidate-only error.
+        # Keep the original cursor on a failed shared read for safe recheck.
+        moment = checked_clock()
         cached_at = asset_pairs_cache.get("observed")
         if cached_at is None or not 0 <= (moment-cached_at).total_seconds() <= 60:
             asset_pairs_cache.clear()
-            before_public_read(PUBLIC_READ_RESERVE_SECONDS)
+            checkpoint(before_public_read, PUBLIC_READ_RESERVE_SECONDS)
             asset_pairs = http_json("https://api.kraken.com/0/public/AssetPairs", timeout=PUBLIC_READ_TIMEOUT_SECONDS)
             if asset_pairs.get("error") or not isinstance(asset_pairs.get("result"), dict):
-                return None
-            asset_pairs_cache.update(observed=clock(), rows=asset_pairs["result"],
+                raise ValueError("original Kraken AssetPairs unavailable")
+            asset_pairs_cache.update(observed=checked_clock(), rows=asset_pairs["result"],
                                      universe=online_eur_universe(asset_pairs["result"]))
-        matches = [row for row in asset_pairs_cache["universe"] if row["symbol"] == pair]
-        if len(matches) != 1:
-            return None
-        alt = matches[0]["altname"]
-        if not re.fullmatch(r"[A-Za-z0-9]{2,24}", alt):
-            raise ValueError("invalid original Kraken alias")
-        candidate["altname"] = alt
-        candidate["scanner_candidate"]["altname"] = alt
-        def load_ohlc(symbol, interval):
-            before_public_read(PUBLIC_READ_RESERVE_SECONDS)
-            return http_json("https://api.kraken.com/0/public/OHLC?" + urlencode({
-                "pair": symbol, "interval": interval}), timeout=PUBLIC_READ_TIMEOUT_SECONDS)
+        try:
+            matches = [row for row in asset_pairs_cache["universe"] if row["symbol"] == pair]
+            if len(matches) != 1:
+                pending.pop(); attempted.add(cid)
+                continue
+            alt = matches[0]["altname"]
+            if not isinstance(alt, str) or not re.fullmatch(r"[A-Za-z0-9]{2,24}", alt):
+                pending.pop(); attempted.add(cid)
+                continue
+            candidate["altname"] = alt
+            candidate["scanner_candidate"]["altname"] = alt
 
-        evidence = fetch_public_entry_evidence(alt, pair, clock=clock, loader=load_ohlc)
-        clock()
-        before_public_read(HTTP_JSON_TIMEOUT_SECONDS + KRAKEN_PUBLIC_SLOT_WAIT_SECONDS)
-        ticker = dict(kraken_ticker(alt), pair=pair, observed_at_utc=clock().isoformat())
-        # Exact alias/row, same real observation, current ask. The separate
-        # P4 decision continues to obtain its own live market input.
-        rows = asset_pairs_cache["rows"]
-        matching_raw = {key: row for key, row in rows.items()
-                        if isinstance(row, dict) and (row.get("altname") or key) == alt}
-        metadata = dict(verified_spot_metadata(alt, pair, ticker,
-            asset_pairs={"result": matching_raw}, observed_at_utc=asset_pairs_cache["observed"].isoformat()), altname=alt)
-        snapshot = {"entry_evidence": evidence, "ticker": ticker, "pair_metadata": metadata}
-        preflight = plan_writer_preflight(
-            scanner_events=[candidate], owner_event_packets=[], h10_context=None,
-            h11_market_capture=None, h5_macro_calendar=None,
-            authenticated_owner_ids={name: [] for name in STREAMS}, journal_receipts=[],
-            known_pairs={pair: metadata}, market_observations={pair: snapshot},
-            series_id=series_id, decision_at_utc=clock().isoformat(), max_reviews=1)
-        reviews = preflight["review_preflights"]
-        if (len(reviews) == 1 and reviews[0]["eligible_for_full_model_review"]
-                and preflight["selected_candidates"] == [candidate]):
-            return candidate, preflight
-        return None
-    return None
+            def load_ohlc(symbol, interval):
+                checkpoint(before_public_read, PUBLIC_READ_RESERVE_SECONDS)
+                return http_json("https://api.kraken.com/0/public/OHLC?" + urlencode({
+                    "pair": symbol, "interval": interval}), timeout=PUBLIC_READ_TIMEOUT_SECONDS)
+
+            evidence = fetch_public_entry_evidence(alt, pair, clock=checked_clock, loader=load_ohlc)
+            if guard_error is not None:
+                raise guard_error
+            checkpoint(before_public_read, HTTP_JSON_TIMEOUT_SECONDS + KRAKEN_PUBLIC_SLOT_WAIT_SECONDS)
+            ticker = dict(kraken_ticker(alt), pair=pair, observed_at_utc=checked_clock().isoformat())
+            checkpoint(before_work)
+            rows = asset_pairs_cache["rows"]
+            matching_raw = {key: row for key, row in rows.items()
+                            if isinstance(row, dict) and (row.get("altname") or key) == alt}
+            metadata = dict(verified_spot_metadata(alt, pair, ticker,
+                asset_pairs={"result": matching_raw}, observed_at_utc=asset_pairs_cache["observed"].isoformat()), altname=alt)
+            snapshot = {"entry_evidence": evidence, "ticker": ticker, "pair_metadata": metadata}
+            preflight = plan_writer_preflight(
+                scanner_events=[candidate], owner_event_packets=[], h10_context=None,
+                h11_market_capture=None, h5_macro_calendar=None,
+                authenticated_owner_ids={name: [] for name in STREAMS}, journal_receipts=[],
+                known_pairs={pair: metadata}, market_observations={pair: snapshot},
+                series_id=series_id, decision_at_utc=checked_clock().isoformat(), max_reviews=1)
+            reviews = preflight["review_preflights"]
+            if (len(reviews) == 1 and reviews[0]["eligible_for_full_model_review"]
+                    and preflight["selected_candidates"] == [candidate]):
+                checkpoint(before_work)
+                pending.pop(); attempted.add(cid)
+                return candidate, preflight
+        except Exception as exc:
+            if guard_error is not None:
+                # A guard/STOP/lease interruption is never a candidate error.
+                # Preserve this original for the next authorized window.
+                raise guard_error
+            on_candidate_error(cid, exc)
+        pending.pop()
+        attempted.add(cid)

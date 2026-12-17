@@ -1225,7 +1225,8 @@ class R7ScannerNoEntryContinuity(unittest.TestCase):
                        "actual scanner continuity branch", "exec")
         env = dict(env, scan=scan, candidate=candidate, series_id=sid,
                    cid=candidate["candidate_id"], params={"journal":journal},
-                   scanner_ready=True, pending={"existing-position"})
+                   scanner_ready=True, pending={"existing-position"},
+                   unbounded=True, note_maintenance=lambda *_: None)
         if expected is None:
             with self.assertRaisesRegex(ValueError, "requires reconciliation"):
                 exec(code, env)
@@ -1244,7 +1245,7 @@ class R7ScannerNoEntryContinuity(unittest.TestCase):
              "SCANNER_INELIGIBLE_NO_REPLAY", True),
             (lambda xs: xs[2].update(bid=11.0),
              "UNKNOWN_INVERTED_OR_INVALID_EXECUTION_QUOTE",
-             "SCANNER_CANDIDATE_DATA_UNAVAILABLE_NO_REPLAY", False),
+             "SCANNER_CANDIDATE_DATA_UNAVAILABLE_NO_REPLAY", True),
         )
         for mutation, review, expected, healthy in cases:
             with self.subTest(review=review):
@@ -1260,7 +1261,7 @@ class R7ScannerNoEntryContinuity(unittest.TestCase):
                 self.assertEqual(case[1]["rule_result"]["status"], "UNKNOWN_SOURCE_INPUT_FAILED")
                 expected = "SCANNER_CANDIDATE_TRANSPORT_UNAVAILABLE_NO_REPLAY"
                 self.assertEqual(self.run_disposition(case), expected)
-                self.verify_actual_branch(case, expected, False)
+                self.verify_actual_branch(case, expected, True)
         case = self.make_case(source_error=ValueError("ambiguous source identity"))
         self.assertIsNone(self.run_disposition(case))
         self.verify_actual_branch(case, None, False)

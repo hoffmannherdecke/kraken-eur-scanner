@@ -867,6 +867,8 @@ def dispatch_after_native_release_readback(*,
     result = dispatch_one_owned_paper_phase(**phase_args)
     if parameter_hold and phase == "FOLLOWUP_6H24H72H" and phase_args.get("position_sweep") is True:
         result = {**result, "new_intake_allowed_before_recheck": False,
+                  "new_intake_requires_ack_recheck": False,
+                  "intake_block_reason": "POSITION_STRATEGY_AUTHORIZATION_HOLD",
                   "position_parameter_status": "HOLD_NEW_INTAKE"}
     return result
 
@@ -3151,6 +3153,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     followup_queue = {}
     intake_retry = {}
     asset_pairs_cache = {}
+    scanner_progress = {}
     bulk_allowed = False
     attempted = set()
     next_retry = None
@@ -3181,6 +3184,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     cycle_originalhost = None
     phase_seconds = {}
     cycle_timing = {}
+    ack_progress = 0
+    full_ack_batch = False
 
     def note_maintenance(code, category):
         # A bounded summary in the existing heartbeat, not a new log stream.
@@ -3263,13 +3268,24 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         aftercare_retry_attempt = 0
         return report
 
-    def pause(until=None):
+    def pause(until=None, *, interruptible=False):
         limits = [30]
         now = _originalhost_wall_clock_utc()
         for bound in (deadline, until):
             if bound is not None:
                 limits.append((bound - now).total_seconds())
-        time.sleep(max(0, min(limits)))
+        seconds = max(0, min(limits))
+        if interruptible and unbounded:
+            # Idle pacing is interruptible; genuine remote/error backoff is not.
+            end = time.monotonic() + seconds
+            end_wall = now + timedelta(seconds=seconds)
+            while not stop_requested():
+                remaining = min(end-time.monotonic(), (end_wall-_originalhost_wall_clock_utc()).total_seconds())
+                if remaining <= 0:
+                    break
+                time.sleep(min(1.0, remaining))
+        else:
+            time.sleep(seconds)
 
     def stop_requested():
         if not unbounded:
@@ -3300,6 +3316,16 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             r["remaining_qty"] == 0 or (r.get("last_valid_quote_at_utc") is not None
                 and 0 <= (moment - utc(r["last_valid_quote_at_utc"])).total_seconds() <= 60 - reserve_seconds)
             for r in sweep["positions"])
+
+    def intake_after_ack(sweep, inventory):
+        if sweep is None or sweep.get("position_checks_complete") is not True:
+            return False
+        if (inventory["conflicts"] or inventory["acked_without_local"]
+                or inventory["pending_trade_event_ids"]
+                or inventory.get("original_history_available", True) is not True):
+            return False
+        return (sweep.get("new_intake_allowed_before_recheck") is True
+                or sweep.get("new_intake_requires_ack_recheck") is True)
 
     def record_work_progress(phase, report, position_sweep=False):
         # Evidence of returned work, not permission and not a heartbeat clock.
@@ -3337,7 +3363,15 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             "HOLD": 4,
             "EXPIRED": 4,
         }.get(status)
-        if operating_level == 1 and cycle_status == "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL":
+        if operating_level == 1 and cycle_status in (
+                "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL", "POSITION_CAPITAL_EXHAUSTED",
+                "POSITION_STRATEGY_EVIDENCE_PENDING", "SCANNER_CANDIDATE_DEFERRED",
+                "SCANNER_CANDIDATE_DATA_UNAVAILABLE_NO_REPLAY",
+                "SCANNER_CANDIDATE_TRANSPORT_UNAVAILABLE_NO_REPLAY",
+                "FOLLOWUP_CANDIDATE_DEFERRED", "FOLLOWUP_SELECTION_UNAVAILABLE",
+                "FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE",
+                "FOLLOWUP_RECENT_CAPTURE_CAPACITY_DEFERRED", "POSITION_REPORT_UNAVAILABLE",
+                "STOP_DRAINING_ACKS"):
             operating_level = 2
         if unbounded and failure_detail is not None and status in (
                 "STARTING_UNVERIFIED", "DEGRADED_SCANNER_INPUT", "DEGRADED_FOLLOWUP_SOURCE",
@@ -3425,7 +3459,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         return site, detail
 
     def run_phase(phase, candidate=None, preflight=None, readback=authorize, *, position_sweep=False):
-        nonlocal current_phase, parameter_selection
+        nonlocal current_phase, parameter_selection, ack_progress, full_ack_batch
         current_phase = phase
         if deadline is not None:
             _check_runtime_deadline(deadline)
@@ -3467,6 +3501,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     status == "NO_UNSYNCED_V3_RECEIPTS" and count == 0
                     or status == "V3_RECEIPTS_CLOUD_ACK_VERIFIED" and 0 < count <= 30)):
                 raise ValueError("Paper ACK outcome not verified")
+            ack_progress += count
+            full_ack_batch = count == 30
         record_work_progress(phase, result, position_sweep)
         return result
 
@@ -3485,7 +3521,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             raise exc
         now = time.monotonic()
         failures = min(retry.get(cid, (0, 0))[1]+1, 5)
-        retry[cid] = (now + (600 if intake else min(3600, 300 * 2**(failures-1))), failures)
+        retry[cid] = (now + (min(120, 10 * 2**(failures-1)) if intake
+                            else min(3600, 300 * 2**(failures-1))), failures)
         code, site = _writer_exception_identity(exc)
         note_maintenance("SCANNER_CANDIDATE_DEFERRED" if intake else "FOLLOWUP_CANDIDATE_DEFERRED", code)
         if site:
@@ -3593,6 +3630,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         continue
                 owner_retry_at = None
                 cycle_started = time.monotonic()
+                ack_progress = 0
+                full_ack_batch = False
                 bulk_allowed = False
                 cycle_originalhost = _CycleOriginalhostReadback() if unbounded else None
                 phase_seconds = {}
@@ -3646,7 +3685,15 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # ACK AFTER protective decisions: a POST outage cannot
                     # erase a durable close or make the next cycle close twice.
                     # All existing authority and relay guards remain mandatory.
-                    run_phase("CLOUD_RECEIPT_ACK")
+                    ack = run_phase("CLOUD_RECEIPT_ACK")
+                    if unbounded and sweep is not None:
+                        # Only changed journal/ACK originals need a new fold. A verified
+                        # trade ACK releases admission now, not one full sweep later.
+                        if (ack.get("count", 0) or sweep.get("new_receipts", 0)
+                                or sweep.get("new_intake_requires_ack_recheck") is True):
+                            inventory = position_inventory(params["journal"], series_id, params["ack_file"])
+                            seen = inventory["seen"]
+                        intake_ok = intake_after_ack(sweep, inventory)
                     if protection_ok:
                         work_progress["authorized_cycle_completed_at_utc"] = _originalhost_wall_clock_utc().isoformat()
                     sources = globals().get("_PAPER_ECONOMICS_SOURCES", {})
@@ -3676,8 +3723,16 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             except OSError:
                                 pass  # The clean STOP heartbeat remains authoritative.
                             return
-                        publish("DEGRADED_CLOUD_ACK", "WAITING_TO_RECONCILE_PAPER_RECEIPTS")
-                        time.sleep(30)
+                        draining = (matching and ack_progress and position_state.get("pending_event_ids")
+                                    and not position_state["conflicts"] and not position_state["acked_without_local"])
+                        # A verified advancing STOP drain is expected, not a
+                        # Cloud outage. Unknown protection remains restricted.
+                        if draining:
+                            publish("HEALTHY" if protection_ok else "DEGRADED_FOLLOWUP_SOURCE",
+                                    "STOP_DRAINING_ACKS")
+                        else:
+                            publish("DEGRADED_CLOUD_ACK", "WAITING_TO_RECONCILE_PAPER_RECEIPTS")
+                            pause()  # A genuinely stalled/unverified drain.
                         continue
                     new_pending = set()
                     now_monotonic = time.monotonic()
@@ -3685,17 +3740,33 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     quotes_expired = protection_ok and not sweep_quotes_fresh(sweep)
                     protection_ok = protection_ok and not quotes_expired
                     intake_ok = intake_ok and protection_ok
-                    cycle_status = "WAITING_FOR_FRESH_ELIGIBLE_SCANNER_INPUT"
+                    cycle_status = ("POSITION_STRATEGY_EVIDENCE_PENDING"
+                                    if sweep and sweep.get("strategy_optional_pending_count", 0)
+                                    else "WAITING_FOR_FRESH_ELIGIBLE_SCANNER_INPUT")
                     scanner_ready = _original_scanner_ready(state)
+                    progress_started = cycle_started
+                    # A slow but genuinely completed protection/ACK phase may
+                    # already have consumed the heartbeat window. Publish that
+                    # verified progress before preparing signals; otherwise a
+                    # consistently slow empty-position core could starve intake.
+                    if unbounded and intake_ok and scanner_ready and not stop_requested():
+                        from paper_evaluator.evaluate import HTTP_JSON_TIMEOUT_SECONDS, KRAKEN_PUBLIC_SLOT_WAIT_SECONDS
+                        ticker_reserve = HTTP_JSON_TIMEOUT_SECONDS + KRAKEN_PUBLIC_SLOT_WAIT_SECONDS
+                        if (time.monotonic()-cycle_started + ticker_reserve >= 70
+                                and sweep_quotes_fresh(sweep, ticker_reserve)):
+                            publish("HEALTHY", cycle_status)
+                            progress_started = time.monotonic()
 
                     prepared = None
                     optional_deferred = False
                     position_restricted = not intake_ok
                     scanner_demand = False
+                    scanner_queue_pending = False
                     scanner_dispatches = 0
                     critical_new = set()
-                    # No parallel trade effects. Reuse an already protected empty
-                    # inventory for additional proven non-buy decisions only.
+                    next_preparation_state_check = 0.0
+                    # One serial writer. Each next candidate requires the same
+                    # fresh protection, exact ACK and original locked capital check.
                     while True:
                         prepared = None
                         scan = None
@@ -3703,18 +3774,31 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         # Admission reserve for a single public read, not a phase deadline.
                         # Preparation also checks each actual request (including the longer ticker).
                         optional_reserve = PUBLIC_READ_RESERVE_SECONDS
-                        def before_public_read(seconds):
-                            if not sweep_quotes_fresh(sweep, seconds):
+                        def before_preparation_work(reserve=0):
+                            nonlocal next_preparation_state_check
+                            moment = time.monotonic()
+                            if unbounded and moment-progress_started + reserve >= 70:
                                 raise _PositionPriorityDeferred()
+                            # Cheap clock checks for every directory entry; actual
+                            # STOP/position freshness reads at short intervals and
+                            # unconditionally before each public request.
+                            if reserve or moment >= next_preparation_state_check:
+                                next_preparation_state_check = moment + 0.25
+                                if stop_requested() or not sweep_quotes_fresh(sweep, reserve):
+                                    raise _PositionPriorityDeferred()
+
+                        def before_public_read(seconds):
+                            before_preparation_work(seconds)
                         if not intake_ok:
                             cycle_status = ("POSITION_QUOTES_STALE_RECHECK_REQUIRED" if quotes_expired
                                             else "POSITION_PROTECTION_NOT_COMPLETE_INTAKE_HELD" if not protection_ok
-                                            else "POSITION_INTAKE_HELD_BUDGET_STRATEGY_OR_ACK")
+                                            else (sweep or {}).get("intake_block_reason") or "POSITION_INTAKE_HELD_BUDGET_STRATEGY_OR_ACK")
                         elif not scanner_ready:
                             cycle_status = "HOLD_ORIGINAL_SCANNER_HEARTBEAT"
                         elif max_candidates is not None and len(seen) >= max_candidates:
                             cycle_status = "SIGNED_CANDIDATE_LIMIT_FOLLOWUP_ONLY"
                         elif not sweep_quotes_fresh(sweep, optional_reserve):
+                            scanner_queue_pending = True
                             optional_deferred = True
                             cycle_status = "POSITION_PRIORITY_CANDIDATE_DEFERRED"
                         else:
@@ -3722,7 +3806,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             if next_retry is None or moment >= next_retry:
                                 attempted.clear()
                                 attempted.update(intake_retry)
-                                next_retry = moment + timedelta(minutes=2)
+                                next_retry = moment + timedelta(seconds=30)
                             try:
                                 attempts_before = len(attempted)
                                 prepared = prepare_next_scanner_input(
@@ -3730,10 +3814,17 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                                     series_started=series_started, seen=seen, attempted=attempted,
                                     clock=scanner_clock, read_json=_bounded_release_json,
                                     before_public_read=before_public_read,
-                                    asset_pairs_cache=asset_pairs_cache)
-                                scanner_demand = len(attempted) > attempts_before or prepared is not None
+                                    asset_pairs_cache=asset_pairs_cache,
+                                    scan_progress=scanner_progress,
+                                    before_work=before_preparation_work,
+                                    on_candidate_error=lambda cid, exc: note_maintenance(
+                                        "SCANNER_CANDIDATE_DEFERRED", _writer_exception_identity(exc)[0]))
+                                scanner_demand = scanner_demand or len(attempted) > attempts_before or prepared is not None
+                                scanner_queue_pending = prepared is not None
                             except _PositionPriorityDeferred:
-                                scanner_demand = True
+                                # No admitted original: the next fresh protection
+                                # window may continue without a synthetic retry delay.
+                                scanner_demand = scanner_queue_pending = True
                                 optional_deferred = True
                                 cycle_status = "POSITION_PRIORITY_CANDIDATE_DEFERRED"
                             except PaperRuntimeLeaseExpired:
@@ -3745,6 +3836,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         if prepared is not None and not sweep_quotes_fresh(sweep, optional_reserve):
                             # No phase was dispatched. The existing attempted/retry
                             # window controls a later retry; never mark it seen/expired.
+                            attempted.discard(prepared[0]["candidate_id"])
                             prepared = None
                             optional_deferred = True
                             cycle_status = "POSITION_PRIORITY_CANDIDATE_DEFERRED"
@@ -3758,6 +3850,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             try:
                                 candidate, preflight = prepared
                                 cid = candidate["candidate_id"]
+                                if cid in seen:
+                                    # A stale/prepared duplicate is never dispatched again.
+                                    prepared = None
+                                    break
                                 path = _scanner_candidate_capture(capture_dir, series_id, cid)
                                 _check_runtime_deadline(deadline)
                                 if path.exists():
@@ -3767,10 +3863,15 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                                     _replace_json(path, candidate)
                             except PaperRuntimeLeaseExpired:
                                 raise
-                            except Exception:
+                            except Exception as exc:
                                 prepared = None
-                                scanner_ready = False
-                                cycle_status = "HOLD_ORIGINAL_SCANNER_CAPTURE"
+                                if unbounded:
+                                    note_maintenance("SCANNER_CANDIDATE_DEFERRED", _writer_exception_identity(exc)[0])
+                                    cycle_status = "SCANNER_CANDIDATE_DEFERRED"
+                                    continue
+                                else:
+                                    scanner_ready = False
+                                    cycle_status = "HOLD_ORIGINAL_SCANNER_CAPTURE"
                         if prepared is not None and not stop_requested():
                             try:
                                 if unbounded:
@@ -3797,6 +3898,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             elif scan.get("status") == "FIRST_SCANNER_POSITION_BUDGET_HOLD":
                                 cycle_status = "POSITION_BUDGET_HOLD"
                                 position_restricted = True
+                                ack_required_after_phase = False  # locked guard returned before journal mutation
+                            elif scan.get("status") == "FIRST_SCANNER_ALREADY_JOURNALED_NO_RULE_REPLAY" and unbounded:
+                                cycle_status = "SCANNER_ALREADY_JOURNALED_NO_REPLAY"
+                                ack_required_after_phase = False  # explicit locked original, no new effect
                             elif _scanner_expiry_is_durable(scan, candidate, series_id, params["journal"]):
                                 # The original is durably seen and expired: never
                                 # replay it, never invent a P4 decision or trade.
@@ -3810,7 +3915,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                                 cycle_status = disposition
                                 if disposition in {"SCANNER_CANDIDATE_DATA_UNAVAILABLE_NO_REPLAY",
                                                    "SCANNER_CANDIDATE_TRANSPORT_UNAVAILABLE_NO_REPLAY"}:
-                                    scanner_ready = False
+                                    if unbounded:
+                                        note_maintenance(disposition, "CANDIDATE_ONLY")
+                                    else:
+                                        scanner_ready = False
                             else:
                                 if scan.get("status") != "FIRST_SCANNER_FREE_RULE_P4_DURABLE_WAIT_FOR_FOLLOWUP":
                                     raise ValueError("V3 Paper Scanner phase requires reconciliation")
@@ -3829,26 +3937,46 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                                         cycle_status = "NEW_FILL_PROTECTION_INCOMPLETE"
                                     run_phase("CLOUD_RECEIPT_ACK")
                                     ack_required_after_phase = False
+                                    if unbounded:
+                                        inventory = position_inventory(params["journal"], series_id, params["ack_file"])
+                                        seen = inventory["seen"]
+                                        intake_ok = protection_ok and intake_after_ack(sweep, inventory)
+                                        position_restricted = not intake_ok
+                                        if position_restricted:
+                                            cycle_status = (sweep.get("intake_block_reason")
+                                                            or "NEW_FILL_PROTECTION_INCOMPLETE")
 
                         if (not unbounded or scan is None or not scanner_ready
                                 or position_restricted or optional_deferred or not protection_ok
-                                or scan.get("status") != "FIRST_SCANNER_FREE_RULE_P4_DURABLE_WAIT_FOR_FOLLOWUP"
-                                or scan.get("paper_entry_status") != "NO_BUY_NO_PAPER_FILL_AS_EXPECTED"
-                                or scan.get("paper_entry_receipt_verified_local") is not False
-                                or scan.get("p4_decision") not in ("REJECT", "UNKNOWN", "WAIT")
-                                or sweep is None or any(row.get("remaining_qty", 0) > 0
-                                                       for row in sweep.get("positions", []))
-                                or stop_requested()
-                                or time.monotonic()-cycle_started + max(10, time.monotonic()-intake_started) >= 70):
+                                or not intake_ok or stop_requested()
+                                or sweep is None):
                             break
-                        # Every additional decision is serial, journaled and ACKed
-                        # before the next, with its own locked Cloud/budget validation.
-                        run_phase("CLOUD_RECEIPT_ACK")
-                        ack_required_after_phase = False
+                        # A returned durable decision (including a candidate-only
+                        # disposition) can be followed by another serial decision.
+                        # Unknown effects still take the reconciliation path above.
+                        no_buy = (scan.get("status") == "FIRST_SCANNER_FREE_RULE_P4_DURABLE_WAIT_FOR_FOLLOWUP"
+                                  and scan.get("paper_entry_status") == "NO_BUY_NO_PAPER_FILL_AS_EXPECTED"
+                                  and scan.get("paper_entry_receipt_verified_local") is False
+                                  and scan.get("p4_decision") in ("REJECT", "UNKNOWN", "WAIT"))
+                        protected_fill = (scan.get("status") == "FIRST_SCANNER_FREE_RULE_P4_DURABLE_WAIT_FOR_FOLLOWUP"
+                                          and scan.get("paper_entry_receipt_verified_local") is True)
+                        candidate_final = cycle_status in ("SCANNER_ORIGINAL_EXPIRED_NO_REPLAY",
+                            "SCANNER_INELIGIBLE_NO_REPLAY", "SCANNER_ALREADY_JOURNALED_NO_REPLAY",
+                            "SCANNER_CANDIDATE_DATA_UNAVAILABLE_NO_REPLAY",
+                            "SCANNER_CANDIDATE_TRANSPORT_UNAVAILABLE_NO_REPLAY")
+                        if not (no_buy or protected_fill or candidate_final):
+                            break
+                        # Preserve the progress/heartbeat window, but no fixed
+                        # one-candidate/open-position prohibition. Quote freshness
+                        # and each phase's existing guards remain the hard bounds.
+                        if time.monotonic()-progress_started + max(10, time.monotonic()-intake_started) >= 70:
+                            break
+                        if ack_required_after_phase:
+                            run_phase("CLOUD_RECEIPT_ACK")
+                            ack_required_after_phase = False
                         seen.add(cid)
-                        if stop_requested() or not _original_scanner_ready(state):
-                            break
-                        if time.monotonic()-cycle_started + max(10, time.monotonic()-intake_started) >= 70:
+                        if (stop_requested() or not _original_scanner_ready(state)
+                                or not sweep_quotes_fresh(sweep, PUBLIC_READ_RESERVE_SECONDS)):
                             break
                     # Follow-up selection is read-only research. Its failure
                     # cannot delay the protection sweep, ACK or current scanner intake.
@@ -3875,7 +4003,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # after the existing position quote-freshness ceiling.
                     # Preserve the first actual intake restriction before optional
                     # follow-up progress replaces the cycle's display status.
-                    first_cycle_failure = cycle_status if not scanner_ready or position_restricted else None
+                    expected_capital_limit = (position_restricted and protection_ok
+                                              and cycle_status == "POSITION_CAPITAL_EXHAUSTED")
+                    first_cycle_failure = cycle_status if not scanner_ready or (position_restricted and not expected_capital_limit) else None
                     if pending and protection_ok and not optional_deferred and not sweep_quotes_fresh(sweep, optional_reserve):
                         optional_deferred = True
                         if scanner_ready and not position_restricted:
@@ -3884,7 +4014,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     followup_queue["eligible_candidates"] = len(eligible_pending) if not followup_selection_failed else None
                     followup_now = _originalhost_wall_clock_utc()
                     due_purchases = due_purchase_followups(inventory, eligible_pending, followup_now)
-                    if unbounded and scanner_demand:
+                    if unbounded and scanner_queue_pending:
                         # Keep actual fill followups and live WAIT/P1 review;
                         # dispensable research waits for an idle signal cycle.
                         from paper_evaluator.v3_extended_reentry_review_v1 import MAX_ORIGINAL_TO_LATER_REVIEW_SECONDS
@@ -3939,7 +4069,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                                 followup_retry.pop(cid, None)
                             elif followup["status"] in ("FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE", "FOLLOWUP_RECENT_CAPTURE_CAPACITY_DEFERRED"):
                                 failures = min(followup_retry.get(cid, (0, 0))[1]+1, 5)
-                                followup_retry[cid] = (time.monotonic()+min(3600,300*2**(failures-1)), failures)
+                                followup_retry[cid] = (time.monotonic()+min(900,60*2**(failures-1)), failures)
                                 if followup_resume == cid:followup_resume = None
                             else:
                                 followup_retry.pop(cid, None)
@@ -3980,21 +4110,21 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     retention_due = (unbounded and bool(sources)
                         and now_monotonic >= original_retention_status["next_due_monotonic"])
                     urgent_retention = False
-                    if retention_due and scanner_demand:
+                    if retention_due and scanner_queue_pending:
                         try:
                             import shutil
                             urgent_retention = shutil.disk_usage(params["capture_dir"]).free < 10*1024**3
                         except OSError:
                             pass
                     bulk_allowed = (protection_ok and scanner_ready and not stop_requested()
-                                    and (not scanner_demand or urgent_retention))
+                                    and (not scanner_queue_pending or urgent_retention))
                     # The verified historical inventory is operationally needed,
                     # unlike optional replay. Its existing warmup may unblock core
                     # accounting even when optional bulk work has to wait.
                     run_retention = retention_due and (bulk_allowed or
                         inventory.get("original_history_available", True) is False)
                     closed_cases = frozenset(inventory.get("closed", ()))
-                    run_economics = (unbounded and bool(sources) and bulk_allowed and not scanner_demand
+                    run_economics = (unbounded and bool(sources) and bulk_allowed and not scanner_queue_pending
                         and now_monotonic >= economics_due and (closed_cases != economics_last_closed or economics_status["status"] != "COMPLETE"))
                     if ((run_retention or run_economics)
                             and (economics_worker is None or not economics_worker.is_alive())):
@@ -4034,6 +4164,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         quotes_expired = True
                         protection_ok = False
                         position_restricted = True
+                        expected_capital_limit = False
                         cycle_status = "POSITION_QUOTES_STALE_RECHECK_REQUIRED"
                         first_cycle_failure = first_cycle_failure or cycle_status
                     if not position_report_ok or followup_selection_failed:
@@ -4048,16 +4179,17 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         cycle_timing.update(
                             seconds=round(time.monotonic() - cycle_started, 3),
                             scanner_dispatches=scanner_dispatches, scanner_demand=scanner_demand,
+                            scanner_queue_pending=scanner_queue_pending,
                             phase_seconds=dict(phase_seconds),
                             native_host_reads=cycle_originalhost.native_reads,
                             authenticated_host_reads=cycle_originalhost.authority_reads)
                     # Keep the existing operating levels: a position/followup
                     # restriction is not evidence of a broken scanner.
-                    publish("DEGRADED_FOLLOWUP_SOURCE" if position_restricted or not position_report_ok or followup_selection_failed or cycle_status in ("FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE", "FOLLOWUP_RECENT_CAPTURE_CAPACITY_DEFERRED") else
+                    publish("DEGRADED_FOLLOWUP_SOURCE" if (position_restricted and not expected_capital_limit) else
                             "HEALTHY" if scanner_ready else "DEGRADED_SCANNER_INPUT", cycle_status,
                             failure_detail={"kind": "V3_CYCLE_RESTRICTION_V1",
                                             "reported_code": first_cycle_failure or cycle_status}
-                            if first_cycle_failure is not None or not scanner_ready or position_restricted else None)
+                            if first_cycle_failure is not None or not scanner_ready or (position_restricted and not expected_capital_limit) else None)
                     # Only a successfully completed, freshly authorized cycle
                     # resets the consecutive temporary-failure backoff.
                     owner_retry_attempt = 0
@@ -4070,20 +4202,23 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # A long cycle has already consumed the ordinary 30s
                     # pacing interval. Do not add another idle wait when
                     # protection is due; every new sweep is reauthorized.
+                    if unbounded and (stop_requested() or (ack_progress and
+                            (full_ack_batch or inventory.get("pending_event_ids")))):
+                        continue
                     if sweep is not None and any(r.get("remaining_qty", 0) > 0 for r in sweep.get("positions", [])):
                         # The 30s period is measured from cycle start, not
                         # added after a slow protection/ACK cycle.
-                        remaining = max(0, 30 - (time.monotonic() - cycle_started))
+                        remaining = max(0, (10 if scanner_demand or scanner_dispatches else 30) - (time.monotonic() - cycle_started))
                         if remaining:
-                            pause(_originalhost_wall_clock_utc() + timedelta(seconds=remaining))
+                            pause(_originalhost_wall_clock_utc() + timedelta(seconds=remaining), interruptible=True)
                         continue
                     if unbounded:
                         # Keep idle pacing, but do not add a 30s sleep after
                         # useful intake work or a slow already completed cycle.
-                        period = 10 if scanner_demand or scanner_dispatches else 30
+                        period = 10 if scanner_demand or scanner_dispatches or followup_dispatched else 30
                         remaining = max(0, period - (time.monotonic() - cycle_started))
                         if remaining:
-                            pause(_originalhost_wall_clock_utc() + timedelta(seconds=remaining))
+                            pause(_originalhost_wall_clock_utc() + timedelta(seconds=remaining), interruptible=True)
                         continue
                     if (quotes_expired or optional_deferred) and time.monotonic() - cycle_started >= 30:
                         continue
