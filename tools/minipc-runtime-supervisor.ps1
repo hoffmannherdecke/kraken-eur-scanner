@@ -25,6 +25,30 @@ function Parse-Utc([object]$Value) {
   try { return ([datetime]$Value).ToUniversalTime() } catch { return $null }
 }
 
+# Source progress is not equivalent to a fresh heartbeat or a working canary.
+function Test-UniverseTickerProgress([object]$Heartbeat,[datetime]$Now) {
+  $Now=$Now.ToUniversalTime()
+  if(-not $Heartbeat -or [string]$Heartbeat.status -ne 'HEALTHY'){return $false}
+  $checked=Parse-Utc $Heartbeat.checked_at_utc
+  $ticker=Parse-Utc $Heartbeat.last_ticker_at_utc
+  return ($null -ne $checked -and $null -ne $ticker -and
+    ($Now-$checked).TotalSeconds -ge -30 -and ($Now-$checked).TotalSeconds -le 90 -and
+    ($Now-$ticker).TotalSeconds -ge -30 -and ($Now-$ticker).TotalSeconds -le 45)
+}
+
+function Test-UniverseSelfRecovery([object]$Heartbeat,[datetime]$Now,[bool]$Running){
+  $Now=$Now.ToUniversalTime()
+  if(-not $Running -or -not $Heartbeat -or [string]$Heartbeat.status -notin @('CONNECTING','CONNECTED','RECONNECTING','REFRESHING_UNIVERSE')){return $false}
+  $checked=Parse-Utc $Heartbeat.checked_at_utc
+  $last=Parse-Utc $Heartbeat.last_ticker_at_utc
+  if($null -eq $last){$last=Parse-Utc $Heartbeat.started_at_utc}
+  # The source owns its short reconnect. A stale/missing heartbeat or an
+  # unbounded lack of progress still permits external recovery.
+  return ($null -ne $checked -and $null -ne $last -and
+    ($Now-$checked).TotalSeconds -ge -30 -and ($Now-$checked).TotalSeconds -le 90 -and
+    ($Now-$last).TotalSeconds -ge -30 -and ($Now-$last).TotalSeconds -le 180)
+}
+
 function Read-Heartbeat([string]$Path) {
   if (-not (Test-Path $Path)) { return $null }
   try { return (Get-Content $Path -Raw | ConvertFrom-Json) } catch { return $null }
@@ -406,7 +430,7 @@ $specs = @(
   [pscustomobject]@{ name="CryptoMiniPC-V2R4ShadowCloudSync"; path=(Join-Path $stateDir "v2r4-shadow-cloud-sync-heartbeat.json"); max_age=240.0; good=@("HEALTHY"); restart_backoff_min=$MinRestartIntervalMinutes },
   [pscustomobject]@{ name="CryptoMiniPC-V2R4PaperCandidates"; path=(Join-Path $stateDir "v2r4-paper-candidate-runtime-heartbeat.json"); max_age=60.0; good=@("HEALTHY"); restart_backoff_min=2 },
   [pscustomobject]@{ name="CryptoMiniPC-V2R4PaperWait"; path=(Join-Path $stateDir "v2r4-paper-wait-runtime-heartbeat.json"); max_age=30.0; good=@("HEALTHY"); restart_backoff_min=2 },
-  [pscustomobject]@{ name="CryptoMiniPC-V2R4PaperLifecycle"; path=(Join-Path $stateDir "v2r4-paper-lifecycle-heartbeat.json"); max_age=180.0; good=@("HEALTHY"); restart_backoff_min=5 },
+  [pscustomobject]@{ name="CryptoMiniPC-V2R4PaperLifecycle"; path=(Join-Path $stateDir "v2r4-paper-lifecycle-heartbeat.json"); max_age=420.0; good=@("HEALTHY"); restart_backoff_min=5 },
   [pscustomobject]@{ name="CryptoMiniPC-V2R4PaperCloudSync"; path=(Join-Path $stateDir "v2r4-paper-cloud-sync-heartbeat.json"); max_age=180.0; good=@("HEALTHY"); restart_backoff_min=5 },
   [pscustomobject]@{ name="CryptoMiniPC-V3H3Shadow001"; path=(Join-Path $stateDir "v3-h3-shadow-001-heartbeat.json"); max_age=30.0; good=@("HEALTHY"); restart_backoff_min=5 },
   [pscustomobject]@{ name="CryptoMiniPC-StatusSync"; path=(Join-Path $stateDir "minipc-status-sync-heartbeat.json"); max_age=900.0; good=@("HEALTHY"); restart_backoff_min=$MinRestartIntervalMinutes }
@@ -507,6 +531,11 @@ if ($krakenHb) {
     )
   }
 }
+# Lifecycle reports only completed passes: 2 x 180s bounded subprocesses
+# plus the existing 60s interval. Do not restart a legitimate ongoing pass
+# at 180s; genuine errors and missing completions remain visible.
+$universeHb = Read-Heartbeat (Join-Path $stateDir "kraken-eur-universe-heartbeat.json")
+$universeSourceHealthy = Test-UniverseTickerProgress $universeHb $now
 $krakenDependents = @(
   "CryptoMiniPC-KrakenUniverse", "CryptoMiniPC-V2R4WSShadow",
   "CryptoMiniPC-V2R4ShadowOutcomes", "CryptoMiniPC-V2R4PaperCandidates",
@@ -579,6 +608,11 @@ try {
     }
 
     $schedulerRunning = ([string]$task.State -eq "Running")
+    $universeRecovering = $false
+    if($spec.name -eq 'CryptoMiniPC-KrakenUniverse'){
+      $fresh = Test-UniverseTickerProgress $hb $now
+      $universeRecovering = Test-UniverseSelfRecovery $hb $now $schedulerRunning
+    }
     $rateOnlyWaiting = $false
     $sourceProgressActive = $false
     if($spec.name -eq "CryptoMiniPC-V2R4PaperWait" -and $WaitSourceProgressOptIn -and
@@ -593,13 +627,13 @@ try {
     # Keep the real health WARNING visible, but do NOT restart a live process
     # merely for a source-level rate-limit. Backoff is done by the source owner.
     $needsRecovery = ((-not $fresh) -and (-not $rateOnlyWaiting) -and
-                      (-not $sourceProgressActive)) -or (-not $schedulerRunning)
+                      (-not $sourceProgressActive) -and (-not $universeRecovering)) -or (-not $schedulerRunning)
 
     if (-not $attemptHistory.ContainsKey($spec.name)) {
       $attemptHistory[$spec.name] = @{ last_attempt_at_utc=$null; consecutive_failures=0 }
     }
     $attempt = $attemptHistory[$spec.name]
-    if (-not $needsRecovery -and -not $sourceProgressActive) {
+    if (-not $needsRecovery -and -not $sourceProgressActive -and -not $universeRecovering) {
       # Genuine in-progress source activity must not clear restart failures.
       $attempt.consecutive_failures = 0
     }
@@ -611,7 +645,14 @@ try {
     $upstreamMissing = ((-not $krakenSourceHealthy) -and $schedulerRunning -and
       ($spec.name -in $krakenDependents))
 
+    # A running Shadow reporting STALE_INPUT with a current heartbeat is
+    # already reacting correctly to its upstream Universe outage. Do not
+    # restart it for unavailable input; a dead/stalled Shadow still recovers.
+    if($spec.name -eq 'CryptoMiniPC-V2R4WSShadow' -and -not $universeSourceHealthy -and
+       $schedulerRunning -and $hbStatus -eq 'STALE_INPUT' -and $null -ne $age -and
+       $age -ge -30 -and $age -le $spec.max_age){$upstreamMissing=$true}
     $action = $(if($sourceProgressActive){"WAIT_SOURCE_ACTIVE_NOT_HEALTHY"}
+      elseif($universeRecovering){"UNIVERSE_SELF_RECOVERY_NOT_HEALTHY"}
       elseif($rateOnlyWaiting){"KRAKEN_RATE_LIMIT_WAIT"}else{"NONE"})
     if ($needsRecovery -and $upstreamMissing -and (-not $ForceRecovery)) {
       $action = "WAIT_FOR_UPSTREAM"
@@ -674,7 +715,16 @@ try {
         $healthy = ($age -le $spec.max_age -and $hbStatus -in $spec.good)
       }
     }
+    if($row.task -eq 'CryptoMiniPC-KrakenUniverse'){
+      $healthy=Test-UniverseTickerProgress $hb ((Get-Date).ToUniversalTime())
+    }
     if (-not $task -or [string]$task.State -ne "Running") { $healthy = $false }
+    # Never verify a restarted task using the previous process's heartbeat.
+    if($healthy -and $row.action -eq 'RESTART_STARTED'){
+      $start=Parse-Utc (($task | Get-ScheduledTaskInfo).LastRunTime)
+      $completion=Parse-Utc $hb.checked_at_utc
+      if($null -eq $start -or $null -eq $completion -or $completion -lt $start){$healthy=$false}
+    }
 
     $row | Add-Member -NotePropertyName healthy_after -NotePropertyValue $healthy -Force
     $row | Add-Member -NotePropertyName after -NotePropertyValue ([pscustomobject]@{

@@ -2186,6 +2186,16 @@ class R7BackgroundResourceTests(unittest.TestCase):
                 with self.assertRaises(launcher._BackgroundResourceDeferred):
                     launcher._background_checkpoint(disk_paths=("fixture",), memory_available=lambda: True)()
 
+    def test_optional_checkpoint_defers_stale_scanner_and_resumes(self):
+        readiness = [False, True]
+        with patch.object(launcher.time, "sleep"):
+            with self.assertRaises(launcher._BackgroundResourceDeferred):
+                launcher._background_checkpoint(memory_available=lambda: True,
+                    source_ready=lambda: readiness.pop(0))()
+            launcher._background_checkpoint(memory_available=lambda: True,
+                source_ready=lambda: readiness.pop(0))()
+
+
 
 class R7AftercareRestartRecoveryTests(unittest.TestCase):
     """Actual existing repeated-loop recovery, with offline authority/phase boundaries."""

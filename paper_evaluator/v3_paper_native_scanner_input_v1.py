@@ -1,8 +1,9 @@
 """Read the existing Mini-PC scanner originals for the signed V3 Paper task."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import math
+import os
 from pathlib import Path
 import re
 from urllib.parse import urlencode
@@ -79,27 +80,26 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
     if (not source.is_dir() or any(p.is_symlink() or getattr(p, "is_junction", lambda: False)()
                                   for p in (source, *source.parents))):
         raise ValueError("original Scanner event directory missing or linked")
-    observed = clock()
-    fresh = []
-    for path in source.glob("*.json"):
-        # Original filename orders the events and bounds JSON reads on every cycle.
-        if not re.fullmatch(r"\d{8}T\d{6}\.\d{6}Z-[A-Z0-9]+-EUR\.json", path.name):
-            continue
-        try:
-            written = datetime.strptime(path.name.split("-", 1)[0], "%Y%m%dT%H%M%S.%fZ")
-        except ValueError:
-            continue
-        if 0 <= (observed - written.replace(tzinfo=timezone.utc)).total_seconds() <= 600:
-            fresh.append(path)
-    for path in sorted(fresh)[:100]:
+    observed = clock().astimezone(timezone.utc)
+    # Filename timestamps are fixed-width UTC. Filter historical names
+    # lexically before any regex, datetime parsing or Path allocation. Do
+    # not let the first 100 already-seen records hide newer fresh originals.
+    earliest = (observed - timedelta(seconds=600)).strftime("%Y%m%dT%H%M%S.%fZ")
+    latest = observed.strftime("%Y%m%dT%H%M%S.%fZ")
+    with os.scandir(source) as entries:
+        fresh = sorted(entry.name for entry in entries
+                       if earliest <= entry.name[:23] <= latest
+                       and re.fullmatch(r"\d{8}T\d{6}\.\d{6}Z-[A-Z0-9]+-EUR\.json", entry.name))
+    for name in fresh:
+        path = source / name
         try:
             event = read_json(path)
-            candidate = original_candidate(event, observed=observed, series_started=series_started)
+            candidate = original_candidate(event, observed=clock(), series_started=series_started)
         except Exception:
             # One unreadable original cannot suppress later valid candidates.
             # Nothing from this candidate is admitted or marked as seen.
             continue
-        if candidate is None or candidate["candidate_id"] in (seen | attempted):
+        if candidate is None or (candidate["candidate_id"] in seen or candidate["candidate_id"] in attempted):
             continue
         attempted.add(candidate["candidate_id"])
         pair = candidate["pair"]

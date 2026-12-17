@@ -446,6 +446,49 @@ class OriginalScannerTests(unittest.TestCase):
                     plan.assert_not_called()
                 self.assertEqual(budgets, [10.5, 10.5, 10.5, 10.5, 31.5])
 
+    def test_scanner_skips_historical_names_and_seen_prefix_without_starvation(self):
+        from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
+        now = datetime(2026, 12, 17, 8, 39, tzinfo=timezone.utc)
+        seen, events = set(), {}
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            # A large seen prefix must not hide an unreviewed valid original.
+            for i in range(121):
+                observed = now-timedelta(seconds=400-i)
+                stamp = observed.isoformat().replace("+00:00", "Z")
+                event = dict(kind="V2R4_WS_SHADOW_DISCOVERY", schema_version=1,
+                    pair="SCOR/EUR", shadow_only=True, paper_only=True,
+                    real_money_actions_enabled=False, fresh_recheck_invoked=False,
+                    next_action="SHADOW_OBSERVE_ONLY", observed_at_utc=stamp,
+                    source_pair_received_at_utc=stamp, source_snapshot_written_at_utc=stamp,
+                    last_eur=1.0, returns={}, reasons=[])
+                path = source/(observed.strftime("%Y%m%dT%H%M%S.%fZ")+"-SCOR-EUR.json")
+                path.touch(); events[path]=event
+                if i < 120:
+                    seen.add(scanner.original_candidate(event, observed=now,
+                        series_started=now-timedelta(hours=1))["candidate_id"])
+            old = source/"20261201T080000.000000Z-SCOR-EUR.json"
+            old.touch(); reads=[]
+            def read(path):
+                reads.append(path)
+                return events[path]
+            pairs={"result":{"SCOREUR":{"status":"online","wsname":"SCOR/EUR","quote":"EUR","altname":"SCOREUR"}}}
+            with patch.object(scanner,"http_json",return_value=pairs) as public, \
+                 patch.object(scanner,"fetch_public_entry_evidence",return_value={}), \
+                 patch.object(scanner,"kraken_ticker",return_value={"ask":1.0}), \
+                 patch.object(scanner,"verified_spot_metadata",return_value={}), \
+                 patch.object(scanner,"plan_writer_preflight",side_effect=lambda **kw:{
+                     "selected_candidates":kw["scanner_events"],
+                     "review_preflights":[{"eligible_for_full_model_review":True}]}):
+                candidate, _ = scanner.prepare_next_scanner_input(source=source,
+                    series_id="PAPER-V3-20261124T140152Z",series_started=now-timedelta(hours=1),
+                    seen=seen,attempted=set(),clock=lambda:now.astimezone(timezone(timedelta(hours=1))),read_json=read)
+                self.assertNotIn(candidate["candidate_id"],seen)
+                self.assertNotIn(old,reads)
+                self.assertEqual(len(reads),121)
+                public.assert_called_once()
+
+
 
 class SignedPositionParameterChannelTests(unittest.TestCase):
     """Actual parameter selection with disposable data and verified-readback fixtures."""
