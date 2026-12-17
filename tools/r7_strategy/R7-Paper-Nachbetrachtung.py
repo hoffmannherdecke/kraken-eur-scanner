@@ -292,6 +292,8 @@ def publish_report(path, raw):
 def _original_files(journal, ack_file, capture):
     files = {"ack.json": ack_file}
     for group, directory in (("journal", journal), ("capture_dir", capture)):
+        if directory is None:
+            continue  # optional retention selects captures by directory-entry metadata
         if not directory.is_dir() or directory.is_symlink():
             raise ValueError(f"Invalid original directory: {group}")
         files.update((f"{group}/{path.name}", path) for path in sorted(directory.iterdir())
@@ -654,20 +656,30 @@ def _retire_optional_captures(native, journal, ack_file, capture, archive_dir, *
     ack_snapshot = ack_file.read_bytes()
     current_ack = _ack_checkpoint(ack_snapshot)
     cutoff = now - timedelta(hours=retention_hours)
-    files = _original_files(journal, ack_file, capture)
     # Journal/ACK is preserved in the checkpoint; scanner identities remain local.
-    selected = {name: path for name, path in files.items()
+    selected = {name: path for name, path in _original_files(journal, ack_file, None).items()
                 if name == "ack.json" or (name.startswith("journal/") and path.suffix == ".json")}
     # The mutable native owner lock is neither a receipt nor archive evidence.
     # Windows may deny reads while it is actually locked; never read it here.
+    if not capture.is_dir() or capture.is_symlink():
+        raise ValueError("Invalid original directory: capture_dir")
     candidates = []
-    for name, path in files.items():
-        if not name.startswith("capture_dir/") or path.suffix not in {".json", ".quote"}:
-            continue
-        st = path.stat()
-        if st.st_mtime >= cutoff.timestamp():
-            continue
-        candidates.append((st.st_mtime, name, path))
+    # One metadata-only directory pass: on Windows DirEntry reuses the
+    # enumeration metadata, rather than issuing three stat calls per original.
+    # All selected original bytes and the archive readback are still verified.
+    cutoff_epoch = cutoff.timestamp()
+    with os.scandir(capture) as entries:
+        for entry in entries:
+            if entry.name.startswith(".v3-original-") and entry.name.endswith(".tmp"):
+                continue
+            if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                raise ValueError("Regular original files required")
+            if not entry.name.endswith((".json", ".quote")):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if st.st_mtime >= cutoff_epoch:
+                continue
+            candidates.append((st.st_mtime, "capture_dir/" + entry.name, Path(entry.path)))
     candidates.sort()
     # 16 MiB per archive partition, flexible throughput while protecting disk and lock time.
     chosen = {}

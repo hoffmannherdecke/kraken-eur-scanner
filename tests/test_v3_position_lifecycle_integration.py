@@ -403,13 +403,20 @@ class LedgerLifecycle(unittest.TestCase):
         ack = self.a/"cloud.json"; ack.write_text(json.dumps({"schema":"test","series_id":SERIES,"revision":REV,"acked":[]}))
         before=ack.read_bytes()
         lock=self.j/".v3-existing-owner-cycle.lock";lock.write_bytes(b"\0")
-        read_bytes=Path.read_bytes
+        recent = {self.c / f"recent-{i}.json" for i in range(64)}
+        for path in recent: path.write_bytes(b"not selected")
+        read_bytes, stat = Path.read_bytes, Path.stat
         def read_original(path):
             if path==lock: raise PermissionError("native exclusive lock is not original data")
+            if path in recent: self.fail("recent capture content read")
             return read_bytes(path)
-        with patch.object(pos,"prepare_original_inventory_archive"), patch.object(Path,"read_bytes",read_original):
+        def stat_original(path, *args, **kwargs):
+            if path in recent: self.fail("redundant individual capture metadata query")
+            return stat(path, *args, **kwargs)
+        with patch.object(pos,"prepare_original_inventory_archive"), patch.object(Path,"read_bytes",read_original), patch.object(Path,"stat",stat_original):
             result=hook["_retire_optional_captures"](pos,self.j,ack,self.c,archive,now=now,retention_hours=12,retirement_guard=contextlib.nullcontext)
         self.assertEqual(result["retired_files"],1)
+        self.assertTrue(all(path.is_file() for path in recent))
         self.assertFalse(original.exists()); self.assertEqual(before,ack.read_bytes())
         recovered=dict(hook["verified_original_inventory"](archive))
         self.assertEqual(recovered["capture_dir/"+digest+".json"],raw)
