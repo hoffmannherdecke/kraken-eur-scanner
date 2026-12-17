@@ -65,6 +65,135 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertEqual(original, {p.name:p.read_bytes() for p in self.j.iterdir()})
         self.assertEqual(inventory["research_pending"], {A[0], B[0]})
 
+    def _no_p4(self, record, disposition):
+        self.emit(record, "SCANNER_CAPTURE", "SEEN", "FIRST",
+                  {"candidate_origin":"SCANNER",
+                   "source_status":"ORIGINAL_SELECTED_FOR_PRE_MODEL_REVIEW_ONLY"}, record[2])
+        self.emit(record, "FULL_REVIEW_ELIGIBILITY", "PASS", "FIRST", {})
+        if disposition == "source_unknown":
+            self.emit(record, "SOURCE_INPUT", "UNKNOWN", "FRESHRECHECK", {})
+        elif disposition == "review_skip":
+            self.emit(record, "SOURCE_INPUT", "PASS", "FRESHRECHECK", {})
+            self.emit(record, "FULL_REVIEW_ELIGIBILITY", "SKIP", "FRESHRECHECK",
+                      {"candidate_origin":"SCANNER","review_family":"FIRST_SCANNER_EARLY_REVIEW"})
+        elif disposition == "free_rule_interrupted":
+            self.emit(record, "SOURCE_INPUT", "PASS", "FRESHRECHECK", {})
+            self.emit(record, "FULL_REVIEW_ELIGIBILITY", "PASS", "FRESHRECHECK",
+                      {"candidate_origin":"SCANNER","review_family":"FIRST_SCANNER_EARLY_REVIEW"})
+            self.emit(record, "MODEL_REQUEST", "SKIP", "FRESHRECHECK",
+                      {"source_status":"FREE_RULE_V3_P4_NO_MODEL","model_http_attempts_reserved":0})
+
+    def _close_optional(self, *, deadline=100, monotonic=lambda: 0):
+        inventory = pos.position_inventory(self.j, SERIES, self.ack)
+        return pos._finalize_expired_pre_model_research(
+            inventory=inventory, series_id=SERIES, journal=self.j, model_reservations=self.m,
+            clock_now=self.clock, deadline=deadline, monotonic=monotonic)
+
+    def test_expired_no_p4_originals_close_due_only_and_continue_at_maturity(self):
+        old = A
+        mid = B
+        early = ("early-only", B[1], B[2], B[3], *B[4:])
+        skipped_model = ("free-rule-interrupted", B[1], B[2], B[3], *B[4:])
+        for record, disposition in ((old,"source_unknown"), (mid,"review_skip"),
+                (early,"initial_only"), (skipped_model,"free_rule_interrupted")):
+            self._no_p4(record, disposition)
+        self.ack_all()
+        immutable = {p.name:p.read_bytes() for p in self.j.iterdir()}
+        self.when = journal.clock(B[2]) + timedelta(hours=25)
+        before = pos.research_horizon_backlog(pos.position_inventory(self.j,SERIES,self.ack),self.when)
+        self.assertEqual(before["overdue"], 9)
+        self.assertEqual(before["not_due"], 3)
+        closed = self._close_optional()
+        self.assertEqual(closed["new_local_final_horizons"], 9)
+        self.assertEqual(closed["horizons"]["overdue"], 0)
+        self.assertEqual(closed["horizons"]["not_due"], 3)
+        self.assertEqual(closed["horizons"]["final"], 9)
+        self.assertEqual(closed["research_pending_candidates"], 3)
+        self.assertEqual(self._close_optional()["new_local_final_horizons"], 0)
+        self.assertEqual(immutable, {name:(self.j/name).read_bytes() for name in immutable})
+        new = [json.loads(p.read_bytes()) for p in self.j.iterdir() if p.name not in immutable]
+        self.assertTrue(all(r["result"]=="CENSORED" and r["phase"].startswith("FOLLOWUP_")
+                            and r["data"]["position_net_pnl_eur"] is None
+                            and r["data"]["position_net_return_pct"] is None for r in new))
+        self.ack_all()
+        self.when = journal.clock(B[2]) + timedelta(hours=73)
+        closed = self._close_optional()
+        self.assertEqual(closed["new_local_final_horizons"], 3)
+        self.assertEqual(closed["research_pending_candidates"], 0)
+        self.assertEqual(closed["horizons"]["final"], 12)
+        self.assertEqual(self._close_optional()["new_local_final_horizons"], 0)
+
+    def test_expired_no_p4_reservation_response_and_actual_trade_do_not_close(self):
+        self._no_p4(A, "source_unknown")
+        self._no_p4(B, "review_skip")
+        self.emit(B, "MODEL_RESPONSE", "PASS", "FRESHRECHECK", {})
+        filled = ("real-position", A[1], A[2], A[3], *A[4:])
+        self.fill(filled)
+        (self.m/"fixture.reserved.json").write_text(json.dumps({
+            "series_id":SERIES,"candidate_id":A[0],
+            "kind":"V3_PAPER_MODEL_HTTP_RESERVED_BEFORE_NETWORK_V1","no_automatic_retry":True}))
+        self.ack_all()
+        self.when = journal.clock(B[2]) + timedelta(hours=73)
+        old = {p.name:p.read_bytes() for p in self.j.iterdir()}
+        result = self._close_optional()
+        self.assertEqual(result["new_local_final_horizons"], 0)
+        self.assertEqual(result["horizons"]["overdue"], 9)
+        self.assertEqual(old, {p.name:p.read_bytes() for p in self.j.iterdir()})
+        self.assertEqual(pos.position_inventory(self.j,SERIES,self.ack)["positions"].keys(), {filled[0]})
+
+    def test_optional_batch_fits_existing_ack_and_resumes_after_partial_failure(self):
+        from unittest.mock import patch
+        for i in range(12):
+            self._no_p4((f"old-{i:02}", A[1], A[2], A[3], *A[4:]),"source_unknown")
+        self.ack_all()
+        self.when = journal.clock(A[2]) + timedelta(hours=73)
+        self.assertEqual(self._close_optional(deadline=0)["new_local_final_horizons"], 0)
+        original = pos.store_receipt_explicitly
+        calls = 0
+        def fail_third(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 3: raise OSError("fixture disk unavailable")
+            return original(*args)
+        with patch.object(pos, "store_receipt_explicitly", fail_third):
+            partial = self._close_optional()
+        self.assertEqual(partial["new_local_final_horizons"], 2)
+        self.assertEqual(partial["status"], "DEFERRED_OSERROR")
+        self.assertEqual(partial["horizons"]["overdue"], 34)
+        self.ack_all()
+        batch = self._close_optional()
+        self.assertEqual(batch["new_local_final_horizons"], 30)
+        self.assertEqual(batch["horizons"]["overdue"], 4)
+        self.ack_all()
+        self.assertEqual(self._close_optional()["new_local_final_horizons"], 4)
+        self.assertEqual(self._close_optional()["horizons"]["overdue"], 0)
+
+    def test_optional_sweep_respects_trade_ack_and_protection_priority(self):
+        self._no_p4(A,"source_unknown")
+        self.ack_all()
+        self.when = journal.clock(A[2]) + timedelta(hours=73)
+        # Native current sweep, no public requests for this historical original.
+        args=dict(series_id=SERIES,journal=self.j,capture_dir=self.c,ack_file=self.ack,
+                  clock_now=self.clock,ticker=self.ticker,capture=self.no_capture,
+                  authorize_candidate=lambda c:{"can_tick":True}, _capability=pos._LOCKED_SWEEP_CAPABILITY,
+                  optional_research_reservations=self.m)
+        held=pos.run_position_sweep(**args,capture_budget_seconds=0)
+        self.assertEqual(held["research"]["optional_horizons"]["new_local_final_horizons"],0)
+        self.fill(B)  # actual trade ACK still pending
+        held=pos.run_position_sweep(**args,capture_budget_seconds=2)
+        self.assertEqual(held["research"]["optional_horizons"]["new_local_final_horizons"],0)
+        self.ack_all()
+        self.quotes["NIGHTEUR"]=TimeoutError()
+        held=pos.run_position_sweep(**args,capture_budget_seconds=2)
+        self.assertFalse(held["position_checks_complete"])
+        self.assertEqual(held["research"]["optional_horizons"]["new_local_final_horizons"],0)
+        self.quotes["NIGHTEUR"]={"bid":B[4]*1.02,"ask":B[4]*1.021}
+        final=pos.run_position_sweep(**args,capture_budget_seconds=2)
+        self.assertTrue(final["position_checks_complete"])
+        self.assertEqual(final["research"]["optional_horizons"]["new_local_final_horizons"],3)
+        self.assertTrue(final["accounting"]["cloud_trade_ack_complete"])
+        self.assertEqual(final["open_positions_after"],1)
+
     def test_historical_ambiguous_or_final_p4_not_filtered(self):
         self.fill(A)
         self.emit(B, "SCANNER_CAPTURE", "SEEN", "FIRST",
