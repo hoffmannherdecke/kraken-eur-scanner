@@ -18,11 +18,19 @@ REVISION="V3-EXPERIMENTAL-PAPER-20261011-ALL-LESSONS-001"
 # Not a physical authentication secret or independent release authorization.
 _RELEASED_CLOUD_SYNC_NATIVE_OWNER=object()
 
-def batch(journal:Path,series_id:str,acked:set[str],limit:int=30)->list[dict[str,Any]]:
-    rows=[]
+def batch(journal:Path,series_id:str,acked:set[str],limit:int=30,*,prioritize_trade=False)->list[dict[str,Any]]:
+    rows, trades=[],[]
+    trade_phases={"PAPER_FILL","PAPER_STAGE2","PAPER_PARTIAL_EXIT","PAPER_STOP_UPDATE","PAPER_EXIT"}
     if not journal.is_dir() or journal.is_symlink():
         raise ValueError("separate existing V3 host journal required")
     for p in sorted(journal.glob("*.json")):
+        if p.is_symlink() or not p.is_file():
+            raise ValueError("unsafe V3 receipt path")
+        # In the native locked path the position/journal fold independently
+        # validates originals. ACK enumeration need not reparse already ACKed
+        # bytes; only immutable, still-pending receipts can be posted.
+        if prioritize_trade and p.stem in acked:
+            continue
         raw=p.read_bytes()
         if len(raw)>16000:raise ValueError("too large receipt")
         r=json.loads(raw)
@@ -32,12 +40,17 @@ def batch(journal:Path,series_id:str,acked:set[str],limit:int=30)->list[dict[str
         event_id=hashlib.sha256("|".join(str(r[k]) for k in
             ("series_id","candidate_id","phase","event_key")).encode()).hexdigest()
         if p.stem!=event_id:raise ValueError("local filename/canonical event identity conflict")
-        content_sha=hashlib.sha256(raw).hexdigest()
         if event_id in acked:continue
-        rows.append({"event_id":event_id,"sha256":content_sha,
-                     "canonical_json":raw.decode("utf-8")})
-        if len(rows)>=limit:break
-    return rows
+        envelope={"event_id":event_id,"sha256":hashlib.sha256(raw).hexdigest(),
+                  "canonical_json":raw.decode("utf-8")}
+        if prioritize_trade and r["phase"] in trade_phases:
+            trades.append(envelope)
+            if len(trades)>=limit:break
+        elif len(rows)<limit:
+            rows.append(envelope)
+            if not prioritize_trade and len(rows)>=limit:break
+    return (trades+rows)[:limit]
+
 
 def _post_to_existing_relay(url:str,token:str,payload:dict[str,Any], *, timeout: int = 25)->dict[str,Any]:
     """Original authenticated Edge transport; bounded response, no logging tokens."""
@@ -173,7 +186,8 @@ def sync_once(*,journal:Path,series_id:str,ack_file:Path,token:str,
     if not ack_file.parent.is_dir():
         raise ValueError("ACK root missing, no implicit runtime directory")
     acked=set(state["acked"])
-    out=batch(journal,series_id,acked)
+    out=batch(journal,series_id,acked,
+              prioritize_trade=_released_cloud_sync_capability is _RELEASED_CLOUD_SYNC_NATIVE_OWNER)
     if not out:return {"status":"NO_UNSYNCED_V3_RECEIPTS","count":0,"paper_only":True}
     payload={"action":"sync_paper_receipts","series_id":series_id,
              "strategy_revision":REVISION,"receipts":out}

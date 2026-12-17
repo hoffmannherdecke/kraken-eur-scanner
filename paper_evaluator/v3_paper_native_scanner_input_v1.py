@@ -121,10 +121,10 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
                                      universe=online_eur_universe(asset_pairs["result"]))
         matches = [row for row in asset_pairs_cache["universe"] if row["symbol"] == pair]
         if len(matches) != 1:
-            return None
+            continue  # Candidate-specific tradability, not scanner availability.
         alt = matches[0]["altname"]
-        if not re.fullmatch(r"[A-Za-z0-9]{2,24}", alt):
-            raise ValueError("invalid original Kraken alias")
+        if not isinstance(alt, str) or not re.fullmatch(r"[A-Za-z0-9]{2,24}", alt):
+            continue  # Never admit an ambiguous/invalid alias.
         candidate["altname"] = alt
         candidate["scanner_candidate"]["altname"] = alt
         def load_ohlc(symbol, interval):
@@ -154,5 +154,6 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
         if (len(reviews) == 1 and reviews[0]["eligible_for_full_model_review"]
                 and preflight["selected_candidates"] == [candidate]):
             return candidate, preflight
-        return None
+        # A noneligible original does not consume all remaining intake slots.
+        continue
     return None
