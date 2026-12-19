@@ -53,7 +53,7 @@ render=function(current=true){
  const metrics=root.querySelector('.overview-metrics');if(!metrics)return;
  root.dataset.receiptSeries=data?.series?.length===1?data.series[0].series_id:'';
  const buttons=RECEIPT_METRICS.map(([key,label,field])=>{
-  const b=el('button',undefined,'panel receipt-metric-button');b.type='button';b.dataset.receiptKey=key;b.setAttribute('aria-expanded','false');b.setAttribute('aria-controls','receipt-detail-panel');const history=key==='entries'||key==='exits'?receiptListModel(data,key):null;b.append(el('span',history?(history.available?String(history.total):'–'):String(data[field]),'num'),el('small',label+(history?' · 180 Tage':'')+' ›'));if(history)b.append(el('small',history.available?'Seit Serienbeginn: '+history.seriesTotal:'Historie nicht verfügbar'));
+  const b=el('button',undefined,'panel receipt-metric-button');b.type='button';b.dataset.receiptKey=key;b.setAttribute('aria-expanded','false');b.setAttribute('aria-controls','receipt-detail-panel');const history=key==='entries'||key==='exits'?receiptListModel(data,key):null;b.append(el('span',history?(history.available?String(history.total):'–'):(data[field]===null?'–':String(data[field])),'num'),el('small',label+(history?' · 180 Tage':'')+' ›'));if(history)b.append(el('small',history.available?'Seit Serienbeginn: '+history.seriesTotal:'Historie nicht verfügbar'));
   b.addEventListener('click',()=>open(key,true));return b;
  });
  function open(key,manual){
