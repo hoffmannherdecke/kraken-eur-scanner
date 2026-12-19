@@ -1,0 +1,41 @@
+--- a/index.ts
++++ b/index.ts
+@@ -1,1 +1,2 @@
+ import { appNativePositionAccounting } from './paper-position-accounting-reader.mjs';
++import { appJournalWindow } from './app-journal-window-reader.mjs';
+@@ -597,25 +598,10 @@
+-  let events:Row[]=[];
+-  let paperTradePromise:Promise<Row|null>=Promise.resolve(null);
+-  let paperFinancePromise:Promise<Row|null>=Promise.resolve(null);
+-  if(s.total===1&&series.length===1){
+-    paperTradePromise=paperTradeReceipts(series[0].series_id,at).catch(()=>null);
+-    paperFinancePromise=paperFinancials(series[0].series_id,at).catch(()=>null);
+-    const filters={select:"event_id,candidate_id,pair,phase,result,source_known_at,received_at,payload->data->p4_reason_codes",series_id:"eq."+series[0].series_id,source_known_at:"gte."+since,received_at:"lte."+at,order:"source_known_at.desc,received_at.desc,event_id.asc",limit:"500"};
+-    const first=await read("v3_paper_event_receipts",filters,true);
+-    if(first.total>5000)throw Error("Read window exceeds bounded app capacity");
+-    events=first.rows;
+-    for(let offset=events.length;offset<first.total;){
+-      const next=await read("v3_paper_event_receipts",{...filters,offset:String(offset)});
+-      if(next.rows.length===0)throw Error("Incomplete cloud journal");
+-      events.push(...next.rows);offset=events.length;
+-    }
+-    if(events.length!==first.total||new Set(events.map(e=>e.event_id)).size!==first.total)throw Error("Inconsistent cloud journal");
+-  }else if(series.length!==0||s.total>1){throw Error("Ambiguous active series");}
+-  const last=new Map<string,Row>(),reasons=new Map<string,string[]>();
+-  for(const e of events){
+-    if(!reasons.has(e.candidate_id)&&Array.isArray(e.p4_reason_codes))reasons.set(e.candidate_id,e.p4_reason_codes.filter((r:unknown)=>typeof r==="string").slice(0,30));
+-    if(decisionPhases.has(e.phase)&&!last.has(e.candidate_id))last.set(e.candidate_id,e);
+-  }
+-  const decisions=Array.from(last.values()).slice(0,30).map(e=>({candidate_id:e.candidate_id,pair:e.pair,phase:e.phase,result:e.result,source_known_at:e.source_known_at,received_at:e.received_at,reasons:reasons.get(e.candidate_id)??[]}));
+-  return {read_at:at,window_hours:24,series,hosts,ops_notices:await opsPromise,paper_trade_receipts:await paperTradePromise,paper_financials:await paperFinancePromise,paper_position_accounting:s.total===1&&series.length===1?appNativePositionAccounting(h.rows,series,at):null,paper_budget:s.total===1&&series.length===1?paperAppBudget(series[0].series_id,at,Deno.env.get('KRYPTO_APP_PAPER_BUDGET')):null,events_count:events.length,candidate_count:new Set(events.map(e=>e.candidate_id)).size,fill_count:events.filter(e=>e.phase==="PAPER_FILL"&&e.result==="PAPER_FILLED").length,exit_count:events.filter(e=>e.phase==="PAPER_EXIT"&&e.result==="CLOSED").length,latest_receipt:events.reduce((v:string|null,e)=>!v||Date.parse(e.received_at)>Date.parse(v)?e.received_at:v,null),decisions};
+-}
++  let journal:Row={events_count:0,candidate_count:0,fill_count:0,exit_count:0,latest_receipt:null,decisions:[]};
++  let paperTradePromise:Promise<Row|null>=Promise.resolve(null);
++  let paperFinancePromise:Promise<Row|null>=Promise.resolve(null);
++  if(s.total===1&&series.length===1){
++    paperTradePromise=paperTradeReceipts(series[0].series_id,at).catch(()=>null);
++    paperFinancePromise=paperFinancials(series[0].series_id,at).catch(()=>null);
++    journal=await appJournalWindow(read,series[0].series_id,at,since,decisionPhases);
++  }else if(series.length!==0||s.total>1){throw Error("Ambiguous active series");}
++  return {read_at:at,window_hours:24,series,hosts,ops_notices:await opsPromise,paper_trade_receipts:await paperTradePromise,paper_financials:await paperFinancePromise,paper_position_accounting:s.total===1&&series.length===1?appNativePositionAccounting(h.rows,series,at):null,paper_budget:s.total===1&&series.length===1?paperAppBudget(series[0].series_id,at,Deno.env.get('KRYPTO_APP_PAPER_BUDGET')):null,...journal};
++}
