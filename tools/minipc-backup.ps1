@@ -6,7 +6,9 @@ param(
 $ErrorActionPreference = 'Stop'
 # The unchanged task runs as SYSTEM; never derive TradingRoot from its user profile.
 if (-not $TradingRoot) {
-  $TradingRoot = Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent
+  # Task action: <Trading>\Repos\kraken-eur-scanner\tools\minipc-backup.ps1.
+  # Resolve tools\..\..\.. directly to <Trading>, independently of CWD and SYSTEM profile.
+  $TradingRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
 }
 $state = Join-Path $TradingRoot 'State'
 $backup = Join-Path $TradingRoot 'Backup'
