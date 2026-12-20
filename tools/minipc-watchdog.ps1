@@ -153,16 +153,48 @@ if (Test-Path $venvPython) {
   }
 }
 
-# Backup freshness: alert only after a full week without a successful backup.
+# Freshness uses the existing backup operator's last verified dual-copy receipt.
+# No ZIP decompression or hash of a large archive in the watchdog cycle.
 $backupDir = Join-Path $TradingRoot "Backup"
-$latestBackup = Get-ChildItem $backupDir -File -Filter "minipc-state-*.zip" -ErrorAction SilentlyContinue |
-  Sort-Object LastWriteTime -Descending |
-  Select-Object -First 1
+$latestBackup = $null
+$verifiedAt = $null
+foreach ($zip in (Get-ChildItem $backupDir -File -Filter "minipc-state-*.zip" -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^minipc-state-\d{8}-\d{6}\.zip$' -and $_.Length -gt 0 } |
+    Sort-Object Name -Descending)) {
+  try {
+    $proofPath = $zip.FullName + '.verified.json'
+    $proofFile = Get-Item -LiteralPath $proofPath -ErrorAction Stop
+    if ($proofFile.PSIsContainer -or $proofFile.Length -gt 8192) { continue }
+    $proof = Get-Content -LiteralPath $proofPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+    if ($proof.kind -ne 'MINIPC_STATE_BACKUP_VERIFIED_V1' -or $proof.archive -cne $zip.Name -or
+        $proof.dual_verified -isnot [bool] -or -not $proof.dual_verified -or
+        [long]$proof.file_count -le 0 -or [long]$proof.archive_bytes -ne $zip.Length -or
+        [string]$proof.sha256 -cnotmatch '^[0-9a-f]{64}$') { continue }
+    # Compare both verification receipts and unchanged archive size/write time.
+    # A missing Mistral copy or changed archive is not a verified dual backup.
+    $epochTicks = [long]621355968000000000
+    if ([string]$proof.local_mtime_ns -cne [string](($zip.LastWriteTimeUtc.Ticks - $epochTicks) * [long]100)) { continue }
+    $mirrorPath = Join-Path 'D:\V3-Shadow-Archive-Automatic\State-Backups' $zip.Name
+    $mirrorFile = Get-Item -LiteralPath $mirrorPath -ErrorAction Stop
+    $mirrorProof = Get-Item -LiteralPath ($mirrorPath + '.verified.json') -ErrorAction Stop
+    if ($mirrorFile.PSIsContainer -or $mirrorFile.Length -ne $zip.Length -or
+        $mirrorProof.PSIsContainer -or $mirrorProof.Length -ne $proofFile.Length -or
+        [string]$proof.mirror_mtime_ns -cne [string](($mirrorFile.LastWriteTimeUtc.Ticks - $epochTicks) * [long]100) -or
+        (Get-Content -LiteralPath $mirrorProof.FullName -Raw -Encoding UTF8) -cne (Get-Content -LiteralPath $proofPath -Raw -Encoding UTF8)) { continue }
+    $at = [DateTimeOffset]::Parse([string]$proof.verified_at)
+    if ($at.UtcDateTime -gt $now.ToUniversalTime().AddMinutes(5)) { continue }
+    $latestBackup = $zip
+    $verifiedAt = $at.UtcDateTime
+    break
+  } catch { continue }
+}
 if ($latestBackup) {
-  $backupAgeDays = [math]::Round((($now - $latestBackup.LastWriteTime).TotalDays),2)
-  Add-Check "backup_freshness" ($backupAgeDays -lt 7) ("latest=" + $latestBackup.Name + " age_days=" + $backupAgeDays) "WARNING"
+  $backupAgeDays = [math]::Round((($now.ToUniversalTime() - $verifiedAt).TotalDays),2)
+  Add-Check "backup_freshness" ($backupAgeDays -lt 7) ("latest=" + $latestBackup.Name + " age_days=" + $backupAgeDays + " verified_dual=True") "WARNING"
+} elseif (Get-ScheduledTask -TaskName 'CryptoMiniPC-Backup' -ErrorAction SilentlyContinue) {
+  Add-Check "backup_freshness" $false "no verified dual backup receipt" "WARNING"
 } else {
-  $checks["backup_freshness"] = [ordered]@{ ok=$null; detail="no backup yet; warning threshold starts after scheduled backup is installed" }
+  $checks["backup_freshness"] = [ordered]@{ ok=$null; detail="backup task not installed yet" }
 }
 
 # Continuous public Kraken canary heartbeat is optional until the task is installed.
