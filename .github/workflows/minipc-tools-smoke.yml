@@ -645,13 +645,42 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP 'minipc-backup-smoke'
-          New-Item -ItemType Directory -Force -Path (Join-Path $root 'State') | Out-Null
-          Set-Content (Join-Path $root 'State\example.json') '{"ok":true}'
-          .\tools\minipc-backup.ps1 -TradingRoot $root
-          .\tools\minipc-restore-smoke.ps1 -TradingRoot $root
-          $zips = @(Get-ChildItem (Join-Path $root 'Backup') -Filter 'minipc-state-*.zip')
-          if ($zips.Count -ne 1) { throw "expected one backup zip, got $($zips.Count)" }
-          Write-Host 'BACKUP_RESTORE_SMOKE_OK'
+          # Hosted Windows has no production Mistral label or installed SYSTEM venv.
+          # Exercise the exact Python operator on two separate fixture volumes;
+          # the production wrapper is parsed above and retains its real-volume gate.
+          $mirror = Join-Path $env:ProgramData ("minipc-backup-smoke-" + [guid]::NewGuid().ToString("N"))
+          if ([IO.Path]::GetPathRoot($mirror) -eq [IO.Path]::GetPathRoot($root)) { throw 'CI_FIXTURE_DISTINCT_VOLUME_REQUIRED' }
+          try {
+            New-Item -ItemType Directory -Force -Path (Join-Path $root 'State'),(Join-Path $root 'Backup'),$mirror | Out-Null
+            Set-Content (Join-Path $root 'State\example.json') '{"ok":true}'
+            python tools/minipc-backup.py --state (Join-Path $root 'State') --backup (Join-Path $root 'Backup') --mirror $mirror --reserve-bytes 0
+            if ($LASTEXITCODE -ne 0) { throw 'BACKUP_VERIFICATION_FAILED' }
+            .\tools\minipc-restore-smoke.ps1 -TradingRoot $root
+            $zips = @(Get-ChildItem (Join-Path $root 'Backup') -Filter 'minipc-state-*.zip')
+            if ($zips.Count -ne 1) { throw "expected one backup zip, got $($zips.Count)" }
+            if ((Get-FileHash $zips[0].FullName).Hash -cne (Get-FileHash (Join-Path $mirror $zips[0].Name)).Hash) { throw 'BACKUP_DUAL_HASH_MISMATCH' }
+            $source = Get-Content -LiteralPath 'tools/minipc-watchdog.ps1' -Raw
+            $begin = $source.IndexOf('# Freshness uses the existing backup operator')
+            $end = $source.IndexOf('# Continuous public Kraken canary heartbeat', $begin)
+            if ($begin -lt 0 -or $end -lt 0) { throw 'BACKUP_PROJECTION_SOURCE_MISSING' }
+            $fixture = $source.Substring($begin,$end-$begin).Replace("'D:\V3-Shadow-Archive-Automatic\State-Backups'","'" + $mirror + "'")
+            $projection=[scriptblock]::Create($fixture)
+            $TradingRoot=$root
+            $now=Get-Date
+            $checks=@{}
+            function Add-Check { param($Name,$Ok,$Detail,$Severity) $checks[$Name]=@{ok=$Ok;detail=$Detail} }
+            function Get-ScheduledTask { param($TaskName,$ErrorAction) return @{TaskName=$TaskName} }
+            & $projection
+            if ($checks.backup_freshness.ok -ne $true) { throw 'BACKUP_VERIFIED_FRESHNESS_EXPECTED' }
+            [IO.File]::SetLastWriteTimeUtc($zips[0].FullName,$zips[0].LastWriteTimeUtc.AddSeconds(1))
+            & $projection
+            if ($checks.backup_freshness.ok -ne $false) { throw 'BACKUP_CHANGED_ARCHIVE_NOT_REJECTED' }
+            python -m unittest tests.test_minipc_backup tests.test_minipc_v3_receipt_archive -v
+            if ($LASTEXITCODE -ne 0) { throw 'BACKUP_ARCHIVE_TARGETED_TESTS_FAILED' }
+            Write-Host 'BACKUP_RESTORE_SMOKE_OK'
+          } finally {
+            Remove-Item -LiteralPath $mirror -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Smoke V2R4 shadow outcome tracker
         shell: powershell

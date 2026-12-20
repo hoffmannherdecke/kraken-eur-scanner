@@ -233,11 +233,11 @@ def prune_verified_pairs(backup, mirror, retention_days, now):
         say('BACKUP_VERIFIED_RETENTION_REMOVED', archive.name)
 
 
-def create(state, backup, mirror, reserve, retention_days=None):
+def create(state, backup, mirror, reserve, retention_days=None, *, fixture_same_volume=False):
     state, backup, mirror = (p.resolve(strict=True) for p in (state, backup, mirror))
     if backup == mirror or state in backup.parents or state in mirror.parents or state == backup or state == mirror:
         raise RuntimeError('BACKUP_TARGET_SCOPE_HOLD')
-    if os.name == 'nt' and backup.drive.casefold() == mirror.drive.casefold():
+    if os.name == 'nt' and not fixture_same_volume and backup.drive.casefold() == mirror.drive.casefold():
         raise RuntimeError('BACKUP_TARGET_SAME_DRIVE_HOLD')
     free_guard(backup, reserve)
     free_guard(mirror, reserve)

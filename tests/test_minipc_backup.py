@@ -31,7 +31,7 @@ class BackupTest(unittest.TestCase):
         (self.state / '.v3-existing-owner-cycle.lock').write_bytes(b'\0')
         (self.state / 'required.lock').write_bytes(b'important')
         (self.state / 'accounting.json').write_bytes(b'{"ok":true}')
-        a,c = b.create(self.state,self.local,self.mirror,0,14)
+        a,c = b.create(self.state,self.local,self.mirror,0,14,fixture_same_volume=True)
         self.assertEqual(b.verify(a),2)
         self.assertEqual(b.sha_file(a),b.sha_file(c))
         self.assertIsNotNone(b.read_verified_pair(a,self.mirror))
@@ -42,7 +42,7 @@ class BackupTest(unittest.TestCase):
     def test_hold_for_unknown_lock_contents(self):
         (self.state / '.v3-existing-owner-cycle.lock').write_bytes(b'not a sentinel')
         with self.assertRaisesRegex(RuntimeError,'UNEXPECTED_SIZE'):
-            b.create(self.state,self.local,self.mirror,0)
+            b.create(self.state,self.local,self.mirror,0,fixture_same_volume=True)
         self.assertFalse(list(self.local.iterdir()))
     def test_same_size_changed_archive_not_verified(self):
         import os
@@ -69,7 +69,7 @@ class BackupTest(unittest.TestCase):
         (self.state / 'state.json').write_bytes(b'{}')
         with patch.object(b,'verify',side_effect=RuntimeError('test verify fault')):
             with self.assertRaisesRegex(RuntimeError,'test verify fault'):
-                b.create(self.state,self.local,self.mirror,0)
+                b.create(self.state,self.local,self.mirror,0,fixture_same_volume=True)
         self.assertFalse(list(self.local.iterdir()));self.assertFalse(list(self.mirror.iterdir()))
 
 if __name__ == '__main__': unittest.main()
