@@ -467,7 +467,7 @@ def validate_free_rule_based_entry(
         {"real_money_actions_enabled": False,
          "entry": {"scout_notional_eur": SCOUT_EUR, "stage2_notional_eur": STAGE2_EUR}},
         {"real_money_actions_enabled": False},
-        decision_at_utc=decision_at_utc,
+        decision_at_utc=decision_at_utc, v3_paper_entry_profile=True,
     )
     full = dict(rules, candidate_id=candidate.get("candidate_id"),
                 pair=candidate.get("pair"), decision_at_utc=decision_at_utc,

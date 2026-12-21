@@ -435,7 +435,7 @@ def dispatch_one_owned_paper_phase(*, phase: str,
 
     if (type(position_sweep) is not bool or type(require_shared_paper_budget) is not bool or
             (position_sweep and (phase!="FOLLOWUP_6H24H72H" or candidate is not None)) or
-            (require_shared_paper_budget and phase!="FIRST_SCANNER_MODEL_P4" and not position_sweep)):
+            (require_shared_paper_budget and phase not in ("FIRST_SCANNER_MODEL_P4","FOLLOWUP_6H24H72H"))):
         raise ValueError("position-sweep is restricted to the existing native followup owner")
     if phase == "FIRST_SCANNER_MODEL_P4":
         # Preserve the original release-pinned three-phase packet identity.
@@ -495,8 +495,8 @@ def dispatch_one_owned_paper_phase(*, phase: str,
             params["observe_position_quotes"] = True
         if require_shared_paper_budget: params["require_shared_paper_budget"] = True
         if position_execution_contract is not None:
-            if not position_sweep:
-                raise ValueError("position contract requires position sweep")
+            if not (position_sweep or require_shared_paper_budget):
+                raise ValueError("position contract requires existing budget authority")
             from paper_evaluator.v3_paper_position_protection_v1 import validate_position_execution_contract
             params["execution_contract"]=validate_position_execution_contract(
                 position_execution_contract,series_id,strategy_sha256)
@@ -573,6 +573,10 @@ def dispatch_after_native_release_readback(*,
         raise ValueError("native originalhost boundary forbids injected clock override")
     if any(k in phase_args for k in ("position_execution_contract","require_shared_paper_budget")):
         raise ValueError("native originalhost boundary forbids injected position contract or budget mode")
+    wait_review_permitted=phase_args.pop("_wait_review_permitted",False)
+    if type(wait_review_permitted) is not bool or (wait_review_permitted and (
+            phase_args.get("phase")!="FOLLOWUP_6H24H72H" or phase_args.get("position_sweep") is True)):
+        raise ValueError("WAIT intake requires the existing protected followup cycle")
     validate_one_owner_contract(
         **{key: phase_args[key] for key in required})
     # Never turn a caller-provided six_proofs=True (or a Cloud config flag)
@@ -849,7 +853,10 @@ def dispatch_after_native_release_readback(*,
         # owner-configured Paper budget as the App, read within the native lock.
         # This does NOT activate new exit/Stage2 parameters or grant real money.
         if phase=="FIRST_SCANNER_MODEL_P4" or (
-                phase=="FOLLOWUP_6H24H72H" and phase_args.get("position_sweep") is True):
+                phase=="FOLLOWUP_6H24H72H" and (phase_args.get("position_sweep") is True
+                or (runtime_lease.get("scope")==UNBOUNDED_SCOPE and wait_review_permitted
+                    and not parameter_hold and isinstance(phase_args.get("candidate"),dict)
+                    and phase_args["candidate"].get("entry_origin") in ("SCANNER","WAIT_RECHECK")))):
             phase_args["require_shared_paper_budget"]=True
     elif contract is None and runtime_lease and phase=="FIRST_SCANNER_MODEL_P4":
         return {"status":"FIRST_SCANNER_POSITION_BUDGET_HOLD",
@@ -862,7 +869,10 @@ def dispatch_after_native_release_readback(*,
         contract=validate_position_execution_contract(
             contract,phase_args["series_id"],phase_args["strategy_sha256"])
         if phase=="FIRST_SCANNER_MODEL_P4" or (
-                phase=="FOLLOWUP_6H24H72H" and phase_args.get("position_sweep") is True):
+                phase=="FOLLOWUP_6H24H72H" and (phase_args.get("position_sweep") is True
+                or (runtime_lease.get("scope")==UNBOUNDED_SCOPE and wait_review_permitted
+                    and not parameter_hold and isinstance(phase_args.get("candidate"),dict)
+                    and phase_args["candidate"].get("entry_origin") in ("SCANNER","WAIT_RECHECK")))):
             phase_args["position_execution_contract"]=contract
     result = dispatch_one_owned_paper_phase(**phase_args)
     if parameter_hold and phase == "FOLLOWUP_6H24H72H" and phase_args.get("position_sweep") is True:
@@ -3458,7 +3468,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                       automatic_replay=False, reconciliation_pending=True)
         return site, detail
 
-    def run_phase(phase, candidate=None, preflight=None, readback=authorize, *, position_sweep=False):
+    def run_phase(phase, candidate=None, preflight=None, readback=authorize, *, position_sweep=False,
+                  wait_review_permitted=False):
         nonlocal current_phase, parameter_selection, ack_progress, full_ack_batch
         current_phase = phase
         if deadline is not None:
@@ -3484,7 +3495,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 original_cloud_relay_token=token, candidate=candidate,
                 preflight=preflight, **{**params, "phase": phase,
                     **({"_cycle_originalhost": cycle_originalhost} if cycle_originalhost is not None else {}),
-                    **({"position_sweep": True, "observe_position_quotes": unbounded} if position_sweep else {})})
+                    **({"position_sweep": True, "observe_position_quotes": unbounded} if position_sweep else {}),
+                    **({"_wait_review_permitted":True} if wait_review_permitted else {})})
         except Exception:
             if cycle_originalhost is not None:
                 cycle_originalhost.invalidate()
@@ -4014,22 +4026,38 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     followup_queue["eligible_candidates"] = len(eligible_pending) if not followup_selection_failed else None
                     followup_now = _originalhost_wall_clock_utc()
                     due_purchases = due_purchase_followups(inventory, eligible_pending, followup_now)
-                    if unbounded and scanner_queue_pending:
-                        # Keep actual fill followups and live WAIT/P1 review;
-                        # dispensable research waits for an idle signal cycle.
+                    live_waits=set()
+                    if unbounded and (scanner_queue_pending or not position_restricted):
+                        # One existing in-memory selection pass. Keep live
+                        # WAIT/P1 and purchased followups ahead of bulk history.
                         from paper_evaluator.v3_extended_reentry_review_v1 import MAX_ORIGINAL_TO_LATER_REVIEW_SECONDS
+                        from paper_evaluator.v3_paper_wait_observer_v1 import _wait_setup
                         critical = due_purchases | critical_new
+                        if not position_restricted:
+                            live_waits=eligible_pending & critical_new
                         for pending_id in eligible_pending:
                             rows = inventory.get("by", {}).get(pending_id, ())
-                            if (any(r["phase"] == "PAPER_FILL" for r in rows)
-                                    or (any(r["phase"] == "P4_VALIDATION" and r["result"] == "WAIT" for r in rows)
-                                        and not any(r["phase"] == "WAIT_EXPIRY" for r in rows))
-                                    or any(r["phase"] == "MODEL_RESPONSE" and r["result"] == "PASS"
-                                           and r["data"].get("raw_setup_lane") == "EXTENDED"
+                            watch_pending=(any(r["phase"]=="P4_VALIDATION" and r["result"]=="WAIT" for r in rows)
+                                           and not any(r["phase"]=="WAIT_EXPIRY" for r in rows))
+                            if watch_pending and not position_restricted and pending_id not in live_waits:
+                                try:
+                                    _,p4,_,ttl,at=_wait_setup(rows)
+                                    if (p4["data"].get("rule_based_primary") is True
+                                            and at<=followup_now<at+timedelta(minutes=ttl)):
+                                        live_waits.add(pending_id)
+                                except (ValueError,TypeError,KeyError):
+                                    pass  # Existing followup handles malformed originals.
+                            if scanner_queue_pending and (
+                                    any(r["phase"]=="PAPER_FILL" for r in rows) or watch_pending
+                                    or any(r["phase"]=="MODEL_RESPONSE" and r["result"]=="PASS"
+                                           and r["data"].get("raw_setup_lane")=="EXTENDED"
                                            and 0 <= (followup_now-utc(r["event_time_utc"])).total_seconds()
                                            <= MAX_ORIGINAL_TO_LATER_REVIEW_SECONDS for r in rows)):
                                 critical.add(pending_id)
-                        eligible_pending &= critical
+                        if scanner_queue_pending:
+                            eligible_pending &= critical
+                        if live_waits:
+                            eligible_pending &= live_waits | due_purchases
                     followup_dispatched = bool(eligible_pending and protection_ok and not optional_deferred
                                                and not stop_requested())
                     if followup_dispatched:
@@ -4054,7 +4082,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             followup_dispatched = False
                     if followup_dispatched:
                         try:
-                            followup = run_phase("FOLLOWUP_6H24H72H", candidate)
+                            followup = run_phase("FOLLOWUP_6H24H72H", candidate,
+                                                 wait_review_permitted=cid in live_waits and not position_restricted)
                             if not isinstance(followup, dict) or not isinstance(followup.get("status"), str):
                                 raise ValueError("unverified followup result")
                         except Exception as exc:
@@ -4064,6 +4093,17 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             followup = None
                             ack_required_after_phase = False
                         else:
+                            if followup.get("paper_entry_receipt_verified_local") is True:
+                                sweep = run_phase("FOLLOWUP_6H24H72H", position_sweep=True)
+                                position_report_ok = publish_position_projection(sweep)
+                                protection_ok = sweep.get("position_checks_complete") is True
+                                if not protection_ok:
+                                    position_restricted = True
+                                    first_cycle_failure = "NEW_FILL_PROTECTION_INCOMPLETE"
+                                run_phase("CLOUD_RECEIPT_ACK")
+                                # The sweep and ACK already consumed the new fill.
+                                ack_required_after_phase=False
+                                followup = {**followup, "new_receipts_observed":False}
                             if followup.get("capture_resume_pending") is True:
                                 if followup_resume is None:followup_resume = cid
                                 followup_retry.pop(cid, None)

@@ -11,7 +11,7 @@ from paper_evaluator.v3_full_entry_decision_candidate_v1 import (
 
 class V3FreeRuleP4Tests(unittest.TestCase):
     def test_closed_candle_continuation_p4_without_paid_model(self):
-        candidate, quote, context, _spec, _control = fixture()
+        candidate, quote, context, _spec, _control = fixture(volume=2.0)
         evidence = context["candidate_entry_evidence"]
         pair = candidate["pair"]
         ticker = dict(quote, pair=pair, observed_at_utc=iso(-2))

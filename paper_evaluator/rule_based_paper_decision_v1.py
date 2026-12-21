@@ -14,6 +14,9 @@ SLIPPAGE_PCT_PER_SIDE = 0.08
 MAX_SPREAD_PCT = 0.35
 MAX_CANDIDATE_AGE_SECONDS = 900
 MAX_EVIDENCE_AGE_SECONDS = 120
+# Explicit V3 Paper entry profile; V2R4 keeps the original defaults.
+V3_PAPER_BUY_MAX_SPREAD_PCT = 0.20
+V3_PAPER_BUY_MIN_VOLUME_RATIO = 2.0
 
 
 def _utc(value):
@@ -64,7 +67,7 @@ def fetch_rule_evidence(altname, pair, *, loader):
     return fetch_public_entry_evidence(altname, pair, loader=loader)
 
 
-def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None):
+def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v3_paper_entry_profile=False):
     """Return executable V2R4-compatible decision using closed public data.
 
     No automatic positive signal from scanner strength, an absent optional
@@ -115,6 +118,10 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None):
             _number(ticker["spread_pct"]))
         if not 0 < bid <= ask or not 0 <= spread <= MAX_SPREAD_PCT:
             return _reject("RULE_EXECUTION_SPREAD_OR_QUOTE", "Invalid or expensive Kraken EUR quote.")
+        if v3_paper_entry_profile:
+            spread=max(spread,round((ask-bid)/((ask+bid)/2)*100,8))
+            if spread>MAX_SPREAD_PCT:
+                return _reject("RULE_EXECUTION_SPREAD_OR_QUOTE", "Invalid or expensive Kraken EUR quote.")
         meta = context.get("kraken_pair_metadata") or {}
         if meta.get("available") is not True or meta.get("status") != "online":
             return _reject("RULE_KRAKEN_PAIR_NOT_VERIFIED", "No verified online Kraken Spot EUR market.")
@@ -156,8 +163,10 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None):
         net_pct = hypothetical_gross_pct-costs_pct
         net_rr = net_pct/risk_pct
         strong_price = (c1 >= c5 >= c15 and ask >= c1*0.995)
-        adequate_volume = volume >= 1.2
-        if strong_price and adequate_volume and net_pct >= 2.0 and net_rr >= 1.5:
+        buy_volume_floor = V3_PAPER_BUY_MIN_VOLUME_RATIO if v3_paper_entry_profile else 1.2
+        buy_spread_ceiling = V3_PAPER_BUY_MAX_SPREAD_PCT if v3_paper_entry_profile else MAX_SPREAD_PCT
+        adequate_volume = volume >= buy_volume_floor
+        if strong_price and adequate_volume and spread <= buy_spread_ceiling and net_pct >= 2.0 and net_rr >= 1.5:
             trigger = max(ask*1.003, high5*1.001)
             if trigger <= ask or (trigger-ask)/ask*100 > 2:
                 return _reject("RULE_STAGE2_CONFIRMATION_TOO_FAR", "No valid near-term Stage 2 level.")
@@ -176,14 +185,27 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None):
         # WAIT remains machine-executable; never infer a signal from prose.
         if c5 >= c15 and volume >= 0.7 and net_pct >= 1.5 and net_rr >= 1.25:
             threshold = round(max(c5, high5)*1.002, 10)
+            missing = ["Closed 5m close above recent high", f"Closed 5m volume ratio at least {buy_volume_floor}"]
+            watch = [{"metric": "closed_5m_close_eur", "op": ">=", "value": threshold},
+                     {"metric": "closed_5m_volume_ratio_5", "op": ">=", "value": buy_volume_floor}]
+            if v3_paper_entry_profile:
+                missing.append("Current spread at most 0.20 percent")
+                watch.append({"metric": "spread_pct", "op": "<=", "value": buy_spread_ceiling})
             return _decision(
                 "WAIT", "CONTINUITY", "RULE_CONFIRMATION_PENDING",
                 "Wait for next closed 5m breakout and volume confirmation.",
-                missing=["Closed 5m close above recent high", "Closed 5m volume ratio at least 1.2"],
-                watch=[{"metric": "closed_5m_close_eur", "op": ">=", "value": threshold},
-                       {"metric": "closed_5m_volume_ratio_5", "op": ">=", "value": 1.2}],
-                ttl=30)
-        return _reject("RULE_RISK_OR_CONTINUITY_NOT_PROVEN",
-                       "No cost-adjusted closed-candle entry or executable WAIT confirmation.")
+                missing=missing, watch=watch, ttl=30)
+        rejected = _reject("RULE_RISK_OR_CONTINUITY_NOT_PROVEN",
+                           "No cost-adjusted closed-candle entry or executable WAIT confirmation.")
+        if v3_paper_entry_profile:
+            checks = (
+                ("RULE_PRICE_CONTINUITY_NOT_PROVEN", strong_price),
+                ("RULE_BUY_VOLUME_BELOW_FLOOR", adequate_volume),
+                ("RULE_BUY_SPREAD_ABOVE_CEILING", spread <= buy_spread_ceiling),
+                ("RULE_HYPOTHETICAL_NET_EDGE_BELOW_FLOOR", net_pct >= 2.0),
+                ("RULE_HYPOTHETICAL_REWARD_RISK_BELOW_FLOOR", net_rr >= 1.5),
+            )
+            rejected["reason_codes"].extend(code for code, passed in checks if not passed)
+        return rejected
     except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
         return _reject("RULE_SOURCE_INVALID", "Incomplete or invalid source data; no paper entry.")
