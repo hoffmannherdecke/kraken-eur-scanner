@@ -14,6 +14,42 @@ function parseProjectNews(comments,now){
  }
  return [...map.values()].sort((a,b)=>b.published_date.localeCompare(a.published_date)||Date.parse(b.known)-Date.parse(a.known)).slice(0,12);
 }
+
+// Read the same bounded Issue #7 comment window already used for news.
+// The newest fully validated snapshot wins; its comment time is the known-at.
+function parseProjectCalendar(comments,now){
+ const prefix="MARKET_CALENDAR_EVIDENCE_V1\n",day=new Date(now).toISOString().slice(0,10);
+ const hosts={fed:"www.federalreserve.gov",bls:"www.bls.gov",bea:"www.bea.gov"};
+ const dateOK=d=>typeof d==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(d)&&Number.isFinite(Date.parse(d))&&new Date(d).toISOString().slice(0,10)===d;
+ let latest=null;
+ for(const c of comments){
+  if(c?.user?.login!=="hoffmannherdecke"||!Number.isSafeInteger(c.id)||typeof c.body!=="string"||!c.body.startsWith(prefix)||c.body.length>12000)continue;
+  const known=Date.parse(c.created_at);if(!Number.isFinite(known)||known>now)continue;
+  let r;try{r=JSON.parse(c.body.slice(prefix.length));}catch{continue;}
+  if(r?.authority!=="RESEARCH_ONLY"||!Array.isArray(r.events)||r.events.length>24||!r.events.length)continue;
+  const keys=new Set();let valid=true;
+  for(const e of r.events){
+   const h=Object.prototype.hasOwnProperty.call(hosts,e?.source)?hosts[e.source]:null,key=[e?.source,e?.label,e?.date].join("|");
+   if(!h||typeof e.label!=="string"||!e.label.trim()||e.label.length>160||!dateOK(e.date)||typeof e.url!=="string"||!e.url.startsWith("https://"+h+"/")||/[\s\\\u0000-\u001f\u007f]/.test(e.url)||keys.has(key)||!(e.at===null||typeof e.at==="string"&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(e.at)&&Number.isFinite(Date.parse(e.at))&&e.at.slice(0,10)===e.date)){valid=false;break;}
+   keys.add(key);
+  }
+  if(valid&&(!latest||known>latest.known||known===latest.known&&c.id>latest.id))latest={known,id:c.id,events:r.events};
+ }
+ if(!latest)return null;
+ return {...latest,stale:now-latest.known>8*86400000,events:latest.events.filter(e=>e.at===null?e.date>=day:Date.parse(e.at)>=now).sort((a,b)=>a.date.localeCompare(b.date)||(a.at||"").localeCompare(b.at||"")).slice(0,12)};
+}
+function renderProjectCalendar(comments){
+ const v=parseProjectCalendar(comments,Date.now());
+ const p=panel(el("h3","Wirtschaftskalender"));
+ if(!v){p.append(el("p","Kein aktueller geprüfter Kalenderbeleg im gelesenen Ausschnitt.","warn"));put("news-calendar",p);return;}
+ p.append(el("small","Amtliche Terminquellen · Projektbeleg: "+time(new Date(v.known).toISOString())));
+ if(v.stale)p.append(el("p","Beleg älter als acht Tage. Termine vor Nutzung amtlich prüfen.","warn"));
+ if(!v.events.length)p.append(el("p","Keine zukünftigen Termine im Beleg.","warn"));
+ for(const e of v.events)p.append(el("p",e.label+" · "+(e.at===null?e.date.split("-").reverse().join(".")+" (Uhrzeit nicht belegt)":time(e.at))),marketLink("Amtlicher Kalender",e.url));
+ p.append(marketLink("Projektbeleg",MARKET_ISSUE+"#issuecomment-"+v.id),el("small","Vorläufige Termine können sich ändern; kein Handelssignal."));
+ put("news-calendar",p);
+}
+
 function calendarItems(v,now){
  if(v?.kind!=="V3_H5_OFFICIAL_EVENT_CALENDAR_CAPTURE_V1"||v.status!=="PROSPECTIVE_CAPTURE"||!Array.isArray(v.events)||!Array.isArray(v.sources)||!Number.isFinite(Date.parse(v.captured_at_utc))||Date.parse(v.captured_at_utc)>now)throw Error("Kalender nicht belegt");
  const sources=new Map(v.sources.map(s=>[s.id,newsURL(s.url,"www.federalreserve.gov")]));
@@ -24,6 +60,7 @@ let newsGeneration=0,newsBusy=false,newsCalendarDone=false;
 function resetNews(){newsGeneration++;newsBusy=false;newsCalendarDone=false;put('news-feeds');put('news-calendar');put('news-pilots');$('news-note').textContent='Abruf vorhandener Projektbelege bei sichtbarer Marktansicht.';$('news-refresh').disabled=false;}
 function renderProjectNews(comments){
  const items=parseProjectNews(comments,Date.now());
+ renderProjectCalendar(comments);
  const p=panel(el('h3','Geprüfte Nachrichtenbelege aus dem Quellenmanagement'),el('small','Letzte 7 Kalendertage im begrenzten Ausschnitt von Issue #7. Kein vollständiger Live-Feed.'));
  if(!items.length)p.append(el('p','Keine passenden geprüften Nachrichten im gelesenen Ausschnitt. Das bedeutet nicht, dass es keine Marktnachrichten gibt.','warn'));
  const labels={fed:'Federal Reserve',sec:'SEC',cftc:'CFTC',bls:'BLS'};
@@ -32,7 +69,7 @@ function renderProjectNews(comments){
  p.append(el('p','Offizielle Quellen direkt:','sub'),marketLink('Fed-Meldungen','https://www.federalreserve.gov/newsevents/pressreleases.htm'),el('p'),marketLink('SEC-Meldungen','https://www.sec.gov/newsroom/press-releases'));put('news-feeds',p);
  $('news-note').textContent='Projektbelege gelesen: '+time(new Date().toISOString())+' · '+items.length+' Meldungen. Aktualisierung mit bestehendem 15-Minuten-Marktbelegabruf. Neue Fakten nur aus vorhandenem Quellenprozess.';
 }
-function markProjectNewsUnavailable(){put('news-feeds',panel(el('p','Nachrichtenbelege derzeit nicht lesbar. Keine Ersatzmeldungen.','warn')));$('news-note').textContent='Projektabruf nicht bestätigt.';}
+function markProjectNewsUnavailable(){put('news-calendar',panel(el('p','Kalenderabruf nicht bestätigt.','warn')));put('news-feeds',panel(el('p','Nachrichtenbelege derzeit nicht lesbar. Keine Ersatzmeldungen.','warn')));$('news-note').textContent='Projektabruf nicht bestätigt.';}
 function newsCalendarPanel(v){
  const upcoming=calendarItems(v,Date.now());
  const p=panel(el('h3','Vorgemerkte Makrotermine'),el('p','Vorhandener amtlicher Kalenderbeleg aus dem Projekt, erfasst: '+time(v.captured_at_utc)),el('small','Historischer Erfassungsstand – Terminänderungen vor Nutzung an der offiziellen Quelle prüfen. Kein neuer Kalender-Abruf.'));
@@ -54,11 +91,7 @@ function renderNewsPilots(cat){
  p.append(el('p','Keine neue Quellenbewertung und kein Nachweis, dass eine Nachricht die aktive Strategie beeinflusst hat.','sub'));put('news-pilots',p);
 }
 
-async function refreshNews(force=false){
- if(!data||document.hidden||$('market').hidden||newsBusy||newsCalendarDone&&!force)return;
- const g=newsGeneration;newsBusy=true;
- try{const v=await marketJSON(MARKET_RAW+'v3/event-calendars/fomc-prospective-capture-20261001.json');if(g!==newsGeneration)return;put('news-calendar',newsCalendarPanel(v));newsCalendarDone=true;}catch{if(g===newsGeneration)put('news-calendar',panel(el('p','Dokumentierter Kalenderbeleg nicht verfügbar.','warn')));}finally{if(g===newsGeneration)newsBusy=false;}
-}
+async function refreshNews(force=false){return loadMarket(force);}
 function markNewsPaused(){newsGeneration++;newsBusy=false;$('news-note').textContent='Cloud-Verbindung unterbrochen – automatische Aktualisierung pausiert. Frühere Anzeigen nicht neu bestätigt.';}
 document.querySelector('nav button[data-page="market"]').addEventListener('click',()=>refreshNews());
-$('news-refresh').addEventListener('click',()=>{loadMarket(true);refreshNews(true);});
+$('news-refresh').addEventListener('click',()=>refreshNews(true));
