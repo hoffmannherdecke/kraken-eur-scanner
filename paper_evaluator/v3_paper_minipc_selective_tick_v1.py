@@ -20,7 +20,7 @@ from paper_evaluator import evaluate
 from paper_evaluator.v3_paper_minipc_one_candidate_v1 import (
     REVISION,one_candidate,preflight_budget,_RELEASED_MODEL_NATIVE_OWNER,
 )
-from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence
+from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence, NativeScannerPreflight
 from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import (
     capture_public_1m,assemble,early_path_coverage,PublicOHLCDeferred,CaptureReadBudgetExceeded,CaptureAssemblyPending,
     original_capture_catalog,
@@ -1109,6 +1109,8 @@ def released_paper_first_scanner_rule_once(*,preflight:dict[str,Any],
             local_receipts=journal,model_reservations=model_reservations,
             allow_model=False,admit_staged_scanner_one_free_rule=True,
             acquire=acquire,clock=clock_now,existing_context=existing_context,
+            **({"_native_preflight": preflight}
+               if type(preflight) is NativeScannerPreflight and acquire is None else {}),
             _released_model_capability=_RELEASED_MODEL_NATIVE_OWNER)
         proof={"paper_entry_receipt_verified_local":False,
                "paper_entry_status":"NO_VERIFIED_FINAL_P4_HOLD",

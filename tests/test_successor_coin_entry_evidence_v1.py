@@ -1,8 +1,9 @@
 """Offline regression tests: no network, secrets, orders, runner or active strategy."""
 import unittest
+import json
 from datetime import datetime, timezone
 from paper_evaluator.successor_coin_entry_evidence_v1 import (
-    build_entry_evidence, fetch_public_entry_evidence,
+    build_entry_evidence, fetch_public_entry_evidence, NativeScannerPreflight,
 )
 
 BASE = 1791550800  # aligned 15m boundary, fixed UTC anchor
@@ -74,6 +75,50 @@ class SuccessorCoinEntryEvidenceTests(unittest.TestCase):
         self.assertEqual(requests,[("XBTEUR",1),("XBTEUR",5),("XBTEUR",15)])
         self.assertEqual(result["status"],"COMPLETE")
         self.assertEqual(result["available_for_decision_no_earlier_than_utc"],"2026-10-09T"+datetime.fromtimestamp(BASE+8,timezone.utc).strftime("%H:%M:%S")+"Z")
+    def test_native_preflight_reuses_original_closed_evidence_only_same_minute(self):
+        def at(offset):
+            return datetime.fromtimestamp(BASE+offset,timezone.utc).isoformat()
+        candidate={"candidate_id":"original", "pair":"ETH/EUR", "altname":"ETHEUR"}
+        evidence=build_entry_evidence("ETH/EUR",{i:bars(i) for i in (1,5,15)},
+                    observed_at_utc=at(1), known_at_utc=at(8))
+        preflight=NativeScannerPreflight({"series_id":"paper"},candidate,"paper",evidence)
+        self.assertIs(preflight.closed_evidence(candidate,"paper",at(12)),evidence)
+        self.assertEqual(preflight.closed_evidence(candidate,"paper",at(59))["known_at_utc"],evidence["known_at_utc"])
+        self.assertIsNone(preflight.closed_evidence(candidate,"paper",at(60)))
+        self.assertIsNone(preflight.closed_evidence(candidate,"paper",at(7)))
+        self.assertIsNone(preflight.closed_evidence(candidate,"other-series",at(12)))
+        for key in ("candidate_id","pair","altname"):
+            self.assertIsNone(preflight.closed_evidence(dict(candidate,**{key:"other"}),"paper",at(12)))
+        # Public/persisted preflight contract remains unchanged.
+        self.assertEqual(json.loads(json.dumps(preflight)),{"series_id":"paper"})
+        evidence["frames"]["1"]["last_closed_bar_end_utc"]=at(-60)
+        self.assertIsNone(preflight.closed_evidence(candidate,"paper",at(12)))
+
+    def test_short_closed_returns_and_metadata_reuse(self):
+        def at(offset):
+            return datetime.fromtimestamp(BASE+offset,timezone.utc).isoformat()
+        candidate={"candidate_id":"original", "pair":"ETH/EUR", "altname":"ETHEUR"}
+        evidence=build_entry_evidence("ETH/EUR",{i:bars(i) for i in (1,5,15)},
+                    observed_at_utc=at(1), known_at_utc=at(8))
+        returns=evidence["frames"]["1"]["closed_short_returns_pct"]
+        self.assertEqual(set(returns),{"1","2","5"})
+        self.assertAlmostEqual(returns["5"],100*(10.234/10.184-1),places=7)
+        raw={"result":{"ETHZEUR":{"altname":"ETHEUR"}}}
+        preflight=NativeScannerPreflight({},candidate,"paper",evidence,
+                    asset_pairs=raw,metadata_observed_at=at(0))
+        self.assertEqual(preflight.original_asset_pairs(candidate,"paper",at(12)),
+                         {"asset_pairs":raw,"observed_at_utc":at(0)})
+        self.assertEqual(preflight.original_asset_pairs(candidate,"paper",at(61)),{})
+        self.assertEqual(preflight.original_asset_pairs(candidate,"paper",at(-1)),{})
+        self.assertEqual(preflight.original_asset_pairs(candidate,"other",at(12)),{})
+
+    def test_native_preflight_incomplete_or_malformed_never_reused(self):
+        candidate={"candidate_id":"original", "pair":"ETH/EUR", "altname":"ETHEUR"}
+        at=datetime.fromtimestamp(BASE+12,timezone.utc).isoformat()
+        for bad in (None, {}, {"kind":"SUCCESSOR_COIN_ENTRY_EVIDENCE_V1"}):
+            self.assertIsNone(NativeScannerPreflight({},candidate,"paper",bad)
+                              .closed_evidence(candidate,"paper",at))
+
     def test_malformed_response_fail_soft(self):
         times=iter((datetime.fromtimestamp(BASE,timezone.utc),datetime.fromtimestamp(BASE+8,timezone.utc)))
         result=fetch_public_entry_evidence("XBTEUR","XBT/EUR",clock=lambda:next(times),loader=lambda p,i:{"error":["bad"]})

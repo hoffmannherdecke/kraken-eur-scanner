@@ -2,6 +2,8 @@
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
+import statistics
 import heapq
 import math
 import os
@@ -12,7 +14,7 @@ from urllib.parse import urlencode
 from market_data.universe import online_eur_universe
 from paper_evaluator.evaluate import (http_json, kraken_ticker, HTTP_JSON_TIMEOUT_SECONDS,
                                      KRAKEN_PUBLIC_SLOT_WAIT_SECONDS)
-from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence
+from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence, NativeScannerPreflight
 from paper_evaluator.v3_p3_ab_five_bounded_research import verified_spot_metadata
 from paper_evaluator.v3_paper_positive_source_entry_v1 import STREAMS, utc
 from paper_evaluator.v3_paper_single_writer_preflight_v1 import plan_writer_preflight
@@ -74,6 +76,93 @@ def original_candidate(event: dict, *, observed: datetime, series_started: datet
     }
 
 
+
+def local_market_context(*, path, candidate, clock, cache, universe_size):
+    """Reuse the existing public ticker snapshot; no web/second scan.
+
+    Global breadth is labelled with its actual fresh sample coverage.
+    Missing source or unrelated pair is neutral, never an entry condition.
+    """
+    try:
+        if (not path.is_file() or any(p.is_symlink() or
+                getattr(p, "is_junction", lambda: False)() for p in (path, *path.parents))):
+            return {}
+        now = clock()
+        stat = path.stat()
+        generation = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        if cache.get("generation") != generation:
+            # Compact fixed-field ticker snapshot, size bound derived from the
+            # actual Kraken universe, not a fixed pair/record count. An invalid
+            # optional file can never hold up a trade or consume all memory.
+            max_bytes = max(65536, 4096 * universe_size)
+            if stat.st_size > max_bytes:
+                return {}
+            with path.open("rb") as stream:
+                raw = stream.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                return {}
+            snapshot = json.loads(raw)
+            if (snapshot.get("kind") != "MINIPC_KRAKEN_EUR_TICKER_LATEST_V1"
+                    or snapshot.get("public_data_only") is not True
+                    or not isinstance(snapshot.get("pairs"), dict)):
+                return {}
+            observed = utc(snapshot["written_at_utc"])
+            if not 0 <= (now-observed).total_seconds() <= 15:
+                return {}
+            returns = {}
+            for pair, row in snapshot["pairs"].items():
+                if not isinstance(row, dict) or row.get("symbol") != pair or not pair.endswith("/EUR"):
+                    continue
+                try:
+                    value = row.get("change24_pct")
+                    received = utc(row["received_at_utc"])
+                    if (type(value) in (float,int) and math.isfinite(value)
+                            and 0 <= (observed-received).total_seconds() <= 180):
+                        returns[pair] = value
+                except (KeyError, ValueError, TypeError, OverflowError, AttributeError):
+                    continue
+            cache.clear()
+            count = len(returns)
+            if "BTC/EUR" in returns and "XBT/EUR" in returns:
+                returns.pop("XBT/EUR")
+                count = len(returns)
+            pair_count = snapshot.get("pair_count")
+            if not count or type(pair_count) is not int or pair_count < count:
+                return {}
+            cache.update(generation=generation, observed=observed, returns=returns,
+                         known=clock(), pair_count=pair_count,
+                         positive_pct=round(100*sum(v>0 for v in returns.values())/count,4),
+                         dispersion=statistics.pstdev(returns.values()))
+        observed, known = cache["observed"], cache["known"]
+        moment = clock()
+        if not observed <= known <= moment or not 0 <= (moment-observed).total_seconds() <= 15:
+            return {}
+        returns = cache["returns"]
+        if not returns:
+            return {}
+        # Kraken uses BTC/EUR in WS v2; accept XBT only when unambiguous.
+        btc = returns.get("BTC/EUR", returns.get("XBT/EUR"))
+        eth = returns.get("ETH/EUR")
+        own = returns.get(candidate["pair"])
+        count = len(returns)
+        row = {"source_verified": True,
+               "source_owner": "MINIPC_KRAKEN_EUR_TICKER_LATEST",
+               "source_id": observed.isoformat(),
+               "observed_at_utc": observed.isoformat(), "known_at_utc": known.isoformat(),
+               "pair": candidate["pair"],
+               "btc_state": {"rolling_24h_pct": btc},
+               "eth_state": {"rolling_24h_pct": eth},
+               "market_breadth": {"positive_pct": cache["positive_pct"],
+                                  "fresh_pairs":count,"universe_pairs":cache["pair_count"]},
+               "cross_market_dispersion": {"rolling_24h_stdev_pct": cache["dispersion"]},
+               "candidate_relative_strength": {"rolling_24h_pct":own,
+                    "vs_btc_pct_points": own-btc if own is not None and btc is not None else None,
+                    "vs_eth_pct_points": own-eth if own is not None and eth is not None else None}}
+        return {"global_market_crosscheck": row}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return {}
+
+
 def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: datetime,
                                seen: set[str], attempted: set[str], clock, read_json,
                                before_public_read=lambda seconds: None,
@@ -82,8 +171,9 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
                                on_candidate_error=lambda cid, exc: None):
     """Prepare the globally newest valid original from a resumable directory walk.
 
-    Only the existing process-local filename index and candidate IDs are cached.
-    Actual admission still reads the original and obtains fresh market evidence.
+    Existing process-local filename index, candidate IDs and the latest
+    optional public market summary are cached. Admission still reads the
+    original and obtains fresh execution evidence.
     """
     if asset_pairs_cache is None:
         asset_pairs_cache = {}
@@ -277,8 +367,15 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
             if (len(reviews) == 1 and reviews[0]["eligible_for_full_model_review"]
                     and preflight["selected_candidates"] == [candidate]):
                 checkpoint(before_work)
+                context = local_market_context(path=source.parent / "kraken-eur-ticker-latest.json",
+                    candidate=candidate, clock=clock, cache=scan_progress.setdefault("market_context_cache", {}),
+                    universe_size=len(asset_pairs_cache["universe"]))
+                checkpoint(before_work)
                 consume(cid)
-                return candidate, preflight
+                return candidate, NativeScannerPreflight(preflight, candidate, series_id, evidence,
+                    asset_pairs={"result": matching_raw},
+                    metadata_observed_at=asset_pairs_cache["observed"].isoformat(),
+                    optional_context=context)
         except Exception as exc:
             if guard_error is not None:
                 # A guard/STOP/lease interruption is never a candidate error.

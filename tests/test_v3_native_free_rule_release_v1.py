@@ -96,6 +96,89 @@ class FreeRuleNativeTests(unittest.TestCase):
             self.assertEqual(again["status"],"FIRST_SCANNER_ALREADY_JOURNALED_NO_RULE_REPLAY")
 
 
+    def test_native_preflight_reuse_still_reads_fresh_quote_and_runs_p4(self):
+        from paper_evaluator.successor_coin_entry_evidence_v1 import NativeScannerPreflight
+        from paper_evaluator import v3_paper_minipc_one_candidate_v1 as worker
+        for rollover in (False, True):
+            with self.subTest(rollover=rollover), tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)
+                journal=root/"journal"; capture=root/"capture"; budget=root/"budget"
+                journal.mkdir(); capture.mkdir(); budget.mkdir()
+                c,e,q,m=fixture()
+                candidate=dict(c,kind="CANONICAL_CANDIDATE_HANDOFF_V1",entry_origin="SCANNER",
+                               action="REVIEW_ONLY_NOT_ORDER",altname="XBTEUR")
+                preflight=NativeScannerPreflight({
+                    "series_id":SID,"selected_candidates":[candidate],
+                    "ingress":{"capacity_deferred_originals":[]},
+                    "prospective_first_1m_capture_enrollment":[{"candidate_id":candidate["candidate_id"]}],
+                    "review_preflights":[{"candidate_id":candidate["candidate_id"],
+                                          "eligible_for_full_model_review":True}],
+                    "paper_writer_active":False,"model_http_authorized":False,
+                },candidate,SID,e,asset_pairs={"result":{"XBTEUR":{}}},
+                    metadata_observed_at=dt(0))
+                moment=[12]
+                def staged(**kwargs):
+                    stage_scanner_original(journal,candidate)
+                    return {"enrollment":[{"status":"FIRST_CLOSED_MINUTE_WITNESSED_RESEARCH_ONLY"}],
+                            "source_capture_calls":1}
+                def ticker(*args):
+                    if rollover:
+                        moment[0]=61
+                    return dict(q)
+                def fresh_meta(*args, **kwargs):
+                    return dict(m,observed_at_utc=kwargs.get("observed_at_utc",dt(moment[0])))
+                with patch.object(native,"_require_released_paper_cloud") as gate, \
+                     patch("paper_evaluator.v3_paper_intake_receipt_stage_v1.stage_and_witness_first_minute",
+                           side_effect=staged), \
+                     patch.object(worker,"fetch_public_entry_evidence",return_value=e) as ohlc, \
+                     patch.object(worker,"verified_spot_metadata",side_effect=fresh_meta) as metadata, \
+                     patch.object(evaluate,"kraken_ticker",side_effect=ticker) as live_ticker, \
+                     patch.object(evaluate,"http_json",side_effect=AssertionError("paid HTTP attempted")):
+                    result=native.released_paper_first_scanner_rule_once(
+                        preflight=preflight,candidate=candidate,series_id=SID,
+                        journal=journal,capture_dir=capture,model_reservations=budget,
+                        expected_repo_sha="a"*40,expected_bundle_sha256="b"*64,
+                        expected_strategy_sha256="c"*64,
+                        read_active_series=lambda *_:self.fail("patched release gate"),
+                        clock_now=lambda:dt(moment[0]))
+                self.assertEqual(gate.call_count,1)
+                self.assertEqual(ohlc.call_count,1 if rollover else 0)
+                self.assertEqual(live_ticker.call_count,2 if rollover else 1)
+                self.assertEqual(metadata.call_count,2 if rollover else 1)
+                self.assertEqual("asset_pairs" in metadata.call_args.kwargs,not rollover)
+                self.assertEqual(result["model_http_calls"],0)
+                self.assertFalse(result["orders"])
+                rows=[json.loads(p.read_text("utf-8")) for p in journal.glob("*.json")]
+                source=next(x for x in rows if x["phase"]=="SOURCE_INPUT")
+                self.assertEqual(source["data"]["source_phase"], "NATIVE_FRESH_CLOSED_OHLC" if rollover else "NATIVE_PREFLIGHT_CLOSED_OHLC_REUSED")
+                self.assertEqual(len([x for x in rows if x["phase"]=="P4_VALIDATION"]),1)
+
+    def test_existing_websocket_context_is_pair_specific_and_nonblocking(self):
+        from paper_evaluator.v3_paper_native_scanner_input_v1 import local_market_context
+        from paper_evaluator.v3_paper_context_bridge_v1 import fuse_existing_sources
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/"kraken-eur-ticker-latest.json"
+            values={"BTC/EUR":2,"ETH/EUR":-1,"XBTTEST/EUR":5,"OLD/EUR":99}
+            snapshot={"kind":"MINIPC_KRAKEN_EUR_TICKER_LATEST_V1",
+                      "public_data_only":True,"written_at_utc":dt(1),"pair_count":4,
+                      "pairs":{pair:{"symbol":pair,"change24_pct":value,
+                                 "received_at_utc":dt(-181 if pair=="OLD/EUR" else 0)}
+                               for pair,value in values.items()}}
+            p.write_text(json.dumps(snapshot))
+            cache={}
+            ctx=local_market_context(path=p,candidate={"pair":"XBTTEST/EUR"},clock=lambda:datetime.fromisoformat(dt(5)),cache=cache,universe_size=4)
+            self.assertEqual(ctx["global_market_crosscheck"]["market_breadth"]["fresh_pairs"],3)
+            self.assertEqual(ctx["global_market_crosscheck"]["candidate_relative_strength"]["vs_btc_pct_points"],3)
+            fused=fuse_existing_sources(ctx,decision_at_utc=dt(6),pair="XBTTEST/EUR")
+            self.assertEqual(fused["sources"]["global_market_crosscheck"]["state"],"AVAILABLE_PIT_CONTEXT_ONLY")
+            self.assertFalse(fused["sources"]["global_market_crosscheck"]["hard_veto"])
+            other=fuse_existing_sources(ctx,decision_at_utc=dt(6),pair="ETH/EUR")
+            self.assertEqual(other["sources"]["global_market_crosscheck"]["state"],"NOT_ASSOCIABLE_OTHER_PAIR")
+            self.assertEqual(local_market_context(path=p,candidate={"pair":"XBTTEST/EUR"},
+                             clock=lambda:datetime.fromisoformat(dt(17)),cache=cache,universe_size=4),{})
+            self.assertEqual(local_market_context(path=p.with_name("absent.json"),candidate={"pair":"XBTTEST/EUR"},
+                             clock=lambda:datetime.fromisoformat(dt(5)),cache=cache,universe_size=4),{})
+
     def test_released_rule_wait_continues_without_provider_receipts(self):
         series = "PAPER-V3-20261108T100000Z"
         start = datetime(2026, 11, 8, 10, 0, tzinfo=timezone.utc)
