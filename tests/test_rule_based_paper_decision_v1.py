@@ -68,6 +68,21 @@ class FreeRuleTests(unittest.TestCase):
         plan=build_wait_trigger_plan(args[0],d,iso(0))
         self.assertEqual(plan["on_match"],"FRESH_PAPER_RECHECK_ONLY")
 
+    def test_v3_entry_profile_is_scoped_and_watch_matches_buy_gates(self):
+        for volume, spread, expected in ((2.0, 0.2, "BUY_SCOUT"), (1.5, 0.1, "WAIT"),
+                                         (2.5, 0.25, "WAIT"), (2.5, 0.36, "REJECT")):
+            args=list(fixture(volume=volume))
+            args[1]["spread_pct"]=spread
+            args[1]["bid"]=100*(200-spread)/(200+spread)
+            with self.subTest(volume=volume, spread=spread):
+                d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+                self.assertEqual(d["decision"],expected)
+                if expected=="WAIT":
+                    self.assertIn({"metric":"spread_pct","op":"<=","value":0.2},d["watch_conditions"])
+                    self.assertIn({"metric":"closed_5m_volume_ratio_5","op":">=","value":2.0},d["watch_conditions"])
+                if spread<=0.35:
+                    self.assertEqual(assess(*args,decision_at_utc=iso(0))["decision"],"BUY_SCOUT")
+
     def test_missing_stale_and_bad_guard_sources_cannot_buy(self):
         for kind in ("missing","stale","future","bad_pair","volume","spread","stop","no_authority"):
             args=list(fixture())

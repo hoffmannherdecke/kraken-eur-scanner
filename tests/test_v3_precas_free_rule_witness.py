@@ -24,7 +24,7 @@ SERIES = "PAPER-V3-CANARY-PRECAS-FREE-" + COMMIT[:12].upper()
 
 
 def input_case(negative):
-    candidate, ticker, context, _, _ = fixture(atr=0.25 if negative else 2)
+    candidate, ticker, context, _, _ = fixture(volume=2.0,atr=0.25 if negative else 2)
     candidate = dict(candidate, kind="CANONICAL_CANDIDATE_HANDOFF_V1",
                      entry_origin="SCANNER")
     if negative:

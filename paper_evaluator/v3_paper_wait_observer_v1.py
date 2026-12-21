@@ -6,7 +6,7 @@ UNKNOWN, never reconstructed as an early real purchase. Tick is intended for
 the ONE existing Mini-PC supervisor, not a new scheduled task.
 """
 from __future__ import annotations
-import json,math
+import hashlib,json,math
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -74,8 +74,99 @@ def _wait_setup(rows:list[dict])->tuple[dict,dict,dict,int,Any]:
         raise ValueError("mismatched model-watch lineage")
     return origin,p4,watch,ttl,decision
 
+def wait_child_identity(*,series_id, parent, rows, altname):
+    """Derive a single independent candidate from an immutable native WAIT match.
+
+    No backdating, no Scanner fabrication, no trade permission. The child
+    records the actual match clock and retains the original candidate lineage.
+    This identity can also be verified after restart without reusing its quote.
+    """
+    origin,p4,watch,ttl,decision=_wait_setup(rows)
+    matches=[r for r in rows if r["phase"]=="WAIT_RECHECK" and r["result"]=="PASS"]
+    if (p4["data"].get("rule_based_primary") is not True
+            or origin["phase"]!="SCANNER_CAPTURE"
+            or origin["data"].get("candidate_origin") not in ("SCANNER","WAIT_RECHECK")
+            or origin["result"]!="SEEN"
+            or origin["candidate_id"]!=parent["candidate_id"]
+            or origin["pair"]!=parent["pair"]
+            or clock(origin["event_time_utc"])!=clock(parent["event_time_utc"])
+            or len(matches)!=1 or any(r["phase"]=="PAPER_FILL" for r in rows)):
+        raise ValueError("unverified original free-rule WAIT match")
+    match=matches[0]
+    d=match["data"]
+    at=clock(match["known_at_utc"])
+    end=clock(d["watch_closed_5m_end_utc"])
+    values=d["watch_snapshot_values"]
+    conditions=watch["data"]["raw_watch_conditions"]
+    if (match["series_id"]!=series_id or match["pair"]!=origin["pair"]
+            or match["candidate_id"]!=origin["candidate_id"]
+            or clock(match["event_time_utc"])!=clock(origin["event_time_utc"])
+            or not decision<end<=at<=decision+timedelta(minutes=ttl)
+            or (at-end).total_seconds()>570
+            or match["event_key"] not in ("C"+end.strftime("%Y%m%dT%H%M%SZ"),
+                                           "C"+end.strftime("%Y%m%dT%H%M%SZ")+"_MATCH")
+            or clock(d["wait_recheck_at_utc"])!=at
+            or match.get("real_money_actions") is not False or match.get("orders") is not False
+            or d.get("source_status")!="PROSPECTIVELY_OBSERVED_NO_TRADE_AUTHORITY"
+            or d.get("watch_conditions_met") is not True
+            or d.get("watch_evaluated_conditions")!=len(conditions)
+            or not all(type(values.get(c["metric"])) in (float,int)
+                       and math.isfinite(values[c["metric"]])
+                       and OPS[c["op"]](values[c["metric"]],c["value"])
+                       for c in conditions)):
+        raise ValueError("invalid native WAIT match or original TTL")
+    child_id="WAIT-"+hashlib.sha256((series_id+"|"+origin["candidate_id"]).encode()).hexdigest()
+    child={"kind":"CANONICAL_CANDIDATE_HANDOFF_V1","action":"REVIEW_ONLY_NOT_ORDER",
+           "entry_origin":"WAIT_RECHECK","candidate_id":child_id,
+           "pair":origin["pair"],"altname":altname,"event_time_utc":match["known_at_utc"],
+           "reentry_parent_candidate_id":origin["candidate_id"],
+           "reentry_original_event_time_utc":origin["event_time_utc"],
+           "reentry_parent_event_key":match["event_key"],
+           "wait_parent_match_sha256":hashlib.sha256(json.dumps(
+               match,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()}
+    return child,at,decision+timedelta(minutes=ttl)
+
+def prepare_wait_child(*,journal,series_id,parent,now_at_utc):
+    """Only live matched WAIT; original owner must separately check cash and P4."""
+    if parent.get("entry_origin") not in ("SCANNER","WAIT_RECHECK"):
+        return None
+    rows=candidate_receipts(journal,series_id,parent["candidate_id"])
+    if any(r["phase"]=="WAIT_EXPIRY" for r in rows):
+        return None
+    try:
+        child,at,deadline=wait_child_identity(series_id=series_id,parent=parent,
+                                             rows=rows,altname=parent["altname"])
+    except (KeyError,ValueError,TypeError,OverflowError):
+        return None
+    now=clock(now_at_utc)
+    if not at<=now<deadline or (now-at).total_seconds()>120:
+        return None
+    if candidate_receipts(journal,series_id,child["candidate_id"]):
+        return None
+    return child
+
+def verify_wait_child(*,journal,series_id,child):
+    parent={"candidate_id":child["reentry_parent_candidate_id"],"pair":child["pair"],
+            "event_time_utc":child["reentry_original_event_time_utc"]}
+    rows=candidate_receipts(journal,series_id,parent["candidate_id"])
+    expected,at,deadline=wait_child_identity(series_id=series_id,parent=parent,
+        rows=rows,altname=child["altname"])
+    if expected!=child:
+        raise ValueError("WAIT child identity is not bound to the original live match")
+    origin=next(r for r in rows if r["phase"]=="SCANNER_CAPTURE")
+    parent["entry_origin"]=origin["data"]["candidate_origin"]
+    if parent["entry_origin"]=="WAIT_RECHECK":
+        parent.update(kind="CANONICAL_CANDIDATE_HANDOFF_V1",action="REVIEW_ONLY_NOT_ORDER",
+            altname=child["altname"],**{k:origin["data"][k] for k in (
+                "reentry_parent_candidate_id","reentry_original_event_time_utc","reentry_parent_event_key")},
+            wait_parent_match_sha256=origin["data"]["input_fingerprint_sha256"])
+    return parent,at,deadline
+
+
+
 def observe_wait(*,journal:Path,series_id:str,candidate_id:str,
-                 snapshot:dict[str,Any],now_at_utc:str)->dict[str,Any]:
+                 snapshot:dict[str,Any],now_at_utc:str,
+                 native_review_enabled:bool=False)->dict[str,Any]:
     """Examine ONE current 5m closed candle/ask; never authorize more AI calls.
 
     snapshot must come from a live/known source and never be backfilled.
@@ -114,9 +205,14 @@ def observe_wait(*,journal:Path,series_id:str,candidate_id:str,
                     or (v<0 if metric in NONNEGATIVE else v<=0)):
                 return {"status":"WAIT_SOURCE_METRIC_UNKNOWN","authorized_buy":False}
             checks.append(OPS[condition["op"]](v,condition["value"]))
-        if any(r["phase"]=="WAIT_RECHECK" and
-               r["event_key"]=="C"+candle_end.strftime("%Y%m%dT%H%M%SZ") for r in rows):
-            return {"status":"WAIT_SAME_CLOSED_5M_ALREADY_EVALUATED","authorized_buy":False}
+        key="C"+candle_end.strftime("%Y%m%dT%H%M%SZ")
+        previous=any(r["phase"]=="WAIT_RECHECK" and r["event_key"]==key for r in rows)
+        if previous:
+            if (free_rule and native_review_enabled and all(checks)
+                    and any(c["metric"]=="spread_pct" for c in watch["data"]["raw_watch_conditions"])):
+                key+="_MATCH"
+            else:
+                return {"status":"WAIT_SAME_CLOSED_5M_ALREADY_EVALUATED","authorized_buy":False}
     except (KeyError,ValueError,TypeError,OverflowError):
         return {"status":"WAIT_SOURCE_INVALID_NO_ACTION","authorized_buy":False}
     matched=all(checks)
@@ -126,7 +222,7 @@ def observe_wait(*,journal:Path,series_id:str,candidate_id:str,
         event_time_utc=origin["event_time_utc"],
         known_at_utc=snapshot["known_at_utc"],
         phase="WAIT_RECHECK",result="PASS" if matched else "WAIT",
-        event_key="C"+candle_end.strftime("%Y%m%dT%H%M%SZ"),
+        event_key=key,
         data={
             "review_family":p4["data"].get("review_family") or "INITIAL_WAIT",
             "wait_recheck_at_utc":snapshot["known_at_utc"],
@@ -135,7 +231,8 @@ def observe_wait(*,journal:Path,series_id:str,candidate_id:str,
             "watch_conditions_met":matched,
             "watch_snapshot_values":{k:round(float(v),8) for k,v in values.items() if k in FIELDS and type(v) in (int,float) and math.isfinite(v)},
             "source_status":"PROSPECTIVELY_OBSERVED_NO_TRADE_AUTHORITY",
-            "phase_failure_stage":(("FRESH_RULE_P4_REQUIRED_NO_AUTO_REVIEW" if free_rule
+            "phase_failure_stage":(("FRESH_RULE_P4_PENDING" if free_rule and native_review_enabled
+                                     else "FRESH_RULE_P4_REQUIRED_NO_AUTO_REVIEW" if free_rule
                                      else "MODEL_BUDGET_EXHAUSTED_NO_AUTO_REVIEW") if matched
                                    else "WAIT_CONDITIONS_NOT_YET_ALL_MET"),
         })
@@ -152,11 +249,18 @@ def finish_wait(*,journal:Path,series_id:str,candidate_id:str,
     origin,p4,watch,ttl,decision=_wait_setup(rows)
     free_rule=p4["data"].get("rule_based_primary") is True
     now=clock(now_at_utc)
-    if now<decision+timedelta(minutes=ttl):
-        return {"status":"WAIT_TTL_NOT_EXPIRED","authorized_buy":False}
     if any(r["phase"]=="WAIT_EXPIRY" for r in rows):
         return {"status":"WAIT_EXPIRY_ALREADY_FINAL","authorized_buy":False}
     matched=any(r["phase"]=="WAIT_RECHECK" and r["result"]=="PASS" for r in rows)
+    fresh_p4=None
+    if matched and free_rule and origin["data"].get("candidate_origin") in ("SCANNER","WAIT_RECHECK"):
+        child_id="WAIT-"+hashlib.sha256((series_id+"|"+candidate_id).encode()).hexdigest()
+        fresh_p4=next((r for r in candidate_receipts(journal,series_id,child_id)
+                       if r["phase"]=="P4_VALIDATION"),None)
+    if now<decision+timedelta(minutes=ttl) and fresh_p4 is None:
+        return {"status":"WAIT_TTL_NOT_EXPIRED","authorized_buy":False}
+    # A recorded independent P4 completes the original watch at the actual
+    # decision clock; not a fabricated elapsed 30-minute observation.
     # Critical honesty: no complete sequence of tick observations -> UNKNOWN
     # about what happened in real time. An observed trigger is still NOT BUY.
     receipt=make_receipt(
@@ -170,14 +274,14 @@ def finish_wait(*,journal:Path,series_id:str,candidate_id:str,
             "watch_conditions_met":matched,
             "watch_valid_snapshot_count":sum(
                 1 for x in rows if x["phase"]=="WAIT_RECHECK"),
-            "source_status":"MATCHED_WITHIN_TTL_BUT_NO_NEW_BUY_AUTHORITY" if matched
+            "source_status":"FRESH_RULE_P4_RECORDED" if fresh_p4 else "MATCHED_WITHIN_TTL_BUT_NO_NEW_BUY_AUTHORITY" if matched
                 else "UNKNOWN_DID_NOT_CAPTURE_COMPLETE_TTL_NO_NEGATIVE_INFERENCE",
             "watch_did_not_prove_no_trigger":not matched,
-            "phase_failure_stage":(("FRESH_RULE_P4_REQUIRED_NO_AUTO_REVIEW" if free_rule
+            "phase_failure_stage":(("FRESH_RULE_P4_RECORDED" if fresh_p4 else "FRESH_RULE_P4_REQUIRED_NO_AUTO_REVIEW" if free_rule
                                       else "MODEL_REVIEW_AUTHORITY_EXHAUSTED") if matched
                                     else "HISTORICAL_WAIT_TTL_OBSERVATION_INCOMPLETE"),
         })
     store_receipt_explicitly(journal,receipt)
-    return {"status":"WAIT_EXPIRED_AFTER_MATCH_NO_BUY" if matched
+    return {"status":"WAIT_EXPIRED_AFTER_FRESH_RULE_REVIEW" if fresh_p4 else "WAIT_EXPIRED_AFTER_MATCH_NO_BUY" if matched
                     else "WAIT_EXPIRED_UNKNOWN_WITH_UNPROVEN_MISSED_OPPORTUNITY",
             "authorized_buy":False,"model_calls":0,"historical_trigger_proven":matched}

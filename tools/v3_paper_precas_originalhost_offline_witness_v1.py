@@ -429,7 +429,7 @@ def _controlled_buy_case(series: str) -> dict:
     from paper_evaluator.v3_paper_single_writer_preflight_v1 import plan_writer_preflight
     from tests.test_rule_based_paper_decision_v1 import fixture, iso
 
-    candidate, ticker, context, _, _ = fixture()
+    candidate, ticker, context, _, _ = fixture(volume=2.0)
     pair = "TST/EUR"
     candidate.update(candidate_id=CONTROLLED_BUY_CANDIDATE_ID, pair=pair,
                      altname="TSTEUR", kind="CANONICAL_CANDIDATE_HANDOFF_V1",

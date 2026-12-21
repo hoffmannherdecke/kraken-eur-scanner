@@ -122,6 +122,8 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
                   existing_context:dict|None=None,allow_model:bool=False,
                   admit_staged_scanner_no_model:bool=False,
                   admit_staged_scanner_one_free_rule:bool=False,
+                  admit_wait_child_free_rule:bool=False,
+                  wait_parent:dict|None=None,
                   admit_staged_scanner_one_approved_model:bool=False,
                   admit_reentry_child_one_approved_model:bool=False,
                   reentry_original_candidate:dict|None=None,
@@ -179,7 +181,7 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
     if sum(bool(x) for x in (
             admit_staged_scanner_no_model,
             admit_staged_scanner_one_approved_model,
-            admit_staged_scanner_one_free_rule))>1:
+            admit_staged_scanner_one_free_rule,admit_wait_child_free_rule))>1:
         raise ValueError("staged V3 continuation modes are mutually exclusive")
     if admit_staged_scanner_one_free_rule and (
             allow_model or approval is not None or model_key is not None
@@ -190,6 +192,16 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
                         and acquire is not None))
             or candidate.get("entry_origin")!="SCANNER"):
         raise ValueError("free Paper rule requires the existing released OS owner and zero model inputs")
+    if admit_wait_child_free_rule:
+        from paper_evaluator.v3_paper_wait_observer_v1 import prepare_wait_child
+        if (_released_model_capability is not _RELEASED_MODEL_NATIVE_OWNER
+                or allow_model or approval is not None or model_key is not None
+                or model_client is not None or not isinstance(wait_parent,dict)
+                or prepare_wait_child(journal=local_receipts,series_id=series_id,
+                     parent=wait_parent,now_at_utc=clock())!=candidate):
+            raise ValueError("WAIT child requires one live original match and the existing owner")
+    elif candidate.get("entry_origin")=="WAIT_RECHECK":
+        raise ValueError("WAIT child requires native free-rule admission")
     staged=(admit_staged_scanner_no_model or
             admit_staged_scanner_one_approved_model or
             admit_staged_scanner_one_free_rule)
@@ -291,6 +303,16 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
             "reentry_closed_15m_end_utc":candidate["reentry_closed_15m_end_utc"],
             "reentry_parent_event_key":candidate["reentry_parent_event_key"],
             "reentry_will_use_separate_fill_time":True})
+    elif admit_wait_child_free_rule:
+        # The existing capture envelope indexes the new native review, not a
+        # fabricated Scanner signal. Its explicit origin and parent are immutable.
+        receipt("SCANNER_CAPTURE","SEEN",{
+            "candidate_origin":"WAIT_RECHECK",
+            "source_status":"NATIVE_WAIT_MATCH_FRESH_REVIEW",
+            "reentry_parent_candidate_id":candidate["reentry_parent_candidate_id"],
+            "reentry_original_event_time_utc":candidate["reentry_original_event_time_utc"],
+            "reentry_parent_event_key":candidate["reentry_parent_event_key"],
+            "input_fingerprint_sha256":candidate["wait_parent_match_sha256"]})
     elif not staged:
         receipt("SCANNER_CAPTURE","SEEN",{
             "candidate_origin":candidate.get("entry_origin","SCANNER"),
@@ -331,7 +353,7 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
                     "source_reason":positive_source["status"],
                     "model_called":False,"paper_only":True}
     elif candidate.get("entry_origin") not in (
-            None,"SCANNER","P1_REENTRY_EPISODE"):
+            None,"SCANNER","P1_REENTRY_EPISODE","WAIT_RECHECK"):
         receipt("SOURCE_CATALYST","SKIP",
                 {"positive_source_status":"UNSUPPORTED_CANDIDATE_ORIGIN"})
         return {"status":"UNSUPPORTED_ORIGIN_NO_MODEL",
@@ -429,6 +451,7 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
             {"review_status":eligibility["status"],"review_family":(
                  "SOURCE_CATALYST_INDEPENDENT" if positive_source else
                  "EXTENDED_PROSPECTIVE_15M_BASE_SECOND_LEG" if reentry else
+                 "WAIT_FRESH_REVIEW" if admit_wait_child_free_rule else
                  "FIRST_SCANNER_EARLY_REVIEW"),
              "candidate_origin":candidate.get("entry_origin","SCANNER"),
              "positive_source_name":candidate.get("positive_source_name"),
@@ -451,12 +474,19 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
         return {"status":"NO_ELIGIBLE_INITIAL_V3_MODEL_REVIEW",
                 "review_status":eligibility["status"],"paper_only":True}
     # Preflight is NON-WRITING except audit receipts, no charge and no model.
-    if admit_staged_scanner_one_free_rule:
+    if admit_staged_scanner_one_free_rule or admit_wait_child_free_rule:
         from paper_evaluator.v3_full_entry_decision_candidate_v1 import (
             validate_free_rule_based_entry)
         validated = validate_free_rule_based_entry(
             eligibility, decision_candidate, coin, quote, meta,
             decision_at_utc=requested_at, slippage_pct_each_side=0.08)
+        if admit_wait_child_free_rule:
+            from paper_evaluator.v3_paper_wait_observer_v1 import verify_wait_child
+            _,matched_at,deadline=verify_wait_child(journal=local_receipts,series_id=series_id,child=candidate)
+            now=receipt_clock(clock())
+            if not matched_at<=now<deadline or (now-matched_at).total_seconds()>120:
+                validated={**validated,"decision":"REJECT","status":"WAIT_FRESH_REVIEW_EXPIRED",
+                           "reason_codes":["WAIT_FRESH_REVIEW_EXPIRED"]}
         # This explicit no-paid branch is confined to the original native
         # lock + active Cloud release owner. It cannot mint a fill on source
         # errors, or create a new model budget reservation.

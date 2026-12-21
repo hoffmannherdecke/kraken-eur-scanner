@@ -28,7 +28,7 @@ from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import (
 from paper_evaluator.v3_paper_minipc_followup_v1 import record_horizon, _record_horizon_from_rows
 from paper_evaluator.v3_paper_missed_opportunity_followup_v1 import followup_no_buy, _followup_no_buy_from_rows
 from paper_evaluator.v3_paper_wait_observer_v1 import (
-    candidate_receipts,observe_wait,finish_wait,_wait_setup,
+    candidate_receipts,observe_wait,finish_wait,_wait_setup,prepare_wait_child,
 )
 from paper_evaluator.v3_experimental_paper_journal_v1 import (
     clock,make_receipt,store_receipt_explicitly,
@@ -181,10 +181,13 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
               capture:Callable=capture_public_1m,
               fetch:Callable=fetch_public_entry_evidence,
               ticker:Callable=evaluate.kraken_ticker,
-              _released_tick_capability:object=None)->dict[str,Any]:
+              _released_tick_capability:object=None,
+              _wait_review:Callable|None=None)->dict[str,Any]:
     if not series_id.startswith("PAPER-V3-CANARY-"):
         if _released_tick_capability is not _RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK:
             raise ValueError("non-CANARY V3 tick requires locked external active Paper readback")
+    if _wait_review is not None and _released_tick_capability is not _RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK:
+        raise ValueError("WAIT review requires the existing native owner")
     if not isinstance(candidate,dict):
         raise ValueError("original candidate object missing")
     cid=candidate.get("candidate_id")
@@ -355,7 +358,20 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
                                          "authorized_buy":False}
                     else:
                         results["wait"]=observe_wait(journal=journal,series_id=series_id,
-                            candidate_id=cid,snapshot=evidence,now_at_utc=now_at)
+                            candidate_id=cid,snapshot=evidence,now_at_utc=now_at,
+                            **({"native_review_enabled":True} if _wait_review is not None else {}))
+                        if _wait_review is not None and results["wait"]["status"] in (
+                                "WAIT_CONDITIONS_MATCHED_REQUIRES_NEW_RULE_P4",
+                                "WAIT_TRIGGER_ALREADY_RECORDED_REQUIRES_NEW_RULE_P4"):
+                            review=_wait_review(candidate,coin,reentry_quote)
+                            if review is not None:
+                                # Yield immediately to the existing owner sweep/ACK.
+                                # Historical followup must never delay a new fill.
+                                results["wait_fresh_review"]=review
+                                results["paper_entry_receipt_verified_local"]=review.get(
+                                    "paper_entry_receipt_verified_local") is True
+                                results["status"]="WAIT_FRESH_REVIEW_COMPLETE"
+                                return results
     # Build verified archive ONCE for both original lifecycle and the later
     # P1 structural base. A new bar cannot be inferred from a late download.
     # Never mature a child position 6h after the original scanner clock.
@@ -737,7 +753,8 @@ def _verify_first_native_model_paper_journal(*,candidate:dict[str,Any],
         raise ValueError("duplicate immutable event identity")
     child=candidate.get("entry_origin")=="P1_REENTRY_EPISODE"
     catalyst=candidate.get("entry_origin")=="VERIFIED_POSITIVE_SOURCE_CATALYST"
-    key="FIRST" if child or catalyst else "FRESHRECHECK"
+    wait_child=candidate.get("entry_origin")=="WAIT_RECHECK"
+    key="FIRST" if child or catalyst or wait_child else "FRESHRECHECK"
     def one(phase:str,receipt_key:str|None=None)->tuple[dict,str]:
         receipt_key=receipt_key or key
         found=[(row,sha) for row,sha in rows if
@@ -749,7 +766,8 @@ def _verify_first_native_model_paper_journal(*,candidate:dict[str,Any],
     if (original["result"]!="SEEN"
             or original["data"].get("candidate_origin")!=(
                 "P1_REENTRY_EPISODE" if child else
-                "VERIFIED_POSITIVE_SOURCE_CATALYST" if catalyst else "SCANNER")
+                "VERIFIED_POSITIVE_SOURCE_CATALYST" if catalyst else
+                "WAIT_RECHECK" if wait_child else "SCANNER")
             or (child and (
                 original["data"].get("reentry_episode_id")!=candidate["candidate_id"]
                 or original["data"].get("reentry_parent_candidate_id")!=
@@ -767,7 +785,21 @@ def _verify_first_native_model_paper_journal(*,candidate:dict[str,Any],
                 or source["data"].get("positive_source_name")!=
                     candidate.get("positive_source_name")):
             raise ValueError("positive original source provenance not journaled")
-    if not child and not catalyst:
+    if wait_child:
+        # The parent's full live match was checked before the child's P4.
+        # Maintain the independent native fill/protection proof even if the
+        # now-historical parent is moved into the existing archive.
+        parent_id=candidate.get("reentry_parent_candidate_id")
+        if (not free_rule or not isinstance(parent_id,str)
+                or candidate["candidate_id"]!="WAIT-"+hashlib.sha256(
+                    (series_id+"|"+parent_id).encode()).hexdigest()
+                or original["data"].get("source_status")!="NATIVE_WAIT_MATCH_FRESH_REVIEW"
+                or not re.fullmatch(r"[0-9a-f]{64}",str(candidate.get("wait_parent_match_sha256")))
+                or original["data"].get("input_fingerprint_sha256")!=candidate["wait_parent_match_sha256"]
+                or any(original["data"].get(k)!=candidate.get(k) for k in (
+                    "reentry_parent_candidate_id","reentry_original_event_time_utc","reentry_parent_event_key"))):
+            raise ValueError("unverified WAIT continuation provenance")
+    if not child and not catalyst and not wait_child:
         one("FULL_REVIEW_ELIGIBILITY","FIRST")
     eligible,_=one("FULL_REVIEW_ELIGIBILITY")
     if eligible["result"]!="PASS":
@@ -831,7 +863,7 @@ def _verify_first_native_model_paper_journal(*,candidate:dict[str,Any],
         raise ValueError("positive P4 without exact native Paper fill")
     fill,sha=fills[0]
     p=p4["data"];f=fill["data"]
-    if (child or catalyst) and not (
+    if (child or catalyst or wait_child) and not (
             clock(candidate["event_time_utc"]) <= clock(p4["known_at_utc"])
             <= clock(fill["known_at_utc"])):
         raise ValueError("P1 Paper fill cannot predate new episode/P4")
@@ -1379,7 +1411,7 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
     """
     if (type(position_sweep) is not bool or type(require_shared_paper_budget) is not bool
             or (position_sweep and candidate is not None)
-            or ((execution_contract is not None or require_shared_paper_budget) and not position_sweep)):
+            or (execution_contract is not None and not (position_sweep or require_shared_paper_budget))):
         raise ValueError("exact position-sweep mode required")
     # Never permit a non-CANARY tick from the unguarded standalone CLI.
     with _one_canary_owner(journal):
@@ -1446,12 +1478,51 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
             except OSError:
                 return None
         before_names = journal_names()
+        wait_review=None
+        if require_shared_paper_budget:
+            from paper_evaluator.v3_paper_position_protection_v1 import (
+                validate_position_execution_contract,shared_paper_budget,scout_budget_status)
+            from paper_evaluator.v3_p3_ab_five_bounded_research import verified_spot_metadata
+            contract=validate_position_execution_contract(execution_contract,series_id,expected_strategy_sha256)
+            def wait_review(parent,coin,quote):
+                child=prepare_wait_child(journal=journal,series_id=series_id,
+                                        parent=parent,now_at_utc=clock_now())
+                if child is None:
+                    return None
+                projection=shared_paper_budget(original,series_id,clock_now())
+                if (projection is None
+                        or (contract is not None and clock(clock_now())<clock(contract["effective_from_utc"]))
+                        or not scout_budget_status(journal,series_id,ack_file,projection["amount_eur"])):
+                    return None
+                # Coin/quote already fetched by this live WAIT tick. Only the
+                # existing tradability metadata is additionally required.
+                try:
+                    meta=verified_spot_metadata(child["altname"],child["pair"],quote)
+                except (OSError,ValueError,TypeError,KeyError,RuntimeError):
+                    return None
+                if prepare_wait_child(journal=journal,series_id=series_id,
+                         parent=parent,now_at_utc=clock_now())!=child:
+                    return None
+                preserve_candidate_capture(capture_dir,series_id,child)
+                result=one_candidate(candidate=child,series_id=series_id,
+                    local_receipts=journal,model_reservations=model_reservations,
+                    admit_wait_child_free_rule=True,wait_parent=parent,
+                    acquire=lambda _: (coin,quote,meta),clock=clock_now,
+                    _released_model_capability=_RELEASED_MODEL_NATIVE_OWNER)
+                if result.get("status")=="V3_FREE_RULE_P4_RECORDED_NO_PAPER_ACTIVATION":
+                    result.update(_verify_first_native_model_paper_journal(candidate=child,
+                        series_id=series_id,journal=journal,model_reservations=model_reservations,
+                        approval=None,free_rule=True))
+                    finish_wait(journal=journal,series_id=series_id,
+                                candidate_id=parent["candidate_id"],now_at_utc=clock_now())
+                return result
         try:
             result = tick_once(
                 candidate=candidate,series_id=series_id,journal=journal,
                 capture_dir=capture_dir,clock_now=clock_now,capture=effective_capture,
                 fetch=fetch,ticker=ticker,
-                _released_tick_capability=_RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK)
+                _released_tick_capability=_RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK,
+                **({"_wait_review":wait_review} if wait_review is not None else {}))
             result["new_receipts_observed"] = before_names is None or journal_names() != before_names
             return result
         except (RecentCaptureCapacityExceeded, CaptureReadBudgetExceeded) as exc:
@@ -1741,7 +1812,8 @@ def plan_canary_resume(*,candidate:dict[str,Any],series_id:str,
         raise ValueError("duplicate event identities")
     child=candidate.get("entry_origin")=="P1_REENTRY_EPISODE"
     origin_phase="P1_CHILD_ENROLLMENT" if child else "SCANNER_CAPTURE"
-    origin_name="P1_REENTRY_EPISODE" if child else "SCANNER"
+    origin_name="P1_REENTRY_EPISODE" if child else (
+        "WAIT_RECHECK" if candidate.get("entry_origin")=="WAIT_RECHECK" else "SCANNER")
     origins=[r for r in rows if r["phase"]==origin_phase
              and r["result"]=="SEEN"
              and r["data"].get("candidate_origin")==origin_name]
