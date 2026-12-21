@@ -179,6 +179,108 @@ def local_market_context(*, path, candidate, clock, cache, universe_size):
         return {}
 
 
+def existing_source_hints(*,source,clock,read_json,cache):
+    """Existing isolated research context; no collection, no new file, no veto."""
+    path=source.parent.parent / "Research" / "V3Paper" / "context" / "latest-verified-sources.json"
+    try:
+        if path.is_file() and not any(p.is_symlink() or getattr(p,"is_junction",lambda:False)()
+                                      for p in (path,*path.parents)):
+            stat=path.stat(); generation=(stat.st_ino,stat.st_mtime_ns,stat.st_size)
+            if cache.get("source_hint_generation")!=generation:
+                rows=read_json(path)
+                cache["source_hint_rows"]=rows if isinstance(rows,dict) else {}
+                cache["source_hint_generation"]=generation
+        else:
+            cache.pop("source_hint_rows",None)
+            cache.pop("source_hint_generation",None)
+    except (OSError,ValueError,TypeError,AttributeError):
+        cache.pop("source_hint_rows",None)
+        cache.pop("source_hint_generation",None)
+    rows=dict(cache.get("source_hint_rows",{}))
+    # The existing authenticated H10 reader may supply one fresh RAM snapshot
+    # via the already-existing optional worker. It never writes a new store.
+    if isinstance(cache.get("h10_hint"),dict):
+        rows["smart_money_h10"]=cache["h10_hint"]
+    now=clock(); hints=[]
+    calendar=rows.get("macro_h5")
+    if isinstance(calendar,dict) and isinstance(calendar.get("events"),list):
+        recent=[]
+        for item in calendar["events"]:
+            try:
+                if 0<=(now-utc(item["event_time_utc"])).total_seconds()<=1800:
+                    recent.append(item)
+            except (ValueError,TypeError,KeyError,AttributeError): continue
+        if recent:
+            event=max(recent,key=lambda item:utc(item["event_time_utc"]))
+            rows["macro_h5"]={**calendar,**{k:event.get(k) for k in ("event_id","event_type","event_time_utc","source_url")},"events":None}
+        else: rows.pop("macro_h5",None)
+    for name in ("macro_h5","news_sentiment","polymarket_h11","smart_money_h10"):
+        row=rows.get(name)
+        if not isinstance(row,dict) or row.get("source_verified") is not True:
+            continue
+        try:
+            known=utc(row["known_at_utc"]); observed=utc(row["observed_at_utc"])
+            age=1800 if name in ("macro_h5","news_sentiment","smart_money_h10") else 900
+            if not observed<=known<=now or (name!="macro_h5" and not 0<=(now-observed).total_seconds()<=age):
+                continue
+            owner=row["source_owner"]; sid=row["source_id"]
+            if not all(isinstance(v,str) and 0<len(v)<=150 for v in (owner,sid)):
+                continue
+            scope=row.get("event_scope","coin" if row.get("pair") else "market" if name=="macro_h5" else None)
+            pairs=[]
+            if scope=="coin":
+                pairs=[row.get("pair")]
+            elif scope=="sector" and row.get("scope_verified") is True:
+                pairs=row.get("affected_pairs",[])
+            elif scope!="market" or (name!="macro_h5" and row.get("scope_verified") is not True):
+                continue
+            if not isinstance(pairs,list) or any(not isinstance(p,str) or not re.fullmatch(r"[A-Z0-9]{2,20}/EUR",p) for p in pairs):
+                continue
+            if scope in ("coin","sector") and not pairs:
+                continue
+            def finite(v): return type(v) in (int,float) and math.isfinite(v)
+            if name=="macro_h5":
+                # Observed market reaction AFTER known scheduled/official event;
+                # the calendar itself never proves an economic surprise.
+                from urllib.parse import urlparse
+                url=urlparse(row.get("official_primary_url",row.get("source_url","")))
+                event_at=utc(row["event_time_utc"])
+                if (url.scheme!="https" or not (url.hostname or "").endswith(".gov") or url.username or url.password
+                        or scope!="market" or row.get("official_confirmation") is not True
+                        or not 0<=(now-event_at).total_seconds()<=1800):
+                    continue
+            elif name=="news_sentiment":
+                from urllib.parse import urlparse
+                url=urlparse(row.get("official_primary_url", ""))
+                if (row.get("official_confirmation") is not True or url.scheme!="https"
+                        or not (url.hostname or "").endswith(".gov") or url.username or url.password):
+                    continue
+                event_at=observed
+            elif name=="polymarket_h11":
+                delta=row.get("observed_probability_delta"); liquidity=row.get("market_liquidity_usd")
+                if (owner!="EXISTING_H11_POLYMARKET_TARGETED_CAPTURE" or not row.get("market_id") or row.get("market_resolved") is not False
+                        or not finite(delta) or not .10<=abs(delta)<=1
+                        or not finite(liquidity) or liquidity<10000):
+                    continue
+                event_at=observed
+            else:
+                net=row.get("approximate_net_exposure_change_quote",row.get("confirmed_net_buy_usd"))
+                count=row.get("independent_wallet_count")
+                if (scope!="coin" or owner!="EXISTING_H10_HYPERLIQUID_PROSPECTIVE_CAPTURE"
+                        or row.get("consensus_direction") not in ("LONG","NET_BUY")
+                        or type(count) is not int or count<3 or not finite(net) or net<=0
+                        or not 0<=(now-utc(row["source_fill_seen_at_utc"])).total_seconds()<=1800):
+                    continue
+                event_at=observed
+            identity=hashlib.sha256(f"{name}|{sid}|{row.get('event_id','')}|{event_at.isoformat()}".encode()).hexdigest()[:24]
+            hints.append(dict(name=name,scope=scope,pairs=pairs,source_id=sid,source_owner=owner,
+                              observed_at_utc=observed.isoformat(),known_at_utc=known.isoformat(),
+                              event_at_utc=event_at.isoformat(),hint_id=identity))
+        except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+            continue
+    return hints
+
+
 def early_market_events(*, source, clock, read_json, cache, universe_size):
     """Use the same compact public ticker generation, only RAM and original clocks.
 
@@ -251,9 +353,52 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
         btc = moves.get("BTC/EUR", moves.get("XBT/EUR", ({},)))[0]
         eth = moves.get("ETH/EUR", ({},))[0]
         breadth = cache.get("positive_pct")
+        hints=existing_source_hints(source=source,clock=clock,read_json=read_json,cache=cache)
+        used=cache.setdefault("used_source_hints",{})
+        for ident, when in list(used.items()):
+            if (now-when).total_seconds()>1800: used.pop(ident)
+        eligible_hints={}
+        short_market_up=set()
+        for seconds,_ in EARLY_WINDOWS:
+            k=f"ret{seconds//60}m"
+            vv=[x[0][k] for x in moves.values() if k in x[0]]
+            if len(vv)>=3 and sum(x>0 for x in vv)>len(vv)/2 and any(b.get(k,0)>0 for b in (btc,eth)):
+                short_market_up.add(k)
+        probe=None
+        for pair,(returns,anchors,received,price,spread,turnover) in moves.items():
+            if not returns or pair in active:
+                continue
+            strength=max(returns[k]/threshold for seconds,threshold in EARLY_WINDOWS
+                         for k in [f"ret{seconds//60}m"] if k in returns)
+            # Exploratory source-assisted recognition at half the standalone
+            # detection threshold, not a change to any P4 buy requirement.
+            if not .5<=strength<1:
+                continue
+            relative=[value-benchmark[k] for k,value in returns.items() for benchmark in (btc,eth) if k in benchmark]
+            rank=strength+(statistics.mean(relative) if relative else 0)*.5
+            if probe is None or (rank,pair)>probe: probe=(rank,pair)
+            for hint in hints:
+                if hint["hint_id"] in used or (hint["scope"]!="market" and pair not in hint["pairs"]):
+                    continue
+                if received<max(utc(hint["known_at_utc"]),utc(hint["event_at_utc"])): continue
+                if hint["scope"]=="market":
+                    # Confirm actual concurrent broad upward response, not an
+                    # assumed bullish interpretation of a headline or odds.
+                    if not any(k in short_market_up and v>0 for k,v in returns.items()):
+                        continue
+                current=eligible_hints.get(hint["hint_id"])
+                if current is None or (rank,pair)>current[:2]:
+                    eligible_hints[hint["hint_id"]]=(rank,pair,hint)
+        cache["h10_probe_pair"]=probe[1] if probe else None
+        by_pair={}
+        for _,pair,hint in eligible_hints.values():
+            by_pair.setdefault(pair,[]).append(hint)
         for pair, (returns, anchors, received, price, spread, turnover) in moves.items():
             reasons = [f"EARLY_{seconds//60}M" for seconds, threshold in EARLY_WINDOWS
                        if returns.get(f"ret{seconds//60}m", -math.inf) >= threshold]
+            source_hints=by_pair.get(pair,[])
+            if not reasons and source_hints:
+                reasons=["SOURCE_ASSISTED_EARLY_REVIEW"]
             if not reasons:
                 if returns:
                     active.discard(pair)
@@ -272,13 +417,14 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
             score = strength + weight*relative_strength
             if not math.isfinite(score):
                 continue
+            for hint in source_hints: used[hint["hint_id"]]=now
             pending[pair] = {"kind":EARLY_KIND,"schema_version":1,"pair":pair,
                 "shadow_only":True,"paper_only":True,"real_money_actions_enabled":False,
                 "fresh_recheck_invoked":False,"next_action":"SHADOW_OBSERVE_ONLY",
                 "observed_at_utc":now.isoformat(),"source_pair_received_at_utc":received.isoformat(),
                 "source_snapshot_written_at_utc":seen_at.isoformat(),"last_eur":price,
                 "spread_pct":spread,"turnover24h_eur":turnover,"returns":returns,"reasons":reasons,
-                "original_price_anchors":anchors,"market_priority":{"score":score,
+                "original_price_anchors":anchors,"optional_source_hints":source_hints,"market_priority":{"score":score,
                     "relative_short_pct_points":relative_strength,"breadth_24h_positive_pct":breadth,
                     "btc_short_returns_pct":btc,"eth_short_returns_pct":eth}}
         return pending
@@ -290,7 +436,7 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
                                seen: set[str], attempted: set[str], clock, read_json,
                                before_public_read=lambda seconds: None,
                                asset_pairs_cache=None, scan_progress=None,
-                               before_work=lambda: None,
+                               before_work=lambda: None, allow_legacy=True,
                                on_candidate_error=lambda cid, exc: None):
     """Prepare the globally newest valid original from a resumable directory walk.
 
@@ -302,9 +448,10 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
         asset_pairs_cache = {}
     if scan_progress is None:
         scan_progress = {}
-    if (not source.is_dir() or any(p.is_symlink() or getattr(p, "is_junction", lambda: False)()
-                                  for p in (source, *source.parents))):
-        raise ValueError("original Scanner event directory missing or linked")
+    if any(p.is_symlink() or getattr(p,"is_junction",lambda:False)() for p in (source,*source.parents)):
+        raise ValueError("original Scanner event directory linked")
+    if allow_legacy and not source.is_dir():
+        raise ValueError("original Scanner event directory missing")
     observed = clock().astimezone(timezone.utc)
     earliest = (observed - timedelta(seconds=600)).strftime("%Y%m%dT%H%M%S.%fZ")
     # Directory metadata is a change hint, not eligibility evidence. A scan
@@ -319,7 +466,7 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
         stat = source.stat()
         return (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
 
-    generation = directory_generation()
+    generation = directory_generation() if allow_legacy else None
     guard_error = None
 
     def checkpoint(fn, *args):
@@ -352,7 +499,11 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
             continue
         if candidate["candidate_id"] not in attempted:
             early[pair] = event
-    if "entries" not in scan_progress and (
+    if not allow_legacy:
+        if "entries" in scan_progress:
+            scan_progress.pop("entries").close()
+        scan_progress.update(index=[],pending=[],generation=None,attempted=set(attempted),future_due=None,ids={})
+    if allow_legacy and "entries" not in scan_progress and (
             "index" not in scan_progress or scan_progress["generation"] != generation):
         checkpoint(before_work)
         scan_progress.update(entries=os.scandir(source), building=[], build_names=set(),

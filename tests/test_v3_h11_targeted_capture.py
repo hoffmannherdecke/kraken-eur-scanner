@@ -48,6 +48,21 @@ class TargetedCaptureTest(unittest.TestCase):
         self.assertFalse(out["interpretation"]["predictive_conclusion_allowed"])
         self.assertFalse(out["guardrails"]["orders"])
 
+    def test_two_targeted_captures_publish_market_scope_review_hint(self):
+        def fixture(mid,stamp):
+            return {"status":"PASS","selection_rule":"EXPLICIT_OPERATOR_SELECTED_MARKET_IDS","rows":[{
+                "market_id":"123","yes_token_id":"1","no_token_id":"2","market_liquidity_usd":50000,
+                "tokens":[{"token_id":"1","status":"CAPTURED","known_at_utc":stamp,"midpoint":mid}]}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/"latest-verified-sources.json";p.write_text('{"macro_h5":{"existing":true}}')
+            old=fixture(.3,"2026-12-21T12:00:00Z");new=fixture(.5,"2026-12-21T12:05:00Z")
+            with patch.object(capture,"now",return_value="2026-12-21T12:05:01Z"):
+                self.assertTrue(capture.publish_context(path=p,previous=old,current=new,scope="market",pairs=[]))
+            actual=json.loads(p.read_text());self.assertTrue(actual["macro_h5"]["existing"])
+            self.assertEqual(actual["polymarket_h11"]["event_scope"],"market")
+            self.assertAlmostEqual(actual["polymarket_h11"]["observed_probability_delta"],.2)
+            self.assertFalse(capture.publish_context(path=p,previous=new,current=old,scope="market",pairs=[]))
+
     def test_closed_wrong_or_ambiguous_market_not_polled(self):
         for market in (
             {"id":"999","active":True,"closed":False},
