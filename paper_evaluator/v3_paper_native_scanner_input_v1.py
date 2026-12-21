@@ -187,16 +187,22 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
     No new REST calls, filesystem writes, V2R4 changes or source-dependent veto.
     """
     try:
+        ticker_path = source.parent / "kraken-eur-ticker-latest.json"
+        if not ticker_path.is_file():
+            return {}
         now = clock()
         if not universe_size:
-            heartbeat = read_json(source.parent / "kraken-eur-universe-heartbeat.json")
+            heartbeat_path = source.parent / "kraken-eur-universe-heartbeat.json"
+            if not heartbeat_path.is_file():
+                return {}
+            heartbeat = read_json(heartbeat_path)
             if (heartbeat.get("kind") != "MINIPC_KRAKEN_EUR_UNIVERSE_V1"
                     or not 0 <= (now-utc(heartbeat["checked_at_utc"])).total_seconds() <= 15
                     or type(heartbeat.get("pair_count")) is not int
                     or heartbeat["pair_count"] <= 0):
                 return {}
             universe_size = heartbeat["pair_count"]
-        local_market_context(path=source.parent / "kraken-eur-ticker-latest.json",
+        local_market_context(path=ticker_path,
                              candidate=None, clock=clock, cache=cache, universe_size=universe_size)
         now = clock()
         seen_at = cache.get("observed")
@@ -329,14 +335,16 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
     def checked_clock():
         return checkpoint(clock)
 
-    checkpoint(before_work)
-    early_originals = early_market_events(source=source, clock=checked_clock, read_json=read_json,
-        cache=scan_progress.setdefault("market_context_cache", {}),
-        universe_size=len(asset_pairs_cache.get("universe", [])))
-    if guard_error is not None:
-        raise guard_error
+    early_originals = {}
+    if (source.parent / "kraken-eur-ticker-latest.json").is_file():
+        checkpoint(before_work)
+        early_originals = early_market_events(source=source, clock=checked_clock, read_json=read_json,
+            cache=scan_progress.setdefault("market_context_cache", {}),
+            universe_size=len(asset_pairs_cache.get("universe", [])))
+        if guard_error is not None:
+            raise guard_error
     early = {}
-    early_observed = checked_clock()
+    early_observed = checked_clock() if early_originals else observed
     for pair, event in list(early_originals.items()):
         candidate = original_candidate(event, observed=early_observed, series_started=series_started)
         if candidate is None or candidate["candidate_id"] in seen:
