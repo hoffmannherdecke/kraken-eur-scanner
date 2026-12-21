@@ -105,21 +105,25 @@ class IndependentPublicRefreshTest(unittest.TestCase):
         self.assertIn("token_id=2",url)
         return {"asset_id":"2","timestamp":str(int(self.now.timestamp()*1000)),
                 "bids":[{"price":str(self.mid-.01)}],"asks":[{"price":str(self.mid+.01)}]}
+
+    def bls_fetch(self):
+        return bls_payload("2026-11","2026-11")
+
     def test_regular_collection_and_original_context(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/"Research"/"V3Paper"/"context"/"latest-verified-sources.json"
             p.parent.mkdir(parents=True)
             p.write_text('{"smart_money_h10":{"existing":true}}')
             cache={}
-            refresh.refresh_once(p,cache,clock=self.clock,fetch=self.fetch,query=self.query)
+            refresh.refresh_once(p,cache,clock=self.clock,fetch=self.fetch,query=self.query,bls_fetch=self.bls_fetch)
             first=json.loads(p.read_text())
             self.assertTrue(first["news_sentiment"]["source_verified"])
             self.assertNotIn("source_verified",first["polymarket_h11"])
-            self.assertEqual(len(self.calls),7)
+            self.assertEqual(len(self.calls),5)
             self.now+=timedelta(minutes=3);self.mid=.38
-            refresh.refresh_once(p,cache,clock=self.clock,fetch=lambda url,headers:(None,{}),query=self.query)
+            refresh.refresh_once(p,cache,clock=self.clock,fetch=lambda url,headers:(None,{}),query=self.query,bls_fetch=self.bls_fetch)
             self.now+=timedelta(minutes=3);self.mid=.44
-            refresh.refresh_once(p,cache,clock=self.clock,fetch=lambda url,headers:(None,{}),query=self.query)
+            refresh.refresh_once(p,cache,clock=self.clock,fetch=lambda url,headers:(None,{}),query=self.query,bls_fetch=self.bls_fetch)
             row=json.loads(p.read_text())
             self.assertTrue(row["smart_money_h10"]["existing"])
             self.assertEqual(first["news_sentiment"]["known_at_utc"],row["news_sentiment"]["known_at_utc"])
@@ -136,7 +140,7 @@ class IndependentPublicRefreshTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/"latest-verified-sources.json"
             def failing(*args): raise TimeoutError()
-            refresh.refresh_once(p,{},clock=self.clock,fetch=failing,query=failing)
+            refresh.refresh_once(p,{},clock=self.clock,fetch=failing,query=failing,bls_fetch=failing)
             out=json.loads(p.read_text())
             self.assertNotIn("source_verified",out["news_sentiment"])
             self.assertNotIn("source_verified",out["polymarket_h11"])
@@ -156,5 +160,105 @@ class IndependentPublicRefreshTest(unittest.TestCase):
         call.assert_called_once()
         self.assertEqual(stop.seconds,refresh.POLL_SECONDS)
 
-if __name__=="__main__":
-    unittest.main()
+    def bls_fetch(self):
+        return bls_payload("2026-11","2026-11")
+
+
+def bls_payload(cpi,jobs):
+    return {"status":"REQUEST_SUCCEEDED","Results":{"series":[
+        {"seriesID":sid,"data":[{"year":period[:4],"period":"M"+period[5:],"value":"42.5"}]}
+        for sid,period in zip(refresh.BLS_SERIES,(cpi,jobs,jobs))]}}
+
+
+class BLSReleaseTest(unittest.TestCase):
+    def setUp(self):
+        self.now=datetime(2026,12,21,12,tzinfo=timezone.utc)
+        self.calls=0
+        self.payload=bls_payload("2026-11","2026-11")
+        self.state={}
+    def query(self):
+        self.calls+=1
+        return self.payload
+    def step(self,context=None):
+        self.state,event=refresh.refresh_bls(context or {},self.state,self.now,lambda:self.now,self.query)
+        return event
+    def test_bootstrap_release_dates_and_no_replay_after_restart(self):
+        self.assertIsNone(self.step())
+        self.assertEqual(self.state["status"],"OK")
+        self.now=datetime(2027,1,7,13,30,tzinfo=timezone.utc)
+        self.assertIsNone(self.step())
+        self.assertEqual(self.calls,1)
+        self.now=datetime(2027,1,8,13,30,tzinfo=timezone.utc)
+        self.assertIsNone(self.step())  # API still old
+        self.now+=timedelta(minutes=3)
+        self.payload=bls_payload("2026-11","2026-12")
+        event=self.step()
+        self.assertEqual(event["news_category"],"BLS_JOBS")
+        self.assertEqual(event["observed_at_utc"],self.now.isoformat())
+        self.state=json.loads(json.dumps(self.state))  # restart / persistent cache
+        self.now+=timedelta(minutes=3)
+        self.assertIsNone(self.step())
+        self.assertEqual(self.calls,3)
+        self.now=datetime(2027,1,13,13,30,tzinfo=timezone.utc)
+        self.payload=bls_payload("2026-12","2026-12")
+        self.assertEqual(self.step()["news_category"],"BLS_CPI")
+        self.assertEqual(self.calls,4)
+    def test_delayed_data_catchup_not_news_and_partial_jobs(self):
+        self.step()
+        self.now=datetime(2027,1,8,13,30,tzinfo=timezone.utc)
+        self.payload=bls_payload("2026-11","2026-12")
+        self.payload["Results"]["series"][2]["data"][0]["period"]="M11"
+        self.assertIsNone(self.step())
+        self.now+=timedelta(minutes=3)
+        self.payload=bls_payload("2026-11","2026-12")
+        self.assertEqual(self.step()["news_category"],"BLS_JOBS")
+        self.now=datetime(2027,1,13,15,tzinfo=timezone.utc)
+        self.payload=bls_payload("2026-12","2026-12")
+        self.assertIsNone(self.step())
+        self.assertEqual(self.state["latest"][refresh.BLS_SERIES[0]]["period"],"2026-12")
+    def test_missing_calendar_weekday_window_and_recent_observation(self):
+        self.now=datetime(2028,1,3,13,27,tzinfo=timezone.utc)
+        self.payload=bls_payload("2027-11","2027-11")
+        self.assertIsNone(self.step())
+        self.now+=timedelta(minutes=3)
+        self.payload=bls_payload("2027-11","2027-12")
+        self.assertEqual(self.step()["news_category"],"BLS_JOBS")
+        self.assertIsNone(self.state["last_release"]["scheduled_at_utc"])
+    def test_original_candidate_path_requires_actual_upward_market(self):
+        from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
+        self.step()
+        self.now=datetime(2027,1,8,13,30,tzinfo=timezone.utc)
+        self.payload=bls_payload("2026-11","2026-12")
+        event=self.step()
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); context=root/"Research/V3Paper/context"
+            context.mkdir(parents=True)
+            state=root/"State";state.mkdir()
+            (context/"latest-verified-sources.json").write_text(json.dumps({"news_sentiment":event}))
+            source=state/"absent-scanner"; base={"BTC/EUR":100,"ETH/EUR":100,"FAST/EUR":100,"OTHER/EUR":100}
+            def snapshot(prices,cache):
+                ts=self.now.isoformat()
+                (state/"kraken-eur-ticker-latest.json").write_text(json.dumps({
+                    "kind":"MINIPC_KRAKEN_EUR_TICKER_LATEST_V1","public_data_only":True,
+                    "written_at_utc":ts,"pair_count":len(prices),"pairs":{
+                        pair:{"symbol":pair,"last_eur":price,"received_at_utc":ts,"change24_pct":0}
+                        for pair,price in prices.items()}}))
+                return scanner.early_market_events(source=source,clock=lambda:self.now,
+                    read_json=lambda p:json.loads(p.read_text()),cache=cache,universe_size=len(prices))
+            cache={}
+            self.assertEqual(snapshot(base,cache),{})
+            self.now+=timedelta(minutes=1)
+            self.assertEqual(snapshot({**base,"FAST/EUR":100.4},cache),{})
+            self.now+=timedelta(minutes=1)
+            result=snapshot({**base,"BTC/EUR":100.2,"ETH/EUR":100.2,"FAST/EUR":100.7,"OTHER/EUR":100.2},cache)
+            self.assertEqual(result["FAST/EUR"]["reasons"],["SOURCE_ASSISTED_EARLY_REVIEW"])
+            self.assertEqual(result["FAST/EUR"]["optional_source_hints"][0]["source_owner"],"OFFICIAL_PUBLIC_BLS_API")
+            self.assertFalse(result["FAST/EUR"]["real_money_actions_enabled"])
+
+    def test_wrong_payload_and_dst(self):
+        self.payload={"status":"REQUEST_NOT_PROCESSED"}
+        self.assertIsNone(self.step())
+        self.assertEqual(self.state["status"],"ValueError")
+        self.assertNotIn("latest",self.state)
+        self.assertEqual(refresh.bls_schedule(datetime(2027,11,1,tzinfo=timezone.utc),{})["BLS_JOBS"].hour,12)
+        self.assertEqual(refresh.bls_schedule(datetime(2027,11,1,tzinfo=timezone.utc),{})["BLS_CPI"].hour,13)
