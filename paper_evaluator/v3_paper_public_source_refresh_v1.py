@@ -16,16 +16,24 @@ import urllib.parse
 import urllib.request
 import urllib.error
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 FEEDS = (
     ("FED", "https://www.federalreserve.gov/feeds/press_monetary.xml"),
-    ("BLS_CPI", "https://www.bls.gov/feed/cpi.rss"),
-    ("BLS_JOBS", "https://www.bls.gov/feed/empsit.rss"),
     ("BEA", "https://apps.bea.gov/rss/rss.xml"),
 )
+# Public API v1 (25 queries/day, no registration). Official schedule fallback:
+# https://www.bls.gov/schedule/news_release/cpi.htm
+# https://www.bls.gov/schedule/news_release/empsit.htm
+# 2027 release days, all 08:30 Eastern. UTC offsets precomputed so the
+# Windows runtime needs no additional timezone package.
+BLS_API = "https://api.bls.gov/publicAPI/v1/timeseries/data/"
+BLS_SERIES = ("CUSR0000SA0", "CES0000000001", "LNS14000000")
+BLS_GROUPS = {"BLS_CPI": BLS_SERIES[:1], "BLS_JOBS": BLS_SERIES[1:]}
+BLS_2027 = {"BLS_CPI": (13,11,10,13,12,10,14,11,14,14,10,10),
+            "BLS_JOBS": (8,5,5,2,7,4,2,6,3,8,5,3)}
 GAMMA = "https://gamma-api.polymarket.com/events"
 CLOB = "https://clob.polymarket.com/book"
 POLL_SECONDS = 180
@@ -49,13 +57,15 @@ def host(url):
     return p.hostname if p.scheme == "https" and not p.username and not p.password and p.port in (None, 443) else None
 
 
-def get_bytes(url, headers=None):
+def get_bytes(url, headers=None, *, data=None):
     """Fixed HTTPS endpoints only, short timeout, bounded response, no auth."""
     original = host(url)
-    if original not in {"www.federalreserve.gov", "www.bls.gov", "apps.bea.gov",
+    if original not in {"www.federalreserve.gov", "api.bls.gov", "apps.bea.gov",
                         "gamma-api.polymarket.com", "clob.polymarket.com"}:
         raise ValueError("unexpected public source")
-    req = urllib.request.Request(url, headers={"User-Agent": UA, **(headers or {})})
+    if (original == "api.bls.gov" or data is not None) and (url != BLS_API or data is None):
+        raise ValueError("unexpected BLS request")
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": UA, **(headers or {})})
     try:
         with urllib.request.urlopen(req, timeout=5) as response:
             if host(response.geturl()) != original:
@@ -75,6 +85,132 @@ def get_json(url):
     return json.loads(raw)
 
 
+
+def bls_query():
+    raw, _ = get_bytes(BLS_API, {"Content-Type": "application/json", "Accept": "application/json"},
+                       data=json.dumps({"seriesid": BLS_SERIES}).encode())
+    return json.loads(raw)
+
+
+def bls_latest(payload):
+    """Validate all three original series; ignore annual aggregates/revisions as triggers."""
+    if payload.get("status") != "REQUEST_SUCCEEDED":
+        raise ValueError("BLS request not successful")
+    latest = {}
+    for series in payload["Results"]["series"]:
+        sid = series["seriesID"]
+        if sid not in BLS_SERIES or sid in latest:
+            raise ValueError("unexpected BLS series")
+        months = [d for d in series["data"] if re.fullmatch(r"M(?:0[1-9]|1[0-2])",d["period"])]
+        d = max(months,key=lambda x:(int(x["year"]),x["period"]))
+        value = float(d["value"])
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("invalid BLS value")
+        latest[sid] = {"period":f'{int(d["year"]):04d}-{d["period"][1:]}',"value":value}
+    if set(latest) != set(BLS_SERIES):
+        raise ValueError("missing BLS series")
+    return latest
+
+
+def eastern_release_time(now):
+    # US Eastern DST: second Sunday in March through first Sunday in November.
+    first_march = now.replace(month=3,day=1)
+    first_nov = now.replace(month=11,day=1)
+    start = first_march.date()+timedelta(days=(6-first_march.weekday())%7+7)
+    end = first_nov.date()+timedelta(days=(6-first_nov.weekday())%7)
+    hour = 12 if start <= now.date() < end else 13
+    return now.replace(hour=hour,minute=30,second=0,microsecond=0)
+
+
+def bls_schedule(now, context):
+    """Existing verified H5 calendar takes precedence over published fallback dates."""
+    schedule = {}
+    if now.year == 2027:
+        for family,days in BLS_2027.items():
+            schedule[family] = eastern_release_time(now.replace(day=days[now.month-1]))
+    h5 = context.get("macro_h5", {})
+    if isinstance(h5,dict) and h5.get("source_verified") is True and h5.get("official_confirmation") is True:
+        for event in h5.get("events") or []:
+            try:
+                url = urllib.parse.urlparse(event["source_url"])
+                if host(event["source_url"]) != "www.bls.gov":
+                    continue
+                family = {"cpi.htm":"BLS_CPI","empsit.htm":"BLS_JOBS"}.get(url.path.rsplit("/",1)[-1])
+                at = stamp(event["event_time_utc"])
+                if family and (at.year,at.month)==(now.year,now.month):
+                    schedule[family] = at
+            except (TypeError,ValueError,KeyError,AttributeError):
+                continue
+    return schedule
+
+
+def refresh_bls(previous, state, now, clock, query):
+    """One combined query on bootstrap or release window, with quiet catch-up.
+    Persist the last observation in the existing context, not a new archive.
+    A calendar, a revision, or the first historical baseline alone never emits a hint.
+    """
+    state = dict(state) if isinstance(state,dict) else {}
+    baseline = state.get("latest",{})
+    if not isinstance(baseline,dict) or any(not isinstance(v,dict) for v in baseline.values()):
+        baseline = {}
+    expected = (now.replace(day=1)-timedelta(days=1)).strftime("%Y-%m")
+    schedule = bls_schedule(now,previous)
+    pending = {family for family,ids in BLS_GROUPS.items()
+               if any(baseline.get(sid,{}).get("period","") < expected for sid in ids)}
+    window = {family for family,at in schedule.items()
+              if family in pending and 0 <= (now-at).total_seconds() < 1800}
+    # If the existing calendar is missing/expired or a scheduled release was
+    # delayed, check only the normal weekday publication window. A fresh hint
+    # then needs an actual recent API observation of the previous period.
+    regular = eastern_release_time(now)
+    fallback = {family for family in pending if family not in schedule
+                or now.date() > schedule[family].date()}
+    fallback_window = (now.weekday()<5 and -300 <= (now-regular).total_seconds() < 1800
+                       and bool(fallback))
+    try:
+        last = stamp(state["last_attempt_at_utc"])
+    except (KeyError,ValueError,TypeError,AttributeError):
+        last = None
+    # One quiet catch-up after the normal release window if still missing.
+    catchup = bool(fallback) or bool(pending and not baseline) or any(
+        family in pending and now >= at+timedelta(minutes=30) for family,at in schedule.items())
+    due = (last is None or ((window or fallback_window) and (now-last).total_seconds() >= POLL_SECONDS)
+           or (catchup and now.hour >= 14 and last.date() < now.date()))
+    if not due:
+        return state, None
+    state["last_attempt_at_utc"] = now.isoformat()
+    try:
+        latest = bls_latest(query())
+        seen = clock()
+        if any(latest[sid]["period"] < baseline.get(sid,{}).get("period","")
+               or latest[sid]["period"] > expected for sid in BLS_SERIES):
+            raise ValueError("unexpected BLS reference period")
+        prior_success = state.get("last_success_at_utc")
+        state.update(latest=latest, last_success_at_utc=seen.isoformat(),status="OK")
+        recent_old = bool(prior_success and 0 <= (seen-stamp(prior_success)).total_seconds() <= 1800)
+        for family in ("BLS_JOBS","BLS_CPI"):
+            ids = BLS_GROUPS[family]
+            scheduled = family in window and 0 <= (seen-schedule[family]).total_seconds() < 1800
+            observed_new = (family in fallback and fallback_window and recent_old
+                            and 0 <= (seen-regular).total_seconds() < 1800)
+            if (not (scheduled or observed_new)
+                    or not all(sid in baseline and latest[sid]["period"] == expected for sid in ids)
+                    or not any(baseline[sid]["period"] < expected for sid in ids)):
+                continue
+            ident = hashlib.sha256(f"{family}|{expected}".encode()).hexdigest()[:32]
+            state["last_release"] = {"family":family,"reference_period":expected,
+                "scheduled_at_utc":schedule[family].isoformat() if scheduled else None,"observed_at_utc":seen.isoformat(),
+                "values":{sid:latest[sid]["value"] for sid in ids}}
+            # Actual first API observation, not an asserted publication timestamp.
+            return state, {"source_verified":True,"source_owner":"OFFICIAL_PUBLIC_BLS_API",
+                "source_id":ident,"event_id":ident,"event_scope":"market","scope_verified":True,
+                "official_confirmation":True,"official_primary_url":BLS_API,"news_category":family,
+                "headline_digest":f"{family} {expected}: new official reference month",
+                "observed_at_utc":seen.isoformat(),"known_at_utc":seen.isoformat()}
+    except Exception as error:
+        state["status"] = type(error).__name__
+    return state, None
+
 def official_event(raw, family, now):
     if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
         raise ValueError("unexpected XML declarations")
@@ -91,7 +227,6 @@ def official_event(raw, family, now):
             if not 0 <= (now-pub).total_seconds() <= 1800:
                 continue
             allowed = {"FED": {"www.federalreserve.gov"},
-                       "BLS_CPI": {"www.bls.gov"}, "BLS_JOBS": {"www.bls.gov"},
                        "BEA": {"www.bea.gov", "bea.gov", "apps.bea.gov"}}[family]
             if host(url) not in allowed or not title:
                 continue
@@ -235,11 +370,21 @@ def write_context(path, updates):
         Path(tmp).unlink(missing_ok=True)
 
 
-def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json):
+def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, bls_fetch=bls_query):
     """Each provider is isolated. Older observations cannot become fresh again."""
     previous=read_context(path)
     statuses={}
     news=[]
+    old=previous.get("news_sentiment",{})
+    prior_refresh=old.get("public_refresh",{}) if isinstance(old,dict) else {}
+    bls=prior_refresh.get("bls",{}) if isinstance(prior_refresh,dict) else {}
+    try:
+        bls,bls_event=refresh_bls(previous,bls,clock(),clock,bls_fetch)
+        statuses["BLS_API"]=bls.get("status","NOT_YET_RUN")
+        if bls_event:
+            news.append(bls_event)
+    except Exception as error:
+        statuses["BLS_API"]=type(error).__name__
     for family,url in FEEDS:
         try:
             headers=cache.get(url,{})
@@ -258,7 +403,7 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json):
     if newest and (not isinstance(old,dict) or newest["observed_at_utc"]>old.get("observed_at_utc","")):
         old=newest
     news_row=dict(old) if isinstance(old,dict) else {}
-    news_row["public_refresh"]={"checked_at_utc":clock().isoformat(),"providers":statuses}
+    news_row["public_refresh"]={"checked_at_utc":clock().isoformat(),"providers":statuses,"bls":bls}
     # Targeted discovery: two narrow tags, no global market crawl.
     events=[]
     poly_status={}
