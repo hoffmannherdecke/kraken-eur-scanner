@@ -3661,6 +3661,19 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             configure_original_inventory_archive(
                 Path("D:/R7-Wirtschaft/R7-Originalbestand"), defer_cache_miss=True)
         publish("STARTING")
+        public_source_stop = None
+        # The authenticated lifetime owner starts one independent public-data
+        # worker. No call, await, or cadence dependency in the trading loop.
+        if unbounded and globals().get("_PAPER_ECONOMICS_SOURCES"):
+            try:
+                from threading import Event, Thread
+                from paper_evaluator.v3_paper_public_source_refresh_v1 import run_refresh
+                public_source_stop = Event()
+                context_path = state.parent / "Research" / "V3Paper" / "context" / "latest-verified-sources.json"
+                Thread(target=run_refresh,args=(context_path,public_source_stop,_background_windows_priority),
+                       name="v3-paper-public-sources",daemon=True).start()
+            except Exception:
+                pass  # Optional public source collection never holds trading.
         try:
             while True:
                 _check_runtime_deadline(deadline)
@@ -4450,6 +4463,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             # including typed read-only errors and their structured diagnostics.
             persist_readback_failure(exc, terminal_detail=terminal_detail)
             raise
+        finally:
+            if public_source_stop is not None:
+                public_source_stop.set()  # No join or delay to the protected STOP.
 
 def main() -> int:
     parser = argparse.ArgumentParser(

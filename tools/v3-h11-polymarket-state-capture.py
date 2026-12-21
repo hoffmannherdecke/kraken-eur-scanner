@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-import argparse,json,urllib.request,urllib.parse,math,os,tempfile,re
+import argparse,json,urllib.request,urllib.parse,math,os,tempfile,re,sys
 from datetime import datetime,timezone
 from pathlib import Path
 from typing import Any
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from paper_evaluator.v3_paper_public_source_refresh_v1 import probability_hint
 UA="kraken-eur-scanner-v3-h11-state-capture/1.0"
 DISCOVERY="https://gamma-api.polymarket.com/markets/keyset?closed=false&limit=5"
 
@@ -41,20 +43,12 @@ def publish_context(*,path,previous,current,scope,pairs):
             return False
         def yes(row): return next(x for x in row["tokens"] if x["token_id"]==row["yes_token_id"] and x["status"]=="CAPTURED")
         a,b=yes(old),yes(new)
-        t0,t1=(datetime.fromisoformat(x["known_at_utc"].replace("Z","+00:00")) for x in (a,b))
-        if not 0<(t1-t0).total_seconds()<=1800: return False
-        vals=[a["midpoint"],b["midpoint"],new.get("market_liquidity_usd")]
-        if not all(type(v) in (float,int) and math.isfinite(v) for v in vals): return False
-        v0,v1,liquidity=vals
-        if not (0<=v0<=1 and 0<=v1<=1 and abs(v1-v0)>=.10 and liquidity>=10000): return False
+        hint=probability_hint({**old,**a},{**new,**b},
+            datetime.fromisoformat(now().replace("Z","+00:00")),scope=scope,pairs=pairs)
+        if hint is None: return False
         prior=json.loads(path.read_text("utf-8")) if path.is_file() and path.stat().st_size<=50000 else {} if not path.exists() else None
         if not isinstance(prior,dict): return False
-        prior["polymarket_h11"]={"source_verified":True,"source_owner":"EXISTING_H11_POLYMARKET_TARGETED_CAPTURE",
-            "source_id":str(new["market_id"]),"market_id":str(new["market_id"]),"event_scope":scope,
-            "scope_verified":True,"affected_pairs":pairs,"pair":pairs[0] if scope=="coin" else None,
-            "observed_at_utc":t1.isoformat(),"known_at_utc":now(),"observed_probability_delta":v1-v0,
-            "yes_midpoint":v1,"market_liquidity_usd":liquidity,"market_resolved":False,
-            "previous_known_at_utc":t0.isoformat(),"previous_yes_midpoint":v0}
+        prior["polymarket_h11"]=hint
         fd,tmp=tempfile.mkstemp(prefix=path.name+".",suffix=".tmp",dir=path.parent)
         try:
             with os.fdopen(fd,"w",encoding="utf-8") as out: json.dump(prior,out,sort_keys=True,allow_nan=False)
