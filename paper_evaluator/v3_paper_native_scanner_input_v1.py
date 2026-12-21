@@ -2,6 +2,8 @@
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
+import statistics
 import heapq
 import math
 import os
@@ -12,7 +14,7 @@ from urllib.parse import urlencode
 from market_data.universe import online_eur_universe
 from paper_evaluator.evaluate import (http_json, kraken_ticker, HTTP_JSON_TIMEOUT_SECONDS,
                                      KRAKEN_PUBLIC_SLOT_WAIT_SECONDS)
-from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence
+from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence, NativeScannerPreflight
 from paper_evaluator.v3_p3_ab_five_bounded_research import verified_spot_metadata
 from paper_evaluator.v3_paper_positive_source_entry_v1 import STREAMS, utc
 from paper_evaluator.v3_paper_single_writer_preflight_v1 import plan_writer_preflight
@@ -20,6 +22,10 @@ from paper_evaluator.v3_paper_single_writer_preflight_v1 import plan_writer_pref
 
 PUBLIC_READ_TIMEOUT_SECONDS = 9
 PUBLIC_READ_RESERVE_SECONDS = PUBLIC_READ_TIMEOUT_SECONDS + KRAKEN_PUBLIC_SLOT_WAIT_SECONDS
+# Recognition only: earlier than the existing FAST_10M 1.25% review trigger.
+# These are prospective Paper discovery hypotheses, not entry requirements.
+EARLY_WINDOWS = ((60, .5), (120, .75), (300, 1.25))
+EARLY_KIND = "V3_NATIVE_WS_EARLY_DISCOVERY_V1"
 
 
 def original_candidate(event: dict, *, observed: datetime, series_started: datetime) -> dict | None:
@@ -27,7 +33,7 @@ def original_candidate(event: dict, *, observed: datetime, series_started: datet
     # Legacy liquidity/recheck labels belong to the source evidence.
     # The released V3 preflight alone determines review eligibility.
     pair = event.get("pair")
-    if (event.get("kind") != "V2R4_WS_SHADOW_DISCOVERY"
+    if (event.get("kind") not in ("V2R4_WS_SHADOW_DISCOVERY", EARLY_KIND)
             or type(event.get("schema_version")) is not int or event["schema_version"] != 1
             or event.get("shadow_only") is not True
             or event.get("paper_only") is not True
@@ -56,7 +62,7 @@ def original_candidate(event: dict, *, observed: datetime, series_started: datet
     run_id = int(hashlib.sha256(event_id.encode()).hexdigest()[:12], 16)
     tag = pair.replace("/", "-")
     stamp = int(event_at.timestamp())
-    return {
+    result = {
         "kind": "CANONICAL_CANDIDATE_HANDOFF_V1", "schema_version": 1,
         "entry_origin": "SCANNER", "action": "REVIEW_ONLY_NOT_ORDER", "pair": pair,
         "candidate_id": f"{event_at:%Y%m%d-%H%M%S}-{tag}-r{run_id}",
@@ -67,31 +73,385 @@ def original_candidate(event: dict, *, observed: datetime, series_started: datet
                                   "ret10m", "ret30m", "ret1h", "ret3h", "ret6h", "ret12h",
                                   "ret_day_open")}},
         "scanner_market_context": {
-            "source": "MINIPC_V2R4_WS_SHADOW_DISCOVERY", "source_event_id": event_id,
+            "source": ("MINIPC_V3_NATIVE_WS_EARLY_DISCOVERY" if event["kind"] == EARLY_KIND
+                       else "MINIPC_V2R4_WS_SHADOW_DISCOVERY"), "source_event_id": event_id,
             "sensor_price_eur": price, "spread_pct": event.get("spread_pct"),
             "turnover24h_eur": event.get("turnover24h_eur"), "source_event": event,
         },
     }
+    if event["kind"] == EARLY_KIND:
+        result["scanner_candidate"].update({k: event["returns"].get(k) for k in ("ret1m", "ret2m", "ret5m")})
+    return result
+
+
+def local_market_context(*, path, candidate, clock, cache, universe_size):
+    """Reuse the existing public ticker snapshot; no web/second scan.
+
+    Global breadth is labelled with its actual fresh sample coverage.
+    Missing source or unrelated pair is neutral, never an entry condition.
+    """
+    try:
+        if (not path.is_file() or any(p.is_symlink() or
+                getattr(p, "is_junction", lambda: False)() for p in (path, *path.parents))):
+            return {}
+        now = clock()
+        stat = path.stat()
+        generation = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        if cache.get("generation") != generation:
+            # Compact fixed-field ticker snapshot, size bound derived from the
+            # actual Kraken universe, not a fixed pair/record count. An invalid
+            # optional file can never hold up a trade or consume all memory.
+            max_bytes = max(65536, 4096 * universe_size)
+            if stat.st_size > max_bytes:
+                return {}
+            with path.open("rb") as stream:
+                raw = stream.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                return {}
+            snapshot = json.loads(raw)
+            if (snapshot.get("kind") != "MINIPC_KRAKEN_EUR_TICKER_LATEST_V1"
+                    or snapshot.get("public_data_only") is not True
+                    or not isinstance(snapshot.get("pairs"), dict)):
+                return {}
+            observed = utc(snapshot["written_at_utc"])
+            if not 0 <= (now-observed).total_seconds() <= 15:
+                return {}
+            returns = {}
+            quotes = {}
+            for pair, row in snapshot["pairs"].items():
+                if not isinstance(row, dict) or row.get("symbol") != pair or not pair.endswith("/EUR"):
+                    continue
+                try:
+                    value = row.get("change24_pct")
+                    received = utc(row["received_at_utc"])
+                    if (type(value) in (float,int) and math.isfinite(value)
+                            and 0 <= (observed-received).total_seconds() <= 180):
+                        returns[pair] = value
+                    price = row.get("last_eur")
+                    # No stale last price may fabricate a recent movement.
+                    if (type(price) in (float, int) and math.isfinite(price) and price > 0
+                            and 0 <= (observed-received).total_seconds() <= 15):
+                        spread, turnover = (row.get(k) for k in ("spread_pct", "turnover24_est_eur"))
+                        quotes[pair] = (received, price,
+                            spread if type(spread) in (int,float) and math.isfinite(spread) else None,
+                            turnover if type(turnover) in (int,float) and math.isfinite(turnover) else None)
+                except (KeyError, ValueError, TypeError, OverflowError, AttributeError):
+                    continue
+            count = len(returns)
+            if "BTC/EUR" in returns and "XBT/EUR" in returns:
+                returns.pop("XBT/EUR")
+                count = len(returns)
+            pair_count = snapshot.get("pair_count")
+            if (type(pair_count) is not int or pair_count < max(count, len(quotes))
+                    or pair_count > universe_size):
+                return {}
+            cache.update(generation=generation, observed=observed, returns=returns, quotes=quotes,
+                         known=clock(), pair_count=pair_count,
+                         positive_pct=round(100*sum(v>0 for v in returns.values())/count,4) if count else None,
+                         dispersion=statistics.pstdev(returns.values()) if count else None)
+        observed, known = cache["observed"], cache["known"]
+        moment = clock()
+        if not observed <= known <= moment or not 0 <= (moment-observed).total_seconds() <= 15:
+            return {}
+        returns = cache["returns"]
+        if not returns or candidate is None:
+            return {}
+        # Kraken uses BTC/EUR in WS v2; accept XBT only when unambiguous.
+        btc = returns.get("BTC/EUR", returns.get("XBT/EUR"))
+        eth = returns.get("ETH/EUR")
+        own = returns.get(candidate["pair"])
+        count = len(returns)
+        row = {"source_verified": True,
+               "source_owner": "MINIPC_KRAKEN_EUR_TICKER_LATEST",
+               "source_id": observed.isoformat(),
+               "observed_at_utc": observed.isoformat(), "known_at_utc": known.isoformat(),
+               "pair": candidate["pair"],
+               "btc_state": {"rolling_24h_pct": btc},
+               "eth_state": {"rolling_24h_pct": eth},
+               "market_breadth": {"positive_pct": cache["positive_pct"],
+                                  "fresh_pairs":count,"universe_pairs":cache["pair_count"]},
+               "cross_market_dispersion": {"rolling_24h_stdev_pct": cache["dispersion"]},
+               "candidate_relative_strength": {"rolling_24h_pct":own,
+                    "vs_btc_pct_points": own-btc if own is not None and btc is not None else None,
+                    "vs_eth_pct_points": own-eth if own is not None and eth is not None else None}}
+        return {"global_market_crosscheck": row}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return {}
+
+
+def existing_source_hints(*,source,clock,read_json,cache):
+    """Existing isolated research context; no collection, no new file, no veto."""
+    path=source.parent.parent / "Research" / "V3Paper" / "context" / "latest-verified-sources.json"
+    try:
+        if path.is_file() and not any(p.is_symlink() or getattr(p,"is_junction",lambda:False)()
+                                      for p in (path,*path.parents)):
+            stat=path.stat(); generation=(stat.st_ino,stat.st_mtime_ns,stat.st_size)
+            if cache.get("source_hint_generation")!=generation:
+                rows=read_json(path)
+                cache["source_hint_rows"]=rows if isinstance(rows,dict) else {}
+                cache["source_hint_generation"]=generation
+        else:
+            cache.pop("source_hint_rows",None)
+            cache.pop("source_hint_generation",None)
+    except (OSError,ValueError,TypeError,AttributeError):
+        cache.pop("source_hint_rows",None)
+        cache.pop("source_hint_generation",None)
+    rows=dict(cache.get("source_hint_rows",{}))
+    # The existing authenticated H10 reader may supply one fresh RAM snapshot
+    # via the already-existing optional worker. It never writes a new store.
+    if isinstance(cache.get("h10_hint"),dict):
+        rows["smart_money_h10"]=cache["h10_hint"]
+    now=clock(); hints=[]
+    calendar=rows.get("macro_h5")
+    if isinstance(calendar,dict) and isinstance(calendar.get("events"),list):
+        recent=[]
+        for item in calendar["events"]:
+            try:
+                if 0<=(now-utc(item["event_time_utc"])).total_seconds()<=1800:
+                    recent.append(item)
+            except (ValueError,TypeError,KeyError,AttributeError): continue
+        if recent:
+            event=max(recent,key=lambda item:utc(item["event_time_utc"]))
+            rows["macro_h5"]={**calendar,**{k:event.get(k) for k in ("event_id","event_type","event_time_utc","source_url")},"events":None}
+        else: rows.pop("macro_h5",None)
+    for name in ("macro_h5","news_sentiment","polymarket_h11","smart_money_h10"):
+        row=rows.get(name)
+        if not isinstance(row,dict) or row.get("source_verified") is not True:
+            continue
+        try:
+            known=utc(row["known_at_utc"]); observed=utc(row["observed_at_utc"])
+            age=1800 if name in ("macro_h5","news_sentiment","smart_money_h10") else 900
+            if not observed<=known<=now or (name!="macro_h5" and not 0<=(now-observed).total_seconds()<=age):
+                continue
+            owner=row["source_owner"]; sid=row["source_id"]
+            if not all(isinstance(v,str) and 0<len(v)<=150 for v in (owner,sid)):
+                continue
+            scope=row.get("event_scope","coin" if row.get("pair") else "market" if name=="macro_h5" else None)
+            pairs=[]
+            if scope=="coin":
+                pairs=[row.get("pair")]
+            elif scope=="sector" and row.get("scope_verified") is True:
+                pairs=row.get("affected_pairs",[])
+            elif scope!="market" or (name!="macro_h5" and row.get("scope_verified") is not True):
+                continue
+            if not isinstance(pairs,list) or any(not isinstance(p,str) or not re.fullmatch(r"[A-Z0-9]{2,20}/EUR",p) for p in pairs):
+                continue
+            if scope in ("coin","sector") and not pairs:
+                continue
+            def finite(v): return type(v) in (int,float) and math.isfinite(v)
+            if name=="macro_h5":
+                # Observed market reaction AFTER known scheduled/official event;
+                # the calendar itself never proves an economic surprise.
+                from urllib.parse import urlparse
+                url=urlparse(row.get("official_primary_url",row.get("source_url","")))
+                event_at=utc(row["event_time_utc"])
+                if (url.scheme!="https" or not (url.hostname or "").endswith(".gov") or url.username or url.password
+                        or scope!="market" or row.get("official_confirmation") is not True
+                        or not 0<=(now-event_at).total_seconds()<=1800):
+                    continue
+            elif name=="news_sentiment":
+                from urllib.parse import urlparse
+                url=urlparse(row.get("official_primary_url", ""))
+                if (row.get("official_confirmation") is not True or url.scheme!="https"
+                        or not (url.hostname or "").endswith(".gov") or url.username or url.password):
+                    continue
+                event_at=observed
+            elif name=="polymarket_h11":
+                delta=row.get("observed_probability_delta"); liquidity=row.get("market_liquidity_usd")
+                if (owner!="EXISTING_H11_POLYMARKET_TARGETED_CAPTURE" or not row.get("market_id") or row.get("market_resolved") is not False
+                        or not finite(delta) or not .10<=abs(delta)<=1
+                        or not finite(liquidity) or liquidity<10000):
+                    continue
+                event_at=observed
+            else:
+                net=row.get("approximate_net_exposure_change_quote",row.get("confirmed_net_buy_usd"))
+                count=row.get("independent_wallet_count")
+                if (scope!="coin" or owner!="EXISTING_H10_HYPERLIQUID_PROSPECTIVE_CAPTURE"
+                        or row.get("consensus_direction") not in ("LONG","NET_BUY")
+                        or type(count) is not int or count<3 or not finite(net) or net<=0
+                        or not 0<=(now-utc(row["source_fill_seen_at_utc"])).total_seconds()<=1800):
+                    continue
+                event_at=observed
+            identity=hashlib.sha256(f"{name}|{sid}|{row.get('event_id','')}|{event_at.isoformat()}".encode()).hexdigest()[:24]
+            hints.append(dict(name=name,scope=scope,pairs=pairs,source_id=sid,source_owner=owner,
+                              observed_at_utc=observed.isoformat(),known_at_utc=known.isoformat(),
+                              event_at_utc=event_at.isoformat(),hint_id=identity))
+        except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+            continue
+    return hints
+
+
+def early_market_events(*, source, clock, read_json, cache, universe_size):
+    """Use the same compact public ticker generation, only RAM and original clocks.
+
+    At most one sample per 30-second bucket per pair, retained for the longest window and
+    anchor tolerance. An episode emits once until its discovery condition clears.
+    No new REST calls, filesystem writes, V2R4 changes or source-dependent veto.
+    """
+    try:
+        ticker_path = source.parent / "kraken-eur-ticker-latest.json"
+        if not ticker_path.is_file():
+            return {}
+        now = clock()
+        if not universe_size:
+            heartbeat_path = source.parent / "kraken-eur-universe-heartbeat.json"
+            if not heartbeat_path.is_file():
+                return {}
+            heartbeat = read_json(heartbeat_path)
+            if (heartbeat.get("kind") != "MINIPC_KRAKEN_EUR_UNIVERSE_V1"
+                    or not 0 <= (now-utc(heartbeat["checked_at_utc"])).total_seconds() <= 15
+                    or type(heartbeat.get("pair_count")) is not int
+                    or heartbeat["pair_count"] <= 0):
+                return {}
+            universe_size = heartbeat["pair_count"]
+        local_market_context(path=ticker_path,
+                             candidate=None, clock=clock, cache=cache, universe_size=universe_size)
+        now = clock()
+        seen_at = cache.get("observed")
+        if seen_at is None or not 0 <= (now-seen_at).total_seconds() <= 15:
+            return {}
+        pending = cache.setdefault("early_pending", {})
+        for pair, row in list(pending.items()):
+            if (now-utc(row["observed_at_utc"])).total_seconds() > 600:
+                pending.pop(pair)
+        generation = cache["generation"]
+        if cache.get("early_generation") == generation:
+            return pending
+        cache["early_generation"] = generation
+        history = cache.setdefault("short_history", {})
+        active = cache.setdefault("early_active", set())
+        cutoff = now-timedelta(seconds=330)
+        for pair in list(history):
+            history[pair] = [row for row in history[pair] if row[0] >= cutoff]
+            if not history[pair]:
+                history.pop(pair)
+                active.discard(pair)
+        moves = {}
+        for pair, (received, price, spread, turnover) in cache["quotes"].items():
+            if re.fullmatch(r"[A-Z0-9]{2,20}/EUR", pair) is None:
+                continue
+            samples = history.setdefault(pair, [])
+            if samples and received <= samples[-1][0]:
+                continue
+            returns = {}; anchors = {}
+            for seconds, _ in EARLY_WINDOWS:
+                target = received-timedelta(seconds=seconds)
+                anchor = next((row for row in reversed(samples) if row[0] <= target), None)
+                if anchor and (target-anchor[0]).total_seconds() <= 30:
+                    key = f"ret{seconds//60}m"
+                    movement = 100*(price/anchor[1]-1)
+                    if not math.isfinite(movement):
+                        continue
+                    returns[key] = movement
+                    anchors[key] = {"received_at_utc":anchor[0].isoformat(), "last_eur":anchor[1]}
+            # Keep one observed sample per half-minute bucket, not a tick archive.
+            if not samples or int(received.timestamp())//30 != int(samples[-1][0].timestamp())//30:
+                samples.append((received, price))
+            moves[pair] = (returns, anchors, received, price, spread, turnover)
+        # Short benchmark values share the actual public snapshot clock. 24h
+        # breadth supplies a fallback regime; no benchmark means neutral.
+        btc = moves.get("BTC/EUR", moves.get("XBT/EUR", ({},)))[0]
+        eth = moves.get("ETH/EUR", ({},))[0]
+        breadth = cache.get("positive_pct")
+        hints=existing_source_hints(source=source,clock=clock,read_json=read_json,cache=cache)
+        used=cache.setdefault("used_source_hints",{})
+        for ident, when in list(used.items()):
+            if (now-when).total_seconds()>1800: used.pop(ident)
+        eligible_hints={}
+        short_market_up=set()
+        for seconds,_ in EARLY_WINDOWS:
+            k=f"ret{seconds//60}m"
+            vv=[x[0][k] for x in moves.values() if k in x[0]]
+            if len(vv)>=3 and sum(x>0 for x in vv)>len(vv)/2 and any(b.get(k,0)>0 for b in (btc,eth)):
+                short_market_up.add(k)
+        probe=None
+        for pair,(returns,anchors,received,price,spread,turnover) in moves.items():
+            if not returns or pair in active:
+                continue
+            strength=max(returns[k]/threshold for seconds,threshold in EARLY_WINDOWS
+                         for k in [f"ret{seconds//60}m"] if k in returns)
+            # Exploratory source-assisted recognition at half the standalone
+            # detection threshold, not a change to any P4 buy requirement.
+            if not .5<=strength<1:
+                continue
+            relative=[value-benchmark[k] for k,value in returns.items() for benchmark in (btc,eth) if k in benchmark]
+            rank=strength+(statistics.mean(relative) if relative else 0)*.5
+            if probe is None or (rank,pair)>probe: probe=(rank,pair)
+            for hint in hints:
+                if hint["hint_id"] in used or (hint["scope"]!="market" and pair not in hint["pairs"]):
+                    continue
+                if received<max(utc(hint["known_at_utc"]),utc(hint["event_at_utc"])): continue
+                if hint["scope"]=="market":
+                    # Confirm actual concurrent broad upward response, not an
+                    # assumed bullish interpretation of a headline or odds.
+                    if not any(k in short_market_up and v>0 for k,v in returns.items()):
+                        continue
+                current=eligible_hints.get(hint["hint_id"])
+                if current is None or (rank,pair)>current[:2]:
+                    eligible_hints[hint["hint_id"]]=(rank,pair,hint)
+        cache["h10_probe_pair"]=probe[1] if probe else None
+        by_pair={}
+        for _,pair,hint in eligible_hints.values():
+            by_pair.setdefault(pair,[]).append(hint)
+        for pair, (returns, anchors, received, price, spread, turnover) in moves.items():
+            reasons = [f"EARLY_{seconds//60}M" for seconds, threshold in EARLY_WINDOWS
+                       if returns.get(f"ret{seconds//60}m", -math.inf) >= threshold]
+            source_hints=by_pair.get(pair,[])
+            if not reasons and source_hints:
+                reasons=["SOURCE_ASSISTED_EARLY_REVIEW"]
+            if not reasons:
+                if returns:
+                    active.discard(pair)
+                continue
+            if pair in active:
+                continue
+            active.add(pair)
+            strength = max(returns[k] / threshold for seconds, threshold in EARLY_WINDOWS
+                           for k in [f"ret{seconds//60}m"] if k in returns)
+            relative = [value-benchmark[k] for k, value in returns.items()
+                        for benchmark in (btc,eth) if k in benchmark]
+            # Prefer relative leaders in weak markets, absolute momentum in broad
+            # advances. All candidates still enter the same free technical P4.
+            relative_strength = statistics.mean(relative) if relative else 0.0
+            weight = 1-(breadth/100) if breadth is not None else .5
+            score = strength + weight*relative_strength
+            if not math.isfinite(score):
+                continue
+            for hint in source_hints: used[hint["hint_id"]]=now
+            pending[pair] = {"kind":EARLY_KIND,"schema_version":1,"pair":pair,
+                "shadow_only":True,"paper_only":True,"real_money_actions_enabled":False,
+                "fresh_recheck_invoked":False,"next_action":"SHADOW_OBSERVE_ONLY",
+                "observed_at_utc":now.isoformat(),"source_pair_received_at_utc":received.isoformat(),
+                "source_snapshot_written_at_utc":seen_at.isoformat(),"last_eur":price,
+                "spread_pct":spread,"turnover24h_eur":turnover,"returns":returns,"reasons":reasons,
+                "original_price_anchors":anchors,"optional_source_hints":source_hints,"market_priority":{"score":score,
+                    "relative_short_pct_points":relative_strength,"breadth_24h_positive_pct":breadth,
+                    "btc_short_returns_pct":btc,"eth_short_returns_pct":eth}}
+        return pending
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return {}
 
 
 def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: datetime,
                                seen: set[str], attempted: set[str], clock, read_json,
                                before_public_read=lambda seconds: None,
                                asset_pairs_cache=None, scan_progress=None,
-                               before_work=lambda: None,
+                               before_work=lambda: None, allow_legacy=True,
                                on_candidate_error=lambda cid, exc: None):
     """Prepare the globally newest valid original from a resumable directory walk.
 
-    Only the existing process-local filename index and candidate IDs are cached.
-    Actual admission still reads the original and obtains fresh market evidence.
+    Existing process-local filename index, candidate IDs and the latest
+    optional public market summary are cached. Admission still reads the
+    original and obtains fresh execution evidence.
     """
     if asset_pairs_cache is None:
         asset_pairs_cache = {}
     if scan_progress is None:
         scan_progress = {}
-    if (not source.is_dir() or any(p.is_symlink() or getattr(p, "is_junction", lambda: False)()
-                                  for p in (source, *source.parents))):
-        raise ValueError("original Scanner event directory missing or linked")
+    if any(p.is_symlink() or getattr(p,"is_junction",lambda:False)() for p in (source,*source.parents)):
+        raise ValueError("original Scanner event directory linked")
+    if allow_legacy and not source.is_dir():
+        raise ValueError("original Scanner event directory missing")
     observed = clock().astimezone(timezone.utc)
     earliest = (observed - timedelta(seconds=600)).strftime("%Y%m%dT%H%M%S.%fZ")
     # Directory metadata is a change hint, not eligibility evidence. A scan
@@ -106,7 +466,7 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
         stat = source.stat()
         return (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
 
-    generation = directory_generation()
+    generation = directory_generation() if allow_legacy else None
     guard_error = None
 
     def checkpoint(fn, *args):
@@ -122,7 +482,28 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
     def checked_clock():
         return checkpoint(clock)
 
-    if "entries" not in scan_progress and (
+    early_originals = {}
+    if (source.parent / "kraken-eur-ticker-latest.json").is_file():
+        checkpoint(before_work)
+        early_originals = early_market_events(source=source, clock=checked_clock, read_json=read_json,
+            cache=scan_progress.setdefault("market_context_cache", {}),
+            universe_size=len(asset_pairs_cache.get("universe", [])))
+        if guard_error is not None:
+            raise guard_error
+    early = {}
+    early_observed = checked_clock() if early_originals else observed
+    for pair, event in list(early_originals.items()):
+        candidate = original_candidate(event, observed=early_observed, series_started=series_started)
+        if candidate is None or candidate["candidate_id"] in seen:
+            early_originals.pop(pair, None)
+            continue
+        if candidate["candidate_id"] not in attempted:
+            early[pair] = event
+    if not allow_legacy:
+        if "entries" in scan_progress:
+            scan_progress.pop("entries").close()
+        scan_progress.update(index=[],pending=[],generation=None,attempted=set(attempted),future_due=None,ids={})
+    if allow_legacy and "entries" not in scan_progress and (
             "index" not in scan_progress or scan_progress["generation"] != generation):
         checkpoint(before_work)
         scan_progress.update(entries=os.scandir(source), building=[], build_names=set(),
@@ -183,30 +564,52 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
     ids = scan_progress["ids"]
 
     def consume(cid=None):
-        heapq.heappop(pending)
+        if early_pair is None:
+            heapq.heappop(pending)
+        else:
+            early.pop(early_pair, None)
         if cid is not None:
             attempted.add(cid)
             scan_progress["attempted"].add(cid)
 
-    while pending:
+    while pending or early:
         checkpoint(before_work)
-        _, name = pending[0]
+        # Keep the original global-newest rule; for simultaneous early market
+        # observations prefer the relative/absolute leader. Older originals
+        # remain queued and retain their original admission rules.
+        early_pair = max(early, key=lambda pair: (early[pair]["observed_at_utc"],
+                        early[pair]["market_priority"]["score"], pair), default=None)
+        early_stamp = (utc(early[early_pair]["observed_at_utc"]).strftime("%Y%m%dT%H%M%S.%fZ")
+                       if early_pair is not None else "")
+        if pending and pending[0][1][:23] >= early_stamp:
+            early_pair = None
+        if early_pair is not None:
+            name = early_stamp+"-"+early_pair.replace("/","-")+".json"
+        else:
+            _, name = pending[0]
         if name[:23] < earliest:
             # The heap is newest first; the entire remaining tail has expired.
             pending.clear()
+            if early_pair is not None:
+                early.pop(early_pair, None)
+            if early:
+                continue
             break
         if name[:23] > latest:
             due = scan_progress["future_due"]
             scan_progress["future_due"] = name[:23] if due is None else min(due, name[:23])
             consume()
             continue
-        known_id = ids.get(name)
+        known_id = ids.get(name) if early_pair is None else None
         if known_id is not None and (known_id in seen or known_id in attempted):
             consume()
             continue
         path = source / name
         try:
-            event = read_json(path)
+            event = read_json(path) if early_pair is None else early[early_pair]
+            if early_pair is None and event.get("kind") == EARLY_KIND:
+                consume()
+                continue  # Native-only derived originals never originate in the shared V2R4 directory.
         except Exception as exc:
             on_candidate_error(None, exc)
             consume()
@@ -222,7 +625,8 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
             consume()
             continue
         cid, pair = candidate["candidate_id"], candidate["pair"]
-        ids[name] = cid
+        if early_pair is None:
+            ids[name] = cid
         if cid in seen or cid in attempted:
             consume()
             continue
@@ -277,8 +681,15 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
             if (len(reviews) == 1 and reviews[0]["eligible_for_full_model_review"]
                     and preflight["selected_candidates"] == [candidate]):
                 checkpoint(before_work)
+                context = local_market_context(path=source.parent / "kraken-eur-ticker-latest.json",
+                    candidate=candidate, clock=clock, cache=scan_progress.setdefault("market_context_cache", {}),
+                    universe_size=len(asset_pairs_cache["universe"]))
+                checkpoint(before_work)
                 consume(cid)
-                return candidate, preflight
+                return candidate, NativeScannerPreflight(preflight, candidate, series_id, evidence,
+                    asset_pairs={"result": matching_raw},
+                    metadata_observed_at=asset_pairs_cache["observed"].isoformat(),
+                    optional_context=context)
         except Exception as exc:
             if guard_error is not None:
                 # A guard/STOP/lease interruption is never a candidate error.

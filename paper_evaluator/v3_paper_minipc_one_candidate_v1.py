@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any,Callable
 
 from paper_evaluator import evaluate
-from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence
+from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence, NativeScannerPreflight
 from paper_evaluator.v3_p3_ab_five_bounded_research import verified_spot_metadata
 from paper_evaluator.v3_experimental_paper_initial_review_v1 import propose_initial_full_review,ELIGIBLE
 from paper_evaluator.v3_experimental_paper_model_prompt_v1 import build_v3_paper_full_model_prompt
@@ -131,7 +131,13 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
                   acquire:Callable[[dict],tuple[dict,dict,dict]]|None=None,
                   model_client:Callable[[str,str],tuple[dict,dict]]|None=None,
                   clock:Callable[[],str]=now,
-                  _released_model_capability:object=None)->dict:
+                  _released_model_capability:object=None,
+                  _native_preflight:NativeScannerPreflight|None=None)->dict:
+    if _native_preflight is not None and (
+            type(_native_preflight) is not NativeScannerPreflight
+            or _released_model_capability is not _RELEASED_MODEL_NATIVE_OWNER
+            or not admit_staged_scanner_one_free_rule or acquire is not None):
+        raise ValueError("original native Scanner OHLC reuse only")
     if candidate.get("candidate_id") == CONTROLLED_BUY_CANDIDATE_ID and not (
             admit_staged_scanner_one_free_rule
             and _released_model_capability is _ISOLATED_FREE_RULE_WITNESS
@@ -363,10 +369,26 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
             altname=candidate["altname"]
             if not isinstance(altname,str) or not altname.isalnum():
                 raise ValueError("verified Kraken altname required")
-            coin=fetch_public_entry_evidence(altname,candidate["pair"])
+            coin=(_native_preflight.closed_evidence(candidate,series_id,clock())
+                  if _native_preflight is not None else None)
+            reused=coin is not None
+            if not reused:
+                coin=fetch_public_entry_evidence(altname,candidate["pair"])
             quote=evaluate.kraken_ticker(altname)
             quote["pair"]=candidate["pair"];quote["observed_at_utc"]=clock()
-            meta=verified_spot_metadata(altname,candidate["pair"],quote)
+            meta=verified_spot_metadata(altname,candidate["pair"],quote,
+                **(_native_preflight.original_asset_pairs(candidate,series_id,clock())
+                   if _native_preflight is not None else {}))
+            # If a new candle closed during fresh quote/metadata retrieval,
+            # return to the original full fresh acquisition path.
+            if reused and _native_preflight.closed_evidence(candidate,series_id,clock()) is None:
+                coin=fetch_public_entry_evidence(altname,candidate["pair"])
+                quote=evaluate.kraken_ticker(altname)
+                quote["pair"]=candidate["pair"];quote["observed_at_utc"]=clock()
+                meta=verified_spot_metadata(altname,candidate["pair"],quote,
+                    **(_native_preflight.original_asset_pairs(candidate,series_id,clock())
+                       if _native_preflight is not None else {}))
+                reused=False
         else:
             coin,quote,meta=acquire(candidate)
         evidence_status=coin.get("status","UNKNOWN")
@@ -377,6 +399,8 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
              "spread_pct":quote.get("spread_pct"),
              "kraken_online_spot_eur":meta.get("status")=="online",
              "source_pair_metadata_status":meta.get("status")}
+        if _native_preflight is not None:
+            src["source_phase"]="NATIVE_PREFLIGHT_CLOSED_OHLC_REUSED" if reused else "NATIVE_FRESH_CLOSED_OHLC"
         for label,key in (("1m","1"),("5m","5"),("15m","15")):
             v=frames.get(key) or {}
             src["frame_status_"+label]=v.get("status")
@@ -407,7 +431,9 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
                  "phase_failure_stage":"KRAKEN_COIN_TICKER_ASSETPAIRS"})
         return {"status":"UNKNOWN_SOURCE_INPUT_FAILED","paper_only":True}
     requested_at=clock()
-    context=fuse_existing_sources(existing_context or {},decision_at_utc=requested_at,
+    existing_context = {**(_native_preflight.optional_context(candidate,series_id,requested_at)
+                           if _native_preflight is not None else {}), **(existing_context or {})}
+    context=fuse_existing_sources(existing_context,decision_at_utc=requested_at,
                                   pair=candidate["pair"])
     decision_candidate=candidate
     if reentry:
@@ -460,7 +486,10 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
              "positive_source_reason":positive_source.get("positive_reason") if positive_source else None,
              "review_checks":eligibility.get("checks") or {},
              "optional_context_states":{k:v["state"] for k,v in context["sources"].items()},
-             "market_phase_evidence":context["sources"]["market_phase_radar"],
+             "market_phase_evidence":{**context["sources"]["market_phase_radar"],
+                  **({"local_market_crosscheck":context["sources"]["global_market_crosscheck"],
+                      "closed_short_returns_pct":(coin.get("frames",{}).get("1") or {}).get("closed_short_returns_pct")}
+                     if _native_preflight is not None else {})},
              "smart_money_evidence":context["sources"]["smart_money_h10"],
              "polymarket_evidence":context["sources"]["polymarket_h11"],
              "news_sentiment_evidence":context["sources"]["news_sentiment"],

@@ -2878,7 +2878,7 @@ def _paper_original_inventory_maintenance(*, sources, params, state, native, ser
     return {**result, "inventory_limits": inventory_limits}
 
 
-def _original_scanner_ready(state):
+def _original_legacy_scanner_ready(state):
     try:
         scanner = _bounded_release_json(state / "v2r4-ws-shadow-heartbeat.json")
         return (scanner.get("kind") == "V2R4_WS_SHADOW_HEARTBEAT_V1"
@@ -2891,9 +2891,40 @@ def _original_scanner_ready(state):
         return False
 
 
+def _original_ticker_ready(state):
+    """Independent original public feed; the full fresh native P4 still follows."""
+    try:
+        path=state / "kraken-eur-ticker-latest.json"
+        if not path.is_file() or any(p.is_symlink() or getattr(p,"is_junction",lambda:False)()
+                                     for p in (path,*path.parents)):
+            return False
+        heartbeat=_bounded_release_json(state / "kraken-eur-universe-heartbeat.json")
+        return (heartbeat.get("kind")=="MINIPC_KRAKEN_EUR_UNIVERSE_V1"
+                and heartbeat.get("status")=="HEALTHY"
+                and type(heartbeat.get("pair_count")) is int and heartbeat["pair_count"]>0
+                and 0<=(_originalhost_wall_clock_utc()-utc(heartbeat["checked_at_utc"])).total_seconds()<=15)
+    except (OSError,ValueError,TypeError,KeyError,AttributeError):
+        return False
+
+
+def _original_scanner_ready(state):
+    return _original_legacy_scanner_ready(state) or _original_ticker_ready(state)
+
+
+def _optional_h10_probe(*,pair,token,cache):
+    """One read of existing provider, on the optional worker only, not trading thread."""
+    try:
+        from paper_evaluator.v3_paper_h10_context_read_v1 import fetch_h10
+        result=fetch_h10(pair=pair,token=token)
+        row=result.get("sources",{}).get("smart_money_h10")
+        if isinstance(row,dict): cache["h10_hint"]=row
+    except Exception:
+        pass  # source failure never affects protection, intake or ACK
+
+
 def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_identity=None,
                                status=None, run_retention=False, run_economics=True,
-                               retention_status=None, core_busy=lambda: False):
+                               retention_status=None, core_busy=lambda: False, source_probe=None):
     """Run offline research on retained release bytes, outside trade decisions."""
     global _PAPER_ORIGINAL_INVENTORY_API
     # Accounting reuses the already verified historical originals. Warm that
@@ -2910,6 +2941,8 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
         status["background_priority"] = "COOPERATIVE" if priority_error else "BACKGROUND"
     import tempfile
     delay = 0.02 if priority_error else 0.001
+    if source_probe is not None and not core_busy():
+        _optional_h10_probe(**source_probe)
     warm_checkpoint = _background_checkpoint(delay=delay)
     disk_paths = [tempfile.gettempdir()]
     checkpoint = _background_checkpoint(disk_paths=disk_paths, delay=delay,
@@ -3164,6 +3197,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     intake_retry = {}
     asset_pairs_cache = {}
     scanner_progress = {}
+    last_h10_probe_window = None
     bulk_allowed = False
     attempted = set()
     next_retry = None
@@ -3627,6 +3661,19 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             configure_original_inventory_archive(
                 Path("D:/R7-Wirtschaft/R7-Originalbestand"), defer_cache_miss=True)
         publish("STARTING")
+        public_source_stop = None
+        # The authenticated lifetime owner starts one independent public-data
+        # worker. No call, await, or cadence dependency in the trading loop.
+        if unbounded and globals().get("_PAPER_ECONOMICS_SOURCES"):
+            try:
+                from threading import Event, Thread
+                from paper_evaluator.v3_paper_public_source_refresh_v1 import run_refresh
+                public_source_stop = Event()
+                context_path = state.parent / "Research" / "V3Paper" / "context" / "latest-verified-sources.json"
+                Thread(target=run_refresh,args=(context_path,public_source_stop,_background_windows_priority),
+                       name="v3-paper-public-sources",daemon=True).start()
+            except Exception:
+                pass  # Optional public source collection never holds trading.
         try:
             while True:
                 _check_runtime_deadline(deadline)
@@ -3755,7 +3802,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     cycle_status = ("POSITION_STRATEGY_EVIDENCE_PENDING"
                                     if sweep and sweep.get("strategy_optional_pending_count", 0)
                                     else "WAITING_FOR_FRESH_ELIGIBLE_SCANNER_INPUT")
-                    scanner_ready = _original_scanner_ready(state)
+                    legacy_scanner_ready = _original_legacy_scanner_ready(state)
+                    scanner_ready = legacy_scanner_ready or _original_ticker_ready(state)
+                    if legacy_scanner_ready and not (state / "v2r4-ws-shadow-events").is_dir() and _original_ticker_ready(state):
+                        legacy_scanner_ready = False
                     progress_started = cycle_started
                     # A slow but genuinely completed protection/ACK phase may
                     # already have consumed the heartbeat window. Publish that
@@ -3829,6 +3879,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                                     asset_pairs_cache=asset_pairs_cache,
                                     scan_progress=scanner_progress,
                                     before_work=before_preparation_work,
+                                    allow_legacy=legacy_scanner_ready,
                                     on_candidate_error=lambda cid, exc: note_maintenance(
                                         "SCANNER_CANDIDATE_DEFERRED", _writer_exception_identity(exc)[0]))
                                 scanner_demand = scanner_demand or len(attempted) > attempts_before or prepared is not None
@@ -4166,7 +4217,19 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     closed_cases = frozenset(inventory.get("closed", ()))
                     run_economics = (unbounded and bool(sources) and bulk_allowed and not scanner_queue_pending
                         and now_monotonic >= economics_due and (closed_cases != economics_last_closed or economics_status["status"] != "COMPLETE"))
-                    if ((run_retention or run_economics)
+                    # Same existing worker, at most one optional pair-specific
+                    # H10 read per upstream 30-minute capture window, only if a
+                    # real rising subthreshold candidate and idle capacity exist.
+                    hint_cache=scanner_progress.get("market_context_cache",{})
+                    hint_pair=hint_cache.get("h10_probe_pair")
+                    hint_now=_originalhost_wall_clock_utc()
+                    hint_window=int(hint_now.timestamp())//1800
+                    hint_at=hint_cache.get("observed")
+                    probe=(unbounded and bulk_allowed and not scanner_queue_pending
+                           and bool(hint_pair) and isinstance(hint_at,datetime)
+                           and 0<=(hint_now-hint_at).total_seconds()<=15
+                           and hint_window!=last_h10_probe_window)
+                    if ((run_retention or run_economics or probe)
                             and (economics_worker is None or not economics_worker.is_alive())):
                         if run_economics:
                             economics_due = now_monotonic + 6*3600
@@ -4185,13 +4248,18 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                                             "strategy_sha256":spec["strategy_sha256"],
                                             "sampled_at_utc":economics_status["last_attempt_at_utc"],
                                             "parameter_selection":parameter_selection}
+                            source_probe = None
+                            if probe:
+                                last_h10_probe_window=hint_window
+                                source_probe={"pair":hint_pair,"token":token,"cache":hint_cache}
                             economics_worker = Thread(target=_paper_economics_aftercare,
                                 kwargs={"sources":sources,"spec":spec,"params":params,"state":state,
                                         "runtime_identity":identity,"status":economics_status,
                                         "run_retention":run_retention,
                                         "run_economics":run_economics,
                                         "retention_status":original_retention_status,
-                                        "core_busy":lambda: not bulk_allowed},
+                                        "core_busy":lambda: not bulk_allowed,
+                                        **({"source_probe":source_probe} if source_probe else {})},
                                 name="v3-paper-economics",daemon=True)
                             economics_worker.start()
                         except Exception as error:
@@ -4395,6 +4463,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             # including typed read-only errors and their structured diagnostics.
             persist_readback_failure(exc, terminal_detail=terminal_detail)
             raise
+        finally:
+            if public_source_stop is not None:
+                public_source_stop.set()  # No join or delay to the protected STOP.
 
 def main() -> int:
     parser = argparse.ArgumentParser(

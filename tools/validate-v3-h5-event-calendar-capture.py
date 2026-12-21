@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os,tempfile
+from urllib.parse import urlparse
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -17,6 +19,7 @@ def parse_utc(s:str)->datetime:
 def main()->int:
     ap=argparse.ArgumentParser()
     ap.add_argument("capture",type=Path)
+    ap.add_argument("--context",type=Path,help="Existing V3 latest-verified-sources.json (optional)")
     args=ap.parse_args()
     j=json.loads(args.capture.read_text("utf-8"))
     errors=[]
@@ -76,6 +79,32 @@ def main()->int:
         "real_money_actions":False
       }
     }
+    if args.context and not errors:
+        # Publish only the already validated official calendar to the existing
+        # context file. No outcome, surprise or bullish claim is manufactured.
+        try:
+            path=args.context
+            if not path.parent.is_dir() or any(p.is_symlink() or getattr(p,"is_junction",lambda:False)() for p in (path,*path.parents)):
+                raise ValueError("unsafe existing context path")
+            urls={r["id"]:r["url"] for r in j["sources"]}
+            official=[]
+            for e in j["events"]:
+                url=next((urls[k] for k in e["source_ids"] if urlparse(urls[k]).scheme=="https" and (urlparse(urls[k]).hostname or "").endswith(".gov") and not urlparse(urls[k]).username and not urlparse(urls[k]).password),None)
+                if url: official.append({"event_id":e["event_id"],"event_type":e.get("event_family"),"event_time_utc":e["scheduled_utc"],"source_url":url})
+            if not official: raise ValueError("no official calendar evidence")
+            prior=json.loads(path.read_text("utf-8")) if path.is_file() and path.stat().st_size<=50000 else {} if not path.exists() else None
+            if not isinstance(prior,dict): raise ValueError("invalid existing context")
+            prior["macro_h5"]={"source_verified":True,"source_owner":"EXISTING_H5_OFFICIAL_CALENDAR_CAPTURE",
+                "source_id":j["captured_at_utc"],"observed_at_utc":j["captured_at_utc"],"known_at_utc":j["captured_at_utc"],
+                "event_scope":"market","official_confirmation":True,"scheduled_only":True,"events":official}
+            fd,tmp=tempfile.mkstemp(prefix=path.name+".",suffix=".tmp",dir=path.parent)
+            try:
+                with os.fdopen(fd,"w",encoding="utf-8") as f: json.dump(prior,f,sort_keys=True,allow_nan=False)
+                os.replace(tmp,path)
+            finally: Path(tmp).unlink(missing_ok=True)
+            out["existing_context_updated"]=True
+        except (OSError,ValueError,TypeError,KeyError,AttributeError):
+            out["existing_context_updated"]=False
     print(json.dumps(out,sort_keys=True))
     return 0 if not errors else 2
 

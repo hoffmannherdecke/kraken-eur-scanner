@@ -96,6 +96,246 @@ class FreeRuleNativeTests(unittest.TestCase):
             self.assertEqual(again["status"],"FIRST_SCANNER_ALREADY_JOURNALED_NO_RULE_REPLAY")
 
 
+    def test_native_preflight_reuse_still_reads_fresh_quote_and_runs_p4(self):
+        from paper_evaluator.successor_coin_entry_evidence_v1 import NativeScannerPreflight
+        from paper_evaluator import v3_paper_minipc_one_candidate_v1 as worker
+        for rollover in (False, True):
+            with self.subTest(rollover=rollover), tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)
+                journal=root/"journal"; capture=root/"capture"; budget=root/"budget"
+                journal.mkdir(); capture.mkdir(); budget.mkdir()
+                c,e,q,m=fixture()
+                candidate=dict(c,kind="CANONICAL_CANDIDATE_HANDOFF_V1",entry_origin="SCANNER",
+                               action="REVIEW_ONLY_NOT_ORDER",altname="XBTEUR")
+                preflight=NativeScannerPreflight({
+                    "series_id":SID,"selected_candidates":[candidate],
+                    "ingress":{"capacity_deferred_originals":[]},
+                    "prospective_first_1m_capture_enrollment":[{"candidate_id":candidate["candidate_id"]}],
+                    "review_preflights":[{"candidate_id":candidate["candidate_id"],
+                                          "eligible_for_full_model_review":True}],
+                    "paper_writer_active":False,"model_http_authorized":False,
+                },candidate,SID,e,asset_pairs={"result":{"XBTEUR":{}}},
+                    metadata_observed_at=dt(0))
+                moment=[12]
+                def staged(**kwargs):
+                    stage_scanner_original(journal,candidate)
+                    return {"enrollment":[{"status":"FIRST_CLOSED_MINUTE_WITNESSED_RESEARCH_ONLY"}],
+                            "source_capture_calls":1}
+                def ticker(*args):
+                    if rollover:
+                        moment[0]=61
+                    return dict(q)
+                def fresh_meta(*args, **kwargs):
+                    return dict(m,observed_at_utc=kwargs.get("observed_at_utc",dt(moment[0])))
+                with patch.object(native,"_require_released_paper_cloud") as gate, \
+                     patch("paper_evaluator.v3_paper_intake_receipt_stage_v1.stage_and_witness_first_minute",
+                           side_effect=staged), \
+                     patch.object(worker,"fetch_public_entry_evidence",return_value=e) as ohlc, \
+                     patch.object(worker,"verified_spot_metadata",side_effect=fresh_meta) as metadata, \
+                     patch.object(evaluate,"kraken_ticker",side_effect=ticker) as live_ticker, \
+                     patch.object(evaluate,"http_json",side_effect=AssertionError("paid HTTP attempted")):
+                    result=native.released_paper_first_scanner_rule_once(
+                        preflight=preflight,candidate=candidate,series_id=SID,
+                        journal=journal,capture_dir=capture,model_reservations=budget,
+                        expected_repo_sha="a"*40,expected_bundle_sha256="b"*64,
+                        expected_strategy_sha256="c"*64,
+                        read_active_series=lambda *_:self.fail("patched release gate"),
+                        clock_now=lambda:dt(moment[0]))
+                self.assertEqual(gate.call_count,1)
+                self.assertEqual(ohlc.call_count,1 if rollover else 0)
+                self.assertEqual(live_ticker.call_count,2 if rollover else 1)
+                self.assertEqual(metadata.call_count,2 if rollover else 1)
+                self.assertEqual("asset_pairs" in metadata.call_args.kwargs,not rollover)
+                self.assertEqual(result["model_http_calls"],0)
+                self.assertFalse(result["orders"])
+                rows=[json.loads(p.read_text("utf-8")) for p in journal.glob("*.json")]
+                source=next(x for x in rows if x["phase"]=="SOURCE_INPUT")
+                self.assertEqual(source["data"]["source_phase"], "NATIVE_FRESH_CLOSED_OHLC" if rollover else "NATIVE_PREFLIGHT_CLOSED_OHLC_REUSED")
+                self.assertEqual(len([x for x in rows if x["phase"]=="P4_VALIDATION"]),1)
+
+    def test_existing_websocket_context_is_pair_specific_and_nonblocking(self):
+        from paper_evaluator.v3_paper_native_scanner_input_v1 import local_market_context
+        from paper_evaluator.v3_paper_context_bridge_v1 import fuse_existing_sources
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/"kraken-eur-ticker-latest.json"
+            values={"BTC/EUR":2,"ETH/EUR":-1,"XBTTEST/EUR":5,"OLD/EUR":99}
+            snapshot={"kind":"MINIPC_KRAKEN_EUR_TICKER_LATEST_V1",
+                      "public_data_only":True,"written_at_utc":dt(1),"pair_count":4,
+                      "pairs":{pair:{"symbol":pair,"change24_pct":value,
+                                 "received_at_utc":dt(-181 if pair=="OLD/EUR" else 0)}
+                               for pair,value in values.items()}}
+            p.write_text(json.dumps(snapshot))
+            cache={}
+            ctx=local_market_context(path=p,candidate={"pair":"XBTTEST/EUR"},clock=lambda:datetime.fromisoformat(dt(5)),cache=cache,universe_size=4)
+            self.assertEqual(ctx["global_market_crosscheck"]["market_breadth"]["fresh_pairs"],3)
+            self.assertEqual(ctx["global_market_crosscheck"]["candidate_relative_strength"]["vs_btc_pct_points"],3)
+            fused=fuse_existing_sources(ctx,decision_at_utc=dt(6),pair="XBTTEST/EUR")
+            self.assertEqual(fused["sources"]["global_market_crosscheck"]["state"],"AVAILABLE_PIT_CONTEXT_ONLY")
+            self.assertFalse(fused["sources"]["global_market_crosscheck"]["hard_veto"])
+            other=fuse_existing_sources(ctx,decision_at_utc=dt(6),pair="ETH/EUR")
+            self.assertEqual(other["sources"]["global_market_crosscheck"]["state"],"NOT_ASSOCIABLE_OTHER_PAIR")
+            self.assertEqual(local_market_context(path=p,candidate={"pair":"XBTTEST/EUR"},
+                             clock=lambda:datetime.fromisoformat(dt(17)),cache=cache,universe_size=4),{})
+            self.assertEqual(local_market_context(path=p.with_name("absent.json"),candidate={"pair":"XBTTEST/EUR"},
+                             clock=lambda:datetime.fromisoformat(dt(5)),cache=cache,universe_size=4),{})
+
+    def test_early_native_market_recognition_and_priority_no_network(self):
+        from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); source=root/"events"; source.mkdir()
+            start=datetime(2026,12,21,12,0,tzinfo=timezone.utc)
+            moment=[start]; cache={}; prices={}
+            def stamp(): return moment[0].isoformat()
+            def snapshot(second, values):
+                moment[0]=start+timedelta(seconds=second)
+                (root/"kraken-eur-ticker-latest.json").write_text(json.dumps({
+                    "kind":"MINIPC_KRAKEN_EUR_TICKER_LATEST_V1","public_data_only":True,
+                    "written_at_utc":stamp(),"pair_count":len(values),"pairs":{
+                    pair:{"symbol":pair,"last_eur":price,"received_at_utc":stamp(),
+                          "change24_pct":-1,"spread_pct":.1,"turnover24_est_eur":1000000}
+                    for pair,price in values.items()}}))
+                return scanner.early_market_events(source=source,clock=lambda:moment[0],
+                    read_json=lambda p:json.loads(p.read_text()),cache=cache,universe_size=len(values))
+            base={"BTC/EUR":100,"ETH/EUR":100,"FAST/EUR":100,"TWO/EUR":100,"FIVE/EUR":100}
+            self.assertEqual(snapshot(0,base),{})
+            self.assertEqual(snapshot(30,base),{})
+            first=snapshot(60,{**base,"FAST/EUR":100.6,"TWO/EUR":100.4,"FIVE/EUR":100.2})
+            self.assertEqual(first["FAST/EUR"]["reasons"],["EARLY_1M"])
+            event=first["FAST/EUR"]
+            self.assertEqual(event["original_price_anchors"]["ret1m"]["last_eur"],100)
+            self.assertGreater(event["market_priority"]["relative_short_pct_points"],0)
+            self.assertEqual(snapshot(90,{**base,"FAST/EUR":100.8,"TWO/EUR":100.5,"FIVE/EUR":100.3})["FAST/EUR"],event)
+            second=snapshot(120,{**base,"FAST/EUR":101,"TWO/EUR":100.8,"FIVE/EUR":100.4})
+            self.assertIn("EARLY_2M",second["TWO/EUR"]["reasons"])
+            for sec in (150,180,210,240,270,300):
+                last=snapshot(sec,{**base,"FAST/EUR":101,"TWO/EUR":100.8,"FIVE/EUR":100+sec*.0043})
+            self.assertIn("EARLY_5M",last["FIVE/EUR"]["reasons"])
+            self.assertLessEqual(max(map(len,cache["short_history"].values())),12)
+            (root/"kraken-eur-ticker-latest.json").unlink()
+            moment[0]+=timedelta(seconds=16)
+            self.assertEqual(scanner.early_market_events(source=source,clock=lambda:moment[0],
+                read_json=lambda p:json.loads(p.read_text()),cache=cache,universe_size=5),{})
+
+    def test_early_market_candidate_uses_existing_free_preflight(self):
+        from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); source=root/"events"; source.mkdir()
+            start=datetime(2026,12,21,12,0,tzinfo=timezone.utc); now=[start]
+            progress={}; attempted=set(); seen=set()
+            def ticker(sec, price):
+                now[0]=start+timedelta(seconds=sec); stamp=now[0].isoformat()
+                (root/"kraken-eur-ticker-latest.json").write_text(json.dumps({
+                    "kind":"MINIPC_KRAKEN_EUR_TICKER_LATEST_V1","public_data_only":True,
+                    "written_at_utc":stamp,"pair_count":2,"pairs":{
+                    pair:{"symbol":pair,"last_eur":p,"received_at_utc":stamp,"change24_pct":0}
+                    for pair,p in (("FAST/EUR",price),("SLOW/EUR",100+(price-100)/2))}}))
+            raw={"FASTEUR":{"status":"online","wsname":"FAST/EUR","quote":"EUR","altname":"FASTEUR"},
+                 "SLOWEUR":{"status":"online","wsname":"SLOW/EUR","quote":"EUR","altname":"SLOWEUR"}}
+            assets={"observed":start,"rows":raw,"universe":scanner.online_eur_universe(raw)}
+            args=dict(source=source,series_id="PAPER-V3-20261221T120000Z",series_started=start,
+                      seen=seen,attempted=attempted,clock=lambda:now[0],read_json=lambda p:json.loads(p.read_text()),
+                      scan_progress=progress,asset_pairs_cache=assets)
+            with patch.object(scanner,"http_json",return_value={"result":raw}) as public, \
+                 patch.object(scanner,"fetch_public_entry_evidence",return_value={"pit":"fixture"}) as ohlc, \
+                 patch.object(scanner,"kraken_ticker",return_value={"ask":101.2}) as quote, \
+                 patch.object(scanner,"verified_spot_metadata",return_value={"status":"online"}), \
+                 patch.object(scanner,"plan_writer_preflight",side_effect=lambda **kw:{
+                     "selected_candidates":kw["scanner_events"],"review_preflights":[{"eligible_for_full_model_review":True}]}) as plan:
+                ticker(0,100); self.assertIsNone(scanner.prepare_next_scanner_input(**args))
+                public.assert_not_called(); ohlc.assert_not_called()
+                ticker(60,101.2)
+                candidate, preflight=scanner.prepare_next_scanner_input(**args)
+                self.assertEqual(candidate["pair"],"FAST/EUR")
+                self.assertEqual(candidate["entry_origin"],"SCANNER")
+                self.assertEqual(candidate["scanner_market_context"]["source_event"]["kind"],scanner.EARLY_KIND)
+                self.assertEqual(preflight["selected_candidates"],[candidate])
+                self.assertEqual(plan.call_args.kwargs["owner_event_packets"],[])
+                self.assertEqual(plan.call_args.kwargs["market_observations"]["FAST/EUR"]["entry_evidence"],{"pit":"fixture"})
+                self.assertEqual(ohlc.call_count,1); self.assertEqual(quote.call_count,1)
+                # A deferred dispatch can be retried under the existing attempted set.
+                attempted.clear()
+                retry,_=scanner.prepare_next_scanner_input(**args)
+                self.assertEqual(retry,candidate)
+                seen.add(candidate["candidate_id"])
+                other,_=scanner.prepare_next_scanner_input(**args)
+                self.assertEqual(other["pair"],"SLOW/EUR")
+                self.assertEqual(list(source.iterdir()),[])
+                # The same path operates even when the legacy directory and
+                # its conventional scanner producer are entirely absent.
+                source.rmdir(); progress.clear(); attempted.clear(); seen.clear()
+                args["allow_legacy"]=False
+                ticker(0,100); self.assertIsNone(scanner.prepare_next_scanner_input(**args))
+                ticker(60,101.2); direct,_=scanner.prepare_next_scanner_input(**args)
+                self.assertEqual(direct["pair"],"FAST/EUR")
+                self.assertFalse(source.exists())
+
+    def test_scoped_macro_h10_h11_hints_need_real_price_reaction(self):
+        from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); state=root/"State"; state.mkdir(); source=state/"events"
+            context=root/"Research/V3Paper/context"; context.mkdir(parents=True)
+            start=datetime(2026,12,21,12,0,tzinfo=timezone.utc); now=[start]; cache={}
+            def snapshot(second, values):
+                now[0]=start+timedelta(seconds=second); stamp=now[0].isoformat()
+                (state/"kraken-eur-ticker-latest.json").write_text(json.dumps({
+                    "kind":"MINIPC_KRAKEN_EUR_TICKER_LATEST_V1","public_data_only":True,
+                    "written_at_utc":stamp,"pair_count":len(values),"pairs":{
+                    pair:{"symbol":pair,"last_eur":price,"received_at_utc":stamp,"change24_pct":0}
+                    for pair,price in values.items()}}))
+                return scanner.early_market_events(source=source,clock=lambda:now[0],
+                    read_json=lambda p:json.loads(p.read_text()),cache=cache,universe_size=len(values))
+            base={"BTC/EUR":100,"ETH/EUR":100,"FAST/EUR":100,"OTHER/EUR":100}
+            self.assertEqual(snapshot(0,base),{})
+            stamp=(start+timedelta(seconds=30)).isoformat()
+            row=dict(source_verified=True,source_owner="ORIGINAL_OFFICIAL_CALENDAR",source_id="FOMC",
+                     observed_at_utc=start.isoformat(),known_at_utc=start.isoformat(),event_time_utc=stamp,
+                     official_confirmation=True,source_url="https://www.federalreserve.gov/test",event_scope="market")
+            (context/"latest-verified-sources.json").write_text(json.dumps({"macro_h5":row}))
+            events=snapshot(60,{**base,"BTC/EUR":100.1,"ETH/EUR":100.2,"FAST/EUR":100.4,"OTHER/EUR":100.3})
+            self.assertEqual(list(events),["FAST/EUR"])
+            self.assertEqual(events["FAST/EUR"]["reasons"],["SOURCE_ASSISTED_EARLY_REVIEW"])
+            self.assertEqual(events["FAST/EUR"]["optional_source_hints"][0]["scope"],"market")
+            self.assertEqual(events["FAST/EUR"]["optional_source_hints"][0]["name"],"macro_h5")
+            self.assertFalse(events["FAST/EUR"]["real_money_actions_enabled"])
+            # Unrelated sector, unverified/stale sources and a single H10 wallet
+            # cannot create candidate hints; exact wallet consensus can.
+            rows={"polymarket_h11":dict(row,source_owner="EXISTING_H11_POLYMARKET_TARGETED_CAPTURE",
+                source_id="123",market_id="123",event_scope="sector",scope_verified=True,
+                affected_pairs=["OTHER/EUR"],observed_probability_delta=.2,market_liquidity_usd=20000,market_resolved=False),
+                "smart_money_h10":dict(row,source_owner="EXISTING_H10_HYPERLIQUID_PROSPECTIVE_CAPTURE",source_id="H10",
+                event_scope="coin",pair="FAST/EUR",independent_wallet_count=1,consensus_direction="LONG",
+                approximate_net_exposure_change_quote=20000,source_fill_seen_at_utc=stamp,
+                observed_at_utc=stamp,known_at_utc=stamp)}
+            (context/"latest-verified-sources.json").write_text(json.dumps(rows))
+            hints=scanner.existing_source_hints(source=source,clock=lambda:now[0],read_json=lambda p:json.loads(p.read_text()),cache=cache)
+            self.assertEqual([x["name"] for x in hints],["polymarket_h11"])
+            rows["smart_money_h10"]["independent_wallet_count"]=3
+            cache["h10_hint"]=rows["smart_money_h10"]
+            hints=scanner.existing_source_hints(source=source,clock=lambda:now[0],read_json=lambda p:json.loads(p.read_text()),cache=cache)
+            self.assertEqual({x["name"] for x in hints},{"polymarket_h11","smart_money_h10"})
+
+    def test_native_ticker_ready_without_legacy_and_optional_h10_worker(self):
+        from paper_evaluator import v3_paper_minipc_native_launcher_v1 as launcher
+        from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
+        with tempfile.TemporaryDirectory() as tmp:
+            state=Path(tmp); source=state/"missing-events"; now=datetime(2026,12,21,12,0,tzinfo=timezone.utc)
+            (state/"kraken-eur-universe-heartbeat.json").write_text(json.dumps({"kind":"MINIPC_KRAKEN_EUR_UNIVERSE_V1",
+                "status":"HEALTHY","pair_count":1,"checked_at_utc":now.isoformat()}))
+            (state/"kraken-eur-ticker-latest.json").write_text(json.dumps({"kind":"MINIPC_KRAKEN_EUR_TICKER_LATEST_V1",
+                "public_data_only":True,"pair_count":1,"written_at_utc":now.isoformat(),"pairs":{}}))
+            with patch.object(launcher,"_originalhost_wall_clock_utc",return_value=now):
+                self.assertFalse(launcher._original_legacy_scanner_ready(state))
+                self.assertTrue(launcher._original_scanner_ready(state))
+            self.assertIsNone(scanner.prepare_next_scanner_input(source=source,series_id="PAPER-V3-20261221T120000Z",
+                series_started=now,seen=set(),attempted=set(),clock=lambda:now,read_json=lambda p:json.loads(p.read_text()),allow_legacy=False))
+            cache={}
+            with patch("paper_evaluator.v3_paper_h10_context_read_v1.fetch_h10",return_value={"sources":{"smart_money_h10":{"pair":"FAST/EUR"}}}) as fetch:
+                launcher._optional_h10_probe(pair="FAST/EUR",token="fixture",cache=cache)
+                fetch.assert_called_once_with(pair="FAST/EUR",token="fixture")
+            self.assertEqual(cache["h10_hint"]["pair"],"FAST/EUR")
+            with patch("paper_evaluator.v3_paper_h10_context_read_v1.fetch_h10",side_effect=OSError):
+                launcher._optional_h10_probe(pair="FAST/EUR",token="fixture",cache=cache)
+
     def test_released_rule_wait_continues_without_provider_receipts(self):
         series = "PAPER-V3-20261108T100000Z"
         start = datetime(2026, 11, 8, 10, 0, tzinfo=timezone.utc)

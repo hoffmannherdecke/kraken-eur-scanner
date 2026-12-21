@@ -21,7 +21,7 @@ STREAMS={
  "smart_money_h10":(3600,("pair","event_id","cohort_id","consensus_direction","independent_wallet_count","source_fill_seen_at_utc","confirmed_net_buy_usd","onchain_fills_confirmed","not_self_dealing_checked","coin_relevance_verified","impact_mechanism")),
  "polymarket_h11":(7200,("pair","event_id","market_id","question","yes_midpoint","observed_probability_delta","market_liquidity_usd","market_resolved","direct_positive_outcome_for_pair","coin_relevance_verified","impact_mechanism")),
  # Reuse the existing research owners as optional P-I-T facts, not extra votes.
- "global_market_crosscheck":(3600,("btc_state","eth_state","market_breadth","cross_market_dispersion")),
+ "global_market_crosscheck":(3600,("btc_state","eth_state","market_breadth","cross_market_dispersion","candidate_relative_strength")),
  "derivatives_h2":(3600,("pair","funding_rate_pct","open_interest_delta_pct","basis_pct","funding_venue","basis_venue")),
  "macro_h5":(21600,("event_id","event_type","event_time_utc","official_publication_at_utc","official_confirmation")),
  "onchain_h8":(21600,("pair","chain","netflow_direction","active_addresses_change_pct","observed_interval_minutes")),
@@ -62,7 +62,8 @@ def fuse_existing_sources(snapshots:dict[str,Any],*,decision_at_utc:str,
                     out["state"]="INVALID_FUTURE_OR_REVERSED_CLOCK"
                 elif (decision-known).total_seconds()>max_age:
                     out["state"]="STALE_OPTIONAL"
-                elif name in PAIR_STREAMS and (pair is None or row.get("pair")!=pair):
+                elif (name in PAIR_STREAMS or
+                      (name == "global_market_crosscheck" and "candidate_relative_strength" in row)) and (pair is None or row.get("pair")!=pair):
                     out["state"]="NOT_ASSOCIABLE_OTHER_PAIR"
                 elif row.get("source_verified") is not True:
                     out["state"]="UNVERIFIED_OPTIONAL"

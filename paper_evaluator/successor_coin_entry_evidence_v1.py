@@ -96,6 +96,13 @@ def _frame(rows: list[Any], interval: int, as_of: datetime) -> dict[str, Any]:
         "volume_ratio_prior_4": round(last["volume"] / avg_prior_four, 5) if avg_prior_four>0 else None,
         "volume_ratio_status": "VALID" if avg_prior > 0 else "MISSING_ZERO_BASELINE",
     }
+    if interval == 1:
+        # Same already-normalized CLOSED bars; no requests or new samples.
+        # These are observed features, not new profitable-entry thresholds.
+        out["closed_short_returns_pct"] = {
+            str(minutes): round(100 * (last["close"] / candles[-minutes-1]["close"] - 1), 8)
+            for minutes in (1, 2, 5) if _contiguous(candles, 1, minutes+1)
+        }
     if interval == 15:
         if _contiguous(candles, 15, 15):
             tail = candles[-15:]
@@ -163,6 +170,79 @@ def build_entry_evidence(
                        "missing_is_not_negative": True, "incomplete_bar_discarded": True,
                        "historical_backfill_claimed": False},
     }
+
+
+
+class NativeScannerPreflight(dict):
+    """Same preflight mapping, with an ephemeral original OHLC observation.
+
+    The sidecar is not JSON and cannot originate from a persisted release
+    packet. It grants no admission or execution authority.
+    """
+    def __init__(self, preflight, candidate, series_id, evidence, *,
+                 asset_pairs=None, metadata_observed_at=None, optional_context=None):
+        super().__init__(preflight)
+        self._closed_evidence = evidence
+        self._asset_pairs = asset_pairs
+        self._metadata_observed_at = metadata_observed_at
+        self._optional_context = optional_context or {}
+        self._identity = (series_id, candidate.get("candidate_id"),
+                          candidate.get("pair"), candidate.get("altname"))
+
+    def _matches(self, candidate, series_id):
+        return self._identity == (series_id, candidate.get("candidate_id"),
+                                  candidate.get("pair"), candidate.get("altname"))
+
+    def original_asset_pairs(self, candidate, series_id, now):
+        """Use the existing native 60s AssetPairs cache, without extending it."""
+        try:
+            if (self._matches(candidate, series_id) and self._asset_pairs
+                    and 0 <= (_utc(now)-_utc(self._metadata_observed_at)).total_seconds() <= 60):
+                return {"asset_pairs": self._asset_pairs,
+                        "observed_at_utc": self._metadata_observed_at}
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            pass
+        return {}
+
+    def optional_context(self, candidate, series_id, now):
+        if not self._matches(candidate, series_id):
+            return {}
+        try:
+            # Existing local feed's own snapshot-age contract, not a BUY gate.
+            row = self._optional_context["global_market_crosscheck"]
+            if 0 <= (_utc(now)-_utc(row["observed_at_utc"])).total_seconds() <= 15:
+                return self._optional_context
+        except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+            pass
+        return {}
+
+    def closed_evidence(self, candidate, series_id, now):
+        """Reuse only while every closed interval remains the same."""
+        if self._identity != (series_id, candidate.get("candidate_id"),
+                              candidate.get("pair"), candidate.get("altname")):
+            return None
+        e = self._closed_evidence
+        try:
+            if (e["kind"] != "SUCCESSOR_COIN_ENTRY_EVIDENCE_V1"
+                    or e["source"] != "kraken_public_spot_eur_ohlc_closed_bars"
+                    or e["pair"] != candidate["pair"] or e["status"] != "COMPLETE"):
+                return None
+            observed, known, decision = _utc(e["observed_at_utc"]), _utc(e["known_at_utc"]), _utc(now)
+            if not observed <= known <= decision:
+                return None
+            # One-minute boundary is sufficient for all three intervals.
+            # Do not relabel old evidence with a new acquisition timestamp.
+            if int(observed.timestamp()) // 60 != int(decision.timestamp()) // 60:
+                return None
+            for interval in INTERVALS:
+                frame = e["frames"][str(interval)]
+                if (frame["status"] != "VALID" or frame["interval_min"] != interval
+                        or _utc(frame["last_closed_bar_end_utc"]).timestamp()
+                           != int(decision.timestamp()) // (interval * 60) * (interval * 60)):
+                    return None
+            return e
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+            return None
 
 
 def fetch_public_entry_evidence(altname: str, pair: str, *,
