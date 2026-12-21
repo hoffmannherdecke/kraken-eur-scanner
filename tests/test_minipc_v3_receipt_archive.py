@@ -36,6 +36,7 @@ class Conn:
         if 'has_table_privilege' in q: return Rows([(self.ready,)])
         if q.startswith('SELECT row_to_json'): return Rows([] if self.done else [(raw,)])
         if 'UPDATE public.v3_paper_event_receipts' in q:
+            assert "'archive_sha256',%s::text," in q
             assert 'row_to_json(t)::text=a.raw' in q
             assert args[1]==[raw]
             self.done=True

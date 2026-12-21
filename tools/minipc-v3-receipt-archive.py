@@ -30,7 +30,7 @@ def v3_daily_archive(conn, cap=20):
             changed=conn.execute("""
                 UPDATE public.v3_paper_event_receipts t SET payload=jsonb_build_object(
                     'kind',t.payload->'kind','real_money_actions',false,'orders',false,
-                    'archive_v1',jsonb_build_object('archive_sha256',%s,'original_content_sha256',t.content_sha256))
+                    'archive_v1',jsonb_build_object('archive_sha256',%s::text,'original_content_sha256',t.content_sha256))
                 FROM unnest(%s::text[]) a(raw)
                 WHERE t.event_id=(json_populate_record(NULL::public.v3_paper_event_receipts,a.raw::json)).event_id
                   AND row_to_json(t)::text=a.raw AND """+condition+"""
