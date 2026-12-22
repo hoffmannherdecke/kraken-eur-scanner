@@ -188,8 +188,10 @@ def replay(native, api, fill, index, frames, profile, *, early_floor=False, hist
             first_minute = entry_at.replace(second=0,microsecond=0)
             if first_minute < entry_at:
                 first_minute += MINUTE
+            if adaptive and not historical_921 and at<first_minute+size*MINUTE and hasattr(native,"strategic_net_cost_floor"):
+                receipt=native.strategic_net_cost_floor(state,quote,at.isoformat(),policy)
             if at >= first_minute+size*MINUTE:
-                requested=max(size,241) if adaptive and not historical_921 else size
+                requested=max(size,4321) if adaptive and not historical_921 else size
                 tail=[]
                 if latest is not None and 0<= (at-latest-MINUTE).total_seconds() <= (native.CAPTURE_CADENCE_MINUTES+2)*60:
                     for offset in range(requested):
@@ -262,7 +264,10 @@ def replay(native, api, fill, index, frames, profile, *, early_floor=False, hist
 
 
 def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon, *, candle_conflicts=None,
-                 previous_cases=(),adaptive_compare=False):
+                 previous_cases=(),adaptive_compare=False, baseline_native=None, candidate_blob=None):
+    if adaptive_compare and (baseline_native is None or not candidate_blob):
+        raise ValueError("Exact separate PR921 position module and candidate blob required for comparison")
+    reference=baseline_native if adaptive_compare else native
     cases = []
     previous = {case["case_id"]: case for case in previous_cases}
     trial_digest = api["fingerprint"](trial)
@@ -313,14 +318,15 @@ def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon, *
         # been verified by the existing report-generation cache. Reuse an
         # unchanged case, not an unchanged global journal or merely a timestamp.
         binding = api["fingerprint"]({"trial":trial_digest,"horizon":horizon.total_seconds(),
-                                      "path":path_binding,"coverage_error":coverage_error,"adaptive_compare":adaptive_compare})
+                                      "path":path_binding,"coverage_error":coverage_error,"adaptive_compare":adaptive_compare,
+                                      **({"candidate_blob":candidate_blob,"baseline_blob":trial["native_position_module_git_blob"]} if adaptive_compare else {})})
         case["replay_input_sha256"] = binding
         old = previous.get(cid)
         if old is not None and old.get("replay_input_sha256") == binding:
             case.update({k:v for k,v in old.items() if k not in ("case_id","quote_quality","replay_input_sha256")})
             continue
         for name in ARMS:
-            outcome,error = replay(native,api,fill,indexes,frames,trial["exit_policies"].get(name))
+            outcome,error = replay(reference,api,fill,indexes,frames,trial["exit_policies"].get(name))
             if error:
                 case["exclusion"] = error
                 break
@@ -335,7 +341,7 @@ def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon, *
             sensitivity = {}
             for name in SENSITIVITIES:
                 base = name.split("_")[0]
-                outcome, error = replay(native,api,fill,indexes,frames,
+                outcome, error = replay(reference,api,fill,indexes,frames,
                                         trial["exit_policies"][base],early_floor=True)
                 if error:
                     sensitivity = {"status": "INCOMPLETE", "reason": error}
@@ -345,9 +351,8 @@ def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon, *
                 case["early_floor_sensitivity"] = sensitivity
             if adaptive_compare:
                 paired={}
-                for name,control in (("PR921",True),("ADAPTIVE",False)):
-                    outcome,error=replay(native,api,fill,indexes,frames,trial["exit_policies"]["P2"],
-                                         historical_921=control)
+                for name,model in (("PR921",reference),("ADAPTIVE",native)):
+                    outcome,error=replay(model,api,fill,indexes,frames,trial["exit_policies"]["P2"])
                     if error or (coverage_error and outcome["exit_reason"]=="HORIZON_MARK"):
                         paired={"status":"INCOMPLETE","reason":error or coverage_error}
                         break
@@ -512,6 +517,7 @@ def adaptive_report(matched):
             "portfolio_drawdown":"NOT_ESTABLISHED_WITHOUT_PORTFOLIO_EVENT_REPLAY",
             "stage2":"EXCLUDED_EXISTING_MATCHED_COHORT",
             "source_effect":"NOT_ESTABLISHED_WITHOUT_ORIGINAL_PIT_SOURCE_SNAPSHOTS",
+            "memory_conditions":"CONTINUOUS_WITNESSED_CANDLES; RESTART_AND_NATIVE_CACHE_AVAILABILITY_NOT_REPLAYED",
             "profitability_proven":False,"arms":{}}
     for arm in ("PR921","ADAPTIVE"):
         values=[x["adaptive_exit_comparison"][arm] for x in paired]
@@ -532,6 +538,23 @@ def adaptive_report(matched):
     return result
 
 
+def load_pinned_baseline_position_module(path, expected_blob):
+    """Use actual PR921 source, not a behaviour flag in the candidate module."""
+    from importlib.util import spec_from_file_location, module_from_spec
+    if path is None or not path.is_file() or path.is_symlink():
+        raise ValueError("Separate regular PR921 position module required")
+    raw=path.read_bytes().replace(b"\r\n",b"\n")
+    blob=hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()
+    if blob!=expected_blob or blob!="2a19c0419f1c3d36252f195a2e83bb85560ca8a7":
+        raise ValueError("Exact protected PR921 position module required")
+    spec=spec_from_file_location("r7_pr921_position_reference",path)
+    if spec is None or spec.loader is None:
+        raise ValueError("Cannot load PR921 reference")
+    module=module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("archive",type=Path)
@@ -541,6 +564,7 @@ def main():
     parser.add_argument("--original-archive",type=Path,action="append",default=[],
                         help="Existing verified full R7-Originalbestand directory; read-only.")
     parser.add_argument("--adaptive-candidate-blob",help="Exact candidate module Git blob for an offline PR921/adaptive comparison.")
+    parser.add_argument("--baseline-position-module",type=Path,help="Separate exact protected PR921 position source, required with --adaptive-candidate-blob.")
     parser.add_argument("--horizon-minutes",type=int,choices=(30,60,120,360,1440,4320),default=120)
     parser.add_argument("--output",type=Path)
     args = parser.parse_args()
@@ -562,6 +586,8 @@ def main():
     native = importlib.import_module("paper_evaluator.v3_paper_position_protection_v1")
     if Path(native.__file__).resolve() != module:
         raise ValueError("Unexpected R7 module source")
+    baseline=(load_pinned_baseline_position_module(args.baseline_position_module,trial["native_position_module_git_blob"])
+              if args.adaptive_candidate_blob else None)
     manifest, grouped, bars, acked, _ = api["read_evidence"](args.archive,trial)
     tapes = {}
     quote_hash = None
@@ -580,7 +606,8 @@ def main():
     if set(tapes)-set(grouped):
         raise ValueError("Archive quote without original candidate")
     matched = observations(native,api,grouped,bars,acked,tapes,trial,timedelta(minutes=args.horizon_minutes),
-                           candle_conflicts=conflicts,adaptive_compare=bool(args.adaptive_candidate_blob))
+                           candle_conflicts=conflicts,adaptive_compare=bool(args.adaptive_candidate_blob),
+                           baseline_native=baseline,candidate_blob=blob)
     result = {"observations":matched,"economic_report":scorer["evaluate"](matched),
               "quote_quality_report":quality_report(matched),
               "early_cost_floor_sensitivity":sensitivity_report(matched,scorer),

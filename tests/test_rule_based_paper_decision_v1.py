@@ -266,6 +266,33 @@ class FreeRuleTests(unittest.TestCase):
         row["hints"][0]["known_at_utc"]=iso(20)
         self.assertEqual(economic_source_score(context,"BTC/EUR",NOW,frame),(0.,[],[]))
 
+    def test_entry_structure_is_bound_and_current_horizon_preferred_over_old_thesis(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import position_horizon_context
+        args=fixture(volume=2.5,atr=2.1)
+        row={"return_pct":5.,"efficiency":.9,"range_pct":8.4,"support_eur":95.,"resistance_eur":104.}
+        args[2]["candidate_entry_evidence"]["frames"]["15"]["economic_horizons"]={"60":row,"1440":row,"4320":row}
+        d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        self.assertEqual(d["decision"],"BUY_SCOUT")
+        entry=d["economic_evidence"]
+        self.assertEqual(entry["entry_horizon_snapshot"]["known_at_utc"],iso(-5))
+        t=NOW+timedelta(minutes=24)
+        ctx={"global_market_crosscheck":{"pair":"BTC/EUR","source_verified":True,
+            "observed_at_utc":iso(1440-5),"known_at_utc":iso(1440-1),
+            "candidate_relative_strength":{"rolling_24h_pct":4.,"vs_btc_pct_points":2.,"vs_eth_pct_points":2.},
+            "market_breadth":{"positive_pct":72.,"fresh_pairs":30,"universe_pairs":30}}}
+        fresh={"pair":"BTC/EUR","observed_at_utc":iso(1440-5),"known_at_utc":iso(1440-1),
+               "last_closed_at_utc":iso(900),"horizons":{"1440":{**row,"return_pct":-5.,"efficiency":-.9}}}
+        ctx["native_closed_15m_horizons"]=fresh
+        current,origins,anchors=position_horizon_context({},ctx,"BTC/EUR",t,NOW,entry,99.,1.5)
+        self.assertLess(current["1440"]["return_pct"],0)
+        self.assertEqual(origins["1440"],"CURRENT_NATIVE_CLOSED_15M")
+        self.assertNotIn("1440",anchors)
+        self.assertIn("4320",anchors)
+        self.assertFalse(position_horizon_context({},ctx,"BTC/EUR",t,NOW,entry,94.,1.5)[2])
+        fresh["known_at_utc"]=iso(1450)
+        self.assertFalse(position_horizon_context({},ctx,"BTC/EUR",t,NOW,entry,99.,1.5)[0])
+        self.assertFalse(position_horizon_context({}, {}, "BTC/EUR",t,NOW,entry,99.,1.5)[2])
+
     def test_horizon_aggregation_excludes_gaps_and_keeps_24h(self):
         from paper_evaluator.rule_based_paper_decision_v1 import horizon_observations
         rows=[{"start_utc":900*(100+i),"open":100+i*.1,"high":101+i*.1,

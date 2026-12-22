@@ -16,8 +16,9 @@ from typing import Any, Callable
 
 INTERVALS = (1, 5, 15)
 MAX_ROWS = 32
-# Same 15m response, no extra Kraken request. 97 closes cover an observed 24h return.
-MAX_TREND_15M_ROWS = 97
+# Same Kraken 15m response (no extra request): 289 closed bars cover
+# the already implemented 72h horizon, including the initial close.
+MAX_TREND_15M_ROWS = 289
 USER_AGENT = "kraken-paper-successor-context/1.0 (public-readonly)"
 
 # Only the native V3 owner opts in. Expire each closed interval at its actual
@@ -35,6 +36,31 @@ def native_closed_1m_original(pair, altname, at):
         return item[0], item[1], copy.deepcopy(item[2])
     return None
 
+
+
+def native_closed_15m_horizons(pair, at):
+    """Use an existing, still-current native 15m acquisition only.
+
+    No refresh, I/O, or timestamp relabelling; a cache miss is neutral.
+    The returned observations retain the original acquisition clocks.
+    """
+    matches = []
+    for (cached_pair, _, interval), item in _NATIVE_CLOSED.items():
+        if cached_pair != pair or interval != 15:
+            continue
+        observed, known, _, frame = item
+        if (observed <= known <= at
+                and _closed_bucket(observed, 15) == _closed_bucket(at, 15)
+                and frame.get("status") == "VALID"
+                and _utc(frame["last_closed_bar_end_utc"]).timestamp()
+                    == _closed_bucket(at, 15)*900):
+            matches.append({"pair":pair, "observed_at_utc":_iso(observed),
+                            "known_at_utc":_iso(known),
+                            "last_closed_at_utc":frame["last_closed_bar_end_utc"],
+                            "horizons":copy.deepcopy(frame.get("economic_horizons",{}))})
+    if len(matches) != 1:
+        return None
+    return matches[0]
 
 
 def _utc(value: str) -> datetime:

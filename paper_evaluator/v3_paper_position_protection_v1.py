@@ -1356,6 +1356,35 @@ def _validated_strategic_policy(p, now, policy):
     return policy, ap, mp, tr, br, band, pr, pf, minimum, multiples, digest, migration_data
 
 
+def strategic_net_cost_floor(p, q, now, policy):
+    """Signed quote-only net protection; independent of optional candle history.
+
+    Use the original break-even R trigger and current unallocated cost, not
+    a new threshold. The existing journal transition still cancels unused
+    Stage2 and never loosens the original stop. Hard-stop execution is first.
+    """
+    f=p["fill"]; t=clock(now)
+    _,_,_,_,br,_,_,_,_,_,digest,migration_data = _validated_strategic_policy(p,now,policy)
+    if (q["bid"]<=p["stop"] or t<=p.get("last_transition_at",clock(f["known_at_utc"]))
+            or t<q["received_at"] or q["observed_at"]<p.get("last_transition_at",clock(f["known_at_utc"]))):
+        return None
+    factor=(1-SLIPPAGE)*(1-FEE)
+    risk=p["cost"]-p["qty"]*p.get("initial_stop",p["stop"])*factor
+    net=p["qty"]*q["bid"]*factor-p["cost"]
+    floor=p["cost"]/(p["qty"]*factor)
+    if risk<=0 or net<br*risk or not p["stop"]<floor<q["bid"]:
+        return None
+    return make_receipt(series_id=f["series_id"],revision=f["revision"],candidate_id=f["candidate_id"],pair=f["pair"],
+        event_time_utc=f["event_time_utc"],known_at_utc=now,phase="PAPER_STOP_UPDATE",result="PASS",
+        event_key=f'STOP_{p.get("protection_sequence",0)+1:06d}',data={
+            "previous_stop_eur":p["stop"],"validated_stop_eur":floor,"bid_eur":q["bid"],"ask_eur":q["ask"],
+            "position_remaining_qty":p["qty"],"position_cost_eur":p["cost"],"protection_basis_id":p["basis_id"],
+            "protection_sequence":p.get("protection_sequence",0)+1,"exit_policy_sha256":digest,
+            "market_phase_evidence":{"protection_mode":"NET_COST_FLOOR_WITHOUT_OPTIONAL_MARKET_BARS",
+                                     "observed_net_eur":net,"initial_risk_eur":risk},
+            **migration_data,"input_known_at_utc":q["received_at"].isoformat()})
+
+
 def strategic_protection(p, q, now, policy, assembled, *, economic_context=None, _historical_921_control=False):
     """Explicit candidate policy, no defaults; only complete recent witnessed bars.
 
@@ -1365,6 +1394,7 @@ def strategic_protection(p, q, now, policy, assembled, *, economic_context=None,
     """
     from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import require_prospective_assembled_path
     f=p["fill"]; t=clock(now)
+    original_policy=policy
     policy, ap, mp, tr, br, band, pr, pf, minimum, multiples, digest, migration_data = _validated_strategic_policy(p, now, policy)
     require_prospective_assembled_path(assembled=assembled,pair=f["pair"])
     if clock(assembled["captured_at_utc"])>t:
@@ -1373,7 +1403,8 @@ def strategic_protection(p, q, now, policy, assembled, *, economic_context=None,
     available=[b for b in assembled["closed_bars"] if clock(b["start_at_utc"])>=clock(f["known_at_utc"])]
     bars=available[-n:]
     if len(bars)!=n:
-        return {"status":"INSUFFICIENT_WITNESSED_BARS"}
+        floor=None if _historical_921_control else strategic_net_cost_floor(p,q,now,original_policy)
+        return {"status":"TIGHTEN","receipt":floor,"evidence":floor["data"]["market_phase_evidence"]} if floor else {"status":"INSUFFICIENT_WITNESSED_BARS"}
     times=[clock(b["start_at_utc"]) for b in bars]
     if any(b-a!=timedelta(minutes=1) for a,b in zip(times,times[1:])) or not 0<=(t-times[-1]-timedelta(minutes=1)).total_seconds()<=(CAPTURE_CADENCE_MINUTES+2)*60:
         return {"status":"STALE_OR_INCOMPLETE_WITNESSED_BARS"}
@@ -1401,21 +1432,24 @@ def strategic_protection(p, q, now, policy, assembled, *, economic_context=None,
     evidence.update(holding_minutes=(t-clock(f["known_at_utc"])).total_seconds()/60,
                     prior_support_eur=prior_support, last_close_eur=vals[-1][3])
     from paper_evaluator.rule_based_paper_decision_v1 import (
-        horizon_observations,economic_trend,economic_market_context,economic_source_score,economic_research_context)
+        horizon_observations,economic_trend,economic_market_context,economic_source_score,economic_research_context,
+        position_horizon_context)
     # Use the same observed directional-quality scale as entry, but assess
     # prospective remaining opportunity rather than trying to recover cost.
     horizons={} if _historical_921_control else horizon_observations(available,interval=1)
     friction=2*FEE*100+2*SLIPPAGE*100+q["spread_pct"]
-    long={k:v for k,v in horizons.items() if int(k)>=30}
-    trend, components=economic_trend(long,friction_pct=friction)
     ctx={} if _historical_921_control else economic_context or {}
+    mid=(q["bid"]+q["ask"])/2
+    entry_evidence=f["data"].get("market_phase_evidence",{})
+    long,origins,anchors=position_horizon_context(
+        horizons,ctx,f["pair"],t,clock(f["known_at_utc"]),
+        {} if _historical_921_control else entry_evidence,mid,friction)
+    trend, components=economic_trend(long,friction_pct=friction)
     market=economic_market_context(ctx,f["pair"],t)
     source_frame={"last_closed_bar_end_utc":evidence["last_closed_at_utc"]}
     source_vote,positive,negative=economic_source_score(ctx,f["pair"],t,source_frame)
-    mid=(q["bid"]+q["ask"])/2
     # The entry thesis is only a weak prior when current broader evidence
     # supports it. A negative/invalidated thesis is never a reason to wait.
-    entry_evidence=f["data"].get("market_phase_evidence",{})
     entry_trend=entry_evidence.get("trend") if isinstance(entry_evidence,dict) else None
     prior=0.0
     if not _historical_921_control and type(entry_trend) in (float,int) and math.isfinite(entry_trend) and trend>0:
@@ -1426,9 +1460,15 @@ def strategic_protection(p, q, now, policy, assembled, *, economic_context=None,
     # tightest recent short low. A negative overall trend cannot defer exit.
     supported=[(v*math.log1p(int(k)/15),long[k]["support_eur"])
                for k,v in components.items() if v>0 and mid>long[k]["support_eur"]]
+    # Current negative directional evidence takes precedence over an old thesis.
+    # A supported entry anchor can bridge early warm-up where the fresh market
+    # confirms it; it cannot overrule actual negative broader observations.
+    if not supported and trend>=0 and combined>0 and anchors:
+        supported=[(.125*row["score"],row["support_eur"]) for row in anchors.values()]
     relevant_support=max(supported)[1] if supported else None
     broader_intact=bool(relevant_support is not None and combined>0)
-    evidence.update(economic_horizons=components,trend_score=round(trend,6),
+    evidence.update(economic_horizons=components,horizon_source=origins,
+                    entry_support_anchors=anchors,trend_score=round(trend,6),
                     market_score=round(market,6),source_score=round(source_vote,6),
                     qualified_positive_sources=positive,qualified_negative_sources=negative,
                     combined_score=round(combined,6),broader_trend_intact=broader_intact,
@@ -1462,6 +1502,40 @@ def strategic_protection(p, q, now, policy, assembled, *, economic_context=None,
         r=_trade_receipt({**p,"protection_policy_sha256":digest},q,now,partial_policy={"candidate_id":f["candidate_id"],"partial_fraction":pf,"min_net_gain_r":pr,"min_partial_eur":minimum,"exit_policy_sha256":digest})
         if r is not None: return {"status":"PARTIAL","receipt":evidenced(r),"evidence":evidence}
     return {"status":"HOLD","evidence":evidence}
+
+
+# The existing writer already verifies and assembles recent 1m captures.
+# Retain only the rolling, verified observations for currently held pairs;
+# no new reader, request, disk history, or dependence for hard stops.
+_POSITION_HORIZON_MEMORY = {}
+
+
+def reuse_witnessed_position_horizons(previous, path, *, pair):
+    """Merge only previously verified and newly verified witnessed bars.
+
+    This is a process-local bounded view of the same capture owner. Absolute
+    timestamps and gaps stay intact; differing overlap discards the old view.
+    After restart absent history remains missing rather than reconstructed.
+    """
+    from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import require_prospective_assembled_path
+    require_prospective_assembled_path(assembled=path,pair=pair)
+    observed=clock(path["captured_at_utc"])
+    rows={clock(b["start_at_utc"]):b for b in path["closed_bars"]}
+    if not rows:
+        return None,path
+    latest=max(rows)
+    if latest+timedelta(minutes=1)>observed:
+        raise ValueError("future witnessed position bar")
+    merged={}
+    if previous is not None and previous[0]<=observed:
+        stored=previous[1]
+        if not any(k in stored and stored[k]!=v for k,v in rows.items()):
+            cutoff=latest-timedelta(minutes=4320)
+            merged={k:v for k,v in stored.items() if cutoff<=k<=latest}
+    merged.update(rows)
+    cutoff=latest-timedelta(minutes=4320)
+    merged={k:v for k,v in merged.items() if cutoff<=k<=latest}
+    return (observed,merged),{**path,"closed_bars":[merged[k] for k in sorted(merged)]}
 
 
 class RecentCaptureCapacityExceeded(ValueError):
@@ -1843,6 +1917,10 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
     # evidence. Reuse only an already authenticated, earlier observation;
     # never refresh its timestamp or reuse it between sweeps.
     assembled_paths = {}
+    active_horizon_keys={(series_id,str(journal),p["fill"]["pair"]) for p in inv["positions"].values()}
+    for key in list(_POSITION_HORIZON_MEMORY):
+        if key not in active_horizon_keys:
+            _POSITION_HORIZON_MEMORY.pop(key,None)
     # Each sweep advances the first analysis in actual processing order.
     # A slow analysis may use remaining safe slack, but cannot always be
     # first (including multiple sweeps within the same wall-clock minute).
@@ -1879,6 +1957,11 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                 if first_minute < first:
                     first_minute += timedelta(minutes=1)
                 if clock(decision_at) < first_minute + timedelta(minutes=required):
+                    floor=strategic_net_cost_floor(p,q,decision_at,strategy)
+                    if floor is not None:
+                        commit_trade(p,state,floor)
+                        state.update(strategy_status="TIGHTEN",market_phase_evidence=floor["data"]["market_phase_evidence"])
+                        continue
                     state["strategy_status"] = "STRATEGIC_WARMUP_PENDING"
                     optional_strategy_pending.add(cid)
                     strategy_complete = False
@@ -1901,6 +1984,11 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                 if key not in assembled_paths:
                     assembled_paths[key]=assemble(snapshots=capture_dir,pair=p["fill"]["pair"],entry_at_utc=minute.isoformat(),observed_at_utc=decision_at,max_live_capture_lag_minutes=CAPTURE_LAG_MINUTES,deadline=analysis_deadline,monotonic=monotonic)
                 path=assembled_paths[key]
+                horizon_key=(series_id,str(journal),p["fill"]["pair"])
+                prior_path=_POSITION_HORIZON_MEMORY.get(horizon_key)
+                memo,path=reuse_witnessed_position_horizons(prior_path,path,pair=p["fill"]["pair"])
+                if memo is not None:
+                    _POSITION_HORIZON_MEMORY[horizon_key]=memo
                 decision_at=clock_now()
                 if monotonic() >= analysis_deadline or not fresh(q,decision_at): raise ValueError("optional protection window or quote age exceeded")
                 ctx={}
@@ -1955,7 +2043,13 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             for _, _, q, state in eligible) and len(eligible) == len(results))
 
     stage2_allowed = strategy_authority_ok and new_receipts == 0 and not inv["pending_trade_event_ids"] and protection_clear()
-    for cid, p, q, state in eligible:
+    def stage2_priority(item):
+        evidence=item[3].get("market_phase_evidence",{})
+        score=evidence.get("combined_score")
+        return -float(score) if type(score) in (float,int) and math.isfinite(score) else 0.
+    # Allocate scarce verified cash first to the strongest currently reviewed
+    # setup; protection and ACK gates remain ahead of every capital addition.
+    for cid, p, q, state in sorted(eligible,key=stage2_priority):
         if state["status"] != "HOLD_VALID" or state["stage2_status"] != "PENDING":
             continue
         requested = (stage2_policies or {}).get(cid)

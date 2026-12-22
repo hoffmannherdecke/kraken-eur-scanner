@@ -554,6 +554,51 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertEqual(r["new_receipts"],0)
         self.assertAlmostEqual(r["accounting"]["spendable_cash_eur"],151+r["accounting"]["realized_net_pnl_eur"])
 
+    def assembled_fixture(self,pair,at,bars=()):
+        return {"kind":"KRAKEN_CLOSED_1M_PATH_CAPTURE_V1","source":"KRAKEN_SPOT_EUR_PUBLIC",
+                "pair":pair,"no_future_backfill":True,"historical_late_backfill_excluded":True,
+                "source_snapshots_with_conflicts":False,"max_original_snapshot_lag_minutes":15,
+                "captured_at_utc":at,"closed_bars":list(bars)}
+
+    def test_long_position_horizons_reuse_only_verified_memory_without_filling_gaps(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import horizon_observations
+        start=self.when.replace(second=0,microsecond=0)-timedelta(minutes=4500)
+        memo=None
+        for i in range(0,4500,225):
+            rows=[{"start_at_utc":(start+timedelta(minutes=j)).isoformat(),
+                   "open":10+j*.001,"high":10+j*.001,"low":10+j*.001,"close":10+j*.001}
+                  for j in range(i,i+225)]
+            at=(start+timedelta(minutes=i+225)).isoformat()
+            memo,path=pos.reuse_witnessed_position_horizons(memo,self.assembled_fixture(A[1],at,rows),pair=A[1])
+        self.assertEqual(len(path["closed_bars"]),4321)
+        self.assertIn("4320",horizon_observations(path["closed_bars"],interval=1))
+        # Conflicting overlap must drop old long context, not synthesize history.
+        changed={**rows[0],"open":9.,"high":9.,"low":9.,"close":9.}
+        memo,path=pos.reuse_witnessed_position_horizons(memo,self.assembled_fixture(A[1],at,[changed,*rows[1:]]),pair=A[1])
+        self.assertEqual(len(path["closed_bars"]),225)
+        self.assertNotIn("1440",horizon_observations(path["closed_bars"],interval=1))
+
+    def test_stage2_scarce_cash_prefers_stronger_review_without_changing_notional(self):
+        from unittest.mock import patch
+        early=("test-algo-early", "ALGO/EUR", B[2], B[3], *A[4:])
+        late=("test-night-late", "NIGHT/EUR", B[2], B[3], *B[4:])
+        self.fill(early); self.fill(late); self.ack_all()
+        self.when=journal.clock(B[3])+timedelta(minutes=5)
+        policies={r[0]:dict(trigger_basis="FRESH_BID",candidate_id=r[0],max_effective_price_eur=r[6]*1.003,max_position_loss_eur=10) for r in (early,late)}
+        exits={r[0]:self.exit_policy(r) for r in (early,late)}
+        self.quotes["ALGOEUR"]={"bid":early[6]*1.0001,"ask":early[6]*1.0002}
+        self.quotes["NIGHTEUR"]={"bid":late[6]*1.0001,"ask":late[6]*1.0002}
+        def review(p,*args,**kwargs):
+            score=.8 if p["fill"]["candidate_id"]==late[0] else .1
+            return {"status":"HOLD","evidence":{"combined_score":score,"regime":"RISING"}}
+        with patch("paper_evaluator.v3_paper_minipc_closed_1m_capture_v1.assemble",side_effect=lambda **kw:self.assembled_fixture(kw["pair"],kw["observed_at_utc"])), patch.object(pos,"strategic_protection",side_effect=review):
+            result=self.sweep(stage2_policies=policies,exit_policies=exits,initial_budget_eur=151)
+        self.assertEqual(result["new_receipts"],1)
+        inv=pos.position_inventory(self.j,SERIES,self.ack)
+        self.assertIsNotNone(inv["positions"][late[0]]["stage2"])
+        self.assertIsNone(inv["positions"][early[0]]["stage2"])
+        self.assertAlmostEqual(result["accounting"]["open_cost_eur"],150.9)
+
     def test_capture_catalog_unknown_read_and_integrity_conflict_rechecked(self):
         from unittest.mock import patch
         from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capture
@@ -853,7 +898,7 @@ class LedgerLifecycle(unittest.TestCase):
         elapsed=[0.0]; calls=[]; duration=[12.0]
         def assemble(**kw):
             calls.append(kw["pair"]); elapsed[0]+=duration[0]
-            return {}
+            return self.assembled_fixture(kw["pair"],kw["observed_at_utc"])
         with patch.object(capture,"assemble",side_effect=assemble), \
              patch.object(pos,"strategic_protection",return_value={"status":"HOLD"}):
             result=self.sweep(exit_policies=policies,monotonic=lambda:elapsed[0])
@@ -912,6 +957,23 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertEqual(self.sweep(exit_policies=p)["open_positions_after"],0)
         e=next(r for r in pos.position_inventory(self.j,SERIES,self.ack)["by"][A[0]] if r["phase"]=="PAPER_EXIT")
         self.assertEqual(e["data"]["paper_exit_reason"],"MOMENTUM_STRUCTURE_TIME_EXIT")
+
+    def test_signed_net_floor_can_protect_during_warmup_and_keeps_hard_stop_priority(self):
+        self.fill(A); self.ack_all()
+        self.when=journal.clock(A[3])+timedelta(minutes=2)
+        policy={A[0]:self.exit_policy(A)}
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.05,"ask":A[4]*1.051}
+        report=self.sweep(exit_policies=policy)
+        self.assertEqual(report["new_receipts"],1)
+        rows=pos.position_inventory(self.j,SERIES,self.ack)["by"][A[0]]
+        change=next(row for row in rows if row["phase"]=="PAPER_STOP_UPDATE")
+        self.assertEqual(change["data"]["market_phase_evidence"]["protection_mode"],"NET_COST_FLOOR_WITHOUT_OPTIONAL_MARKET_BARS")
+        self.assertGreater(change["data"]["validated_stop_eur"],A[5])
+        self.assertEqual(report["positions"][0]["stage2_status"],"CANCELLED_AFTER_PROTECTION")
+        self.ack_all();self.when+=timedelta(seconds=10)
+        self.quotes["ALGOEUR"]={"bid":A[5]*.99,"ask":A[5]}
+        closed=self.sweep(exit_policies=policy)
+        self.assertEqual(closed["open_positions_after"],0)
 
     def test_adaptive_holding_distinguishes_pullback_from_actual_trend_break(self):
         self.fill(A); self.ack_all()

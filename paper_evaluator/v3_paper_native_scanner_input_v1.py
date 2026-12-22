@@ -479,6 +479,10 @@ def economic_pair_context(*,source,pair,clock,read_json,cache,universe_size):
     if isinstance(cache.get("h10_hint"),dict):
         raw["smart_money_h10"]=cache["h10_hint"]
     context["research_context"]=fuse_existing_sources(raw,decision_at_utc=clock().isoformat(),pair=pair)
+    from paper_evaluator.successor_coin_entry_evidence_v1 import native_closed_15m_horizons
+    observed_horizons=native_closed_15m_horizons(pair,clock())
+    if observed_horizons is not None:
+        context["native_closed_15m_horizons"]=observed_horizons
     return context
 
 

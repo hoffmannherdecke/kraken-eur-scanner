@@ -107,6 +107,73 @@ def economic_trend(horizons, *, friction_pct):
             if weighted else 0.0), observed
 
 
+def qualified_horizon_snapshot(snapshot, pair, now, *, decision_at=None):
+    """Validate compact, clock-bound market observations, not a forecast.
+
+    A current native snapshot must describe the latest closed 15m interval.
+    An entry snapshot must have been known by the actual entry decision.
+    Return only complete numeric price structures; old receipts stay valid.
+    """
+    try:
+        if snapshot["pair"] != pair:
+            return {}
+        closed,observed,known=(_utc(snapshot[k]) for k in
+            ("last_closed_at_utc","observed_at_utc","known_at_utc"))
+        if not closed<=observed<=known<=now or (observed-closed).total_seconds()>1350:
+            return {}
+        if decision_at is None:
+            if closed.timestamp()!=int(now.timestamp())//900*900:
+                return {}
+        elif not known<=decision_at<=now or (decision_at-known).total_seconds()>MAX_EVIDENCE_AGE_SECONDS:
+            return {}
+        result={}
+        for key in ("30","60","240","1440","4320"):
+            row=snapshot["horizons"].get(key)
+            if not isinstance(row,dict):
+                continue
+            try:
+                move,eff,span,support,resistance=(_number(row[k]) for k in
+                    ("return_pct","efficiency","range_pct","support_eur","resistance_eur"))
+                if -1<=eff<=1 and span>=0 and 0<support<=resistance:
+                    result[key]={"return_pct":move,"efficiency":eff,"range_pct":span,
+                                 "support_eur":support,"resistance_eur":resistance}
+            except (KeyError,TypeError,ValueError,OverflowError):
+                continue
+        return result
+    except (KeyError,TypeError,ValueError,OverflowError,AttributeError):
+        return {}
+
+
+def position_horizon_context(horizons, context, pair, now, fill_at, entry, mid, friction):
+    """Fresh post-entry samples first, then current existing native 15m data.
+
+    Entry observations are *not* rolled forward as today's candles. For a
+    horizon not yet observed anew they supply only a declining support
+    anchor, corroborated by the current market, never a hard-stop override.
+    """
+    current={k:v for k,v in horizons.items() if int(k)>=30}
+    origins={k:"WITNESSED_CLOSED_1M" for k in current}
+    fresh=qualified_horizon_snapshot(context.get("native_closed_15m_horizons"),pair,now)
+    for k,v in fresh.items():
+        if k not in current:
+            current[k]=v; origins[k]="CURRENT_NATIVE_CLOSED_15M"
+    snapshot=entry.get("entry_horizon_snapshot") if isinstance(entry,dict) else None
+    initial=qualified_horizon_snapshot(snapshot,pair,now,decision_at=fill_at)
+    prior_strength,prior_components=economic_trend(initial,friction_pct=friction)
+    market=economic_market_context(context,pair,now)
+    # Prior support is an evidence-backed anchor, not a rolling return;
+    # no price-only/stale-source positive signal and no repeat of the same
+    # horizon when freshly observed evidence exists.
+    anchors={}
+    if market>0 and prior_strength>0:
+        age=(now-fill_at).total_seconds()/60
+        for k,score in prior_components.items():
+            if k not in current and score>0 and 0<=age<int(k) and mid>initial[k]["support_eur"]:
+                anchors[k]={"support_eur":initial[k]["support_eur"],
+                            "score":score*(1-age/int(k))}
+    return current,origins,anchors
+
+
 def economic_market_context(context, pair, now):
     """Fresh, scoped Kraken benchmark and breadth, with coverage-aware weight.
 
@@ -242,7 +309,13 @@ def _entry_economics(context,evidence,candidate,now,ask,atr,costs):
         pass
     research,research_contributions=economic_research_context(context,now,trend,costs)
     score=trend + .5*market - .5*history - concentration - portfolio + (rapid if components or market else 0)+research
+    frame=evidence["frames"]["15"]
+    snapshot={"pair":candidate["pair"],"observed_at_utc":evidence["observed_at_utc"],
+              "known_at_utc":evidence["known_at_utc"],"last_closed_at_utc":frame["last_closed_bar_end_utc"],
+              "horizons":horizons}
+    checked=qualified_horizon_snapshot(snapshot,candidate["pair"],now,decision_at=now)
     return gross,score,{"trend":round(trend,6),"market":round(market,6),
+                        **({"entry_horizon_snapshot":{**snapshot,"horizons":checked}} if checked else {}),
                         "history_penalty":round(history,6),"concentration":round(concentration,6),
                         "portfolio_stop_risk":round(portfolio,6),"rapid_reversal_support":round(rapid,6),
                         "horizons":components,"research_contributions":research_contributions,
