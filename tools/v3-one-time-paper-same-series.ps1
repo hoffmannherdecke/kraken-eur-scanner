@@ -3420,6 +3420,12 @@ function Test-V3RoutineCleanStopHeartbeat($Heartbeat) {
  return ([string]$Heartbeat.status -ceq 'STOPPED_BY_OPERATOR' -and
   [string]$Heartbeat.cycle_status -ceq 'ROUTINE_STOP_JOURNAL_ACK_DRAINED' -and $Heartbeat.operating_level -eq 0)
 }
+# SCHED_S_TASK_TERMINATED (0x00041306) is compatible with a completed
+# cooperative drain, but is never evidence of a drain by itself.
+function Test-V3PaperCleanStopResult($Info,$Heartbeat) {
+ return ($null -ne $Info -and $null -ne $Heartbeat -and $Info.LastTaskResult -in @(0,267014) -and
+  (Test-V3RoutineCleanStopHeartbeat $Heartbeat))
+}
 function Get-V3RoutineObservedWriterState($Task,$Info,$Heartbeat,[int]$WorkerCount) {
  if($Task.State -ceq 'Running' -and $Task.Settings.Enabled -eq $true -and $WorkerCount -gt 0){return 'RUNNING'}
  if($WorkerCount -ne 0){throw 'V3_ROUTINE_WRITER_PROCESS_STATE_HOLD'}

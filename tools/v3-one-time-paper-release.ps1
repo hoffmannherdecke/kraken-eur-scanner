@@ -552,12 +552,6 @@ function New-V3PaperStopAnchor($Identity,$Info) {
   last_run_utc=([datetimeoffset]$Info.LastRunTime).ToUniversalTime().ToString('o');
   requested_at_utc=$now.ToString('o')}
 }
-# SCHED_S_TASK_TERMINATED (0x00041306) is compatible with a completed
-# cooperative drain, but is never evidence of a drain by itself.
-function Test-V3PaperCleanStopResult($Info,$Heartbeat) {
- return ($null -ne $Info -and $null -ne $Heartbeat -and $Info.LastTaskResult -in @(0,267014) -and
-  (Test-V3RoutineCleanStopHeartbeat $Heartbeat))
-}
 function Assert-V3PaperStopCompletion($Task,$Info,$Heartbeat,$Plan,[string]$ApprovalSha,[string]$State,$Anchor) {
  # A scheduler exit and original terminal drain are jointly required. Neither
  # a stale heartbeat nor an absent individual PID proves that the writer stopped.
