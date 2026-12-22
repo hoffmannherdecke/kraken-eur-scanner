@@ -30,6 +30,35 @@ class LedgerLifecycle(unittest.TestCase):
         self.when = journal.clock("2026-11-29T12:25:54Z")
         self.quotes, self.calls = {}, []
 
+    def test_exact_byte_fold_cache_observes_mutation_ack_and_caller_isolation(self):
+        from unittest.mock import patch
+        import os
+        pos._POSITION_FOLD_MEMO = None
+        self.addCleanup(setattr, pos, "_POSITION_FOLD_MEMO", None)
+        self.fill(A)
+        first = pos.position_inventory(self.j, SERIES, self.ack)
+        expected = pos.position_inventory(self.j, SERIES, self.ack)
+        first["positions"][A[0]]["qty"] = -1
+        first["by"][A[0]][0]["data"]["tampered"] = True
+        with patch.object(pos, "event_id", side_effect=AssertionError("unchanged fold recomputed")):
+            self.assertEqual(pos.position_inventory(self.j, SERIES, self.ack), expected)
+        self.ack_all()
+        acked = pos.position_inventory(self.j, SERIES, self.ack)
+        self.assertFalse(acked["pending_trade_event_ids"])
+        target = next(p for p in self.j.glob("*.json") if json.loads(p.read_bytes())["phase"]=="SCANNER_CAPTURE")
+        original = target.read_bytes(); stamp = target.stat()
+        modified = original.replace(b'"orders":false', b'"orders":true ')
+        self.assertNotEqual(modified, original)
+        self.assertEqual(len(modified), len(original))
+        target.write_bytes(modified)
+        os.utime(target, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        with self.assertRaises(ValueError):
+            pos.position_inventory(self.j, SERIES, self.ack)
+        target.write_bytes(original)
+        self.assertEqual(pos.position_inventory(self.j, SERIES, self.ack), acked)
+        self.fill(B)
+        self.assertIn(B[0], pos.position_inventory(self.j, SERIES, self.ack)["positions"])
+
     def clock(self): return self.when.isoformat()
 
     def emit(self, record, phase, result, key, data, at=None):

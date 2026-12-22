@@ -659,7 +659,7 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
                 return http_json("https://api.kraken.com/0/public/OHLC?" + urlencode({
                     "pair": symbol, "interval": interval}), timeout=PUBLIC_READ_TIMEOUT_SECONDS)
 
-            evidence = fetch_public_entry_evidence(alt, pair, clock=checked_clock, loader=load_ohlc)
+            evidence = fetch_public_entry_evidence(alt, pair, clock=checked_clock, loader=load_ohlc, native_reuse=True)
             if guard_error is not None:
                 raise guard_error
             checkpoint(before_public_read, HTTP_JSON_TIMEOUT_SECONDS + KRAKEN_PUBLIC_SLOT_WAIT_SECONDS)
@@ -669,7 +669,7 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
             matching_raw = {key: row for key, row in rows.items()
                             if isinstance(row, dict) and (row.get("altname") or key) == alt}
             metadata = dict(verified_spot_metadata(alt, pair, ticker,
-                asset_pairs={"result": matching_raw}, observed_at_utc=asset_pairs_cache["observed"].isoformat()), altname=alt)
+                asset_pairs={"result": matching_raw}, observed_at_utc=asset_pairs_cache["observed"].isoformat(), native_reuse=True), altname=alt)
             snapshot = {"entry_evidence": evidence, "ticker": ticker, "pair_metadata": metadata}
             preflight = plan_writer_preflight(
                 scanner_events=[candidate], owner_event_packets=[], h10_context=None,

@@ -9,7 +9,7 @@ paper_series, touches V2R4 or creates schedules. Supabase ACK is a separate
 existing explicitly authorized receipt-sync operation.
 """
 from __future__ import annotations
-import argparse,hashlib,json,math,re
+import argparse,hashlib,json,math,re,urllib.parse
 from datetime import datetime,timedelta,timezone
 from pathlib import Path
 from typing import Any,Callable
@@ -20,7 +20,7 @@ from paper_evaluator import evaluate
 from paper_evaluator.v3_paper_minipc_one_candidate_v1 import (
     REVISION,one_candidate,preflight_budget,_RELEASED_MODEL_NATIVE_OWNER,
 )
-from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence, NativeScannerPreflight
+from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence, NativeScannerPreflight, native_closed_1m_original
 from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import (
     capture_public_1m,assemble,early_path_coverage,PublicOHLCDeferred,CaptureReadBudgetExceeded,CaptureAssemblyPending,
     original_capture_catalog,
@@ -1480,9 +1480,27 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
         # Owner lock stays held THROUGH public source capture, journal and
         # outcome maturation. No concurrent second V3 followup can race.
         effective_capture=capture
+        effective_fetch=fetch
+        if fetch is fetch_public_entry_evidence:
+            def effective_fetch(altname, pair):
+                # Existing shared Kraken public request budget; no new source.
+                def load(symbol, interval):
+                    return evaluate.http_json("https://api.kraken.com/0/public/OHLC?" + urllib.parse.urlencode({
+                        "pair": symbol, "interval": interval}), timeout=9)
+                return fetch(altname, pair, loader=load, clock=lambda: clock(clock_now()), native_reuse=True)
         if capture is capture_public_1m:
             def effective_capture(**kw):
-                return reuse_or_capture(**kw,capture=capture,clock_now=clock_now)
+                def capture_original_or_live(**args):
+                    original = (native_closed_1m_original(args["pair"], args["altname"], clock(clock_now()))
+                                if fetch is fetch_public_entry_evidence else None)
+                    if original is None:
+                        return capture(**args)
+                    observed, received, raw = original
+                    # Persist the actual original acquisition clocks, not this
+                    # later capture call's time. Existing validation and writer.
+                    times = iter((observed, received))
+                    return capture(**args, loader=lambda _: raw, clock=lambda: next(times))
+                return reuse_or_capture(**kw,capture=capture_original_or_live,clock_now=clock_now)
         # Only a successfully returned tick with an unchanged immutable
         # journal can omit the redundant second ACK phase. Any unreadable
         # inventory, new receipt or uncertain result retains the normal ACK.
@@ -1519,7 +1537,7 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
                 # Coin/quote already fetched by this live WAIT tick. Only the
                 # existing tradability metadata is additionally required.
                 try:
-                    meta=verified_spot_metadata(child["altname"],child["pair"],quote)
+                    meta=verified_spot_metadata(child["altname"],child["pair"],quote,native_reuse=True)
                 except (OSError,ValueError,TypeError,KeyError,RuntimeError):
                     return None
                 if prepare_wait_child(journal=journal,series_id=series_id,
@@ -1542,7 +1560,7 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
             result = tick_once(
                 candidate=candidate,series_id=series_id,journal=journal,
                 capture_dir=capture_dir,clock_now=clock_now,capture=effective_capture,
-                fetch=fetch,ticker=ticker,
+                fetch=effective_fetch,ticker=ticker,
                 _released_tick_capability=_RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK,
                 **({"_wait_review":wait_review} if wait_review is not None else {}))
             result["new_receipts_observed"] = before_names is None or journal_names() != before_names

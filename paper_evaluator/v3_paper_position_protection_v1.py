@@ -9,6 +9,7 @@ policy; the technical baseline does not implicitly activate it.
 from __future__ import annotations
 
 import hashlib
+import copy
 import io
 import json
 import math
@@ -47,6 +48,9 @@ _ORIGINAL_INVENTORY_CACHE = None
 _ORIGINAL_INVENTORY_PART_CACHE = {}
 _ORIGINAL_INVENTORY_PART_CACHE_BYTES = 0
 _ORIGINAL_INVENTORY_CACHE_LOCK = threading.RLock()
+# One exact-byte inventory memo, under the existing single-writer owner. A
+# cache miss never prevents processing. Keep caller mutations out of the memo.
+_POSITION_FOLD_MEMO = None
 # The last reported live ledger had 4,153 Journal/ACK receipts. 512 MiB also
 # covers 30k maximum-size receipts plus the existing 8 MiB ACK bound, while
 # keeping Capture originals out of the hot-path cache.
@@ -687,6 +691,7 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path, *, checkpo
     be reopened or treated as a confirmed zero. A corrupt journal/ACK fails
     closed globally. Caller holds the original owner lock for execution.
     """
+    global _POSITION_FOLD_MEMO
     if not journal.is_dir() or journal.is_symlink():
         raise ValueError("isolated original journal required")
     original_history_available = True
@@ -715,23 +720,65 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path, *, checkpo
         originals[path.name] = raw
     if len(originals) > 1_000_000:
         raise ValueError("verified historical journal capacity exceeded")
+    # All local originals are still read byte-for-byte; ACK/archive checks
+    # above are never memoized away. Exact bytes detect even same-size edits
+    # with preserved mtime. Only the pure interpretation is reusable.
+    scope = (journal.resolve(), series_id, ack_file.resolve())
+    memo = _POSITION_FOLD_MEMO
+    if memo is not None and memo[0] == scope:
+        previous_originals, previous_validated, previous_acked, previous_history, previous_result = memo[1:]
+        if (originals == previous_originals and acked == previous_acked
+                and original_history_available == previous_history):
+            checkpoint()
+            try:
+                # Decode the already verified collection in one C-level JSON
+                # operation instead of deepcopying thousands of Python dicts.
+                compact_by, remaining = previous_result
+                result = copy.deepcopy(remaining)
+                result["by"] = defaultdict(list, json.loads(compact_by))
+                for cid, position in result["positions"].items():
+                    for field, phase in (("fill", "PAPER_FILL"), ("stage2", "PAPER_STAGE2"), ("partial", "PAPER_PARTIAL_EXIT")):
+                        if position[field] is not None:
+                            position[field] = _one(result["by"][cid], phase)
+                return result
+            except MemoryError:
+                pass  # Recompute normally if the memo cannot be copied.
+        # On an append/ACK change, deserialize the previous verified rows in
+        # one pass. Only changed original bytes require individual parsing.
+        try:
+            previous_rows = json.loads(previous_result[0])
+        except MemoryError:
+            previous_originals, previous_validated, previous_rows = {}, {}, {}
+    else:
+        previous_originals, previous_validated, previous_rows = {}, {}, {}
+    validated = {}
+    # Existing memory budget is only an optional cache admission, never an
+    # inventory/trading ceiling. Keep a single generation, not all history.
+    memo_allowed = sum(len(raw) * 4 + 512 for raw in originals.values()) <= MAX_ARCHIVE_POSITION_CACHE_BYTES
     for filename, raw in sorted(originals.items()):
         checkpoint()
         path_stem = Path(filename).stem
         if len(raw) > MAX_RECEIPT_BYTES:
             raise ValueError("receipt too large")
-        row = json.loads(raw)
-        if row.get("series_id") != series_id:
-            continue
-        eid = event_id(row)
-        if (row.get("kind") != KIND or row.get("revision") != REVISION
+        reused = filename in previous_validated and previous_originals.get(filename) == raw
+        if reused:
+            eid, prior_cid, prior_index = previous_validated[filename]
+            row = previous_rows[prior_cid][prior_index]
+        else:
+            row = json.loads(raw)
+            if row.get("series_id") != series_id:
+                continue
+            eid = event_id(row)
+        if eid in ids or (not reused and (row.get("kind") != KIND or row.get("revision") != REVISION
                 or row.get("orders") is not False or row.get("real_money_actions") is not False
                 or path_stem != eid or ("event_id" in row and row["event_id"] != eid) or eid in ids
                 or not isinstance(row.get("candidate_id"), str) or not isinstance(row.get("pair"), str)
-                or not row["pair"].endswith("/EUR") or clock(row["known_at_utc"]) < clock(row["event_time_utc"])):
+                or not row["pair"].endswith("/EUR") or clock(row["known_at_utc"]) < clock(row["event_time_utc"]))):
             raise ValueError("journal identity/integrity conflict")
         ids.add(eid)
         cid, phase = row["candidate_id"], row["phase"]
+        if memo_allowed:
+            validated[filename] = (eid, cid, len(by[cid]))
         by[cid].append(row)
         if phase == "SCANNER_CAPTURE":
             seen.add(cid)
@@ -909,12 +956,21 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path, *, checkpo
         except (ValueError, KeyError, TypeError, OverflowError) as exc:
             # Never include raw payload or credential-bearing exceptions.
             conflicts[cid] = type(exc).__name__
-    return {"positions": positions, "conflicts": conflicts, "closed": closed, "accounting": accounting,
+    result = {"positions": positions, "conflicts": conflicts, "closed": closed, "accounting": accounting,
             "research_pending": research, "seen": seen, "by": by, "acked": acked,
             "original_history_available": original_history_available,
             "pending_event_ids": ids - acked, "acked_without_local": acked - ids,
             "pending_trade_event_ids": {event_id(r) for rows in by.values() for r in rows
                                         if r["phase"] in TRADE_PHASES and event_id(r) not in acked}}
+    _POSITION_FOLD_MEMO = None
+    if memo_allowed:
+        try:
+            compact = (json.dumps(by, separators=(",", ":"), ensure_ascii=True),
+                       copy.deepcopy({k: v for k, v in result.items() if k != "by"}))
+            _POSITION_FOLD_MEMO = (scope, originals, validated, set(acked), original_history_available, compact)
+        except MemoryError:
+            pass  # Optional reuse must not hold the writer.
+    return result
 
 
 def financial_snapshot(inv: dict, initial_budget_eur=None) -> dict:

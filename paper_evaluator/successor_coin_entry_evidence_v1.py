@@ -7,6 +7,7 @@ A live observation may be used only *after* known_at_utc; never backdate a fetch
 from __future__ import annotations
 
 import json
+import copy
 import math
 import urllib.parse
 import urllib.request
@@ -16,6 +17,22 @@ from typing import Any, Callable
 INTERVALS = (1, 5, 15)
 MAX_ROWS = 32
 USER_AGENT = "kraken-paper-successor-context/1.0 (public-readonly)"
+
+# Only the native V3 owner opts in. Expire each closed interval at its actual
+# next close; this is neither a quote cache nor a new history repository.
+_NATIVE_CLOSED = {}
+
+
+def _closed_bucket(at, interval):
+    return int(at.timestamp()) // (interval * 60)
+
+
+def native_closed_1m_original(pair, altname, at):
+    item = _NATIVE_CLOSED.get((pair, altname, 1))
+    if item and item[0] <= item[1] <= at and _closed_bucket(item[0], 1) == _closed_bucket(at, 1):
+        return item[0], item[1], copy.deepcopy(item[2])
+    return None
+
 
 
 def _utc(value: str) -> datetime:
@@ -146,6 +163,10 @@ def build_entry_evidence(
             frames[str(interval)] = _frame(rows, interval, observed)
         except (ValueError, TypeError, OverflowError, KeyError) as exc:
             frames[str(interval)] = {"status": "INVALID", "reason": type(exc).__name__, "interval_min": interval}
+    return _assemble_entry_evidence(pair, rows_by_interval, frames, observed, known)
+
+
+def _assemble_entry_evidence(pair, rows_by_interval, frames, observed, known):
     statuses = [f["status"] for f in frames.values()]
     # Reuse the SAME original Kraken 15m response already acquired for P0.
     # Bounded source-known OHLC history is NOT proof these bars were observed
@@ -247,7 +268,8 @@ class NativeScannerPreflight(dict):
 
 def fetch_public_entry_evidence(altname: str, pair: str, *,
                                 clock: Callable[[], datetime] | None = None,
-                                loader: Callable[[str, int], dict] | None = None) -> dict[str, Any]:
+                                loader: Callable[[str, int], dict] | None = None,
+                                native_reuse: bool = False) -> dict[str, Any]:
     """Manual research invocation only. Three bounded public reads, no persistence."""
     clock = clock or (lambda: datetime.now(timezone.utc))
     if not altname or len(altname) > 40 or not altname.isalnum():
@@ -263,16 +285,63 @@ def fetch_public_entry_evidence(altname: str, pair: str, *,
             return json.loads(response.read(1_000_000).decode("utf-8"))
     loader = loader or live_loader
     snapshots: dict[int, list[Any] | None] = {}
+    source_times = {}
+    prepared_frames = {}
+    if native_reuse:
+        for key, item in list(_NATIVE_CLOSED.items()):
+            if item[1] > start or _closed_bucket(item[0], key[2]) != _closed_bucket(start, key[2]):
+                del _NATIVE_CLOSED[key]
     for interval in INTERVALS:
         try:
-            reply = loader(altname, interval)
+            key = (pair, altname, interval)
+            item = _NATIVE_CLOSED.get(key) if native_reuse else None
+            if item is not None:
+                observed, received, reply, cached_frame = item
+            else:
+                reply = loader(altname, interval)
+                observed, received = start, clock() if native_reuse else start
             if not isinstance(reply, dict) or reply.get("error") or not isinstance(reply.get("result"), dict):
                 raise ValueError("Kraken OHLC source error")
             matching = [(k, v) for k, v in reply["result"].items() if k != "last"]
             if len(matching) != 1 or not isinstance(matching[0][1], list):
                 raise ValueError("ambiguous Kraken OHLC response")
             snapshots[interval] = matching[0][1]
+            if native_reuse:
+                source_times[str(interval)] = (observed, received)
+                # Cache only correctly aligned, complete closed evidence.
+                frame = copy.deepcopy(cached_frame) if item is not None else _frame(snapshots[interval], interval, start)
+                prepared_frames[str(interval)] = frame
+                if (frame.get("status") == "VALID"
+                        and _utc(frame["last_closed_bar_end_utc"]).timestamp()
+                            == _closed_bucket(start, interval) * interval * 60
+                        and observed <= received
+                        and _closed_bucket(start, interval) == _closed_bucket(received, interval)):
+                    if item is None:
+                        # Keep original returned rows, including the 60-minute
+                        # prospective capture window. Never reuse an open candle.
+                        keep = 62 if interval == 1 else MAX_ROWS + 1
+                        compact = {"error": [], "result": {k: sorted(v, key=lambda row: int(row[0]))[-keep:] for k, v in reply["result"].items() if k != "last"}}
+                        _NATIVE_CLOSED[key] = (observed, received, compact, copy.deepcopy(frame))
+                else:
+                    _NATIVE_CLOSED.pop(key, None)
         except (ValueError, KeyError, TypeError, OSError, TimeoutError):
             snapshots[interval] = None
     end = clock()
-    return build_entry_evidence(pair, snapshots, observed_at_utc=_iso(start), known_at_utc=_iso(end))
+    if not native_reuse:
+        return build_entry_evidence(pair, snapshots, observed_at_utc=_iso(start), known_at_utc=_iso(end))
+    # The 1m observation remains the actual original time; longer closed
+    # intervals may be from earlier observations within their same close.
+    # Never label a wholly reused snapshot as newly acquired.
+    observed = source_times.get("1", (start, end))[0]
+    known = max((value[1] for value in source_times.values()), default=end)
+    if not isinstance(pair, str) or not pair.endswith("/EUR") or len(pair) > 24 or known < observed:
+        raise ValueError("canonical native market observation required")
+    # All cached frames were closed at the same interval boundary; retain
+    # their validated values, and never cache missing or invalid observations.
+    for interval in INTERVALS:
+        if str(interval) not in prepared_frames:
+            prepared_frames[str(interval)] = {"status": "MISSING", "reason": "SOURCE_UNAVAILABLE", "interval_min": interval}
+    result = _assemble_entry_evidence(pair, snapshots, prepared_frames, observed, known)
+    result["original_interval_observations"] = {key: {"observed_at_utc": _iso(a), "known_at_utc": _iso(b)}
+                                                for key, (a, b) in source_times.items()}
+    return result
