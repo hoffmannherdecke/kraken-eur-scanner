@@ -99,6 +99,25 @@ class FreeRuleTests(unittest.TestCase):
         args[1].update(spread_pct=0.5,bid=99.5)
         self.assertEqual(assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"REJECT")
 
+    def test_v3_independent_minute_volume_and_short_risk_research(self):
+        args=fixture(volume=0.05, c1=99.8, c5=100.1, c15=99.4, atr=0.9)
+        frames=args[2]["candidate_entry_evidence"]["frames"]
+        frames["1"].update(closed_short_returns_pct={"1":0.55,"2":0.9,"5":1.4},
+                           volume_ratio_prior_5=3.0, volume_ratio_status="VALID",
+                           closed_volume_base=10.0)
+        frames["5"]["closed_low_eur"]=98.7
+        d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        self.assertEqual(d["decision"],"BUY_SCOUT")
+        self.assertEqual(d["reason_codes"],["RULE_V3_SHORT_MOMENTUM_RESEARCH_PASS"])
+        self.assertEqual(d["stop_eur"],98.7)
+        self.assertNotEqual(assess(*args,decision_at_utc=iso(0))["decision"],"BUY_SCOUT")
+        for field,value in (("closed_volume_base",0.01),("volume_ratio_status","MISSING_ZERO_BASELINE")):
+            bad=copy.deepcopy(args)
+            bad[2]["candidate_entry_evidence"]["frames"]["1"][field]=value
+            self.assertNotEqual(assess(*bad,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"BUY_SCOUT")
+        frames["15"]["atr14_eur"]=0.2
+        self.assertNotEqual(assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"BUY_SCOUT")
+
     def test_weak_recovery_is_watch_not_standard_buy(self):
         args=fixture(volume=2.5)
         e=args[2]["candidate_entry_evidence"]

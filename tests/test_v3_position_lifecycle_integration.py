@@ -861,6 +861,21 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertEqual(e["data"]["paper_exit_reason"],"MOMENTUM_STRUCTURE_TIME_EXIT")
         self.assertEqual(e["data"]["market_phase_evidence"]["regime"],"FALLING")
 
+    def test_optional_structure_exit_requires_spread_independent_confirmation(self):
+        self.fill(A); self.ack_all(); p={A[0]:self.exit_policy(A)}
+        self.witnessed_fixture(A,[A[4]*k for k in (1.008,1.007,1.006,1.005)])
+        # Bid dips below the last trade low, but midpoint is above it.
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.0038,"ask":A[4]*1.0048}
+        r=self.sweep(exit_policies=p)
+        self.assertEqual(r["open_positions_after"],1)
+        self.assertEqual(r["new_receipts"],0)
+        # When even the midpoint breaks the low, the existing bid exit is used.
+        self.when+=timedelta(seconds=5)
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.003,"ask":A[4]*1.004}
+        self.assertEqual(self.sweep(exit_policies=p)["open_positions_after"],0)
+        e=next(r for r in pos.position_inventory(self.j,SERIES,self.ack)["by"][A[0]] if r["phase"]=="PAPER_EXIT")
+        self.assertEqual(e["data"]["paper_exit_reason"],"MOMENTUM_STRUCTURE_TIME_EXIT")
+
     def test_tightening_cancels_unused_stage2_and_policy_cannot_drift(self):
         self.fill(A); self.ack_all(); self.when=journal.clock(A[3])+timedelta(minutes=10)
         p={A[0]:self.exit_policy(A)}; self.witnessed_fixture(A,[A[4]*k for k in (1.12,1.13,1.14,1.15)])

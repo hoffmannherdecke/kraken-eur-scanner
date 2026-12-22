@@ -495,8 +495,8 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
              "review_checks":eligibility.get("checks") or {},
              "optional_context_states":{k:v["state"] for k,v in context["sources"].items()},
              "market_phase_evidence":{**context["sources"]["market_phase_radar"],
-                  **({"local_market_crosscheck":context["sources"]["global_market_crosscheck"],
-                      "closed_short_returns_pct":(coin.get("frames",{}).get("1") or {}).get("closed_short_returns_pct")}
+                  "closed_short_returns_pct":(coin.get("frames",{}).get("1") or {}).get("closed_short_returns_pct"),
+                  **({"local_market_crosscheck":context["sources"]["global_market_crosscheck"]}
                      if _native_preflight is not None else {})},
              "smart_money_evidence":context["sources"]["smart_money_h10"],
              "polymarket_evidence":context["sources"]["polymarket_h11"],

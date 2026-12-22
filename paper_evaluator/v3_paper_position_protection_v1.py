@@ -1355,7 +1355,10 @@ def strategic_protection(p, q, now, policy, assembled):
     risk=p["cost"]-p["qty"]*p.get("initial_stop",p["stop"])*(1-SLIPPAGE)*(1-FEE)
     net=p["qty"]*q["bid"]*(1-SLIPPAGE)*(1-FEE)-p["cost"]
     age=(t-clock(f["known_at_utc"])).total_seconds()/60
-    if age>=tr and regime=="FALLING" and q["bid"]<min(v[2] for v in vals[-mp:]):
+    # The optional structure test compares a contemporaneous midpoint with
+    # historical trade lows; a spread-only bid dip is not a trend break.
+    # Hard stops and every actual accounting/exit price still use fresh bid.
+    if age>=tr and regime=="FALLING" and (q["bid"]+q["ask"])/2<min(v[2] for v in vals[-mp:]):
         return {"status":"EXIT","receipt":evidenced(_trade_receipt(p,q,now,strategic_reason="MOMENTUM_STRUCTURE_TIME_EXIT")),"evidence":evidence}
     if risk>0 and net>=br*risk:
         floor=p["cost"]/(p["qty"]*(1-SLIPPAGE)*(1-FEE))

@@ -178,9 +178,12 @@ def original_exit(native, fill, exit_row, index):
 
 def isolated_time_variant(native, predicate):
     source = textwrap.dedent(inspect.getsource(native.strategic_protection))
-    original = 'q["bid"]<min(v[2] for v in vals[-mp:])'
-    if source.count(original) != 1:
-        raise ValueError("Pinned native time-exit predicate is missing")
+    bases = ('q["bid"]<min(v[2] for v in vals[-mp:])',
+             '(q["bid"]+q["ask"])/2<min(v[2] for v in vals[-mp:])')
+    matches = [base for base in bases if source.count(base) == 1]
+    if len(matches) != 1:
+        raise ValueError("Pinned native time-exit predicate is missing or ambiguous")
+    original = matches[0]
     namespace = vars(native).copy()
     exec(compile(source.replace(original, predicate), "<isolated time-exit trial>", "exec"), namespace)
     return namespace["strategic_protection"]
@@ -195,7 +198,7 @@ def conditional_windows(native, fill, index, stop_at, spread_pct, time_variants,
     history_length = 1 + max(p[k] for p in profiles.values() for k in ("atr_period", "momentum_period"))
     witnessed = {}
     decisions = collections.Counter()
-    by_arm = {arm: collections.Counter() for arm in ("A", "P1", "P2", "P2_mid", "P2_no_time", "P2_no_partial")}
+    by_arm = {arm: collections.Counter() for arm in ("A", "P1", "P2", "P2_mid", "P2_bid", "P2_no_time", "P2_no_partial")}
     for at, group in itertools.groupby(known, key=lambda row: row[0]):
         for _, minute, bar in group:
             witnessed[minute] = bar
@@ -218,7 +221,7 @@ def conditional_windows(native, fill, index, stop_at, spread_pct, time_variants,
         hard = native._trade_receipt(state, quote, at.isoformat())
         decisions["eligible"] += 1
         by_arm["A"]["HARD_STOP" if hard is not None else "HOLD"] += 1
-        for arm in ("P1", "P2", "P2_mid", "P2_no_time", "P2_no_partial"):
+        for arm in ("P1", "P2", "P2_mid", "P2_bid", "P2_no_time", "P2_no_partial"):
             config = {"candidate_id": fill["candidate_id"], **profiles[arm[:2]]}
             if arm == "P2_no_partial":
                 config["min_partial_eur"] = 1e100
@@ -254,6 +257,7 @@ def analyze(native, export, trial):
     end = native.clock(manifest["captured_at_utc"])
     time_variants = {
         "P2_mid": isolated_time_variant(native, '(q["bid"] + q["ask"]) / 2 < min(v[2] for v in vals[-mp:])'),
+        "P2_bid": isolated_time_variant(native, 'q["bid"]<min(v[2] for v in vals[-mp:])'),
         "P2_no_time": isolated_time_variant(native, "False"),
     }
     for records in grouped.values():

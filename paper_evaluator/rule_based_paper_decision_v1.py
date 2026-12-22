@@ -210,14 +210,43 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
                  and spread <= V3_PAPER_EARLY_MAX_SPREAD_PCT
                  and (volume >= V3_PAPER_EARLY_MIN_VOLUME_RATIO
                       or (volume >= 0.7 and minute_volume >= 2.0)))
-        if (standard or early) and net_pct >= 2.0 and net_rr >= 1.5:
+        base_buy = (standard or early) and net_pct >= 2.0 and net_rr >= 1.5
+        # Independently confirmed minute-volume or nearer closed structure:
+        # only for a new V3 scout, never a live stop or a wider risk ceiling.
+        # The lower economic thresholds are the existing WAIT evidence floors,
+        # not a newly invented forecast. Preserve the legacy BUY path.
+        minute_supported = False
+        if v3_paper_entry_profile and early_momentum:
+            try:
+                minute_supported = (minute_volume >= 2.0
+                    and f1.get("volume_ratio_status") == "VALID"
+                    and _number(f1["closed_volume_base"])*c1 >= _number(spec["entry"]["scout_notional_eur"]))
+            except (KeyError, TypeError, ValueError):
+                pass
+        experimental_buy = False
+        if not base_buy and v3_paper_entry_profile and early_momentum and (early or minute_supported):
+            trial_low, trial_risk = low, risk_pct
+            try:
+                short_low = _number(f5["closed_low_eur"])
+                short_risk = (ask-short_low)/ask*100
+                if low < short_low < bid and 0.5 <= short_risk <= risk_pct:
+                    trial_low, trial_risk = short_low, short_risk
+            except (KeyError, TypeError, ValueError):
+                pass
+            if (trial_low < bid and net_pct >= 1.5
+                    and net_pct/trial_risk >= 1.25):
+                low, risk_pct, net_rr = trial_low, trial_risk, net_pct/trial_risk
+                experimental_buy = True
+        if base_buy or experimental_buy:
             trigger = max(ask*1.003, high5*1.001)
             if trigger <= ask or (trigger-ask)/ask*100 > 2:
                 return _reject("RULE_STAGE2_CONFIRMATION_TOO_FAR", "No valid near-term Stage 2 level.")
             return {
                 "decision": "BUY_SCOUT", "setup_lane": "CONTINUITY",
                 "summary": "Paper-only closed-candle continuation with structural stop, volume and cost coverage; ATR reward is a research assumption.",
-                "reason_codes": ["RULE_EARLY_MOMENTUM_COST_AND_RISK_PASS" if early and not standard else "RULE_CLOSED_PRICE_VOLUME_AND_RISK_PASS"],
+                "reason_codes": ["RULE_V3_SHORT_MOMENTUM_RESEARCH_PASS" if experimental_buy
+                                 else "RULE_EARLY_MOMENTUM_COST_AND_RISK_PASS" if early and not standard
+                                 else "RULE_CLOSED_PRICE_VOLUME_AND_RISK_PASS"],
                 "missing_triggers": [], "stop_eur": round(low, 10),
                 "ttl_minutes": 0,
                 "expected_remaining_move_pct": round(hypothetical_gross_pct, 4),
@@ -227,7 +256,10 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
                 "watch_conditions": [],
             }
         # WAIT remains machine-executable; never infer a signal from prose.
-        if v3_paper_entry_profile and short and c1 >= c15 and volume >= 0.7 and net_pct >= 1.5 and net_rr >= 1.25:
+        near_momentum = (v3_paper_entry_profile and candidate.get("entry_origin") != "WAIT_RECHECK"
+                         and early_momentum and (early or minute_supported) and net_pct > 0)
+        if (v3_paper_entry_profile and short and c1 >= c15 and volume >= 0.7
+                and net_pct >= 1.5 and net_rr >= 1.25) or near_momentum:
             # One-minute watch is only a REVIEW trigger. Fresh P4 rechecks
             # every economic and risk condition including current spread.
             return _decision(
