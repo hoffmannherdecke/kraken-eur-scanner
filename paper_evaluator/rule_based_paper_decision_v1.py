@@ -7,7 +7,7 @@ BUY_SCOUT. No LLM, trading, disk, timers, secrets or network calls here.
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 FEE_PCT_PER_SIDE = 0.60
 SLIPPAGE_PCT_PER_SIDE = 0.08
@@ -68,6 +68,60 @@ def fetch_rule_evidence(altname, pair, *, loader):
     """
     from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence
     return fetch_public_entry_evidence(altname, pair, loader=loader)
+
+
+def _qualified_context_hints(context, pair, now, frame):
+    """Use only the native scanner's already-qualified, point-in-time reaction.
+
+    A missing/invalid hint is neutral. It can never create a forecast or waive
+    an execution guard. Market-wide hints require the observed broad response.
+    """
+    row = context.get("source_assisted_entry")
+    if not isinstance(row, dict) or row.get("pair") != pair:
+        return []
+    try:
+        reaction = _utc(row["reaction_at_utc"])
+        end = _utc(frame["last_closed_bar_end_utc"])
+        if not 0 <= (now-reaction).total_seconds() <= MAX_EVIDENCE_AGE_SECONDS:
+            return []
+        returns = row["short_returns_pct"]
+        windows = row["market_up_windows"]
+        hints = row["hints"]
+        if not isinstance(returns, dict) or not isinstance(windows, list) or not isinstance(hints, list):
+            return []
+        positive = {k for k in ("ret1m", "ret2m", "ret5m") if _number(returns.get(k, 0)) > 0}
+        if not positive:
+            return []
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return []
+    result = []
+    for hint in hints:
+        try:
+            name, scope = hint["name"], hint["scope"]
+            if name not in ("macro_h5", "news_sentiment", "polymarket_h11", "smart_money_h10"):
+                continue
+            if scope == "market":
+                if not positive.intersection(windows):
+                    continue
+            elif scope not in ("coin", "sector") or pair not in hint["pairs"]:
+                continue
+            observed, known, event = (_utc(hint[k]) for k in
+                                      ("observed_at_utc", "known_at_utc", "event_at_utc"))
+            # At least one complete minute after the event was known. No
+            # pre-publication candle or delayed source may justify the boost.
+            if not observed <= known <= reaction or not event <= reaction:
+                continue
+            if end-timedelta(minutes=1) < max(known,event):
+                continue
+            max_age = 900 if name == "polymarket_h11" else 1800
+            if not 0 <= (now-max(observed,event)).total_seconds() <= max_age:
+                continue
+            if not all(isinstance(hint.get(k), str) and hint[k] for k in ("source_owner", "source_id", "hint_id")):
+                continue
+            result.append(name)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    return sorted(set(result))
 
 
 def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v3_paper_entry_profile=False):
@@ -237,14 +291,42 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
                     and net_pct/trial_risk >= 1.25):
                 low, risk_pct, net_rr = trial_low, trial_risk, net_pct/trial_risk
                 experimental_buy = True
-        if base_buy or experimental_buy:
+        # A qualified source/observed reaction can compensate for the rigid
+        # 2m momentum threshold, not for uneconomic pricing or poor liquidity.
+        # Never inflate the ATR reward; use the existing WAIT evidence floors
+        # with actual all-in downside. No missing source penalizes standard BUY.
+        context_buy = False
+        if not (base_buy or experimental_buy) and v3_paper_entry_profile:
+            hints = _qualified_context_hints(context, candidate["pair"], now, f1)
+            if hints:
+                try:
+                    r1, r2, r5 = (_number(short[k]) for k in ("1", "2", "5"))
+                    liquid = (f1.get("volume_ratio_status") == "VALID"
+                              and _number(f1["closed_volume_base"])*c1 >= _number(spec["entry"]["scout_notional_eur"])
+                              and (volume >= 0.7 or minute_volume >= 2.0))
+                    trial_low, trial_risk = low, risk_pct
+                    short_low = f5.get("closed_low_eur")
+                    if type(short_low) in (float,int) and math.isfinite(short_low):
+                        short_risk = (ask-short_low)/ask*100
+                        if low < short_low < bid and 0.5 <= short_risk <= risk_pct:
+                            trial_low, trial_risk = short_low, short_risk
+                    context_buy = (r1 > 0 and r2 > 0 and r5 >= 0 and c1 >= c15
+                        and ask >= c1*0.995 and not weak_recovery and liquid
+                        and spread <= V3_PAPER_EARLY_MAX_SPREAD_PCT and trial_low < bid
+                        and net_pct >= 1.5 and net_pct/(trial_risk+costs_pct) >= 1.25)
+                    if context_buy:
+                        low, risk_pct, net_rr = trial_low, trial_risk, net_pct/(trial_risk+costs_pct)
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    pass
+        if base_buy or experimental_buy or context_buy:
             trigger = max(ask*1.003, high5*1.001)
             if trigger <= ask or (trigger-ask)/ask*100 > 2:
                 return _reject("RULE_STAGE2_CONFIRMATION_TOO_FAR", "No valid near-term Stage 2 level.")
             return {
                 "decision": "BUY_SCOUT", "setup_lane": "CONTINUITY",
                 "summary": "Paper-only closed-candle continuation with structural stop, volume and cost coverage; ATR reward is a research assumption.",
-                "reason_codes": ["RULE_V3_SHORT_MOMENTUM_RESEARCH_PASS" if experimental_buy
+                "reason_codes": ["RULE_V3_SOURCE_CONTEXT_RESEARCH_PASS" if context_buy
+                                 else "RULE_V3_SHORT_MOMENTUM_RESEARCH_PASS" if experimental_buy
                                  else "RULE_EARLY_MOMENTUM_COST_AND_RISK_PASS" if early and not standard
                                  else "RULE_CLOSED_PRICE_VOLUME_AND_RISK_PASS"],
                 "missing_triggers": [], "stop_eur": round(low, 10),

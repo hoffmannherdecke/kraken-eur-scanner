@@ -49,6 +49,25 @@ def run(change=None, assessment=True):
 
 
 class V3FullEntryDecisionCandidateTests(unittest.TestCase):
+    def test_free_p4_context_changes_decision_but_not_authority(self):
+        from tests.test_rule_based_paper_decision_v1 import source_fixture,iso
+        from paper_evaluator.v3_full_entry_decision_candidate_v1 import validate_free_rule_based_entry
+        candidate, quote, ctx, _, _=source_fixture()
+        ev=ctx["candidate_entry_evidence"]
+        eligibility=dict(fixture()[0],source_candidate_id=candidate["candidate_id"],pair=candidate["pair"],
+                         new_snapshot_known_at_utc=ev["known_at_utc"])
+        quote.update(pair=candidate["pair"],observed_at_utc=iso(-1),spread_pct=(100-99.9)/99.95*100)
+        meta=dict(fixture()[4],pair=candidate["pair"],observed_at_utc=iso(-1))
+        args=(eligibility,candidate,ev,quote,meta)
+        baseline=validate_free_rule_based_entry(*args,decision_at_utc=iso(0))
+        result=validate_free_rule_based_entry(*args,decision_at_utc=iso(0),source_assisted_entry=ctx["source_assisted_entry"])
+        self.assertNotEqual(baseline["decision"],"BUY_SCOUT")
+        self.assertEqual(result["decision"],"BUY_SCOUT")
+        self.assertEqual(result["reason_codes"],["RULE_V3_SOURCE_CONTEXT_RESEARCH_PASS"])
+        self.assertGreaterEqual(result["risk_reward_after_costs"],1.25)
+        self.assertFalse(result["orders"]); self.assertFalse(result["real_money_actions"])
+        self.assertEqual(result["model_http_requests"],0)
+
     def test_positive_mock_reaches_full_buy_contract_not_release(self):
         xs=fixture(); snap=copy.deepcopy(xs)
         result=validate_full_entry_decision(*xs, decision_at_utc=dt(12),

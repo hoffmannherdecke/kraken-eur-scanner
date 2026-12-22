@@ -365,20 +365,27 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
             if len(vv)>=3 and sum(x>0 for x in vv)>len(vv)/2 and any(b.get(k,0)>0 for b in (btc,eth)):
                 short_market_up.add(k)
         probe=None
+        # All actual matching reactions may support a current P4, regardless
+        # of whether the event has already been used for one discovery.
+        # The existing one-shot discovery dedup remains separate.
+        entry_contexts = {}
+        cache["source_entry_contexts"] = entry_contexts
         for pair,(returns,anchors,received,price,spread,turnover) in moves.items():
-            if not returns or pair in active:
+            if not returns:
                 continue
             strength=max(returns[k]/threshold for seconds,threshold in EARLY_WINDOWS
                          for k in [f"ret{seconds//60}m"] if k in returns)
             # Exploratory source-assisted recognition at half the standalone
             # detection threshold, not a change to any P4 buy requirement.
-            if not .5<=strength<1:
+            if strength < .5:
                 continue
             relative=[value-benchmark[k] for k,value in returns.items() for benchmark in (btc,eth) if k in benchmark]
             rank=strength+(statistics.mean(relative) if relative else 0)*.5
-            if probe is None or (rank,pair)>probe: probe=(rank,pair)
+            if strength < 1 and pair not in active and (probe is None or (rank,pair)>probe):
+                probe=(rank,pair)
+            matching=[]
             for hint in hints:
-                if hint["hint_id"] in used or (hint["scope"]!="market" and pair not in hint["pairs"]):
+                if hint["scope"]!="market" and pair not in hint["pairs"]:
                     continue
                 if received<max(utc(hint["known_at_utc"]),utc(hint["event_at_utc"])): continue
                 if hint["scope"]=="market":
@@ -386,9 +393,15 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
                     # assumed bullish interpretation of a headline or odds.
                     if not any(k in short_market_up and v>0 for k,v in returns.items()):
                         continue
-                current=eligible_hints.get(hint["hint_id"])
-                if current is None or (rank,pair)>current[:2]:
-                    eligible_hints[hint["hint_id"]]=(rank,pair,hint)
+                matching.append({**hint,"pairs":[pair] if hint["scope"]!="market" else []})
+                if hint["hint_id"] not in used and strength < 1 and pair not in active:
+                    current=eligible_hints.get(hint["hint_id"])
+                    if current is None or (rank,pair)>current[:2]:
+                        eligible_hints[hint["hint_id"]]=(rank,pair,hint)
+            if matching:
+                entry_contexts[pair]={"pair":pair,"reaction_at_utc":received.isoformat(),
+                    "short_returns_pct":returns,"market_up_windows":sorted(short_market_up),
+                    "hints":matching}
         cache["h10_probe_pair"]=probe[1] if probe else None
         by_pair={}
         for _,pair,hint in eligible_hints.values():
@@ -684,6 +697,11 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
                 context = local_market_context(path=source.parent / "kraken-eur-ticker-latest.json",
                     candidate=candidate, clock=clock, cache=scan_progress.setdefault("market_context_cache", {}),
                     universe_size=len(asset_pairs_cache["universe"]))
+                # Same already-qualified in-memory source snapshot, no new
+                # endpoint or source read. The free P4 rechecks time and scope.
+                entry_context=scan_progress.get("market_context_cache", {}).get("source_entry_contexts", {}).get(pair)
+                if entry_context:
+                    context["source_assisted_entry"]=entry_context
                 checkpoint(before_work)
                 consume(cid)
                 return candidate, NativeScannerPreflight(preflight, candidate, series_id, evidence,

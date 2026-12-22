@@ -439,8 +439,20 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
                  "phase_failure_stage":"KRAKEN_COIN_TICKER_ASSETPAIRS"})
         return {"status":"UNKNOWN_SOURCE_INPUT_FAILED","paper_only":True}
     requested_at=clock()
-    existing_context = {**(_native_preflight.optional_context(candidate,series_id,requested_at)
-                           if _native_preflight is not None else {}), **(existing_context or {})}
+    native_context = (_native_preflight.optional_context(candidate,series_id,requested_at)
+                      if _native_preflight is not None else {})
+    # Only the existing released native preflight or an immutable WAIT parent
+    # may supply this optional P4 hypothesis. Generic model context cannot.
+    source_assisted_entry = native_context.get("source_assisted_entry")
+    if admit_wait_child_free_rule:
+        try:
+            parent_rows=candidate_receipts(local_receipts,series_id,candidate["reentry_parent_candidate_id"])
+            review=next((r for r in parent_rows if r["phase"]=="FULL_REVIEW_ELIGIBILITY"),None)
+            if review:
+                source_assisted_entry=review["data"].get("market_phase_evidence",{}).get("source_assisted_entry")
+        except (ValueError,KeyError,TypeError,OSError):
+            source_assisted_entry=None
+    existing_context = {**native_context, **(existing_context or {})}
     context=fuse_existing_sources(existing_context,decision_at_utc=requested_at,
                                   pair=candidate["pair"])
     decision_candidate=candidate
@@ -497,7 +509,8 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
              "market_phase_evidence":{**context["sources"]["market_phase_radar"],
                   "closed_short_returns_pct":(coin.get("frames",{}).get("1") or {}).get("closed_short_returns_pct"),
                   **({"local_market_crosscheck":context["sources"]["global_market_crosscheck"]}
-                     if _native_preflight is not None else {})},
+                     if _native_preflight is not None else {}),
+                  **({"source_assisted_entry":source_assisted_entry} if source_assisted_entry else {})},
              "smart_money_evidence":context["sources"]["smart_money_h10"],
              "polymarket_evidence":context["sources"]["polymarket_h11"],
              "news_sentiment_evidence":context["sources"]["news_sentiment"],
@@ -516,7 +529,8 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
             validate_free_rule_based_entry)
         validated = validate_free_rule_based_entry(
             eligibility, decision_candidate, coin, quote, meta,
-            decision_at_utc=requested_at, slippage_pct_each_side=0.08)
+            decision_at_utc=requested_at, slippage_pct_each_side=0.08,
+            source_assisted_entry=source_assisted_entry)
         if admit_wait_child_free_rule:
             from paper_evaluator.v3_paper_wait_observer_v1 import verify_wait_child
             _,matched_at,deadline=verify_wait_child(journal=local_receipts,series_id=series_id,child=candidate)
