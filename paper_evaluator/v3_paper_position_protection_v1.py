@@ -1837,6 +1837,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                 "paper_only": True, "orders": False, "real_money_actions": False}
     results, cache, eligible = [], {}, []
     decision_quotes = {}
+    verified_aliases = {}
     # Only independently supplied, reconciled starting capital may fund an
     # additional optional buy. Never recycle unacknowledged sale proceeds.
     spendable = account(inv)["spendable_cash_eur"]
@@ -1881,6 +1882,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             if gate.get("can_tick") is not True:
                 raise ValueError("original entry lineage not authorized for protection")
             key = (f["pair"], candidate["altname"])
+            verified_aliases[cid]=candidate["altname"]
             q = cache.get(key)
             if q is None or not fresh(q, clock_now()):
                 start = clock_now(); raw = ticker(candidate["altname"]); finish = clock_now()
@@ -1909,7 +1911,8 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
     # Quote freshness, not a rigid shared analysis budget, determines the
     # available window. Preserve room for the original maximum ticker read
     # and its Kraken slot; optional work must not consume the admission window.
-    from paper_evaluator.evaluate import HTTP_JSON_TIMEOUT_SECONDS, KRAKEN_PUBLIC_SLOT_WAIT_SECONDS
+    from paper_evaluator.evaluate import HTTP_JSON_TIMEOUT_SECONDS, KRAKEN_PUBLIC_SLOT_WAIT_SECONDS, http_json
+    from urllib.parse import urlencode
     margin = min((max_quote_age_seconds - (clock(clock_now())-q["observed_at"]).total_seconds()
                   for _, _, q, _ in eligible), default=0.0)
     analysis_deadline = monotonic() + max(0, margin - HTTP_JSON_TIMEOUT_SECONDS - KRAKEN_PUBLIC_SLOT_WAIT_SECONDS - 2)
@@ -1917,6 +1920,10 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
     # evidence. Reuse only an already authenticated, earlier observation;
     # never refresh its timestamp or reuse it between sweeps.
     assembled_paths = {}
+    from paper_evaluator.successor_coin_entry_evidence_v1 import (
+        retain_native_position_pairs, refresh_native_position_15m, native_closed_15m_horizons)
+    retain_native_position_pairs({p["fill"]["pair"] for p in inv["positions"].values()})
+    aggregate_read_used=False
     active_horizon_keys={(series_id,str(journal),p["fill"]["pair"]) for p in inv["positions"].values()}
     for key in list(_POSITION_HORIZON_MEMORY):
         if key not in active_horizon_keys:
@@ -1997,6 +2004,27 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                         ctx=economic_market_context(p["fill"]["pair"]) or {}
                     except (OSError,ValueError,TypeError,KeyError,OverflowError):
                         pass
+                # A position is not dependent on another scanner review of
+                # its pair. The existing native 15m cache is replenished only
+                # with safe slack, after ALL hard stops and short-path work.
+                # One aggregate request per sweep at most; the owner also
+                # deduplicates per pair/15m bucket, sharing entry's cache.
+                pair=p["fill"]["pair"]
+                cached=native_closed_15m_horizons(pair,clock(clock_now()))
+                if cached:
+                    ctx["native_closed_15m_horizons"]=cached
+                if (economic_market_context is not None and not aggregate_read_used
+                        and not (cached and "4320" in cached["horizons"])
+                        and analysis_deadline-monotonic()>KRAKEN_PUBLIC_SLOT_WAIT_SECONDS+5):
+                    def small_aggregate_read(alt,since):
+                        nonlocal aggregate_read_used
+                        aggregate_read_used=True
+                        return http_json("https://api.kraken.com/0/public/OHLC?"+urlencode(
+                            {"pair":alt,"interval":15,"since":since}),timeout=3)
+                    refreshed=refresh_native_position_15m(pair,verified_aliases[cid],
+                        clock=lambda:clock(clock_now()),loader=small_aggregate_read)
+                    if refreshed:
+                        ctx["native_closed_15m_horizons"]=refreshed
                 decision_at=clock_now()
                 if not fresh(q,decision_at) or monotonic()>=analysis_deadline:
                     raise ValueError("optional market context exhausted protection budget")

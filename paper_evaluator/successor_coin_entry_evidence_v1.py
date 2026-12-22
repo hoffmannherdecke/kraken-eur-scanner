@@ -24,6 +24,77 @@ USER_AGENT = "kraken-paper-successor-context/1.0 (public-readonly)"
 # Only the native V3 owner opts in. Expire each closed interval at its actual
 # next close; this is neither a quote cache nor a new history repository.
 _NATIVE_CLOSED = {}
+_ACTIVE_POSITION_PAIRS = set()
+_POSITION_15M_ATTEMPTS = {}
+
+
+def retain_native_position_pairs(pairs):
+    """Retain the existing 15m cache only for active positions across closes."""
+    _ACTIVE_POSITION_PAIRS.clear()
+    _ACTIVE_POSITION_PAIRS.update(pairs)
+    for pair in list(_POSITION_15M_ATTEMPTS):
+        if pair not in _ACTIVE_POSITION_PAIRS:
+            del _POSITION_15M_ATTEMPTS[pair]
+
+
+def refresh_native_position_15m(pair, altname, *, clock, loader):
+    """Optional one public aggregated read per active pair/closed interval.
+
+    Reuse the entry owner cache; cold start requests at most 289 closed
+    15m bars, later requests only the overlap/new bars. Missing/conflicting
+    evidence is neutral, never synthetic. The caller owns the time budget.
+    """
+    observed = clock()
+    current = native_closed_15m_horizons(pair, observed)
+    if current and "4320" in current["horizons"]:
+        return current
+    bucket = _closed_bucket(observed, 15)
+    if pair not in _ACTIVE_POSITION_PAIRS or _POSITION_15M_ATTEMPTS.get(pair) == bucket:
+        return current
+    if not altname or not altname.isalnum():
+        return current
+    _POSITION_15M_ATTEMPTS[pair] = bucket
+    key = (pair, altname, 15)
+    previous = _NATIVE_CLOSED.get(key)
+    old = {}
+    if previous and previous[0] <= previous[1] <= observed:
+        raw = next(iter(previous[2]["result"].values()))
+        old = {int(r[0]):r for r in raw if int(r[0])+900 <= previous[0].timestamp()}
+    lower = (bucket-MAX_TREND_15M_ROWS)*900
+    # Incomplete previous history needs a full 15m window, not a forever
+    # incomplete incremental cache. Otherwise include one closed overlap.
+    since = max(lower, max(old)-900) if len(old)>=MAX_TREND_15M_ROWS else lower
+    try:
+        reply=loader(altname,since)
+        received=clock()
+        if received<observed or _closed_bucket(received,15)!=bucket or reply.get("error"):
+            return current
+        result=reply["result"]
+        matches=[(k,v) for k,v in result.items() if k!="last"]
+        if len(matches)!=1 or not isinstance(matches[0][1],list):
+            return current
+        name,rows=matches[0]
+        fresh={int(r[0]):r for r in rows if lower<=int(r[0]) and int(r[0])+900<=observed.timestamp()}
+        if len(fresh)!=sum(lower<=int(r[0]) and int(r[0])+900<=observed.timestamp() for r in rows):
+            return None
+        overlap=set(old)&set(fresh)
+        # Compare actual numeric OHLCV rather than textual formatting.
+        if any(tuple(float(old[k][i]) for i in (1,2,3,4,6)) != tuple(float(fresh[k][i]) for i in (1,2,3,4,6)) for k in overlap):
+            old={}
+            _NATIVE_CLOSED.pop(key,None)
+            current=None
+        if since>lower and not overlap:
+            old={}
+        combined={**old,**fresh}
+        closed=[combined[k] for k in sorted(combined) if k>=lower][-MAX_TREND_15M_ROWS:]
+        frame=_frame(closed,15,observed)
+        if frame.get("status")!="VALID" or _utc(frame["last_closed_bar_end_utc"]).timestamp()!=bucket*900:
+            return current
+        _NATIVE_CLOSED[key]=(observed,received,{"error":[],"result":{name:closed}},frame)
+        return native_closed_15m_horizons(pair,received)
+    except (ValueError,TypeError,KeyError,AttributeError,IndexError,OverflowError,OSError,RuntimeError):
+        return current
+
 
 
 def _closed_bucket(at, interval):
@@ -301,7 +372,8 @@ class NativeScannerPreflight(dict):
 def _native_entry_evidence(altname, pair, clock, loader, start):
     """Use actual per-interval observation clocks and refresh only a crossed close."""
     for key, item in list(_NATIVE_CLOSED.items()):
-        if item[1] > start or _closed_bucket(item[0], key[2]) != _closed_bucket(start, key[2]):
+        if item[1] > start or (_closed_bucket(item[0], key[2]) != _closed_bucket(start, key[2])
+                               and not (key[2]==15 and key[0] in _ACTIVE_POSITION_PAIRS)):
             del _NATIVE_CLOSED[key]
     observations = {}
     def acquire(interval):

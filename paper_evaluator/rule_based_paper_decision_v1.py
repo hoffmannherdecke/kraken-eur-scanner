@@ -127,7 +127,7 @@ def qualified_horizon_snapshot(snapshot, pair, now, *, decision_at=None):
         elif not known<=decision_at<=now or (decision_at-known).total_seconds()>MAX_EVIDENCE_AGE_SECONDS:
             return {}
         result={}
-        for key in ("30","60","240","1440","4320"):
+        for key in ("15","30","60","240","1440","4320"):
             row=snapshot["horizons"].get(key)
             if not isinstance(row,dict):
                 continue
@@ -151,7 +151,7 @@ def position_horizon_context(horizons, context, pair, now, fill_at, entry, mid, 
     horizon not yet observed anew they supply only a declining support
     anchor, corroborated by the current market, never a hard-stop override.
     """
-    current={k:v for k,v in horizons.items() if int(k)>=30}
+    current={k:v for k,v in horizons.items() if k in ("15","30","60","240","1440","4320")}
     origins={k:"WITNESSED_CLOSED_1M" for k in current}
     fresh=qualified_horizon_snapshot(context.get("native_closed_15m_horizons"),pair,now)
     for k,v in fresh.items():
@@ -286,7 +286,7 @@ def _entry_economics(context,evidence,candidate,now,ask,atr,costs):
     # coverage; real native 15m responses normally supply these summaries.
     old_gross=4*atr/ask*100
     ranges=[]
-    for key in ("30","60","240","1440"):
+    for key in ("30","60","240","1440","4320"):
         if key in components:
             try: ranges.append(_number(horizons[key]["range_pct"]))
             except (KeyError,ValueError,TypeError): pass
@@ -310,8 +310,9 @@ def _entry_economics(context,evidence,candidate,now,ask,atr,costs):
     research,research_contributions=economic_research_context(context,now,trend,costs)
     score=trend + .5*market - .5*history - concentration - portfolio + (rapid if components or market else 0)+research
     frame=evidence["frames"]["15"]
-    snapshot={"pair":candidate["pair"],"observed_at_utc":evidence["observed_at_utc"],
-              "known_at_utc":evidence["known_at_utc"],"last_closed_at_utc":frame["last_closed_bar_end_utc"],
+    interval_clock=evidence.get("original_interval_observations",{}).get("15",evidence)
+    snapshot={"pair":candidate["pair"],"observed_at_utc":interval_clock["observed_at_utc"],
+              "known_at_utc":interval_clock["known_at_utc"],"last_closed_at_utc":frame["last_closed_bar_end_utc"],
               "horizons":horizons}
     checked=qualified_horizon_snapshot(snapshot,candidate["pair"],now,decision_at=now)
     return gross,score,{"trend":round(trend,6),"market":round(market,6),
