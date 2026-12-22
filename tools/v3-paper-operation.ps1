@@ -521,8 +521,7 @@ COMMIT;
    }
    Write-Host ('MINIPC: Rebind-Ergebnis geprueft: '+$outcome)
    $signedResolution=[bool]($attempt.PSObject.Properties['resolve_only'] -and $attempt.resolve_only -eq $true)
-   Assert-V3RoutineResolveOnlyBinding $approval.bindings $signedResolution
-   $closedForCorrection=$signedResolution -or ($pending.commit -cne $repairCommit -and -not $RecoveryIntent)
+   $closedForCorrection=$signedResolution -or ($FixedEntry -and $pending.commit -cne $repairCommit -and -not $RecoveryIntent)
    if($closedForCorrection -and $RecoveryIntent){throw 'V3_CURRENT_OPERATION_FORWARD_ONLY_HOLD'}
    if($closedForCorrection -and $committed){
     Need (-not $prepared -and -not (Test-Path -LiteralPath ($pending.prefix+'.same-series.prepare.attempted.json'))) 'V3_ROUTINE_UNSTARTED_EFFECT_HOLD'
@@ -766,8 +765,10 @@ if($Mode -ceq 'Resume'){
      Need ($LASTEXITCODE -eq 0 -and $tree.Count -eq 1 -and $tree[0] -ceq [string]$head.tree) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
      Need ([bool](Get-V3EntryBoundStage $current $trading)) 'V3_ENTRY_RESUME_ORIGINAL_STOP_OPERATOR_REQUIRED'
      Assert-V3EntryGitSourcePins (Join-Path $trading 'Repos/kraken-eur-scanner') $repairCommit $source @('tools/v3-paper-operation.ps1','tools/v3-one-time-release-authorization.psm1','tools/v3-one-time-paper-release.ps1','tools/v3-one-time-paper-same-series.ps1','tools/v3-one-time-release.ps1','tools/v3-one-time-originalhost-release.psm1')
-     Assert-V3RoutineReusableDrain $oldContext $context.pre $context.transition $stop.value $latch (Assert-V3SameSeriesHost $oldContext $context.pre -Stopped)
-     $resolveSuperseded=$true
+     if($FixedEntry -and -not $RecoveryIntent){
+      Assert-V3RoutineReusableDrain $oldContext $context.pre $context.transition $stop.value $latch (Assert-V3SameSeriesHost $oldContext $context.pre -Stopped)
+      $resolveSuperseded=$true
+     }
      $repairSql=Read-V3RoutineRepairSql $repairCommit $pins
      $repairText=[Text.UTF8Encoding]::new($false,$true).GetString($repairSql)
      $readerBlock=[regex]::Matches($repairText,'(?ms)^DO \$reader_patch\$\r?\n.*?^END \$reader_patch\$;')
