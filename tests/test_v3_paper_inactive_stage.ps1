@@ -130,7 +130,7 @@ function Test-V3TerminalForwardContinuation {
  if($errors.Count){throw ($errors|Out-String)}
  $branch=$entryAst.Find({param($n)
   $n -is [Management.Automation.Language.IfStatementAst] -and
-  $n.Clauses[0].Item1.Extent.Text.StartsWith('-not $committed -and (Test-V3RoutineNoRestartStop')
+  $n.Clauses[0].Item1.Extent.Text.StartsWith('-not $committed -and ((Test-V3RoutineNoRestartStop')
  },$true)
  if($null -eq $branch){throw 'Missing terminal forward continuation'}
  $dispatch=[scriptblock]::Create($branch.Extent.Text)
@@ -151,6 +151,7 @@ function Test-V3TerminalForwardContinuation {
   )){
    $calls.Clear()
    $committed=$sample.Committed
+   $closedForCorrection=$false
    $stop=[pscustomobject]@{value=[pscustomobject]@{failed_writer_no_restart=$sample.Failed}}
    & $dispatch
    $actual=$calls -join '|'
@@ -665,7 +666,7 @@ function Test-V3RebindResumeDispatch($EntryAst) {
   $fixture.invoked.Add([string]$Mode)
  }
  $ReleaseId='V3-ONETIME-'+('a'*32);$ReleaseCommit='b'*40;$repairCommit=$ReleaseCommit
- $pending=@{commit=('c'*40)}
+ $pending=@{commit=('c'*40);prefix=(Join-Path $PSScriptRoot 'offline-absent-fixture')}
  $epoch='V3CAS-AUDIT-'+('d'*32);$admissionPin='e'*64
  $originalRoot=$PSScriptRoot;$holdPins=@{}
  $rows=foreach($phase in @('PaperSameSeriesPrepareStart','PaperActivate')){
@@ -673,11 +674,17 @@ function Test-V3RebindResumeDispatch($EntryAst) {
    approval_cms='cms';reader_json='reader';reader_cms='reader.cms'}
  }
  $resolutionPassword=$null
- function Invoke-V3EntryOperation([string]$Mode,[Security.SecureString]$ContinuationPassword){$fixture.invoked.Add($Mode)}
- foreach($case in @('NOT_EXECUTED','FAILED_PREDECESSOR','CLEAN_STOP','COMMITTED','STANDARD_COMMITTED','UNVERIFIED','INTERRUPTED_AFTER_PREPARE','WRONG_COMMITTED_PIN','MISSING_COMMITTED_PIN')){
+ $RecoveryIntent='';$state=$PSScriptRoot;$WaitSeconds=1800
+ function Invoke-V3EntryOperation([string]$Mode,[Security.SecureString]$ContinuationPassword,[switch]$ResolvedContinuation){$fixture.invoked.Add($Mode)}
+ function Get-V3EntryProtectedMerge {return [pscustomobject]@{sha=$repairCommit}}
+ function Get-V3RoutineCommittedUnstartedBinding { $null }
+ foreach($case in @('NOT_EXECUTED','FAILED_PREDECESSOR','CLEAN_STOP','COMMITTED','STANDARD_COMMITTED','UNVERIFIED','INTERRUPTED_AFTER_PREPARE','WRONG_COMMITTED_PIN','MISSING_COMMITTED_PIN','SUPERSEDED_NEGATIVE','SUPERSEDED_COMMITTED','SUPERSEDED_PREPARED')){
+  $FixedEntry=$case -clike 'SUPERSEDED_*'
+  $attempt=[pscustomobject]@{resolve_only=($case -ceq 'SUPERSEDED_NEGATIVE')}
+
   $stop=[pscustomobject]@{value=[pscustomobject]@{failed_writer_no_restart=($case -ceq 'FAILED_PREDECESSOR');stopped_writer_no_restart=($case -ceq 'CLEAN_STOP')}}
-  $prepared=$case -ceq 'INTERRUPTED_AFTER_PREPARE'
-  $successor=$case -cin @('COMMITTED','STANDARD_COMMITTED','INTERRUPTED_AFTER_PREPARE','WRONG_COMMITTED_PIN','MISSING_COMMITTED_PIN')
+  $prepared=$case -cin @('INTERRUPTED_AFTER_PREPARE','SUPERSEDED_PREPARED')
+  $successor=$case -cin @('COMMITTED','STANDARD_COMMITTED','INTERRUPTED_AFTER_PREPARE','WRONG_COMMITTED_PIN','MISSING_COMMITTED_PIN','SUPERSEDED_COMMITTED','SUPERSEDED_PREPARED')
   $outcome=if($successor){'COMMITTED'}else{'NOT_EXECUTED'}
   $committed=$outcome -ceq 'COMMITTED'
   $context=[pscustomobject]@{local=$PSScriptRoot;readerpin=('f'*64);chain=@{phases=$rows}}
@@ -708,6 +715,9 @@ function Test-V3RebindResumeDispatch($EntryAst) {
    'MISSING_COMMITTED_PIN' {''}
    'INTERRUPTED_AFTER_PREPARE' {'PaperActivate'}
    'UNVERIFIED' {''}
+   'SUPERSEDED_NEGATIVE' {'Update'}
+   'SUPERSEDED_COMMITTED' {'Update'}
+   'SUPERSEDED_PREPARED' {''}
   }
   $expectedRequests=switch($case){
    'UNVERIFIED' {'PaperSameSeriesRestore'}
@@ -715,17 +725,21 @@ function Test-V3RebindResumeDispatch($EntryAst) {
    'MISSING_COMMITTED_PIN' {'PaperSameSeriesPrepareStart'}
    'FAILED_PREDECESSOR' {''}
    'CLEAN_STOP' {''}
+   'SUPERSEDED_NEGATIVE' {''}
+   'SUPERSEDED_COMMITTED' {''}
+   'SUPERSEDED_PREPARED' {''}
    default {$expected}
   }
   $expectedFailure=switch($case){
    'UNVERIFIED' {'V3_ENTRY_RESUME_SIGNED_RESOLUTION_HOLD'}
    'WRONG_COMMITTED_PIN' {'V3_ENTRY_RESUME_SIGNED_RESOLUTION_BINDING_HOLD'}
    'MISSING_COMMITTED_PIN' {'V3_ENTRY_RESUME_SIGNED_RESOLUTION_BINDING_HOLD'}
+   'SUPERSEDED_PREPARED' {'V3_ROUTINE_UNSTARTED_EFFECT_HOLD'}
    default {''}
   }
   if(($fixture.invoked -join '|') -cne $expected -or
      ($fixture.requested -join '|') -cne $expectedRequests -or
-     $fixture.observations -ne [int]($successor -and -not $expectedFailure) -or $failure -cne $expectedFailure){
+     $fixture.observations -ne [int]($successor -and -not $FixedEntry -and -not $expectedFailure) -or $failure -cne $expectedFailure){
    throw ('Resume recovery dispatch drift: '+$case+' '+$failure)
   }
  }

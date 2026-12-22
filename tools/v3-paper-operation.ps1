@@ -186,6 +186,7 @@ $repairCommit=$script:ReleaseCommit
 $ReleaseCommit=$repairCommit
 $stage=Join-Path $trading ('Staging\V3Paper-INACTIVE-'+$ReleaseCommit.Substring(0,12))
 $reuseOperationCode=$false
+$resolveSuperseded=$false
 $readerRepairPassword=$null
 $state=Join-Path $trading 'State'
 . (Join-Path $PSScriptRoot 'v3-one-time-paper-release.ps1')
@@ -289,7 +290,7 @@ if($Mode -ceq 'Resume'){
    if($installed -or [string]$head.sha -cne $repairCommit){
     $next=Get-V3EntryReviewedCheckout ([string]$head.sha) ([string]$head.tree)
     $modeToResume=if($RecoveryIntent){$RecoveryIntent}else{'Resume'}
-    & $next -Mode $modeToResume -CaFile $CaFile
+    & $next -Mode $modeToResume -CaFile $CaFile -FixedEntry
     return
    }
   }else{
@@ -414,7 +415,9 @@ if($Mode -ceq 'Resume'){
    $null=Read-V3RoutineSelectedRequest $current (Split-Path $share -Parent)
    $attempt=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ($pending.prefix+'.cas.attempted.json'))
    Need ([string]$context.commit -ceq $pending.commit -and [string]$attempt.state -ceq 'DISPATCH_UNKNOWN') 'V3_ENTRY_RESUME_ORIGINAL_OPERATION_HOLD'
-   $approval=Assert-V3RoutinePriorPhaseSignature $context 'PaperSameSeriesRebind' ([string]$attempt.approval_sha256) 'V3_PAPER_SAME_SERIES_REBIND'
+   $approval=Assert-V3RoutinePriorPhaseSignature $context 'PaperSameSeriesRebind' ([string]$attempt.approval_sha256) 'V3_PAPER_SAME_SERIES_REBIND' -AllowResolutionOnly
+   Assert-V3RoutineResolveOnlyBinding $approval.bindings ([bool]($attempt.PSObject.Properties['resolve_only'] -and $attempt.resolve_only -eq $true))
+   Need (([string]$approval.scope -ceq 'V3_PAPER_SAME_SERIES_REBIND_RESOLVE') -eq [bool]($attempt.PSObject.Properties['resolve_only'] -and $attempt.resolve_only -eq $true)) 'V3_REBIND_RESOLVE_SIGNED_INTENT_HOLD'
    Need ([string]$approval.bindings.plan_sha256 -ceq $prePin -and
     [string]$approval.bindings.stop_receipt_sha256 -ceq $stop.sha -and
     [string]$attempt.stop_receipt_sha256 -ceq $stop.sha -and
@@ -517,7 +520,24 @@ COMMIT;
     throw 'V3_CURRENT_OPERATION_FORWARD_ONLY_HOLD'
    }
    Write-Host ('MINIPC: Rebind-Ergebnis geprueft: '+$outcome)
-   if(-not $committed -and (Test-V3RoutineNoRestartStop $stop.value)){
+   $signedResolution=[bool]($attempt.PSObject.Properties['resolve_only'] -and $attempt.resolve_only -eq $true)
+   $closedForCorrection=$signedResolution -or ($FixedEntry -and $pending.commit -cne $repairCommit -and -not $RecoveryIntent)
+   if($closedForCorrection -and $RecoveryIntent){throw 'V3_CURRENT_OPERATION_FORWARD_ONLY_HOLD'}
+   if($closedForCorrection -and $committed){
+    Need (-not $prepared -and -not (Test-Path -LiteralPath ($pending.prefix+'.same-series.prepare.attempted.json'))) 'V3_ROUTINE_UNSTARTED_EFFECT_HOLD'
+    $null=Get-V3RoutineCommittedUnstartedBinding $state $ReleaseId $WaitSeconds
+    Need ($pending.commit -cne $repairCommit) 'V3_ENTRY_CORRECTED_TARGET_REQUIRED'
+    $head=Get-V3EntryProtectedMerge
+    Need ([string]$head.sha -ceq $repairCommit) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+    Invoke-V3EntryOperation Update -ContinuationPassword $resolutionPassword -ResolvedContinuation
+    return
+   }
+   if(-not $committed -and ((Test-V3RoutineNoRestartStop $stop.value) -or $closedForCorrection)){
+    if($closedForCorrection){
+     Need ($pending.commit -cne $repairCommit) 'V3_ENTRY_CORRECTED_TARGET_REQUIRED'
+     $head=Get-V3EntryProtectedMerge
+     Need ([string]$head.sha -ceq $repairCommit) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+    }
     # The bound STOP forbids restarting the failed predecessor. Update
     # verifies the same STOP and obtains independent terminal audit evidence.
     Write-Host 'MINIPC: Alter Versuch geschlossen. Bereite den neuen Uebergang mit dem vorhandenen STOP vor.'
@@ -738,6 +758,17 @@ if($Mode -ceq 'Resume'){
     $xml=[Text.Encoding]::UTF8.GetBytes([string](Export-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter'))
     Need ((Get-V3ReleaseSha256 $xml) -ceq [string]$stop.value.disabled_writer_xml_sha256) 'V3_ENTRY_RESUME_STOPPED_TASK_DRIFT_HOLD'
     if($repairCommit -cne $ReleaseCommit){
+     Need (-not $installed) 'V3_ENTRY_RESUME_ORIGINAL_STOP_OPERATOR_REQUIRED'
+     $head=Get-V3EntryProtectedMerge
+     Need ([string]$head.sha -ceq $repairCommit) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+     $tree=@(& git.exe -C $source rev-parse 'HEAD^{tree}')
+     Need ($LASTEXITCODE -eq 0 -and $tree.Count -eq 1 -and $tree[0] -ceq [string]$head.tree) 'V3_ENTRY_EXACT_REVIEWED_CHECKOUT_REQUIRED'
+     Need ([bool](Get-V3EntryBoundStage $current $trading)) 'V3_ENTRY_RESUME_ORIGINAL_STOP_OPERATOR_REQUIRED'
+     Assert-V3EntryGitSourcePins (Join-Path $trading 'Repos/kraken-eur-scanner') $repairCommit $source @('tools/v3-paper-operation.ps1','tools/v3-one-time-release-authorization.psm1','tools/v3-one-time-paper-release.ps1','tools/v3-one-time-paper-same-series.ps1','tools/v3-one-time-release.ps1','tools/v3-one-time-originalhost-release.psm1')
+     if($FixedEntry -and -not $RecoveryIntent){
+      Assert-V3RoutineReusableDrain $oldContext $context.pre $context.transition $stop.value $latch (Assert-V3SameSeriesHost $oldContext $context.pre -Stopped)
+      $resolveSuperseded=$true
+     }
      $repairSql=Read-V3RoutineRepairSql $repairCommit $pins
      $repairText=[Text.UTF8Encoding]::new($false,$true).GetString($repairSql)
      $readerBlock=[regex]::Matches($repairText,'(?ms)^DO \$reader_patch\$\r?\n.*?^END \$reader_patch\$;')
@@ -772,29 +803,51 @@ COMMIT;
    $modeName='PaperSameSeriesRebind'
    $data=Get-V3RoutinePhaseData $context $modeName
    $readyLeaf=$modeName+'.ready.json'
-   if(Test-Path -LiteralPath (Join-Path $context.share $readyLeaf) -PathType Leaf){
+   $readerStem=$modeName
+   if($resolveSuperseded){
+    $selectedStem=Get-V3RoutineRestoreRequestStem $context.share $modeName $context.commit -IncludeReady
+    if($selectedStem -and (Test-Path -LiteralPath (Join-Path $context.share ($selectedStem+'.ready.json')) -PathType Leaf)){
+     $selectedReady=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $context.share ($selectedStem+'.ready.json') 16384)
+     if([string]$selectedReady.status -ceq 'READY' -and [string]$selectedReady.files.'approval.json' -cmatch '^[a-f0-9]{64}$'){
+      $readerStem='rb-'+[string]$selectedReady.files.'approval.json'
+      $readyLeaf=$readerStem+'.ready.json'
+     }else{throw 'V3_ENTRY_RESUME_NOTEBOOK_REFRESH_HOLD_NO_REPLAY'}
+    }
+   }
+   $initial=-not (Test-Path -LiteralPath (Join-Path $context.share $readyLeaf) -PathType Leaf)
+   if(-not $initial -or $resolveSuperseded){
+    if($initial){
+     $priorPin=[string]$stop.value.stop_approval_sha256
+     $approval=Assert-V3RoutinePriorPhaseSignature $context 'PaperSameSeriesStop' $priorPin 'V3_PAPER_SAME_SERIES_STOP'
+     Need ([string]$approval.bindings.plan_sha256 -ceq $context.prepin) 'V3_ENTRY_RESUME_STOP_SIGNED_PLAN_HOLD'
+    }else{
     $ready=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3RoutineSharedBytes $context.share $readyLeaf 16384)
     Need ([string]$ready.release_id -ceq $ReleaseId -and [string]$ready.mode -ceq $modeName) 'V3_ENTRY_RESUME_REBIND_MARKER_HOLD'
     foreach($name in @('approval.json','approval.cms','reader.json','reader.cms')){
      Need ([string]$ready.files.$name -cmatch '^[a-f0-9]{64}$') 'V3_ENTRY_RESUME_REBIND_PIN_HOLD'
     }
     $priorPin=[string]$ready.files.'approval.json'
-    $approval=Assert-V3RoutinePriorPhaseSignature $context $modeName $priorPin $data.scope
+    $approval=Assert-V3RoutinePriorPhaseSignature $context $modeName $priorPin $data.scope -AllowResolutionOnly:$resolveSuperseded
     Need ([string]$approval.bindings.plan_sha256 -ceq $context.prepin -and
      [string]$approval.bindings.stop_receipt_sha256 -ceq $stop.sha -and
      [string]$approval.bindings.same_series_package_binding_sha256 -ceq $context.admissionpin -and
      [string]$approval.bindings.host_receipt_sha256 -ceq [string]$ready.files.'reader.json' -and
      [string]$approval.bindings.reader_certificate_sha256 -ceq $context.readerpin) 'V3_ENTRY_RESUME_REBIND_BINDING_HOLD'
-    $oldReader=Read-V3RoutineSharedBytes $context.share ($modeName+'.reader.json') 65536 ([string]$ready.files.'reader.json')
-    $oldCms=Read-V3RoutineSharedBytes $context.share ($modeName+'.reader.cms') 32768 ([string]$ready.files.'reader.cms')
+    $oldReader=Read-V3RoutineSharedBytes $context.share ($readerStem+'.reader.json') 65536 ([string]$ready.files.'reader.json')
+    $oldCms=Read-V3RoutineSharedBytes $context.share ($readerStem+'.reader.cms') 32768 ([string]$ready.files.'reader.cms')
     $receipt=Assert-V3RoutineObservationReader $context $oldReader $oldCms $data.readbytes $context.transition.previous
+    }
     $refreshStem=$modeName+'-'+$priorPin.Substring(0,32)
     $requestLeaf=$refreshStem+'.request.json'
     if((Test-Path -LiteralPath (Join-Path $context.share $requestLeaf) -PathType Leaf) -or
-       $repairCommit -cne $ReleaseCommit -or -not (Test-V3SameSeriesReaderCurrent $receipt)){
+       $resolveSuperseded -or $repairCommit -cne $ReleaseCommit -or -not (Test-V3SameSeriesReaderCurrent $receipt)){
      $requestRecord=[ordered]@{
       release_id=$ReleaseId;release_commit=$ReleaseCommit;mode=$modeName;plan_sha256=$context.prepin;
       action_sha256=$null;stop_receipt_sha256=$stop.sha;prior_approval_sha256=$priorPin;repair_commit=$repairCommit}
+     if($resolveSuperseded){
+      $requestRecord['prior_phase']=if($initial){'PaperSameSeriesStop'}else{'PaperSameSeriesRebind'}
+      $requestRecord['resolve_only']=$true
+     }
      $requestPath=Join-Path $context.share $requestLeaf
      if(Test-Path -LiteralPath $requestPath -PathType Leaf){
       $requestBytes=Read-V3RoutineSharedBytes $context.share $requestLeaf 16384
@@ -828,7 +881,8 @@ COMMIT;
      foreach($name in @('approval.json','approval.cms','reader.json','reader.cms')){
       Need ([string]$selected.files.$name -ceq [string]$ready.files.$name) 'V3_ENTRY_RESUME_REBIND_MARKER_HOLD'
      }
-     $approval=Assert-V3RoutinePriorPhaseSignature $context $modeName $selectedPin $data.scope
+     $approval=Assert-V3RoutinePriorPhaseSignature $context $modeName $selectedPin $(if($resolveSuperseded){'V3_PAPER_SAME_SERIES_REBIND_RESOLVE'}else{$data.scope})
+     Assert-V3RoutineResolveOnlyBinding $approval.bindings $resolveSuperseded
      $reader=Read-V3RoutineSharedBytes $context.share ($address+'.reader.json') 65536 ([string]$ready.files.'reader.json')
      $cms=Read-V3RoutineSharedBytes $context.share ($address+'.reader.cms') 32768 ([string]$ready.files.'reader.cms')
      $receipt=Assert-V3RoutineObservationReader $context $reader $cms $data.readbytes $context.transition.previous
@@ -1373,6 +1427,7 @@ if($routes.ContainsKey($Mode)){
   $repairContext=Get-Variable -Name 'V3NativeReaderRepair' -ValueOnly -ErrorAction SilentlyContinue
   if($nativeMode -ceq 'PaperSameSeriesRebind' -and $null -ne $repairContext){
    if($null -ne $readerRepairPassword){$params.PostgresPassword=$readerRepairPassword}
+   if($resolveSuperseded){$params.ResolveOnly=$true}
    try{$native=@(Invoke-V3OneTimePaperRelease @params)}
    finally{if($null -ne $readerRepairPassword){$readerRepairPassword.Dispose()}}
    Need ($native.Count -eq 1) 'V3_CHAIN_NATIVE_RESULT_HOLD'
@@ -1382,6 +1437,12 @@ if($routes.ContainsKey($Mode)){
   }
   Need ($wire.Count -eq 1) 'V3_CHAIN_NATIVE_RESULT_HOLD'
   $result=([string]$wire[0]) | ConvertFrom-Json
+  if($resolveSuperseded -and $nativeMode -ceq 'PaperSameSeriesRebind' -and [string]$result.kind -ceq 'V3_SAME_SERIES_REBIND_RESOLVED_WITHOUT_ACTIVATION'){
+   Need ($result.writer_started -eq $false -and $result.retry_authorized -eq $false) 'V3_CHAIN_NATIVE_RESULT_HOLD'
+   Write-Host 'MINIPC: Alter Zielstand verbindlich ohne Aktivierung geschlossen. Aktueller geschuetzter Stand folgt.'
+   Invoke-V3EntryOperation Resume $resumeId
+   return
+  }
   $expectedKind=@{PaperSameSeriesRebind='V3_SAME_SERIES_CAS_RETURNED_INDEPENDENT_READER_REQUIRED';
    PaperSameSeriesPrepareStart='V3_SAME_SERIES_DISABLED_START_PREPARED_V1';
    PaperActivate='V3_PAPER_ORIGINALHOST_RUNTIME_READBACK_V1'}[$nativeMode]

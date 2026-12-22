@@ -72,7 +72,7 @@ function RejectExistingAttempt([scriptblock]$Action){
  }
  throw 'ATTEMPT_REPLAY_NOT_BLOCKED'
 }
-foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-release.ps1','tools/v3-one-time-paper-same-series.ps1')){
+foreach($file in @('tools/v3-one-time-paper-release.ps1','tools/v3-one-time-release.ps1','tools/v3-one-time-paper-same-series.ps1','tools/v3-paper-operation.ps1')){
  $t=$null;$e=$null
  $null=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root $file),[ref]$t,[ref]$e)
  Need ($e.Count -eq 0) 'PAPER_PARSE_FAILURE'
@@ -737,6 +737,19 @@ try{
   project_ref='nlgzjmqgwueojlyqmoru';computer_name='MINI-PC';trading_root='C:\Users\ADMIN\Trading';artifacts=$artifacts;
   bindings=@{reader_certificate_sha256=$pin;plan_sha256=$cloud.plan_sha256;
    host_receipt_sha256=(Get-V3ReleaseSha256 ([IO.File]::ReadAllBytes($cloudJson)));start_authority=$static}}
+ # A real resolution-only CMS must be unusable by an older normal-Rebind
+ # operator, even if it ignores all newly introduced binding fields.
+ $resolveClaims=($claims|ConvertTo-Json -Depth 20 -Compress)|ConvertFrom-Json
+ $resolveClaims.scope='V3_PAPER_SAME_SERIES_REBIND_RESOLVE'
+ $resolveClaims.expires_at_utc=$null
+ $resolveClaims.bindings=[pscustomobject]@{reader_certificate_sha256=$pin;plan_sha256=('e'*64);
+  same_series_package_binding_sha256=('f'*64);resolve_only=$true}
+ SaveSigned $resolveClaims
+ $resolveRaw=[IO.File]::ReadAllBytes((Join-Path $tmp 'receipt.json'))
+ $resolveCms=[IO.File]::ReadAllBytes((Join-Path $tmp 'receipt.cms'))
+ $resolveAuth=Assert-V3OneTimeReleaseAuthorization -Payload $resolveRaw -Cms $resolveCms -ReviewedAuthorityCertificateSha256 $pin -Scope V3_PAPER_SAME_SERIES_REBIND_RESOLVE -ExpectedReleaseCommit $commit -ExpectedArtifacts $artifacts
+ Need ($resolveAuth.claims.bindings.resolve_only -eq $true) 'RESOLUTION_CMS_BINDING_MISSING'
+ Reject {Assert-V3OneTimeReleaseAuthorization -Payload $resolveRaw -Cms $resolveCms -ReviewedAuthorityCertificateSha256 $pin -Scope V3_PAPER_SAME_SERIES_REBIND -ExpectedReleaseCommit $commit -ExpectedArtifacts $artifacts} 'V3_RELEASE_SCOPE_OR_IDENTITY_HOLD'
  function ReadRuntimeFixture {
   SaveSigned $claims
   $payload=[IO.File]::ReadAllBytes((Join-Path $tmp 'receipt.json'))
@@ -1832,6 +1845,32 @@ try{
  }finally{Remove-Item -LiteralPath $dir -Recurse -Force}
 }
 
+# The corrected target may use the initial STOP CMS as provenance for a
+# resolution-only request; its actual Rebind CMS must still sign that intent.
+& {
+ . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
+ $id='V3-ONETIME-'+('a'*32);$old=('b'*40);$new=('c'*40)
+ $request=[pscustomobject]@{release_id=$id;release_commit=$old;mode='PaperSameSeriesRebind';
+  plan_sha256=('d'*64);action_sha256=$null;stop_receipt_sha256=('e'*64);
+  prior_approval_sha256=('f'*64);repair_commit=$new;prior_phase='PaperSameSeriesStop';resolve_only=$true}
+ $leaf='PaperSameSeriesRebind-'+('f'*32)+'.request.json'
+ Need (Test-V3RoutineRebindRequestRepair $request $leaf $new $id $old) 'SUPERSEDED_STOP_REQUEST_REJECTED'
+ $request.prior_phase='PaperSameSeriesRebind'
+ Need (Test-V3RoutineRebindRequestRepair $request $leaf $new $id $old) 'SUPERSEDED_REFRESH_REQUEST_REJECTED'
+ $request.prior_phase='PaperActivate'
+ Need (-not (Test-V3RoutineRebindRequestRepair $request $leaf $new $id $old)) 'SUPERSEDED_WRONG_PHASE_ACCEPTED'
+ $request.prior_phase='PaperSameSeriesStop';$request.resolve_only='true'
+ Need (-not (Test-V3RoutineRebindRequestRepair $request $leaf $new $id $old)) 'SUPERSEDED_UNSIGNED_INTENT_ACCEPTED'
+ $request.resolve_only=$true
+ Need (-not (Test-V3RoutineRebindRequestRepair $request $leaf $new $id $new)) 'SUPERSEDED_WRONG_COMMIT_ACCEPTED'
+ Assert-V3RoutineResolveOnlyBinding ([pscustomobject]@{resolve_only=$true}) $true
+ Assert-V3RoutineResolveOnlyBinding ([pscustomobject]@{}) $false
+ Reject {Assert-V3RoutineResolveOnlyBinding ([pscustomobject]@{resolve_only=$true}) $false} 'V3_REBIND_RESOLVE_SIGNED_INTENT_HOLD'
+ Reject {Assert-V3RoutineResolveOnlyBinding ([pscustomobject]@{}) $true} 'V3_REBIND_RESOLVE_SIGNED_INTENT_HOLD'
+ Reject {Assert-V3RoutineResolveOnlyBinding ([pscustomobject]@{resolve_only='true'}) $true} 'V3_REBIND_RESOLVE_SIGNED_INTENT_HOLD'
+ Write-Output 'V3_SUPERSEDED_PACKAGE_SIGNED_RESOLUTION_ONLY_PASS'
+}
+
 # Shared STOP must retain terminal journal/ACK evidence, not just absence.
 & {
  . (Join-Path $root 'tools/v3-one-time-paper-same-series.ps1')
@@ -1923,6 +1962,17 @@ try{
   $info.LastTaskResult=1
   Reject {Assert-V3PaperStopCompletion $ready $info $final $plan $approval $dir $anchor} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
   $info.LastTaskResult=267014
+  # The same authentic terminal STOP can be used after the package changes.
+  # No task transition or STOP request is created by the reuse proof.
+  [IO.File]::WriteAllText((Join-Path $dir 'v3-paper-single-writer-heartbeat.json'),($final|ConvertTo-Json -Depth 8 -Compress))
+  $reuseContext=[pscustomobject]@{plan=$plan;fence=(Join-Path $dir 'fence.json')}
+  $reusePlan=[pscustomobject]@{previous_runtime_approval_sha256=$approval}
+  $reuseLatch=[pscustomobject]@{live_stop=$anchor}
+  Assert-V3RoutineReusableDrain $reuseContext $reusePlan $null ([pscustomobject]@{}) $reuseLatch $ready
+  Reject {Assert-V3RoutineReusableDrain $reuseContext $reusePlan $null ([pscustomobject]@{journal_ack_drained=$false}) $reuseLatch $ready} 'V3_ROUTINE_STOP_REUSE_DRAIN_HOLD'
+  $fixture.workerAbsent=$false
+  Reject {Assert-V3RoutineReusableDrain $reuseContext $reusePlan $null ([pscustomobject]@{}) $reuseLatch $ready} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
+  $fixture.workerAbsent=$true
   Write-V3PaperReceipt $req @{kind='V3_PAPER_ROUTINE_STOP_REQUEST_V1';pid=123;series_id=$plan.series_id;
    release_commit=$plan.repo_sha;runtime_approval_sha256=$approval;requested_at_utc=$anchor.requested_at_utc}
   Reject {Assert-V3PaperStopCompletion $ready $info $final $plan $approval $dir $anchor} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
