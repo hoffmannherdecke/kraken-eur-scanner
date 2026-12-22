@@ -17,6 +17,9 @@ MAX_EVIDENCE_AGE_SECONDS = 120
 # Explicit V3 Paper entry profile; V2R4 keeps the original defaults.
 V3_PAPER_BUY_MAX_SPREAD_PCT = 0.20
 V3_PAPER_BUY_MIN_VOLUME_RATIO = 2.0
+# Experimental alternate route, requiring independent closed short momentum.
+V3_PAPER_EARLY_MIN_VOLUME_RATIO = 1.2
+V3_PAPER_EARLY_MAX_SPREAD_PCT = 0.35
 
 
 def _utc(value):
@@ -154,6 +157,27 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
         if (abs(ask/c1-1)*100 > 3 or ask/c15 > 1.06):
             return _reject("RULE_LATE_CHASE", "Current ask has run too far beyond confirmed closed structure.")
         risk_pct = (ask-low)/ask*100
+        # Shorter witnessed structure can be used for a NEW scout only.
+        # It never increases the existing 5% risk ceiling or moves a live stop.
+        short = f1.get("closed_short_returns_pct") or {}
+        early_momentum = False
+        minute_volume = 0.0
+        if v3_paper_entry_profile:
+            try:
+                r1, r2, r5 = (_number(short[k]) for k in ("1", "2", "5"))
+                minute_volume = _number(f1["volume_ratio_prior_5"])
+                early_momentum = (r1 > 0 and r2 >= 0.75 and r5 >= 0
+                                  and c1 >= c15 and ask >= c1*0.995)
+            except (KeyError, TypeError, ValueError):
+                pass
+            if early_momentum and risk_pct > 5.0:
+                try:
+                    short_low = _number(f5["closed_low_eur"])
+                    short_risk = (ask-short_low)/ask*100
+                    if 0 < short_low < bid and 0.5 <= short_risk <= 5.0:
+                        low, risk_pct = short_low, short_risk
+                except (KeyError, TypeError, ValueError):
+                    pass
         if not 0.5 <= risk_pct <= 5.0:
             return _reject("RULE_STOP_NOT_EXECUTABLE", "Structural stop outside permitted risk band.")
         # A research target assumption, explicitly not a claimed market forecast.
@@ -166,14 +190,34 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
         buy_volume_floor = V3_PAPER_BUY_MIN_VOLUME_RATIO if v3_paper_entry_profile else 1.2
         buy_spread_ceiling = V3_PAPER_BUY_MAX_SPREAD_PCT if v3_paper_entry_profile else MAX_SPREAD_PCT
         adequate_volume = volume >= buy_volume_floor
-        if strong_price and adequate_volume and spread <= buy_spread_ceiling and net_pct >= 2.0 and net_rr >= 1.5:
+        # A weak bounce during a witnessed multi-bar decline is a watch,
+        # not automatic continuation. A real rapid recovery can still buy.
+        weak_recovery = False
+        if v3_paper_entry_profile:
+            try:
+                bars = evidence["initial_pit_closed_15m_ohlc"][-4:]
+                closes = [_number(b["close"]) for b in bars]
+                if (len(bars)==4 and all(bars[i]["start_utc"]-bars[i-1]["start_utc"]==900
+                                         for i in range(1,4))
+                        and all(x>0 for x in closes)
+                        and sum(closes[i]<closes[i-1] for i in range(1,4))>=2):
+                    weak_recovery = (100*(1-closes[-1]/closes[0])>=costs_pct
+                                     and c1<max(closes[:-1]) and not early_momentum)
+            except (KeyError,TypeError,ValueError,IndexError):
+                pass
+        standard = strong_price and adequate_volume and spread <= buy_spread_ceiling and not weak_recovery
+        early = (v3_paper_entry_profile and early_momentum
+                 and spread <= V3_PAPER_EARLY_MAX_SPREAD_PCT
+                 and (volume >= V3_PAPER_EARLY_MIN_VOLUME_RATIO
+                      or (volume >= 0.7 and minute_volume >= 2.0)))
+        if (standard or early) and net_pct >= 2.0 and net_rr >= 1.5:
             trigger = max(ask*1.003, high5*1.001)
             if trigger <= ask or (trigger-ask)/ask*100 > 2:
                 return _reject("RULE_STAGE2_CONFIRMATION_TOO_FAR", "No valid near-term Stage 2 level.")
             return {
                 "decision": "BUY_SCOUT", "setup_lane": "CONTINUITY",
                 "summary": "Paper-only closed-candle continuation with structural stop, volume and cost coverage; ATR reward is a research assumption.",
-                "reason_codes": ["RULE_CLOSED_PRICE_VOLUME_AND_RISK_PASS"],
+                "reason_codes": ["RULE_EARLY_MOMENTUM_COST_AND_RISK_PASS" if early and not standard else "RULE_CLOSED_PRICE_VOLUME_AND_RISK_PASS"],
                 "missing_triggers": [], "stop_eur": round(low, 10),
                 "ttl_minutes": 0,
                 "expected_remaining_move_pct": round(hypothetical_gross_pct, 4),
@@ -183,6 +227,15 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
                 "watch_conditions": [],
             }
         # WAIT remains machine-executable; never infer a signal from prose.
+        if v3_paper_entry_profile and short and c1 >= c15 and volume >= 0.7 and net_pct >= 1.5 and net_rr >= 1.25:
+            # One-minute watch is only a REVIEW trigger. Fresh P4 rechecks
+            # every economic and risk condition including current spread.
+            return _decision(
+                "WAIT", "CONTINUITY", "RULE_EARLY_CONFIRMATION_PENDING",
+                "Review again on a new closed minute with a stronger price.",
+                watch=[{"metric": "closed_1m_close_eur", "op": ">=", "value": round(c1*1.002, 10)},
+                       {"metric": "spread_pct", "op": "<=", "value": V3_PAPER_EARLY_MAX_SPREAD_PCT}],
+                ttl=30)
         if c5 >= c15 and volume >= 0.7 and net_pct >= 1.5 and net_rr >= 1.25:
             threshold = round(max(c5, high5)*1.002, 10)
             missing = ["Closed 5m close above recent high", f"Closed 5m volume ratio at least {buy_volume_floor}"]

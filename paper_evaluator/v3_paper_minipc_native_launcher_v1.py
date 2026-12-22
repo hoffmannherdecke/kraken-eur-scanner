@@ -530,6 +530,26 @@ def _select_followup_candidate(eligible, due_purchases, checked, resume, resume_
     return cid, resume_turn, streak + 1 if cid in due_purchases else 0
 
 
+def _due_live_rule_waits(inventory, checked, retry, now, monotonic_now):
+    """Reuse the already verified in-memory inventory; no reads or scheduler."""
+    from paper_evaluator.v3_paper_wait_observer_v1 import _wait_setup
+    due=set()
+    for cid,rows in inventory.get("by",{}).items():
+        if (monotonic_now-checked.get(cid, -1e20)<30
+                or retry.get(cid,(0,0))[0]>monotonic_now
+                or any(r["phase"]=="WAIT_EXPIRY" for r in rows)):
+            continue
+        if not any(r["phase"]=="P4_VALIDATION" and r["result"]=="WAIT" for r in rows):
+            continue
+        try:
+            _,p4,_,ttl,at=_wait_setup(rows)
+            if p4["data"].get("rule_based_primary") is True and at<=now<at+timedelta(minutes=ttl):
+                due.add(cid)
+        except (ValueError,TypeError,KeyError):
+            pass
+    return due
+
+
 def _historical_aftercare_admissible(report, unbounded_packet):
     """Keep the legacy finite contract; V3's continuous authority is independent."""
     if unbounded_packet:
@@ -3827,6 +3847,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     scanner_dispatches = 0
                     critical_new = set()
                     next_preparation_state_check = 0.0
+                    due_live_waits = (_due_live_rule_waits(inventory, checked, followup_retry,
+                        _originalhost_wall_clock_utc(), time.monotonic()) if unbounded and intake_ok else set())
                     # One serial writer. Each next candidate requires the same
                     # fresh protection, exact ACK and original locked capital check.
                     while True:
@@ -4029,6 +4051,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             "SCANNER_CANDIDATE_TRANSPORT_UNAVAILABLE_NO_REPLAY")
                         if not (no_buy or protected_fill or candidate_final):
                             break
+                        # Do not let a burst of scanner signals consume the
+                        # entire protection window before a live WAIT gets a turn.
+                        if due_live_waits:
+                            break
                         # Preserve the progress/heartbeat window, but no fixed
                         # one-candidate/open-position prohibition. Quote freshness
                         # and each phase's existing guards remain the hard bounds.
@@ -4109,6 +4135,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             eligible_pending &= critical
                         if live_waits:
                             eligible_pending &= live_waits | due_purchases
+                            due_live = eligible_pending & live_waits & _due_live_rule_waits(
+                                inventory, checked, followup_retry, followup_now, time.monotonic())
+                            if due_live:
+                                eligible_pending = due_live
                     followup_dispatched = bool(eligible_pending and protection_ok and not optional_deferred
                                                and not stop_requested())
                     if followup_dispatched:

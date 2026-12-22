@@ -290,15 +290,24 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
             raise ValueError("no actual Kraken source capture acknowledgement")
         results["source_capture"]=snapshot["status"]
         results["source_closed_1m_count"]=snapshot["count"]
+    watch=next((r for r in rows if r["phase"]=="WAIT_WATCH" and r["result"]=="WAIT"),None)
+    p4=next((r for r in rows if r["phase"]=="P4_VALIDATION"),None)
+    live_rule_watch=bool(_wait_review is not None and watch and p4 and p4["result"]=="WAIT"
+        and p4["data"].get("rule_based_primary") is True and not due_hours
+        and not any(r["phase"]=="WAIT_EXPIRY" for r in rows))
     if capture_expired or history_first:
         results["source_capture"]="SKIPPED_HISTORICAL_ORIGINAL_ONLY"
         results["source_closed_1m_count"]=0
-    else:
+    elif not live_rule_watch:
         capture_current()
-    watch=next((r for r in rows if r["phase"]=="WAIT_WATCH" and r["result"]=="WAIT"),None)
-    p4=next((r for r in rows if r["phase"]=="P4_VALIDATION"),None)
+    else:
+        # A prospective watch has its own current market source. Optional
+        # historical capture never precedes a potential live entry.
+        results["source_capture"]="DEFERRED_UNTIL_AFTER_LIVE_WAIT"
+        results["source_closed_1m_count"]=0
     reentry_coin=None
     reentry_quote=None
+    start=None
     if (watch and p4 and p4["result"]=="WAIT" and "wait" not in results
             and not any(r["phase"]=="WAIT_EXPIRY" for r in rows)):
         old=next((r for r in rows if r["phase"]=="MODEL_RESPONSE"),None)
@@ -340,6 +349,7 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
                         "pair":pair,"observed_at_utc":coin.get("observed_at_utc"),
                         "known_at_utc":now_at,
                         "closed_5m_end_utc":frame.get("last_closed_bar_end_utc"),
+                        "closed_1m_end_utc":frame1.get("last_closed_bar_end_utc"),
                         "values":{
                             "last_eur":q.get("last"),
                             "bid_eur":q.get("bid"),
@@ -353,7 +363,10 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
                             "closed_15m_volume_ratio_4":frame15.get("volume_ratio_prior_4"),
                         },
                     }
-                    if frame.get("status")!="VALID" or coin.get("pair")!=pair:
+                    minute_watch = p4["data"].get("rule_based_primary") is True and any(
+                        c.get("metric") == "closed_1m_close_eur" for c in watch["data"]["raw_watch_conditions"])
+                    if (frame.get("status")!="VALID" or coin.get("pair")!=pair
+                            or (minute_watch and frame1.get("status")!="VALID")):
                         results["wait"]={"status":"WAIT_5M_SOURCE_UNVERIFIED_NO_ACTION",
                                          "authorized_buy":False}
                     else:
@@ -372,6 +385,13 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
                                     "paper_entry_receipt_verified_local") is True
                                 results["status"]="WAIT_FRESH_REVIEW_COMPLETE"
                                 return results
+    if live_rule_watch and not capture_expired and not history_first:
+        capture_current()
+    if (_wait_review is not None and watch and p4 and p4["data"].get("rule_based_primary") is True
+            and not due_hours and start is not None and clock(clock_now()) < start+timedelta(minutes=ttl)):
+        results["horizons"] = {}
+        results["historical_assembly"] = "LIVE_WAIT_REVIEW_PRIORITY"
+        return results
     # Build verified archive ONCE for both original lifecycle and the later
     # P1 structural base. A new bar cannot be inferred from a late download.
     # Never mature a child position 6h after the original scanner clock.

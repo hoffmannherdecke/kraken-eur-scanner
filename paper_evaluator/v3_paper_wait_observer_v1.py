@@ -6,7 +6,7 @@ UNKNOWN, never reconstructed as an early real purchase. Tick is intended for
 the ONE existing Mini-PC supervisor, not a new scheduled task.
 """
 from __future__ import annotations
-import hashlib,json,math
+import hashlib,json,math,os,stat
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -26,15 +26,44 @@ NONNEGATIVE={"spread_pct","closed_1m_volume_ratio_5",
 OPS={">":lambda a,b:a>b,">=":lambda a,b:a>=b,
      "<":lambda a,b:a<b,"<=":lambda a,b:a<=b}
 
+# Only an in-process filename/identity hint; every returned candidate
+# receipt is freshly read. The authoritative position inventory is unchanged.
+_candidate_index_root = None
+_candidate_index = {}
+
 def candidate_receipts(journal:Path,series_id:str,candidate_id:str)->list[dict]:
+    global _candidate_index_root, _candidate_index
     if not journal.is_dir() or journal.is_symlink():
         raise ValueError("isolated existing V3 journal required")
+    root=journal.resolve()
+    previous=_candidate_index if root==_candidate_index_root else {}
+    current={}
     rows=[]
-    for p in journal.glob("*.json"):
-        row=json.loads(p.read_text("utf-8"))
-        if row.get("series_id")==series_id and row.get("candidate_id")==candidate_id:
-            if row.get("revision")!=REVISION:raise ValueError("mixed revision")
-            rows.append(row)
+    with os.scandir(root) as items:
+        for item in items:
+            if not item.name.endswith(".json"):
+                continue
+            st=item.stat(follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("nonregular original journal receipt")
+            stamp=(st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+            hint=previous.get(item.name)
+            row=None
+            if hint is not None and hint[0]==stamp:
+                identity=hint[1]
+            else:
+                row=json.loads(Path(item.path).read_text("utf-8"))
+                identity=(row.get("series_id"),row.get("candidate_id"))
+            if identity==(series_id,candidate_id):
+                if row is None:
+                    row=json.loads(Path(item.path).read_text("utf-8"))
+                if (row.get("series_id"),row.get("candidate_id"))!=identity:
+                    raise ValueError("journal candidate identity changed")
+                if row.get("revision")!=REVISION:
+                    raise ValueError("mixed revision")
+                rows.append(row)
+            current[item.name]=(stamp,identity)
+    _candidate_index_root,_candidate_index=root,current
     return rows
 
 def _wait_setup(rows:list[dict])->tuple[dict,dict,dict,int,Any]:
@@ -95,14 +124,15 @@ def wait_child_identity(*,series_id, parent, rows, altname):
     match=matches[0]
     d=match["data"]
     at=clock(match["known_at_utc"])
-    end=clock(d["watch_closed_5m_end_utc"])
+    minute_watch = any(c["metric"] == "closed_1m_close_eur" for c in watch["data"]["raw_watch_conditions"])
+    end=clock(d["watch_closed_1m_end_utc"] if minute_watch else d["watch_closed_5m_end_utc"])
     values=d["watch_snapshot_values"]
     conditions=watch["data"]["raw_watch_conditions"]
     if (match["series_id"]!=series_id or match["pair"]!=origin["pair"]
             or match["candidate_id"]!=origin["candidate_id"]
             or clock(match["event_time_utc"])!=clock(origin["event_time_utc"])
             or not decision<end<=at<=decision+timedelta(minutes=ttl)
-            or (at-end).total_seconds()>570
+            or (at-end).total_seconds()>(210 if minute_watch else 570)
             or match["event_key"] not in ("C"+end.strftime("%Y%m%dT%H%M%SZ"),
                                            "C"+end.strftime("%Y%m%dT%H%M%SZ")+"_MATCH")
             or clock(d["wait_recheck_at_utc"])!=at
@@ -190,11 +220,12 @@ def observe_wait(*,journal:Path,series_id:str,candidate_id:str,
     try:
         observed=clock(snapshot["observed_at_utc"])
         known=clock(snapshot["known_at_utc"])
-        candle_end=clock(snapshot["closed_5m_end_utc"])
+        minute_watch = free_rule and any(c["metric"] == "closed_1m_close_eur" for c in watch["data"]["raw_watch_conditions"])
+        candle_end=clock(snapshot["closed_1m_end_utc"] if minute_watch else snapshot["closed_5m_end_utc"])
         values=snapshot["values"]
         if (not isinstance(values,dict) or not (decision<=observed<=known<=now<=deadline)
                 or not decision<candle_end<=observed
-                or (observed-candle_end).total_seconds()>450
+                or (observed-candle_end).total_seconds()>(90 if minute_watch else 450)
                 or (known-observed).total_seconds()>120):
             return {"status":"WAIT_NO_VALID_PIT_SOURCE_IN_TTL","authorized_buy":False}
         checks=[]
@@ -227,6 +258,7 @@ def observe_wait(*,journal:Path,series_id:str,candidate_id:str,
             "review_family":p4["data"].get("review_family") or "INITIAL_WAIT",
             "wait_recheck_at_utc":snapshot["known_at_utc"],
             "watch_closed_5m_end_utc":snapshot["closed_5m_end_utc"],
+            **({"watch_closed_1m_end_utc":snapshot["closed_1m_end_utc"]} if minute_watch else {}),
             "watch_evaluated_conditions":len(checks),
             "watch_conditions_met":matched,
             "watch_snapshot_values":{k:round(float(v),8) for k,v in values.items() if k in FIELDS and type(v) in (int,float) and math.isfinite(v)},

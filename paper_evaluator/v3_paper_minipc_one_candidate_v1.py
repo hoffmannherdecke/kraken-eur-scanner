@@ -536,6 +536,7 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
             "validated_stop_eur":validated.get("stop_eur"),
             "validated_stage2_eur":validated.get("stage2_trigger_eur"),
             "total_cost_pct":validated.get("total_round_trip_cost_pct"),
+            "expected_remaining_move_pct":validated.get("expected_remaining_move_pct"),
         })
         if validated["decision"]=="WAIT":
             # Derive the only WAIT grammar from the same validated free P4
