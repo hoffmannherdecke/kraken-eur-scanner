@@ -92,9 +92,19 @@ def guarded_http(journal: dict, report: Path, case: dict, real_http):
     return call
 
 
+_NATIVE_ASSET_PAIRS = {}
+
+
 def verified_spot_metadata(altname: str, pair: str, ticker: dict, *,
-                           asset_pairs=None, observed_at_utc=None) -> dict:
+                           asset_pairs=None, observed_at_utc=None, native_reuse=False) -> dict:
     """Verify actual Kraken row and the minimum against the current ask."""
+    if native_reuse:
+        now = now_utc()
+        for key, value in list(_NATIVE_ASSET_PAIRS.items()):
+            if not 0 <= (now - utc(value[1])).total_seconds() <= 60:
+                del _NATIVE_ASSET_PAIRS[key]
+        if asset_pairs is None and (pair, altname) in _NATIVE_ASSET_PAIRS:
+            asset_pairs, observed_at_utc = _NATIVE_ASSET_PAIRS[(pair, altname)]
     if asset_pairs is None:
         query = urllib.parse.urlencode({"pair": altname})
         data = evaluate.http_json(
@@ -122,6 +132,11 @@ def verified_spot_metadata(altname: str, pair: str, ticker: dict, *,
             or min(ordermin, ask) <= 0 or costmin < 0
             or 50.0 < costmin or 50.0 / ask < ordermin):
         raise ValueError("KRAKEN_50_EUR_ORDER_MINIMUM_NOT_PASSED")
+    if native_reuse:
+        # Same existing 60-second native AssetPairs window; the minimum
+        # quantity/cost check above is always performed with the fresh ask.
+        if 0 <= (now_utc() - utc(observed_at_utc)).total_seconds() <= 60:
+            _NATIVE_ASSET_PAIRS[(pair, altname)] = ({"result": dict(entries)}, observed_at_utc)
     return {"pair": pair, "status": "online", "spot": True, "quote": "EUR",
             "minimum_order_passed": True, "observed_at_utc": observed_at_utc}
 

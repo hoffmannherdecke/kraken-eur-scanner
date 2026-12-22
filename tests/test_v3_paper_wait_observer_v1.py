@@ -48,6 +48,21 @@ def logs(j):
     return [json.loads(p.read_text("utf-8")) for p in j.glob("*.json")]
 
 class WaitTests(unittest.TestCase):
+    def test_candidate_index_rechecks_new_deleted_and_modified_originals(self):
+        from paper_evaluator.v3_paper_wait_observer_v1 import candidate_receipts
+        with tempfile.TemporaryDirectory() as td:
+            j=Path(td)
+            seed(j)
+            first=candidate_receipts(j,SID,CID)
+            self.assertEqual(len(first),4)
+            self.assertEqual(candidate_receipts(j,SID,"different"),[])
+            path=next(j.glob("*.json"))
+            path.unlink()
+            self.assertEqual(len(candidate_receipts(j,SID,CID)),3)
+            path.write_text("{bad json",encoding="utf-8")
+            with self.assertRaises(ValueError):
+                candidate_receipts(j,SID,CID)
+
     def test_actual_within_ttl_5m_all_3_conditions_triggers_review_not_buy(self):
         with tempfile.TemporaryDirectory() as td:
             j=Path(td);seed(j)

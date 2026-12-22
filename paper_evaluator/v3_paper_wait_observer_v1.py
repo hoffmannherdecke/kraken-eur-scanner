@@ -11,7 +11,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from paper_evaluator.v3_experimental_paper_journal_v1 import (
-    make_receipt,store_receipt_explicitly,clock,
+    make_receipt,store_receipt_explicitly,clock,journal_original_index,
 )
 from paper_evaluator.v3_paper_minipc_one_candidate_v1 import REVISION
 
@@ -27,13 +27,15 @@ OPS={">":lambda a,b:a>b,">=":lambda a,b:a>=b,
      "<":lambda a,b:a<b,"<=":lambda a,b:a<=b}
 
 def candidate_receipts(journal:Path,series_id:str,candidate_id:str)->list[dict]:
-    if not journal.is_dir() or journal.is_symlink():
-        raise ValueError("isolated existing V3 journal required")
-    rows=[]
-    for p in journal.glob("*.json"):
-        row=json.loads(p.read_text("utf-8"))
-        if row.get("series_id")==series_id and row.get("candidate_id")==candidate_id:
-            if row.get("revision")!=REVISION:raise ValueError("mixed revision")
+    # The common original index is already warmed by the native position fold.
+    # Target rows remain fresh byte reads; unrelated unchanged rows are hints.
+    entries = journal_original_index(journal, refresh=lambda name, identity: identity[:2] == (series_id, candidate_id))
+    rows = []
+    for _, raw, identity in entries.values():
+        if identity[:2] == (series_id, candidate_id):
+            row = json.loads(raw)
+            if row.get("revision") != REVISION:
+                raise ValueError("mixed revision")
             rows.append(row)
     return rows
 
@@ -95,14 +97,15 @@ def wait_child_identity(*,series_id, parent, rows, altname):
     match=matches[0]
     d=match["data"]
     at=clock(match["known_at_utc"])
-    end=clock(d["watch_closed_5m_end_utc"])
+    minute_watch = any(c["metric"] == "closed_1m_close_eur" for c in watch["data"]["raw_watch_conditions"])
+    end=clock(d["watch_closed_1m_end_utc"] if minute_watch else d["watch_closed_5m_end_utc"])
     values=d["watch_snapshot_values"]
     conditions=watch["data"]["raw_watch_conditions"]
     if (match["series_id"]!=series_id or match["pair"]!=origin["pair"]
             or match["candidate_id"]!=origin["candidate_id"]
             or clock(match["event_time_utc"])!=clock(origin["event_time_utc"])
             or not decision<end<=at<=decision+timedelta(minutes=ttl)
-            or (at-end).total_seconds()>570
+            or (at-end).total_seconds()>(210 if minute_watch else 570)
             or match["event_key"] not in ("C"+end.strftime("%Y%m%dT%H%M%SZ"),
                                            "C"+end.strftime("%Y%m%dT%H%M%SZ")+"_MATCH")
             or clock(d["wait_recheck_at_utc"])!=at
@@ -190,11 +193,12 @@ def observe_wait(*,journal:Path,series_id:str,candidate_id:str,
     try:
         observed=clock(snapshot["observed_at_utc"])
         known=clock(snapshot["known_at_utc"])
-        candle_end=clock(snapshot["closed_5m_end_utc"])
+        minute_watch = free_rule and any(c["metric"] == "closed_1m_close_eur" for c in watch["data"]["raw_watch_conditions"])
+        candle_end=clock(snapshot["closed_1m_end_utc"] if minute_watch else snapshot["closed_5m_end_utc"])
         values=snapshot["values"]
         if (not isinstance(values,dict) or not (decision<=observed<=known<=now<=deadline)
                 or not decision<candle_end<=observed
-                or (observed-candle_end).total_seconds()>450
+                or (observed-candle_end).total_seconds()>(90 if minute_watch else 450)
                 or (known-observed).total_seconds()>120):
             return {"status":"WAIT_NO_VALID_PIT_SOURCE_IN_TTL","authorized_buy":False}
         checks=[]
@@ -227,6 +231,7 @@ def observe_wait(*,journal:Path,series_id:str,candidate_id:str,
             "review_family":p4["data"].get("review_family") or "INITIAL_WAIT",
             "wait_recheck_at_utc":snapshot["known_at_utc"],
             "watch_closed_5m_end_utc":snapshot["closed_5m_end_utc"],
+            **({"watch_closed_1m_end_utc":snapshot["closed_1m_end_utc"]} if minute_watch else {}),
             "watch_evaluated_conditions":len(checks),
             "watch_conditions_met":matched,
             "watch_snapshot_values":{k:round(float(v),8) for k,v in values.items() if k in FIELDS and type(v) in (int,float) and math.isfinite(v)},

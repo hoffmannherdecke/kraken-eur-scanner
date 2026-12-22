@@ -83,6 +83,31 @@ class FreeRuleTests(unittest.TestCase):
                 if spread<=0.35:
                     self.assertEqual(assess(*args,decision_at_utc=iso(0))["decision"],"BUY_SCOUT")
 
+    def test_early_momentum_alternative_only_v3_with_cost_and_risk(self):
+        args=fixture(volume=1.3, c1=99.8, c5=100.1, c15=99.4)
+        args[1].update(spread_pct=0.32,bid=100*(200-0.32)/(200+0.32))
+        f1=args[2]["candidate_entry_evidence"]["frames"]["1"]
+        f1["closed_short_returns_pct"]={"1":0.55,"2":0.9,"5":1.4}
+        d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        self.assertEqual(d["decision"],"BUY_SCOUT")
+        self.assertIn("RULE_EARLY_MOMENTUM_COST_AND_RISK_PASS",d["reason_codes"])
+        self.assertNotEqual(assess(*args,decision_at_utc=iso(0))["decision"],"BUY_SCOUT")
+        f1["closed_short_returns_pct"]["2"]=-0.1
+        d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        self.assertEqual(d["decision"],"WAIT")
+        self.assertEqual(d["watch_conditions"][0]["metric"],"closed_1m_close_eur")
+        args[1].update(spread_pct=0.5,bid=99.5)
+        self.assertEqual(assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"REJECT")
+
+    def test_weak_recovery_is_watch_not_standard_buy(self):
+        args=fixture(volume=2.5)
+        e=args[2]["candidate_entry_evidence"]
+        e["frames"]["1"]["closed_short_returns_pct"]={"1":0.4,"2":0.4,"5":0.4}
+        e["initial_pit_closed_15m_ohlc"]=[
+            {"start_utc":900*i,"close":c} for i,c in enumerate((103,102,100,99.4))]
+        self.assertEqual(assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"WAIT")
+        self.assertEqual(assess(*args,decision_at_utc=iso(0))["decision"],"BUY_SCOUT")
+
     def test_missing_stale_and_bad_guard_sources_cannot_buy(self):
         for kind in ("missing","stale","future","bad_pair","volume","spread","stop","no_authority"):
             args=list(fixture())

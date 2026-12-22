@@ -9,6 +9,7 @@ policy; the technical baseline does not implicitly activate it.
 from __future__ import annotations
 
 import hashlib
+import copy
 import io
 import json
 import math
@@ -24,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from paper_evaluator.v3_experimental_paper_journal_v1 import (
-    KIND, clock, make_receipt, store_receipt_explicitly, publish_immutable_bytes,
+    KIND, clock, make_receipt, store_receipt_explicitly, publish_immutable_bytes, journal_original_index,
 )
 from paper_evaluator.v3_paper_cloud_receipt_sync_v1 import REVISION
 
@@ -47,6 +48,9 @@ _ORIGINAL_INVENTORY_CACHE = None
 _ORIGINAL_INVENTORY_PART_CACHE = {}
 _ORIGINAL_INVENTORY_PART_CACHE_BYTES = 0
 _ORIGINAL_INVENTORY_CACHE_LOCK = threading.RLock()
+# One exact-byte inventory memo, under the existing single-writer owner. A
+# cache miss never prevents processing. Keep caller mutations out of the memo.
+_POSITION_FOLD_MEMO = None
 # The last reported live ledger had 4,153 Journal/ACK receipts. 512 MiB also
 # covers 30k maximum-size receipts plus the existing 8 MiB ACK bound, while
 # keeping Capture originals out of the hot-path cache.
@@ -680,13 +684,18 @@ def _finalize_expired_pre_model_research(*, inventory, series_id, journal, model
             "horizons": research_horizon_backlog(inventory, now, plans)}
 
 
-def position_inventory(journal: Path, series_id: str, ack_file: Path, *, checkpoint=lambda: None) -> dict:
+def _inventory_checkpoint():
+    pass
+
+
+def position_inventory(journal: Path, series_id: str, ack_file: Path, *, checkpoint=_inventory_checkpoint) -> dict:
     """Extend the AP2 inventory: a complete journal fold, not a follow-up list.
 
     Invalid trade lineage is quarantined per candidate; no such candidate can
     be reopened or treated as a confirmed zero. A corrupt journal/ACK fails
     closed globally. Caller holds the original owner lock for execution.
     """
+    global _POSITION_FOLD_MEMO
     if not journal.is_dir() or journal.is_symlink():
         raise ValueError("isolated original journal required")
     original_history_available = True
@@ -702,36 +711,95 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path, *, checkpo
     ids = set()
     seen, pending = set(), set()
     completed = defaultdict(set)
-    local_paths = sorted(journal.glob("*.json"))
-    if len(local_paths) > MAX_JOURNAL_FILES:
-        raise ValueError("active journal exceeds bounded capacity")
     originals = {name.split("/", 1)[1]: raw for name, raw in archived if name.startswith("journal/")}
-    for path in local_paths:
-        checkpoint()
-        raw = path.read_bytes()
-        previous = originals.get(path.name)
+    scope = (journal.resolve(), series_id, ack_file.resolve())
+    # Existing optional archive/restore workers supply a checkpoint. Those
+    # explicit historical validations read all originals and cannot evict
+    # the live index or its exact fold, or block the trading owner on a lock.
+    live_memo = checkpoint is _inventory_checkpoint
+    memo = _POSITION_FOLD_MEMO if live_memo else None
+    historical = set()
+    if memo is not None and memo[0] == scope and original_history_available and memo[4]:
+        previous_originals, previous_validated, previous_acked, _, previous_result = memo[1:]
+        state = previous_result[1]
+        # Only previously validated, positively ACKed and fully closed
+        # research candidates can omit redundant exact reads. Trade phases,
+        # pending research/WAIT, open/conflicted positions and archive
+        # overlaps always remain on the fresh-byte path.
+        active = state["research_pending"] | set(state["positions"]) | set(state["conflicts"])
+        historical = {name for name, (eid, cid, _, phase) in previous_validated.items()
+                      if cid in previous_result[2] and cid not in active and phase not in TRADE_PHASES and eid in previous_acked and eid in acked and name not in originals}
+    def refresh(name, identity):
+        return name not in historical or identity[0] != series_id or identity[2] in TRADE_PHASES
+    entries = journal_original_index(journal, refresh=refresh, checkpoint=checkpoint,
+                                     audit_history=live_memo, retain_index=live_memo)
+    if len(entries) > MAX_JOURNAL_FILES:
+        raise ValueError("active journal exceeds bounded capacity")
+    for name, (_, raw, identity) in entries.items():
+        previous = originals.get(name)
         if previous is not None and previous != raw:
             raise ValueError("active and archived original journal bytes differ")
-        originals[path.name] = raw
+        if name in historical and previous_originals.get(name) != raw:
+            raise ValueError("verified immutable historical journal receipt changed")
+        originals[name] = raw
     if len(originals) > 1_000_000:
         raise ValueError("verified historical journal capacity exceeded")
+    # Full byte comparison on the current critical path, verified history
+    # reuse with file identity/change detection and rotating original audits.
+    if memo is not None and memo[0] == scope:
+        previous_originals, previous_validated, previous_acked, previous_history, previous_result = memo[1:]
+        if (originals == previous_originals and acked == previous_acked
+                and original_history_available == previous_history):
+            checkpoint()
+            try:
+                # Decode the already verified collection in one C-level JSON
+                # operation instead of deepcopying thousands of Python dicts.
+                compact_by, remaining, _ = previous_result
+                result = copy.deepcopy(remaining)
+                result["by"] = defaultdict(list, json.loads(compact_by))
+                for cid, position in result["positions"].items():
+                    for field, phase in (("fill", "PAPER_FILL"), ("stage2", "PAPER_STAGE2"), ("partial", "PAPER_PARTIAL_EXIT")):
+                        if position[field] is not None:
+                            position[field] = _one(result["by"][cid], phase)
+                return result
+            except MemoryError:
+                pass  # Recompute normally if the memo cannot be copied.
+        # On an append/ACK change, deserialize the previous verified rows in
+        # one pass. Only changed original bytes require individual parsing.
+        try:
+            previous_rows = json.loads(previous_result[0])
+        except MemoryError:
+            previous_originals, previous_validated, previous_rows = {}, {}, {}
+    else:
+        previous_originals, previous_validated, previous_rows = {}, {}, {}
+    validated = {}
+    # Existing memory budget is only an optional cache admission, never an
+    # inventory/trading ceiling. Keep a single generation, not all history.
+    memo_allowed = live_memo and sum(len(raw) * 4 + 512 for raw in originals.values()) <= MAX_ARCHIVE_POSITION_CACHE_BYTES
     for filename, raw in sorted(originals.items()):
         checkpoint()
         path_stem = Path(filename).stem
         if len(raw) > MAX_RECEIPT_BYTES:
             raise ValueError("receipt too large")
-        row = json.loads(raw)
-        if row.get("series_id") != series_id:
-            continue
-        eid = event_id(row)
-        if (row.get("kind") != KIND or row.get("revision") != REVISION
+        reused = filename in previous_validated and previous_originals.get(filename) == raw
+        if reused:
+            eid, prior_cid, prior_index, _ = previous_validated[filename]
+            row = previous_rows[prior_cid][prior_index]
+        else:
+            row = json.loads(raw)
+            if row.get("series_id") != series_id:
+                continue
+            eid = event_id(row)
+        if eid in ids or (not reused and (row.get("kind") != KIND or row.get("revision") != REVISION
                 or row.get("orders") is not False or row.get("real_money_actions") is not False
                 or path_stem != eid or ("event_id" in row and row["event_id"] != eid) or eid in ids
                 or not isinstance(row.get("candidate_id"), str) or not isinstance(row.get("pair"), str)
-                or not row["pair"].endswith("/EUR") or clock(row["known_at_utc"]) < clock(row["event_time_utc"])):
+                or not row["pair"].endswith("/EUR") or clock(row["known_at_utc"]) < clock(row["event_time_utc"]))):
             raise ValueError("journal identity/integrity conflict")
         ids.add(eid)
         cid, phase = row["candidate_id"], row["phase"]
+        if memo_allowed:
+            validated[filename] = (eid, cid, len(by[cid]), phase)
         by[cid].append(row)
         if phase == "SCANNER_CAPTURE":
             seen.add(cid)
@@ -909,12 +977,23 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path, *, checkpo
         except (ValueError, KeyError, TypeError, OverflowError) as exc:
             # Never include raw payload or credential-bearing exceptions.
             conflicts[cid] = type(exc).__name__
-    return {"positions": positions, "conflicts": conflicts, "closed": closed, "accounting": accounting,
+    result = {"positions": positions, "conflicts": conflicts, "closed": closed, "accounting": accounting,
             "research_pending": research, "seen": seen, "by": by, "acked": acked,
             "original_history_available": original_history_available,
             "pending_event_ids": ids - acked, "acked_without_local": acked - ids,
             "pending_trade_event_ids": {event_id(r) for rows in by.values() for r in rows
                                         if r["phase"] in TRADE_PHASES and event_id(r) not in acked}}
+    if live_memo:
+        _POSITION_FOLD_MEMO = None
+    if memo_allowed:
+        try:
+            compact = (json.dumps(by, separators=(",", ":"), ensure_ascii=True),
+                       copy.deepcopy({k: v for k, v in result.items() if k != "by"}),
+                       {cid for cid, phases in completed.items() if len(phases) == 3})
+            _POSITION_FOLD_MEMO = (scope, originals, validated, set(acked), original_history_available, compact)
+        except MemoryError:
+            pass  # Optional reuse must not hold the writer.
+    return result
 
 
 def financial_snapshot(inv: dict, initial_budget_eur=None) -> dict:

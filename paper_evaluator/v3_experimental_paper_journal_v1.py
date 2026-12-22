@@ -15,6 +15,7 @@ import math
 import os
 import re
 import tempfile
+import stat
 from collections import Counter
 from datetime import datetime,timezone
 from pathlib import Path
@@ -71,7 +72,7 @@ DATA_FIELDS=frozenset({
     "candidate_origin","positive_source_name","positive_source_event_id",
     "positive_source_status","positive_source_reason","positive_source_owner",
     "positive_coin_impact_mechanism","independent_source_entry",
-    "wait_recheck_at_utc","watch_closed_5m_end_utc","watch_evaluated_conditions",
+    "wait_recheck_at_utc","watch_closed_5m_end_utc","watch_closed_1m_end_utc","watch_evaluated_conditions",
     "watch_conditions_met","watch_snapshot_values","watch_valid_snapshot_count",
     "watch_did_not_prove_no_trigger",
     "reentry_episode_id","reentry_parent_candidate_id",
@@ -276,6 +277,75 @@ def store_receipt_explicitly(directory:Path,receipt:dict[str,Any])->tuple[str,Pa
     created = publish_immutable_bytes(path, data, conflict_message=
         "conflicting event identity; never overwrite historical paper evidence")
     return ("IMMUTABLE_NEW_RECEIPT" if created else "IDEMPOTENT_IDENTICAL"), path
+
+
+# Shared, process-local original index. No persisted second ledger. An exact
+# byte read seeds each entry; identity/size/change metadata is only a reuse hint.
+_JOURNAL_INDEX_STATE = (None, {})
+_JOURNAL_AUDIT_TURN = 0
+
+
+def journal_original_index(directory, *, refresh, checkpoint=lambda: None, audit_history=False, retain_index=True):
+    """Return current original names, bytes and routing identities.
+
+    Callers decide which rows must be read every time. Previously ACKed,
+    inactive research may be reused; rotate exact-byte audits of that history
+    within the existing fold, and reread any unknown or changed file. No
+    metadata-only cache admission, no symlink/reparse traversal.
+    """
+    global _JOURNAL_INDEX_STATE, _JOURNAL_AUDIT_TURN
+    directory = Path(directory)
+    if not directory.is_dir() or directory.is_symlink() or getattr(directory, "is_junction", lambda: False)():
+        raise ValueError("isolated original journal required")
+    root = directory.resolve()
+    indexed_root, indexed = _JOURNAL_INDEX_STATE
+    previous = indexed if retain_index and root == indexed_root else {}
+    result = {}
+    if audit_history:
+        _JOURNAL_AUDIT_TURN = (_JOURNAL_AUDIT_TURN + 1) % 32
+    def fingerprint(st):
+        if not stat.S_ISREG(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:
+            raise ValueError("nonregular original journal receipt")
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink)
+    with os.scandir(root) as items:
+        for item in items:
+            if not item.name.endswith(".json"):
+                continue
+            checkpoint()
+            st = item.stat(follow_symlinks=False)
+            # On Windows DirEntry.stat may omit file identity. Obtain actual
+            # volume/file ID before any reuse; if unavailable reread the bytes.
+            if not st.st_ino:
+                st = os.stat(item.path, follow_symlinks=False)
+            stamp = fingerprint(st)
+            if not 0 < stamp[2] <= 16000:
+                raise ValueError("bounded original journal receipt size")
+            old = previous.get(item.name)
+            audit_due = False
+            if audit_history:
+                try:
+                    audit_due = int(item.name[:2], 16) % 32 == _JOURNAL_AUDIT_TURN
+                except ValueError:
+                    audit_due = True
+            if (old is not None and stamp[1] and old[0] == stamp and not audit_due
+                    and not refresh(item.name, old[2])):
+                result[item.name] = old
+                continue
+            path = Path(item.path)
+            raw = path.read_bytes()
+            if fingerprint(os.stat(path, follow_symlinks=False)) != stamp or len(raw) != stamp[2]:
+                raise ValueError("original journal changed during read")
+            if old is not None and old[1] == raw:
+                raw, identity = old[1], old[2]
+            else:
+                row = json.loads(raw)
+                if not isinstance(row, dict):
+                    raise ValueError("canonical JSON object required")
+                identity = (row.get("series_id"), row.get("candidate_id"), row.get("phase"))
+            result[item.name] = (stamp, raw, identity)
+    if retain_index:
+        _JOURNAL_INDEX_STATE = (root, result)
+    return result
 
 
 def funnel_summary(receipts:list[dict[str,Any]])->dict[str,Any]:

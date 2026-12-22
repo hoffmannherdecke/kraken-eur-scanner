@@ -17,10 +17,10 @@ SERIES="PAPER-V3-20261106T190000Z"
 
 class WaitNativeFreshRuleTests(unittest.TestCase):
     def exercise(self, *, cash=800, current_spread=0.1, current_volume=2.2, matched_spread=None,
-                 stale=False):
+                 stale=False, minute_watch=False):
         now=datetime.fromisoformat(iso(0).replace("Z","+00:00"))
         parent_at=(now-timedelta(minutes=11)).isoformat()
-        parent_decision=(now-timedelta(minutes=10)).isoformat()
+        parent_decision=(now-timedelta(minutes=2 if minute_watch else 10)).isoformat()
         base,quote,context,_,_=fixture(volume=current_volume)
         pair=base["pair"]
         parent=dict(base,candidate_id="WAIT-PARENT-ORIGINAL",entry_origin="SCANNER",
@@ -47,6 +47,10 @@ class WaitNativeFreshRuleTests(unittest.TestCase):
                  {"metric":"closed_5m_volume_ratio_5","op":">=","value":2.0},
                  {"metric":"spread_pct","op":"<=","value":0.2}]})
         ]
+        if minute_watch:
+            rows[-1][-1]["raw_watch_conditions"]=[
+                {"metric":"closed_1m_close_eur","op":">=","value":99.8},
+                {"metric":"spread_pct","op":"<=","value":0.35}]
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
             journal,capture,budget,ack=(root/x for x in ("journal","capture","budget","ack"))
@@ -115,6 +119,13 @@ class WaitNativeFreshRuleTests(unittest.TestCase):
         out,fills,_=self.exercise()
         self.assertTrue(out.get("paper_entry_receipt_verified_local"),out)
         self.assertEqual(len(fills),1)
+
+    def test_new_minute_wait_can_buy_before_next_five_minute_close(self):
+        out,fills,data=self.exercise(minute_watch=True)
+        self.assertEqual(len(fills),1,out)
+        matches=[r for r in data if r["phase"]=="WAIT_RECHECK" and r["result"]=="PASS"]
+        self.assertEqual(len(matches),1)
+        self.assertIn("watch_closed_1m_end_utc",matches[0]["data"])
 
     def test_actual_budget_and_current_market_remain_required(self):
         for opts in (dict(cash=10),dict(current_spread=0.25,matched_spread=0.1),

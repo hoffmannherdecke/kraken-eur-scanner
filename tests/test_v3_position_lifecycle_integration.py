@@ -30,6 +30,82 @@ class LedgerLifecycle(unittest.TestCase):
         self.when = journal.clock("2026-11-29T12:25:54Z")
         self.quotes, self.calls = {}, []
 
+    def test_exact_byte_fold_cache_observes_mutation_ack_and_caller_isolation(self):
+        from unittest.mock import patch
+        import os
+        pos._POSITION_FOLD_MEMO = None
+        self.addCleanup(setattr, pos, "_POSITION_FOLD_MEMO", None)
+        self.fill(A)
+        first = pos.position_inventory(self.j, SERIES, self.ack)
+        expected = pos.position_inventory(self.j, SERIES, self.ack)
+        first["positions"][A[0]]["qty"] = -1
+        first["by"][A[0]][0]["data"]["tampered"] = True
+        with patch.object(pos, "event_id", side_effect=AssertionError("unchanged fold recomputed")):
+            self.assertEqual(pos.position_inventory(self.j, SERIES, self.ack), expected)
+        self.ack_all()
+        acked = pos.position_inventory(self.j, SERIES, self.ack)
+        self.assertFalse(acked["pending_trade_event_ids"])
+        target = next(p for p in self.j.glob("*.json") if json.loads(p.read_bytes())["phase"]=="SCANNER_CAPTURE")
+        original = target.read_bytes(); stamp = target.stat()
+        modified = original.replace(b'"orders":false', b'"orders":true ')
+        self.assertNotEqual(modified, original)
+        self.assertEqual(len(modified), len(original))
+        target.write_bytes(modified)
+        os.utime(target, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        with self.assertRaises(ValueError):
+            pos.position_inventory(self.j, SERIES, self.ack)
+        target.write_bytes(original)
+        self.assertEqual(pos.position_inventory(self.j, SERIES, self.ack), acked)
+        self.fill(B)
+        self.assertIn(B[0], pos.position_inventory(self.j, SERIES, self.ack)["positions"])
+
+    def test_completed_acked_history_skips_content_reads_but_detects_audit_drift(self):
+        from unittest.mock import patch
+        import os
+        pos._POSITION_FOLD_MEMO = None
+        self.addCleanup(setattr, pos, "_POSITION_FOLD_MEMO", None)
+        self.emit(A,"SCANNER_CAPTURE","SEEN","FIRST",{},A[2])
+        for h in (6,24,72):
+            self.emit(A,f"FOLLOWUP_{h}H","CENSORED",f"NOBUY{h}H",{"censor_reason":"TEST_FIXTURE"},self.clock())
+        self.fill(B)
+        self.ack_all()
+        first = pos.position_inventory(self.j,SERIES,self.ack)
+        self.assertNotIn(A[0],first["research_pending"])
+        originals = {p.name:json.loads(p.read_bytes()) for p in self.j.glob("*.json")}
+        history = {name for name,row in originals.items() if row["candidate_id"]==A[0]}
+        active = {name for name,row in originals.items() if row["candidate_id"]==B[0]}
+        # Pick an audit bucket not containing any historical receipt.
+        bucket = next(b for b in range(32) if all(int(n[:2],16)%32!=b for n in history))
+        journal._JOURNAL_AUDIT_TURN = (bucket-1)%32
+        actual = Path.read_bytes; reads=[]
+        def read(path):
+            if path.parent==self.j: reads.append(path.name)
+            return actual(path)
+        with patch.object(Path,"read_bytes",read):
+            self.assertEqual(pos.position_inventory(self.j,SERIES,self.ack),first)
+        self.assertTrue(active.issubset(reads)); self.assertFalse(history.intersection(reads))
+        # Explicit historical archive validation reads every original, without
+        # altering/evicting the live writer's reuse state.
+        memo, index = pos._POSITION_FOLD_MEMO, journal._JOURNAL_INDEX_STATE
+        reads.clear()
+        with patch.object(Path,"read_bytes",read):
+            self.assertEqual(pos.position_inventory(self.j,SERIES,self.ack,checkpoint=lambda:None),first)
+        self.assertTrue(set(originals).issubset(reads))
+        self.assertIs(pos._POSITION_FOLD_MEMO,memo); self.assertIs(journal._JOURNAL_INDEX_STATE,index)
+        target=self.j/next(iter(history)); raw=target.read_bytes(); before=target.stat()
+        modified=raw.replace(b'"orders":false',b'"orders":true ')
+        self.assertNotEqual(raw,modified); target.write_bytes(modified)
+        os.utime(target,ns=(before.st_atime_ns,before.st_mtime_ns))
+        # Simulate unchanged metadata (NTFS creation-time ambiguity). The
+        # rotating exact-byte audit must still discover the drift.
+        st=target.stat(); old=journal._JOURNAL_INDEX_STATE[1][target.name]
+        journal._JOURNAL_INDEX_STATE[1][target.name]=((st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns,st.st_nlink),old[1],old[2])
+        journal._JOURNAL_AUDIT_TURN=(int(target.name[:2],16)%32-1)%32
+        with self.assertRaisesRegex(ValueError,"historical journal receipt changed"):
+            pos.position_inventory(self.j,SERIES,self.ack)
+        target.write_bytes(raw)
+        self.assertEqual(pos.position_inventory(self.j,SERIES,self.ack),first)
+
     def clock(self): return self.when.isoformat()
 
     def emit(self, record, phase, result, key, data, at=None):

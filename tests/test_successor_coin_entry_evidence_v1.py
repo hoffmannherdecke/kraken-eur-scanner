@@ -112,6 +112,102 @@ class SuccessorCoinEntryEvidenceTests(unittest.TestCase):
         self.assertEqual(preflight.original_asset_pairs(candidate,"paper",at(-1)),{})
         self.assertEqual(preflight.original_asset_pairs(candidate,"other",at(12)),{})
 
+    def test_native_reuses_only_unchanged_closed_intervals_and_preserves_clocks(self):
+        from paper_evaluator import successor_coin_entry_evidence_v1 as mod
+        from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import capture_public_1m
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        mod._NATIVE_CLOSED.clear()
+        self.addCleanup(mod._NATIVE_CLOSED.clear)
+        counter = []
+        current = [BASE+10]
+        def clock():
+            return datetime.fromtimestamp(current[0], timezone.utc)
+        def loader(symbol, interval):
+            counter.append((symbol, interval))
+            boundary = current[0] // (interval*60) * (interval*60)
+            rows = bars(interval)
+            for row in rows:
+                row[0] += boundary - BASE
+            return {"error": [], "result": {symbol: rows}}
+        def fetch(pair="ETH/EUR", alias="ETHEUR"):
+            return mod.fetch_public_entry_evidence(alias, pair, clock=clock, loader=loader, native_reuse=True)
+        first = fetch()
+        current[0] = BASE+25
+        same = fetch()
+        self.assertEqual(len(counter), 3)
+        self.assertEqual(same["known_at_utc"], first["known_at_utc"])
+        self.assertEqual(same["frames"], first["frames"])
+        obs, received, raw = mod.native_closed_1m_original("ETH/EUR", "ETHEUR", clock())
+        with TemporaryDirectory() as tmp:
+            times = iter((obs, received))
+            snapshot = capture_public_1m(pair="ETH/EUR", altname="ETHEUR", outdir=Path(tmp),
+                                        loader=lambda _:raw, clock=lambda:next(times))
+            self.assertEqual(snapshot["observed_at_utc"], obs.isoformat())
+            self.assertEqual(snapshot["captured_at_utc"], received.isoformat())
+        current[0] = BASE+65
+        next_minute = fetch()
+        self.assertEqual(counter[-1], ("ETHEUR", 1))
+        self.assertEqual(len(counter), 4)
+        self.assertEqual(next_minute["original_interval_observations"]["5"], first["original_interval_observations"]["5"])
+        current[0] = BASE+305
+        fetch()
+        self.assertEqual(counter[-2:], [("ETHEUR", 1), ("ETHEUR", 5)])
+        current[0] = BASE+905
+        fetch()
+        self.assertEqual(counter[-3:], [("ETHEUR", 1), ("ETHEUR", 5), ("ETHEUR", 15)])
+        fetch("BTC/EUR", "XBTEUR")
+        self.assertEqual(counter[-3:], [("XBTEUR", 1), ("XBTEUR", 5), ("XBTEUR", 15)])
+
+    def test_native_close_crossed_in_flight_only_refreshes_changed_interval(self):
+        from paper_evaluator import successor_coin_entry_evidence_v1 as mod
+        mod._NATIVE_CLOSED.clear()
+        self.addCleanup(mod._NATIVE_CLOSED.clear)
+        current = [BASE+59]
+        reads = []
+        def now(): return datetime.fromtimestamp(current[0], timezone.utc)
+        def loader(symbol, interval):
+            reads.append(interval)
+            boundary = current[0] // (interval*60) * (interval*60)
+            rows = bars(interval)
+            for row in rows: row[0] += boundary - BASE
+            if len(reads)==2: current[0] += 3  # delayed 5m reply crosses 1m close only
+            return {"error":[], "result":{symbol:rows}}
+        result = mod.fetch_public_entry_evidence("ETHEUR", "ETH/EUR", clock=now, loader=loader, native_reuse=True)
+        self.assertEqual(reads,[1,5,15,1])
+        self.assertEqual(result["status"],"COMPLETE")
+        self.assertEqual(result["frames"]["1"]["last_closed_bar_end_utc"],mod._iso(datetime.fromtimestamp(BASE+60,timezone.utc)))
+        self.assertEqual(result["original_interval_observations"]["5"]["observed_at_utc"],mod._iso(datetime.fromtimestamp(BASE+59,timezone.utc)))
+        # A failed newer 1m fetch cannot recycle the old closed candle.
+        current[0] = BASE+125
+        def fail(symbol, interval):
+            self.assertEqual(interval,1)
+            raise TimeoutError("fixture")
+        partial = mod.fetch_public_entry_evidence("ETHEUR","ETH/EUR",clock=now,loader=fail,native_reuse=True)
+        self.assertEqual(partial["status"],"PARTIAL_OR_MISSING")
+        self.assertEqual(partial["frames"]["1"]["status"],"MISSING")
+        self.assertIsNone(mod.native_closed_1m_original("ETH/EUR","ETHEUR",now()))
+
+    def test_native_metadata_cache_uses_original_time_and_fresh_ask(self):
+        from unittest.mock import patch
+        from paper_evaluator import v3_p3_ab_five_bounded_research as mod
+        mod._NATIVE_ASSET_PAIRS.clear()
+        self.addCleanup(mod._NATIVE_ASSET_PAIRS.clear)
+        current = [datetime.fromtimestamp(BASE, timezone.utc)]
+        row = {"status":"online", "wsname":"ETH/EUR", "quote":"ZEUR", "ordermin":"1", "costmin":"1"}
+        payload = {"error":[], "result":{"ETHEUR":row}}
+        with patch.object(mod, "now_utc", side_effect=lambda:current[0]), patch.object(mod.evaluate, "http_json", return_value=payload) as get:
+            one = mod.verified_spot_metadata("ETHEUR", "ETH/EUR", {"ask":10}, native_reuse=True)
+            current[0] = datetime.fromtimestamp(BASE+30, timezone.utc)
+            two = mod.verified_spot_metadata("ETHEUR", "ETH/EUR", {"ask":20}, native_reuse=True)
+            self.assertEqual(one, two)
+            self.assertEqual(get.call_count, 1)
+            with self.assertRaises(ValueError):
+                mod.verified_spot_metadata("ETHEUR", "ETH/EUR", {"ask":60}, native_reuse=True)
+            current[0] = datetime.fromtimestamp(BASE+61, timezone.utc)
+            mod.verified_spot_metadata("ETHEUR", "ETH/EUR", {"ask":20}, native_reuse=True)
+            self.assertEqual(get.call_count, 2)
+
     def test_native_preflight_incomplete_or_malformed_never_reused(self):
         candidate={"candidate_id":"original", "pair":"ETH/EUR", "altname":"ETHEUR"}
         at=datetime.fromtimestamp(BASE+12,timezone.utc).isoformat()

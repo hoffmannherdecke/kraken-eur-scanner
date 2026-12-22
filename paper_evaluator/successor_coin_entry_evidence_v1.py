@@ -7,6 +7,7 @@ A live observation may be used only *after* known_at_utc; never backdate a fetch
 from __future__ import annotations
 
 import json
+import copy
 import math
 import urllib.parse
 import urllib.request
@@ -16,6 +17,22 @@ from typing import Any, Callable
 INTERVALS = (1, 5, 15)
 MAX_ROWS = 32
 USER_AGENT = "kraken-paper-successor-context/1.0 (public-readonly)"
+
+# Only the native V3 owner opts in. Expire each closed interval at its actual
+# next close; this is neither a quote cache nor a new history repository.
+_NATIVE_CLOSED = {}
+
+
+def _closed_bucket(at, interval):
+    return int(at.timestamp()) // (interval * 60)
+
+
+def native_closed_1m_original(pair, altname, at):
+    item = _NATIVE_CLOSED.get((pair, altname, 1))
+    if item and item[0] <= item[1] <= at and _closed_bucket(item[0], 1) == _closed_bucket(at, 1):
+        return item[0], item[1], copy.deepcopy(item[2])
+    return None
+
 
 
 def _utc(value: str) -> datetime:
@@ -146,6 +163,10 @@ def build_entry_evidence(
             frames[str(interval)] = _frame(rows, interval, observed)
         except (ValueError, TypeError, OverflowError, KeyError) as exc:
             frames[str(interval)] = {"status": "INVALID", "reason": type(exc).__name__, "interval_min": interval}
+    return _assemble_entry_evidence(pair, rows_by_interval, frames, observed, known)
+
+
+def _assemble_entry_evidence(pair, rows_by_interval, frames, observed, known):
     statuses = [f["status"] for f in frames.values()]
     # Reuse the SAME original Kraken 15m response already acquired for P0.
     # Bounded source-known OHLC history is NOT proof these bars were observed
@@ -245,9 +266,78 @@ class NativeScannerPreflight(dict):
             return None
 
 
+def _native_entry_evidence(altname, pair, clock, loader, start):
+    """Use actual per-interval observation clocks and refresh only a crossed close."""
+    for key, item in list(_NATIVE_CLOSED.items()):
+        if item[1] > start or _closed_bucket(item[0], key[2]) != _closed_bucket(start, key[2]):
+            del _NATIVE_CLOSED[key]
+    observations = {}
+    def acquire(interval):
+        key = (pair, altname, interval)
+        observed = clock()
+        item = _NATIVE_CLOSED.get(key)
+        if item and item[0] <= item[1] <= observed and _closed_bucket(item[0], interval) == _closed_bucket(observed, interval):
+            return item
+        _NATIVE_CLOSED.pop(key, None)
+        try:
+            reply = loader(altname, interval)
+            received = clock()
+            if received < observed or not isinstance(reply, dict) or reply.get("error") or not isinstance(reply.get("result"), dict):
+                raise ValueError("Kraken OHLC source error")
+            matching = [(k, v) for k, v in reply["result"].items() if k != "last"]
+            if len(matching) != 1 or not isinstance(matching[0][1], list):
+                raise ValueError("ambiguous Kraken OHLC response")
+            frame = _frame(matching[0][1], interval, observed)
+            # Keep source rows only for their existing evidence windows; no
+            # synthetic candle, altered source clock or new data store.
+            keep = 62 if interval == 1 else MAX_ROWS + 1
+            compact = {"error": [], "result": {matching[0][0]: sorted(matching[0][1], key=lambda row: int(row[0]))[-keep:]}}
+            item = (observed, received, compact, frame)
+            if (frame.get("status") == "VALID"
+                    and _utc(frame["last_closed_bar_end_utc"]).timestamp() == _closed_bucket(observed, interval) * interval * 60
+                    and _closed_bucket(observed, interval) == _closed_bucket(received, interval)):
+                _NATIVE_CLOSED[key] = item
+            return item
+        except (ValueError, KeyError, TypeError, OSError, TimeoutError, OverflowError):
+            return None
+    for interval in INTERVALS:
+        observations[interval] = acquire(interval)
+    # A slow response may cross a close, including while another interval is
+    # read. Refresh only those actually crossed, longest interval first. No
+    # retry loop or sleep. Failed/gapped data is not filled from older cache.
+    for interval in reversed(INTERVALS):
+        item = observations[interval]
+        if item and _closed_bucket(item[0], interval) != _closed_bucket(clock(), interval):
+            observations[interval] = acquire(interval)
+    end = clock()
+    observed = observations[1][0] if observations[1] else min(
+        (item[0] for item in observations.values() if item is not None), default=start)
+    frames, snapshots, source_times = {}, {}, {}
+    for interval, item in observations.items():
+        if item is not None:
+            at, known, raw, frame = item
+            source_times[str(interval)] = {"observed_at_utc": _iso(at), "known_at_utc": _iso(known)}
+            # If the second observation still crossed a close, report partial
+            # rather than inventing a newly closed candle or looping forever.
+            if (_closed_bucket(at, interval) == _closed_bucket(end, interval)
+                    and (not frame.get("last_closed_bar_end_utc") or _utc(frame["last_closed_bar_end_utc"]) <= observed)):
+                frames[str(interval)] = copy.deepcopy(frame)
+                snapshots[interval] = next(iter(raw["result"].values()))
+                continue
+        frames[str(interval)] = {"status": "MISSING", "reason": "SOURCE_UNAVAILABLE_OR_CLOSE_CHANGED", "interval_min": interval}
+        snapshots[interval] = None
+    known = max((item[1] for item in observations.values() if item is not None), default=end)
+    if not isinstance(pair, str) or not pair.endswith("/EUR") or len(pair) > 24 or not observed <= known <= end:
+        raise ValueError("canonical native market observation required")
+    result = _assemble_entry_evidence(pair, snapshots, frames, observed, known)
+    result["original_interval_observations"] = source_times
+    return result
+
+
 def fetch_public_entry_evidence(altname: str, pair: str, *,
                                 clock: Callable[[], datetime] | None = None,
-                                loader: Callable[[str, int], dict] | None = None) -> dict[str, Any]:
+                                loader: Callable[[str, int], dict] | None = None,
+                                native_reuse: bool = False) -> dict[str, Any]:
     """Manual research invocation only. Three bounded public reads, no persistence."""
     clock = clock or (lambda: datetime.now(timezone.utc))
     if not altname or len(altname) > 40 or not altname.isalnum():
@@ -262,6 +352,8 @@ def fetch_public_entry_evidence(altname: str, pair: str, *,
         with urllib.request.urlopen(request, timeout=9) as response:
             return json.loads(response.read(1_000_000).decode("utf-8"))
     loader = loader or live_loader
+    if native_reuse:
+        return _native_entry_evidence(altname, pair, clock, loader, start)
     snapshots: dict[int, list[Any] | None] = {}
     for interval in INTERVALS:
         try:
