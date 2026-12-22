@@ -120,7 +120,7 @@ def _frame(rows: list[Any], interval: int, as_of: datetime) -> dict[str, Any]:
         # These are observed features, not new profitable-entry thresholds.
         out["closed_short_returns_pct"] = {
             str(minutes): round(100 * (last["close"] / candles[-minutes-1]["close"] - 1), 8)
-            for minutes in (1, 2, 5, 15) if _contiguous(candles, 1, minutes+1)
+            for minutes in (1, 2, 5) if _contiguous(candles, 1, minutes+1)
         }
     if interval == 15:
         # Compact causal summaries, not extra persistent raw history.
