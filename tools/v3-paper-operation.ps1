@@ -290,7 +290,7 @@ if($Mode -ceq 'Resume'){
    if($installed -or [string]$head.sha -cne $repairCommit){
     $next=Get-V3EntryReviewedCheckout ([string]$head.sha) ([string]$head.tree)
     $modeToResume=if($RecoveryIntent){$RecoveryIntent}else{'Resume'}
-    & $next -Mode $modeToResume -CaFile $CaFile
+    & $next -Mode $modeToResume -CaFile $CaFile -FixedEntry
     return
    }
   }else{
