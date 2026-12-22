@@ -185,7 +185,8 @@ _DYNAMIC = 'regime=="FALLING" and vals[-1][3]<prior_support and (q["bid"]+q["ask
 
 def isolated_time_variant(native, predicate):
     source = textwrap.dedent(inspect.getsource(native.strategic_protection))
-    matches = [base for base in (_TIMED_BID, _TIMED_MID, _DYNAMIC)
+    adaptive = _DYNAMIC + " and not broader_intact"
+    matches = [base for base in (_TIMED_BID, _TIMED_MID, _DYNAMIC, adaptive)
                if source.count("if " + base + ":") == 1]
     if len(matches) != 1:
         raise ValueError("Pinned native structure-exit condition is missing or ambiguous")
@@ -196,7 +197,10 @@ def isolated_time_variant(native, predicate):
     namespace = vars(native).copy()
     exec(compile(source.replace("if " + matches[0] + ":", "if " + predicate + ":"),
                  "<isolated structure-exit trial>", "exec"), namespace)
-    return namespace["strategic_protection"]
+    variant = namespace["strategic_protection"]
+    if matches[0] == adaptive:
+        return lambda *args,**kwargs: variant(*args,**kwargs,_historical_921_control=True)
+    return variant
 
 
 def conditional_windows(native, fill, index, stop_at, spread_pct, time_variants, profiles):

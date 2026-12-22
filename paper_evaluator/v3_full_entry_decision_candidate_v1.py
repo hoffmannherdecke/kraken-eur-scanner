@@ -441,6 +441,7 @@ def validate_free_rule_based_entry(
     decision_at_utc: str,
     slippage_pct_each_side: float = 0.08,
     source_assisted_entry: dict[str, Any] | None = None,
+    economic_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """V3 offline no-LLM primary assessment through existing P4 guards.
 
@@ -460,6 +461,8 @@ def validate_free_rule_based_entry(
             "costmin": pair_metadata.get("costmin"),
         },
     }
+    if isinstance(economic_context,dict):
+        context.update({k:economic_context[k] for k in ("global_market_crosscheck","economic_history","research_context") if k in economic_context})
     if isinstance(source_assisted_entry, dict):
         context["source_assisted_entry"] = source_assisted_entry
     rules_candidate = dict(candidate, action="REVIEW_ONLY_NOT_ORDER")
@@ -480,6 +483,7 @@ def validate_free_rule_based_entry(
         pair_metadata, full, decision_at_utc=decision_at_utc,
         slippage_pct_each_side=slippage_pct_each_side)
     # Explicitly not the model or release decision, even for P4 BUY.
+    result["economic_evidence"] = rules.get("economic_evidence",{})
     result["rule_based_primary"] = True
     result["model_http_requests"] = 0
     return result

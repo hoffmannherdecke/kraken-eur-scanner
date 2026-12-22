@@ -666,6 +666,28 @@ class LedgerLifecycle(unittest.TestCase):
             _,index,_=hook["_verified_archive_index"](archive,json.loads(before))
         self.assertEqual(index["capture_dir/"+digest+".json"][0],digest)
 
+    def test_full_archive_replay_reads_verified_quote_and_candles_without_touching_originals(self):
+        import runpy
+        from collections import defaultdict
+        here=Path(__file__).resolve().parents[1]/"tools/r7_strategy"
+        aftercare=runpy.run_path(str(here/"R7-Paper-Nachbetrachtung.py"))
+        replay=runpy.run_path(str(here/"R7-Paper-Wirtschaftsreplay.py"))
+        self.fill(A); self.ack_all()
+        self.witnessed_fixture(A,[A[4]*k for k in (1.01,1.02,1.03,1.04)])
+        pos.quote_capture_observer(self.c)({"kind":"R7_ACCEPTED_SWEEP_QUOTE_V1",
+            "series_id":SERIES,"candidate_id":A[0],"pair":A[1],"at_utc":self.clock(),
+            "observed_at_utc":self.clock(),"bid":A[4],"ask":A[4]*1.001})
+        archive=self.j.parent/"full-archive";archive.mkdir()
+        aftercare["archive_original_inventory"](self.j,self.ack,self.c,archive)
+        before={x.name:hashlib.sha256(x.read_bytes()).hexdigest() for x in archive.iterdir()}
+        grouped,bars,tapes,acked=defaultdict(list),defaultdict(dict),{},set()
+        report,conflicts=replay["augment_original_archives"](pos,[archive,archive],grouped,bars,acked,tapes,series_id=SERIES)
+        self.assertIn(A[0],grouped)
+        self.assertEqual(len(tapes[A[0]]),1)
+        self.assertEqual(len(bars[A[1]]),4)
+        self.assertFalse(any(conflicts.values()))
+        self.assertEqual(before,{x.name:hashlib.sha256(x.read_bytes()).hexdigest() for x in archive.iterdir()})
+
     def test_unknown_quote_failure_isolated_from_other_hard_stop(self):
         class UnknownFixture(Exception):
             pass
@@ -890,6 +912,38 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertEqual(self.sweep(exit_policies=p)["open_positions_after"],0)
         e=next(r for r in pos.position_inventory(self.j,SERIES,self.ack)["by"][A[0]] if r["phase"]=="PAPER_EXIT")
         self.assertEqual(e["data"]["paper_exit_reason"],"MOMENTUM_STRUCTURE_TIME_EXIT")
+
+    def test_adaptive_holding_distinguishes_pullback_from_actual_trend_break(self):
+        self.fill(A); self.ack_all()
+        p=pos.position_inventory(self.j,SERIES,self.ack)["positions"][A[0]]
+        at=self.when.replace(second=0,microsecond=0)
+        q={"bid":A[4]*1.018,"ask":A[4]*1.019,"spread_pct":.1,
+           "observed_at":at,"received_at":at}
+        policy=self.exit_policy(A)
+        # 60-minute witnessed upward structure with a sharp final local
+        # retracement but above earlier support. Same quote and policy for
+        # exact historical comparison with PR921.
+        def path(closes):
+            return {"kind":"KRAKEN_CLOSED_1M_PATH_CAPTURE_V1","source":"KRAKEN_SPOT_EUR_PUBLIC",
+                "pair":A[1],"no_future_backfill":True,"historical_late_backfill_excluded":True,
+                "source_snapshots_with_conflicts":False,"max_original_snapshot_lag_minutes":15,
+                "captured_at_utc":at.isoformat(),"closed_bars":[
+                    {"start_at_utc":(at-timedelta(minutes=len(closes)-i)).isoformat(),
+                     "open":x,"close":x,"high":x*1.001,"low":x*.999} for i,x in enumerate(closes)]}
+        closes=[A[4]*(1+i*.0006) for i in range(58)]+[A[4]*1.035,A[4]*1.033,A[4]*1.030,A[4]*1.018]
+        assembled=path(closes)
+        old=pos.strategic_protection(p,q,at.isoformat(),policy,assembled,_historical_921_control=True)
+        new=pos.strategic_protection(p,q,at.isoformat(),policy,assembled)
+        self.assertEqual(old["status"],"EXIT")
+        self.assertNotEqual(new["status"],"EXIT")
+        self.assertTrue(new["evidence"]["broader_trend_intact"])
+        # The exact same current quote in a sustained weakening structure
+        # cannot be held merely because it was once bought.
+        falling=[A[4]*(1.065-i*.0005) for i in range(58)]+[A[4]*1.035,A[4]*1.033,A[4]*1.030,A[4]*1.018]
+        broken=pos.strategic_protection(p,q,at.isoformat(),policy,path(falling))
+        self.assertEqual(broken["status"],"EXIT")
+        hard={**q,"bid":p["stop"]*.99,"ask":p["stop"]}
+        self.assertEqual(pos._trade_receipt(p,hard,at.isoformat())["data"]["paper_exit_reason"],"STOP")
 
     def test_old_position_with_intact_rising_trend_stays_open(self):
         self.fill(A,final=True); self.ack_all(); p={A[0]:self.exit_policy(A)}

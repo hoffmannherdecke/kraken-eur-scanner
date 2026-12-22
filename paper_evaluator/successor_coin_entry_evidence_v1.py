@@ -16,6 +16,8 @@ from typing import Any, Callable
 
 INTERVALS = (1, 5, 15)
 MAX_ROWS = 32
+# Same 15m response, no extra Kraken request. 97 closes cover an observed 24h return.
+MAX_TREND_15M_ROWS = 97
 USER_AGENT = "kraken-paper-successor-context/1.0 (public-readonly)"
 
 # Only the native V3 owner opts in. Expire each closed interval at its actual
@@ -73,7 +75,7 @@ def _normalize(rows: list[Any], interval: int, as_of: datetime) -> list[dict[str
     result.sort(key=lambda a: a["start_utc"])
     if any(result[i]["start_utc"] == result[i - 1]["start_utc"] for i in range(1, len(result))):
         raise ValueError("duplicate Kraken candle")
-    return result[-MAX_ROWS:]
+    return result[-(MAX_TREND_15M_ROWS if interval == 15 else MAX_ROWS):]
 
 
 def _contiguous(rows: list[dict], interval: int, count: int) -> bool:
@@ -118,9 +120,12 @@ def _frame(rows: list[Any], interval: int, as_of: datetime) -> dict[str, Any]:
         # These are observed features, not new profitable-entry thresholds.
         out["closed_short_returns_pct"] = {
             str(minutes): round(100 * (last["close"] / candles[-minutes-1]["close"] - 1), 8)
-            for minutes in (1, 2, 5) if _contiguous(candles, 1, minutes+1)
+            for minutes in (1, 2, 5, 15) if _contiguous(candles, 1, minutes+1)
         }
     if interval == 15:
+        # Compact causal summaries, not extra persistent raw history.
+        from paper_evaluator.rule_based_paper_decision_v1 import horizon_observations
+        out["economic_horizons"] = horizon_observations(candles, interval=15)
         if _contiguous(candles, 15, 15):
             tail = candles[-15:]
             tr = [max(r["high"] - r["low"], abs(r["high"] - tail[i - 1]["close"]),
@@ -228,14 +233,15 @@ class NativeScannerPreflight(dict):
     def optional_context(self, candidate, series_id, now):
         if not self._matches(candidate, series_id):
             return {}
+        result=dict(self._optional_context)
         try:
-            # Existing local feed's own snapshot-age contract, not a BUY gate.
-            row = self._optional_context["global_market_crosscheck"]
-            if 0 <= (_utc(now)-_utc(row["observed_at_utc"])).total_seconds() <= 15:
-                return self._optional_context
+            row=result["global_market_crosscheck"]
+            if not 0 <= (_utc(now)-_utc(row["observed_at_utc"])).total_seconds() <= 15:
+                result.pop("global_market_crosscheck",None)
         except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
-            pass
-        return {}
+            result.pop("global_market_crosscheck",None)
+        # Independent reaction provenance is checked at the actual P4 clock.
+        return result
 
     def closed_evidence(self, candidate, series_id, now):
         """Reuse only while every closed interval remains the same."""
@@ -290,7 +296,7 @@ def _native_entry_evidence(altname, pair, clock, loader, start):
             frame = _frame(matching[0][1], interval, observed)
             # Keep source rows only for their existing evidence windows; no
             # synthetic candle, altered source clock or new data store.
-            keep = 62 if interval == 1 else MAX_ROWS + 1
+            keep = 62 if interval == 1 else MAX_TREND_15M_ROWS + 1 if interval == 15 else MAX_ROWS + 1
             compact = {"error": [], "result": {matching[0][0]: sorted(matching[0][1], key=lambda row: int(row[0]))[-keep:]}}
             item = (observed, received, compact, frame)
             if (frame.get("status") == "VALID"

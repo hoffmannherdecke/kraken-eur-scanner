@@ -105,6 +105,12 @@ class FreeRuleNativeTests(unittest.TestCase):
                 journal=root/"journal"; capture=root/"capture"; budget=root/"budget"
                 journal.mkdir(); capture.mkdir(); budget.mkdir()
                 c,e,q,m=fixture()
+                # This source-assisted integration witness needs an observed
+                # economic range, not the old volatility-only target. Explicit
+                # synthetic scenario; the narrow-range rejection is tested
+                # separately through actual rule entry.
+                e["frames"]["15"]["economic_horizons"]["240"].update(
+                    return_pct=4.0,efficiency=.8,range_pct=6.5)
                 candidate=dict(c,kind="CANONICAL_CANDIDATE_HANDOFF_V1",entry_origin="SCANNER",
                                action="REVIEW_ONLY_NOT_ORDER",altname="XBTEUR")
                 preflight=NativeScannerPreflight({

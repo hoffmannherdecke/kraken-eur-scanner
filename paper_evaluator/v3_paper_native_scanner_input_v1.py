@@ -267,8 +267,9 @@ def existing_source_hints(*,source,clock,read_json,cache):
                 net=row.get("approximate_net_exposure_change_quote",row.get("confirmed_net_buy_usd"))
                 count=row.get("independent_wallet_count")
                 if (scope!="coin" or owner!="EXISTING_H10_HYPERLIQUID_PROSPECTIVE_CAPTURE"
-                        or row.get("consensus_direction") not in ("LONG","NET_BUY")
-                        or type(count) is not int or count<3 or not finite(net) or net<=0
+                        or row.get("consensus_direction") not in ("LONG","NET_BUY","SHORT","NET_SELL")
+                        or type(count) is not int or count<3 or not finite(net)
+                        or (net<=0 if row.get("consensus_direction") in ("LONG","NET_BUY") else net>=0)
                         or not 0<=(now-utc(row["source_fill_seen_at_utc"])).total_seconds()<=1800):
                     continue
                 event_at=observed
@@ -359,11 +360,14 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
             if (now-when).total_seconds()>1800: used.pop(ident)
         eligible_hints={}
         short_market_up=set()
+        short_market_down=set()
         for seconds,_ in EARLY_WINDOWS:
             k=f"ret{seconds//60}m"
             vv=[x[0][k] for x in moves.values() if k in x[0]]
             if len(vv)>=3 and sum(x>0 for x in vv)>len(vv)/2 and any(b.get(k,0)>0 for b in (btc,eth)):
                 short_market_up.add(k)
+            if len(vv)>=3 and sum(x<0 for x in vv)>len(vv)/2 and any(b.get(k,0)<0 for b in (btc,eth)):
+                short_market_down.add(k)
         probe=None
         # All actual matching reactions may support a current P4, regardless
         # of whether the event has already been used for one discovery.
@@ -377,11 +381,9 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
                          for k in [f"ret{seconds//60}m"] if k in returns)
             # Exploratory source-assisted recognition at half the standalone
             # detection threshold, not a change to any P4 buy requirement.
-            if strength < .5:
-                continue
             relative=[value-benchmark[k] for k,value in returns.items() for benchmark in (btc,eth) if k in benchmark]
             rank=strength+(statistics.mean(relative) if relative else 0)*.5
-            if strength < 1 and pair not in active and (probe is None or (rank,pair)>probe):
+            if .5 <= strength < 1 and pair not in active and (probe is None or (rank,pair)>probe):
                 probe=(rank,pair)
             matching=[]
             for hint in hints:
@@ -391,16 +393,19 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
                 if hint["scope"]=="market":
                     # Confirm actual concurrent broad upward response, not an
                     # assumed bullish interpretation of a headline or odds.
-                    if not any(k in short_market_up and v>0 for k,v in returns.items()):
+                    if not any((k in short_market_up and v>0) or (k in short_market_down and v<0)
+                               for k,v in returns.items()):
                         continue
                 matching.append({**hint,"pairs":[pair] if hint["scope"]!="market" else []})
-                if hint["hint_id"] not in used and strength < 1 and pair not in active:
+                if hint["hint_id"] not in used and .5 <= strength < 1 and pair not in active and any(
+                        v>0 and (hint["scope"]!="market" or k in short_market_up) for k,v in returns.items()):
                     current=eligible_hints.get(hint["hint_id"])
                     if current is None or (rank,pair)>current[:2]:
                         eligible_hints[hint["hint_id"]]=(rank,pair,hint)
             if matching:
                 entry_contexts[pair]={"pair":pair,"reaction_at_utc":received.isoformat(),
                     "short_returns_pct":returns,"market_up_windows":sorted(short_market_up),
+                    "market_down_windows":sorted(short_market_down),
                     "hints":matching}
         cache["h10_probe_pair"]=probe[1] if probe else None
         by_pair={}
@@ -443,6 +448,38 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
         return pending
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return {}
+
+
+def economic_pair_context(*,source,pair,clock,read_json,cache,universe_size):
+    """Existing native read-only sources for both P4 and open positions.
+
+    The same process cache and snapshot clocks are used. A missing optional
+    source returns no signal; the protected decision never waits on HTTP.
+    """
+    # Same native generation/deduplicated short history; if no candidate can
+    # be admitted, open positions still see new actual market reactions.
+    early_market_events(source=source,clock=clock,read_json=read_json,cache=cache,universe_size=universe_size)
+    if not universe_size:
+        universe_size=cache.get("pair_count",0)
+    context=local_market_context(path=source.parent/"kraken-eur-ticker-latest.json",
+                                 candidate={"pair":pair},clock=clock,cache=cache,
+                                 universe_size=universe_size)
+    # A cached reaction stays eligible only under the decision-time source
+    # clock checks, independently of whether it originated a scanner signal.
+    reaction=cache.get("source_entry_contexts",{}).get(pair)
+    if reaction:
+        context["source_assisted_entry"]=reaction
+    # Reuse the native verified-source file and cache; no new endpoint.
+    hints=existing_source_hints(source=source,clock=clock,read_json=read_json,cache=cache)
+    context["source_event_hints"]=[h for h in hints if h["scope"]=="market" or pair in h["pairs"]]
+    # The existing bridge validates scope, source clock and payload for all
+    # locally available research snapshots. No new query or source owner.
+    from paper_evaluator.v3_paper_context_bridge_v1 import fuse_existing_sources
+    raw={**cache.get("source_hint_rows",{}),**context}
+    if isinstance(cache.get("h10_hint"),dict):
+        raw["smart_money_h10"]=cache["h10_hint"]
+    context["research_context"]=fuse_existing_sources(raw,decision_at_utc=clock().isoformat(),pair=pair)
+    return context
 
 
 def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: datetime,
@@ -694,8 +731,8 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
             if (len(reviews) == 1 and reviews[0]["eligible_for_full_model_review"]
                     and preflight["selected_candidates"] == [candidate]):
                 checkpoint(before_work)
-                context = local_market_context(path=source.parent / "kraken-eur-ticker-latest.json",
-                    candidate=candidate, clock=clock, cache=scan_progress.setdefault("market_context_cache", {}),
+                context = economic_pair_context(source=source,pair=pair,clock=clock,read_json=read_json,
+                    cache=scan_progress.setdefault("market_context_cache",{}),
                     universe_size=len(asset_pairs_cache["universe"]))
                 # Same already-qualified in-memory source snapshot, no new
                 # endpoint or source read. The free P4 rechecks time and scope.

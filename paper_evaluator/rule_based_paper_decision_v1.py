@@ -38,6 +38,219 @@ def _number(value):
     return n
 
 
+def horizon_observations(bars, *, interval):
+    """Summarize only contiguous closed, already witnessed input.
+
+    Directional efficiency is observed displacement / travelled distance.
+    Excursion and support are descriptive opportunity/risk bounds, not
+    probabilities, expected returns or a promise to reach prior highs.
+    """
+    if interval not in (1, 15):
+        return {}
+    result = {}
+    for minutes in (15, 30, 60, 240, 1440, 4320):
+        if minutes % interval:
+            continue
+        count = minutes // interval + 1
+        tail = bars[-count:]
+        if len(tail) != count:
+            continue
+        try:
+            times = [(_utc(b["start_at_utc"]).timestamp() if "start_at_utc" in b
+                      else _number(b["start_utc"])) for b in tail]
+            if any(b-a != interval*60 for a,b in zip(times,times[1:])):
+                continue
+            closes = [_number(b["close"]) for b in tail]
+            highs = [_number(b["high"]) for b in tail[1:]]
+            lows = [_number(b["low"]) for b in tail[1:]]
+            if min(closes+highs+lows) <= 0:
+                continue
+            change = 100*(closes[-1]/closes[0]-1)
+            travelled = math.fsum(abs(b-a) for a,b in zip(closes,closes[1:]))
+            direction = ((closes[-1]-closes[0])/travelled if travelled else 0.0)
+            result[str(minutes)] = {
+                "return_pct":round(change,8),
+                "efficiency":round(direction,8),
+                "range_pct":round(100*(max(highs)-min(lows))/closes[-1],8),
+                "support_eur":min(lows[:-1] or lows),
+                "resistance_eur":max(highs[:-1] or highs),
+            }
+        except (ValueError, KeyError, TypeError, OverflowError, ZeroDivisionError):
+            continue
+    return result
+
+
+def economic_trend(horizons, *, friction_pct):
+    """One smooth strength/quality scale for entry and continued holding.
+
+    Dampen tiny movements relative to round-trip costs; do not make all
+    windows independent votes. Missing horizons do not receive a zero vote.
+    """
+    weighted = []
+    observed = {}
+    for key in ("15","30","60","240","1440","4320"):
+        try:
+            row = horizons[key]
+            move, eff, span = (_number(row[k]) for k in ("return_pct","efficiency","range_pct"))
+            if not -1 <= eff <= 1 or span < 0:
+                continue
+            scale = max(friction_pct, span, 1e-8)
+            # Efficiency multiplies observed directional displacement (not
+            # volatility alone); larger horizons gain weight logarithmically.
+            strength = max(-1.0,min(1.0,move/scale))*abs(eff)
+            weight = math.log1p(int(key)/15)
+            weighted.append((strength,weight))
+            observed[key] = strength
+        except (ValueError, KeyError, TypeError, OverflowError):
+            continue
+    return (math.fsum(x*w for x,w in weighted)/math.fsum(w for _,w in weighted)
+            if weighted else 0.0), observed
+
+
+def economic_market_context(context, pair, now):
+    """Fresh, scoped Kraken benchmark and breadth, with coverage-aware weight.
+
+    Use native source facts, not an arbitrary score supplied by a caller.
+    Declining market conditions qualify the opportunity but do not hard-veto it.
+    """
+    row = context.get("global_market_crosscheck")
+    if not isinstance(row,dict) or row.get("pair") != pair or row.get("source_verified") is not True:
+        return 0.0
+    try:
+        observed,known = (_utc(row[k]) for k in ("observed_at_utc","known_at_utc"))
+        if not observed <= known <= now or not 0 <= (now-observed).total_seconds() <= 15:
+            return 0.0
+        rel=row.get("candidate_relative_strength",{})
+        breadth=row.get("market_breadth",{})
+        own=_number(rel["rolling_24h_pct"])
+        b=_number(breadth["positive_pct"])
+        count,universe=(_number(breadth[k]) for k in ("fresh_pairs","universe_pairs"))
+        if not 0<count<=universe or not 0<=b<=100:
+            return 0.0
+        relative=[]
+        for k in ("vs_btc_pct_points","vs_eth_pct_points"):
+            try: relative.append(math.tanh(_number(rel[k])/max(2,abs(own))))
+            except (KeyError,ValueError,TypeError): pass
+        result=(math.tanh(own/5)+(sum(relative)/len(relative) if relative else 0)
+                +(2*b/100-1)*count/universe)/3
+        return max(-1.0,min(1.0,result))
+    except (ValueError,KeyError,TypeError,OverflowError,ZeroDivisionError):
+        return 0.0
+
+
+def economic_history_penalty(context, pair):
+    """Only acknowledged, independent day-cohort evidence from the owner fold.
+
+    A continuous, capped penalty is not a coin blacklist, and profitable
+    new market information can outweigh it. No self-tuning of parameters.
+    """
+    try:
+        row=context["economic_history"]
+        if row["pair"]!=pair:
+            return 0.0
+        days=row["day_returns_pct"]
+        if not isinstance(days,list) or len(days)<3:
+            return 0.0
+        values=[_number(x) for x in days]
+        mean=math.fsum(values)/len(values)
+        sem=math.sqrt(math.fsum((x-mean)**2 for x in values)/(len(values)-1)/len(values))
+        # One-sided conservative uncertainty margin, capped and shrunk.
+        # This is explicitly a hypothesis, not a significance claim.
+        return min(1.0,max(0.0,-mean-2*sem)/3)*len(values)/(len(values)+5)
+    except (KeyError,ValueError,TypeError,OverflowError,ZeroDivisionError):
+        return 0.0
+
+
+def economic_research_context(context,now,trend,friction):
+    """PIT research source risk/confirmation, no automatic promotion.
+
+    H2 positioning can indicate crowded exposure, not predict price. H8
+    ambiguous flow deliberately remains neutral without verified exchange
+    attribution. Research verdicts never stand in for realized cash returns.
+    """
+    research=context.get("research_context")
+    sources=research.get("sources",{}) if isinstance(research,dict) else {}
+    weighted={}
+    if not isinstance(sources,dict):
+        return 0.,weighted
+    for name in ("market_phase_radar","derivatives_h2","onchain_h8"):
+        try:
+            row=sources[name]
+            obs,known=(_utc(row[k]) for k in ("observed_at_utc","known_at_utc"))
+            if row["state"]!="AVAILABLE_PIT_CONTEXT_ONLY" or not row["source_owner"] or not row["source_id"] or not obs<=known<=now:
+                continue
+            v=row["values"]
+            age=(now-obs).total_seconds()
+            if name=="market_phase_radar" and age<=10800:
+                confidence=_number(v["confidence"])
+                if not 0<=confidence<=1:
+                    continue
+                sign={"RISK_OFF":-1,"RECOVERY_CONFIRMED":1,"RISK_ON":1}.get(v.get("regime"),0)
+                weighted[name]=.15*sign*confidence*(1-age/10800)
+            elif name=="derivatives_h2" and age<=3600 and v.get("funding_venue") and v.get("basis_venue"):
+                # Positive funding/basis with increasing OI is a crowding
+                # risk condition; mirrored negative crowding is not a BUY.
+                funding,basis,oi=(_number(v[k]) for k in ("funding_rate_pct","basis_pct","open_interest_delta_pct"))
+                weighted[name]=-.15*math.tanh(max(0.,funding+basis)/max(.01,friction))*math.tanh(max(0.,oi)/max(.01,friction))*(1-age/3600)
+            elif name=="onchain_h8" and age<=21600:
+                # Only explicitly exchange-attributed flows; generic network
+                # transfers have no assumed economic direction.
+                direction={"EXCHANGE_NET_INFLOW":-1,"EXCHANGE_NET_OUTFLOW":1}.get(v.get("netflow_direction"),0)
+                weighted[name]=.10*direction*abs(trend)*(1-age/21600)
+        except (KeyError,ValueError,TypeError,OverflowError,AttributeError):
+            continue
+    return max(-.25,min(.25,math.fsum(weighted.values()))),weighted
+
+
+def _entry_economics(context,evidence,candidate,now,ask,atr,costs):
+    horizons=evidence["frames"]["15"].get("economic_horizons") or {}
+    trend, components=economic_trend(horizons,friction_pct=costs)
+    market=economic_market_context(context,candidate["pair"],now)
+    history=economic_history_penalty(context,candidate["pair"])
+    concentration=0.0
+    try:
+        row=context["economic_history"]
+        if row["pair"]==candidate["pair"]:
+            concentration=max(0.,min(1.,_number(row["open_cost_eur"])/max(1.,_number(row["budget_eur"]))))
+    except (KeyError,TypeError,ValueError,OverflowError):
+        pass
+    # The scenario cap is a witnessed travelled range, not a profit forecast.
+    # Preserve the old hypothetical ceiling only when depth genuinely lacks
+    # coverage; real native 15m responses normally supply these summaries.
+    old_gross=4*atr/ask*100
+    ranges=[]
+    for key in ("30","60","240","1440"):
+        if key in components:
+            try: ranges.append(_number(horizons[key]["range_pct"]))
+            except (KeyError,ValueError,TypeError): pass
+    gross=(min(max(ranges),old_gross+max(0.,trend)*max(0.,max(ranges)-old_gross))
+           if ranges else old_gross)
+    # Genuine fast independent closed-candle response may compensate for
+    # broader weakness. Dampen noisy unaligned minutes, cap this contribution.
+    short=evidence["frames"]["1"].get("closed_short_returns_pct") or {}
+    rapid=0.0
+    try:
+        moves=[_number(short[k]) for k in ("1","2","5") if k in short]
+        if len(moves)>=2 and all(v>0 for v in moves):
+            rapid=.5*math.tanh(max(moves)/max(costs,.01))
+    except (ValueError,TypeError,OverflowError):
+        pass
+    portfolio=0.0
+    try:
+        portfolio=max(0.,min(1.,_number(context["economic_history"]["portfolio_stop_risk_pct"])/100))
+    except (KeyError,ValueError,TypeError,OverflowError):
+        pass
+    research,research_contributions=economic_research_context(context,now,trend,costs)
+    score=trend + .5*market - .5*history - concentration - portfolio + (rapid if components or market else 0)+research
+    return gross,score,{"trend":round(trend,6),"market":round(market,6),
+                        "history_penalty":round(history,6),"concentration":round(concentration,6),
+                        "portfolio_stop_risk":round(portfolio,6),"rapid_reversal_support":round(rapid,6),
+                        "horizons":components,"research_contributions":research_contributions,
+                        "gross_scenario_pct":round(gross,6),
+                        "atr_ceiling_pct":round(old_gross,6),
+                        "scenario_is_not_forecast":True}
+
+
 def _decision(kind, lane, reason, summary, *, missing=None, watch=None,
               ttl=0, stop=None, target=None, net=None, reward_risk=None):
     return {
@@ -70,7 +283,7 @@ def fetch_rule_evidence(altname, pair, *, loader):
     return fetch_public_entry_evidence(altname, pair, loader=loader)
 
 
-def _qualified_context_hints(context, pair, now, frame):
+def _qualified_context_hints(context, pair, now, frame, *, direction=1, return_rows=False):
     """Use only the native scanner's already-qualified, point-in-time reaction.
 
     A missing/invalid hint is neutral. It can never create a forecast or waive
@@ -85,11 +298,11 @@ def _qualified_context_hints(context, pair, now, frame):
         if not 0 <= (now-reaction).total_seconds() <= MAX_EVIDENCE_AGE_SECONDS:
             return []
         returns = row["short_returns_pct"]
-        windows = row["market_up_windows"]
+        windows = row["market_up_windows" if direction>0 else "market_down_windows"]
         hints = row["hints"]
         if not isinstance(returns, dict) or not isinstance(windows, list) or not isinstance(hints, list):
             return []
-        positive = {k for k in ("ret1m", "ret2m", "ret5m") if _number(returns.get(k, 0)) > 0}
+        positive = {k for k in ("ret1m", "ret2m", "ret5m") if direction*_number(returns.get(k, 0)) > 0}
         if not positive:
             return []
     except (KeyError, TypeError, ValueError, OverflowError):
@@ -118,10 +331,37 @@ def _qualified_context_hints(context, pair, now, frame):
                 continue
             if not all(isinstance(hint.get(k), str) and hint[k] for k in ("source_owner", "source_id", "hint_id")):
                 continue
-            result.append(name)
+            # A reaction window must start after the event was knowable.
+            # Do not qualify a pre-event price rise/fall as event evidence.
+            causal_windows={k for k in positive if reaction-timedelta(minutes=int(k[3:-1]))>=max(known,event)}
+            if not causal_windows or (scope=="market" and not causal_windows.intersection(windows)):
+                continue
+            result.append(hint if return_rows else name)
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
-    return sorted(set(result))
+    return result if return_rows else sorted(set(result))
+
+
+def economic_source_score(context,pair,now,frame):
+    positive_rows=_qualified_context_hints(context,pair,now,frame,return_rows=True)
+    negative_rows=_qualified_context_hints(context,pair,now,frame,direction=-1,return_rows=True)
+    positive=sorted({h["name"] for h in positive_rows})
+    negative=sorted({h["name"] for h in negative_rows})
+    contributions={}
+    for hint in positive_rows+negative_rows:
+        try:
+            name=hint["name"]
+            if name not in positive and name not in negative:
+                continue
+            age=(now-max(_utc(hint["event_at_utc"]),_utc(hint["observed_at_utc"]))).total_seconds()
+            limit=900 if name=="polymarket_h11" else 1800
+            strength=.125*max(0.,1-age/limit)
+            # If the same source confirms conflicting reactions, neutralize.
+            sign=int(name in positive)-int(name in negative)
+            contributions[name]=sign*max(abs(contributions.get(name,0.)),strength)
+        except (ValueError,TypeError,KeyError,OverflowError):
+            continue
+    return max(-.25,min(.25,math.fsum(contributions.values()))),positive,negative
 
 
 def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v3_paper_entry_profile=False):
@@ -238,8 +478,14 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
         # Net projected upside must cover two taker fees, spread and slippage.
         hypothetical_gross_pct = 4*atr/ask*100
         costs_pct = 2*FEE_PCT_PER_SIDE + spread + 2*SLIPPAGE_PCT_PER_SIDE
+        economic_score=0.0
+        economic_evidence={}
+        if v3_paper_entry_profile:
+            hypothetical_gross_pct,economic_score,economic_evidence = _entry_economics(
+                context,evidence,candidate,now,ask,atr,costs_pct)
         net_pct = hypothetical_gross_pct-costs_pct
-        net_rr = net_pct/risk_pct
+        # All-in downside includes costs, consistent with P4 revalidation.
+        net_rr = net_pct/(risk_pct+costs_pct) if v3_paper_entry_profile and economic_evidence.get("horizons") else net_pct/risk_pct
         strong_price = (c1 >= c5 >= c15 and ask >= c1*0.995)
         buy_volume_floor = V3_PAPER_BUY_MIN_VOLUME_RATIO if v3_paper_entry_profile else 1.2
         buy_spread_ceiling = V3_PAPER_BUY_MAX_SPREAD_PCT if v3_paper_entry_profile else MAX_SPREAD_PCT
@@ -318,6 +564,37 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
                         low, risk_pct, net_rr = trial_low, trial_risk, net_pct/(trial_risk+costs_pct)
                 except (KeyError, TypeError, ValueError, OverflowError):
                     pass
+        if v3_paper_entry_profile:
+            source_score,hints,negative_hints=economic_source_score(context,candidate["pair"],now,f1)
+            # Qualified source evidence can support a borderline real setup,
+            # while negative multi-horizon/market/history evidence raises
+            # the required net edge rather than creating a permanent veto.
+            # Correlated releases are not independent directional votes.
+            economic_score += source_score
+            economic_evidence["source_score"]=round(source_score,6)
+            economic_evidence["qualified_positive_sources"]=hints
+            economic_evidence["qualified_negative_sources"]=negative_hints
+            economic_evidence["combined_score"]=round(economic_score,6)
+            if economic_evidence.get("horizons") or economic_score:
+                # A non-directional high ATR cannot by itself meet increased
+                # downside requirements; a genuine rapid reversal is tradable
+                # when its independent momentum/volume and all-in edge suffice.
+                downside=risk_pct+costs_pct
+                required_rr=1.25+max(0.,-economic_score)
+                economically_supported = net_pct >= 1.5 + max(0.,-economic_score)*costs_pct and net_pct/downside >= required_rr
+                if not economically_supported:
+                    base_buy=experimental_buy=context_buy=False
+                elif economic_score>0 and not (base_buy or experimental_buy or context_buy):
+                    # Existing real volume/price and spread guards, independent
+                    # evidence of a continuation rather than a source-only BUY.
+                    aligned = c1>=c15 and ask>=c1*.995 and (strong_price or early_momentum)
+                    actual_liquid=(f1.get("volume_ratio_status")=="VALID" and
+                        type(f1.get("closed_volume_base")) in (int,float) and
+                        _number(f1["closed_volume_base"])*c1>=_number(spec["entry"]["scout_notional_eur"]))
+                    if aligned and actual_liquid and volume>=.7 and spread<=buy_spread_ceiling and low<bid and not weak_recovery:
+                        context_buy=True
+                if base_buy or experimental_buy or context_buy:
+                    net_rr=net_pct/downside
         if base_buy or experimental_buy or context_buy:
             trigger = max(ask*1.003, high5*1.001)
             if trigger <= ask or (trigger-ask)/ask*100 > 2:
@@ -336,6 +613,7 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
                 "stage2_trigger_eur": round(trigger, 10),
                 "stage2_ttl_minutes": 30,
                 "watch_conditions": [],
+                **({"economic_evidence":economic_evidence} if v3_paper_entry_profile else {}),
             }
         # WAIT remains machine-executable; never infer a signal from prose.
         near_momentum = (v3_paper_entry_profile and candidate.get("entry_origin") != "WAIT_RECHECK"
@@ -344,12 +622,12 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
                 and net_pct >= 1.5 and net_rr >= 1.25) or near_momentum:
             # One-minute watch is only a REVIEW trigger. Fresh P4 rechecks
             # every economic and risk condition including current spread.
-            return _decision(
+            return {**_decision(
                 "WAIT", "CONTINUITY", "RULE_EARLY_CONFIRMATION_PENDING",
                 "Review again on a new closed minute with a stronger price.",
                 watch=[{"metric": "closed_1m_close_eur", "op": ">=", "value": round(c1*1.002, 10)},
                        {"metric": "spread_pct", "op": "<=", "value": V3_PAPER_EARLY_MAX_SPREAD_PCT}],
-                ttl=30)
+                ttl=30),"economic_evidence":economic_evidence}
         if c5 >= c15 and volume >= 0.7 and net_pct >= 1.5 and net_rr >= 1.25:
             threshold = round(max(c5, high5)*1.002, 10)
             missing = ["Closed 5m close above recent high", f"Closed 5m volume ratio at least {buy_volume_floor}"]
@@ -358,10 +636,11 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
             if v3_paper_entry_profile:
                 missing.append("Current spread at most 0.20 percent")
                 watch.append({"metric": "spread_pct", "op": "<=", "value": buy_spread_ceiling})
-            return _decision(
+            return {**_decision(
                 "WAIT", "CONTINUITY", "RULE_CONFIRMATION_PENDING",
                 "Wait for next closed 5m breakout and volume confirmation.",
-                missing=missing, watch=watch, ttl=30)
+                missing=missing, watch=watch, ttl=30),
+                **({"economic_evidence":economic_evidence} if v3_paper_entry_profile else {})}
         rejected = _reject("RULE_RISK_OR_CONTINUITY_NOT_PROVEN",
                            "No cost-adjusted closed-candle entry or executable WAIT confirmation.")
         if v3_paper_entry_profile:
@@ -373,6 +652,7 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
                 ("RULE_HYPOTHETICAL_REWARD_RISK_BELOW_FLOOR", net_rr >= 1.5),
             )
             rejected["reason_codes"].extend(code for code, passed in checks if not passed)
+            rejected["economic_evidence"]=economic_evidence
         return rejected
     except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
         return _reject("RULE_SOURCE_INVALID", "Incomplete or invalid source data; no paper entry.")

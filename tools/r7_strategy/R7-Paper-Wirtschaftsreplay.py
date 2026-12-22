@@ -14,6 +14,9 @@ import argparse
 import hashlib
 import importlib
 import json
+import math
+import collections
+import inspect
 import os
 import runpy
 import sys
@@ -142,7 +145,7 @@ def candle_evidence(native, index, start, at, size):
     return [row for _,row in tail]
 
 
-def replay(native, api, fill, index, frames, profile, *, early_floor=False):
+def replay(native, api, fill, index, frames, profile, *, early_floor=False, historical_921=False):
     state = api["position"](fill, native)
     entry_at = state["last_transition_at"]
     prior = entry_at
@@ -159,7 +162,21 @@ def replay(native, api, fill, index, frames, profile, *, early_floor=False):
     regime = None
     reason = "HORIZON_MARK"
     structure_basis = None
+    # One chronological pass over witness clocks, not a full historical scan
+    # per decision. Truncate only the decision view, not the original archive.
+    witnessed=sorted((captured,minute,bar) for minute,(captured,bar) in index.items() if minute>=entry_at)
+    cursor=0
+    known={}
+    latest=None
+    adaptive="_historical_921_control" in inspect.signature(native.strategic_protection).parameters
     for at, row in frames:
+        while cursor<len(witnessed) and witnessed[cursor][0]<=at:
+            captured,minute,bar=witnessed[cursor]
+            if minute+MINUTE>captured:
+                raise ValueError("future candle in replay witness")
+            known[minute]=bar
+            latest=max(latest,minute) if latest is not None else minute
+            cursor+=1
         quote = native._quote(row,at.isoformat(),at.isoformat(),pair,QUOTE_AGE_SECONDS)
         capital += state["cost"] * (at-prior).total_seconds()/60
         prior = at
@@ -172,7 +189,15 @@ def replay(native, api, fill, index, frames, profile, *, early_floor=False):
             if first_minute < entry_at:
                 first_minute += MINUTE
             if at >= first_minute+size*MINUTE:
-                bars = candle_evidence(native,index,entry_at,at,size)
+                requested=max(size,241) if adaptive and not historical_921 else size
+                tail=[]
+                if latest is not None and 0<= (at-latest-MINUTE).total_seconds() <= (native.CAPTURE_CADENCE_MINUTES+2)*60:
+                    for offset in range(requested):
+                        bar=known.get(latest-offset*MINUTE)
+                        if bar is None:
+                            break
+                        tail.append(bar)
+                bars=list(reversed(tail)) if len(tail)>=size else None
                 if bars is None:
                     # Allow ordinary witness latency during initial warm-up only.
                     if at < first_minute+(size+native.CAPTURE_CADENCE_MINUTES)*MINUTE:
@@ -182,7 +207,8 @@ def replay(native, api, fill, index, frames, profile, *, early_floor=False):
                              "pair":pair,"no_future_backfill":True,"historical_late_backfill_excluded":True,
                              "source_snapshots_with_conflicts":False,"max_original_snapshot_lag_minutes":15,
                              "captured_at_utc":at.isoformat(),"closed_bars":bars}
-                result = native.strategic_protection(state,quote,at.isoformat(),policy,assembled)
+                result = native.strategic_protection(state,quote,at.isoformat(),policy,assembled,
+                    **({"_historical_921_control":historical_921} if adaptive else {}))
                 if regime is None:
                     regime = result.get("evidence",{}).get("regime")
                 receipt = result.get("receipt")
@@ -190,11 +216,11 @@ def replay(native, api, fill, index, frames, profile, *, early_floor=False):
                         and receipt["data"].get("paper_exit_reason") == "MOMENTUM_STRUCTURE_TIME_EXIT"):
                     mode = receipt["data"].get("market_phase_evidence", {}).get("structure_exit_mode")
                     mp = policy["momentum_period"]
-                    support_bars = (bars[-mp-1:-1] if mode == "CONFIRMED_MARKET_BREAK_NO_TIME_GATE"
+                    support_bars = (bars[-mp-1:-1] if mode in ("CONFIRMED_MARKET_BREAK_NO_TIME_GATE","MULTIHORIZON_CONFIRMED_MARKET_BREAK")
                                     else bars[-mp:])
                     structure_basis = structure_bid_mid_diagnostic(
                         quote, [bar["low"] for bar in support_bars])
-                    if mode == "CONFIRMED_MARKET_BREAK_NO_TIME_GATE":
+                    if mode in ("CONFIRMED_MARKET_BREAK_NO_TIME_GATE","MULTIHORIZON_CONFIRMED_MARKET_BREAK"):
                         structure_basis["structure_exit_mode"] = mode
         if receipt is None and early_floor and early_cost_floor(
                 native, state, quote, at, policy["break_even_r"]):
@@ -236,7 +262,7 @@ def replay(native, api, fill, index, frames, profile, *, early_floor=False):
 
 
 def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon, *, candle_conflicts=None,
-                 previous_cases=()):
+                 previous_cases=(),adaptive_compare=False):
     cases = []
     previous = {case["case_id"]: case for case in previous_cases}
     trial_digest = api["fingerprint"](trial)
@@ -287,7 +313,7 @@ def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon, *
         # been verified by the existing report-generation cache. Reuse an
         # unchanged case, not an unchanged global journal or merely a timestamp.
         binding = api["fingerprint"]({"trial":trial_digest,"horizon":horizon.total_seconds(),
-                                      "path":path_binding,"coverage_error":coverage_error})
+                                      "path":path_binding,"coverage_error":coverage_error,"adaptive_compare":adaptive_compare})
         case["replay_input_sha256"] = binding
         old = previous.get(cid)
         if old is not None and old.get("replay_input_sha256") == binding:
@@ -317,6 +343,16 @@ def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon, *
                 sensitivity[name] = {**outcome,"quote_path_sha256":path_binding}
             if not sensitivity.get("status"):
                 case["early_floor_sensitivity"] = sensitivity
+            if adaptive_compare:
+                paired={}
+                for name,control in (("PR921",True),("ADAPTIVE",False)):
+                    outcome,error=replay(native,api,fill,indexes,frames,trial["exit_policies"]["P2"],
+                                         historical_921=control)
+                    if error or (coverage_error and outcome["exit_reason"]=="HORIZON_MARK"):
+                        paired={"status":"INCOMPLETE","reason":error or coverage_error}
+                        break
+                    paired[name]=outcome
+                case["adaptive_exit_comparison"]=paired
             # Regime is descriptive, determined from the first shared eligible policy decision.
             case.update(complete=True,pair=fill["pair"],fill_at_utc=fill["known_at_utc"],
                         regime=arms["P1"]["first_regime"] or arms["P2"]["first_regime"] or "UNOBSERVED",
@@ -394,12 +430,117 @@ def quality_report(matched):
             "strict_pairwise_eligibility_unchanged":True}
 
 
+def augment_original_archives(native, directories, grouped, bars, acked, tapes, *, series_id):
+    """Use complete verified Mistral partitions without extracting originals.
+
+    All membership/digest validation is performed by the existing archive
+    owner's existing verified_original_inventory reader. No live writer,
+    and no reconstruction of decisions absent from original receipts.
+    """
+    identities={eid:row for items in grouped.values() for eid,row in items}
+    quotes={cid:{q["at_utc"]:q for q in rows} for cid,rows in tapes.items()}
+    conflicting=collections.defaultdict(set)
+    counts=collections.Counter()
+    if not directories:
+        return {"member_counts":{},"distinct_receipts":len(identities),"quote_candidates":len(tapes)},conflicting
+    verified=runpy.run_path(str(Path(__file__).resolve().parent/"R7-Paper-Nachbetrachtung.py"))["verified_original_inventory"]
+    for directory in directories:
+        if not directory.is_dir() or any(p.is_symlink() or getattr(p,"is_junction",lambda:False)() for p in (directory,*directory.parents)):
+            raise ValueError("unsafe original archive path")
+        for name,raw in verified(directory):
+            counts[name.split("/",1)[0].split(":",1)[0]]+=1
+            if not (name=="ack.json" or name.endswith((".json",".quote"))):
+                continue
+            row=json.loads(raw)
+            if name=="ack.json":
+                acked.update(native._ack_ids(Path(directory)/"__nonexistent_ack__",series_id,
+                                             [("ack.json:"+hashlib.sha256(raw).hexdigest(),raw)]))
+            elif name.startswith("journal/") and name.endswith(".json"):
+                eid=native.event_id(row)
+                if name!=f"journal/{eid}.json" or row["series_id"]!=series_id or row["orders"] is not False or row["real_money_actions"] is not False:
+                    raise ValueError("unexpected archive receipt identity")
+                old=identities.get(eid)
+                if old is not None and old!=row:
+                    raise ValueError("original receipt conflict")
+                if old is None:
+                    identities[eid]=row
+                    grouped[row["candidate_id"]].append((eid,row))
+            elif name.endswith(".quote"):
+                if name!=f"capture_dir/{hashlib.sha256(raw).hexdigest()}.quote" or row["kind"]!="R7_ACCEPTED_SWEEP_QUOTE_V1" or row["series_id"]!=series_id:
+                    raise ValueError("unexpected original quote")
+                at=row["at_utc"]
+                native._quote(row,at,at,row["pair"],QUOTE_AGE_SECONDS)
+                target=quotes.setdefault(row["candidate_id"],{})
+                # Compact quote exports may omit identity fields; compare the
+                # actual price and source clocks, not JSON representation.
+                old=target.get(at)
+                if old and any(old[k]!=row[k] for k in ("bid","ask","observed_at_utc")):
+                    raise ValueError("conflicting original quote")
+                target[at]=row
+            elif name.startswith("capture_dir/") and name.endswith(".json") and row.get("kind")=="KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1":
+                if name!=f"capture_dir/{hashlib.sha256(raw).hexdigest()}.json" or row["kind"]!="KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1" or row["source"]!="KRAKEN_SPOT_EUR_PUBLIC" or row["orders"] is not False or row["real_money_actions"] is not False:
+                    raise ValueError("unexpected archived candle identity")
+                observed=native.clock(row["observed_at_utc"])
+                captured=native.clock(row["captured_at_utc"])
+                if captured<observed:
+                    raise ValueError("archive candle clock conflict")
+                index=bars.setdefault(row["pair"],{})
+                for candle in row["closed_bars"]:
+                    minute=native.clock(candle["start_at_utc"])
+                    if minute+MINUTE>observed:
+                        raise ValueError("unclosed archived candle")
+                    if captured-minute-MINUTE>15*MINUTE or minute in conflicting[row["pair"]]:
+                        continue
+                    previous=index.get(minute)
+                    if previous is not None and previous[1]!=candle:
+                        conflicting[row["pair"]].add(minute)
+                        index.pop(minute,None)
+                        continue
+                    if previous is None or captured<previous[0]:
+                        index[minute]=(captured,candle)
+    for cid,items in quotes.items():
+        tapes[cid]=sorted(items.values(),key=lambda q:native.clock(q["at_utc"]))
+    return {"member_counts":dict(counts),"distinct_receipts":len(identities),
+            "quote_candidates":len(tapes)},conflicting
+
+
+def adaptive_report(matched):
+    paired=[c for c in matched["cases"] if set(c.get("adaptive_exit_comparison",{}))=={"PR921","ADAPTIVE"}]
+    result={"scope":"MATCHED_EXISTING_SCOUT_EXIT_POLICIES_ONLY",
+            "matched":len(paired),"total_cases":len(matched["cases"]),
+            "entry_comparison":"NOT_ESTABLISHED_WITHOUT_COMPLETE_PIT_PRE_ENTRY_INPUTS",
+            "portfolio_drawdown":"NOT_ESTABLISHED_WITHOUT_PORTFOLIO_EVENT_REPLAY",
+            "stage2":"EXCLUDED_EXISTING_MATCHED_COHORT",
+            "source_effect":"NOT_ESTABLISHED_WITHOUT_ORIGINAL_PIT_SOURCE_SNAPSHOTS",
+            "profitability_proven":False,"arms":{}}
+    for arm in ("PR921","ADAPTIVE"):
+        values=[x["adaptive_exit_comparison"][arm] for x in paired]
+        n=len(values)
+        net=[x["net_eur"] for x in values]
+        gains=[x for x in net if x>0]
+        losses=[x for x in net if x<0]
+        result["arms"][arm]={"net_eur":math.fsum(net) if n else None,
+            "profit_factor":math.fsum(gains)/-math.fsum(losses) if losses else None,
+            "mean_win_eur":math.fsum(gains)/len(gains) if gains else None,
+            "mean_loss_eur":math.fsum(losses)/len(losses) if losses else None,
+            "expectancy_eur":math.fsum(net)/n if n else None,
+            "fees_eur":math.fsum(x["fees_eur"] for x in values) if n else None,
+            "capital_eur_minutes":math.fsum(x["capital_eur_minutes"] for x in values) if n else None,
+            "holding_minutes":sorted(x["holding_minutes"] for x in values),
+            "worst_single_position_mark_eur":min((x["minimum_net_eur"] for x in values),default=None)}
+    result["paired_net_delta_eur"]=(result["arms"]["ADAPTIVE"]["net_eur"]-result["arms"]["PR921"]["net_eur"] if paired else None)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("archive",type=Path)
     parser.add_argument("source_root",type=Path)
     parser.add_argument("--trial",type=Path,required=True)
     parser.add_argument("--quotes",type=Path)
+    parser.add_argument("--original-archive",type=Path,action="append",default=[],
+                        help="Existing verified full R7-Originalbestand directory; read-only.")
+    parser.add_argument("--adaptive-candidate-blob",help="Exact candidate module Git blob for an offline PR921/adaptive comparison.")
     parser.add_argument("--horizon-minutes",type=int,choices=(30,60,120,360,1440,4320),default=120)
     parser.add_argument("--output",type=Path)
     args = parser.parse_args()
@@ -411,7 +552,10 @@ def main():
     module = root/"paper_evaluator"/"v3_paper_position_protection_v1.py"
     raw = module.read_bytes().replace(b"\r\n",b"\n")
     blob = hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()
-    if blob != trial["native_position_module_git_blob"]:
+    if args.adaptive_candidate_blob:
+        if trial["native_position_module_git_blob"]!="2a19c0419f1c3d36252f195a2e83bb85560ca8a7" or blob!=args.adaptive_candidate_blob:
+            raise ValueError("Expected exact PR921 baseline trial and pinned adaptive module")
+    elif blob != trial["native_position_module_git_blob"]:
         raise ValueError("R7 native source blob mismatch")
     sys.dont_write_bytecode = True
     sys.path.insert(0,str(root))
@@ -430,14 +574,22 @@ def main():
             raise ValueError("Quote tape contains unknown candidates")
         tapes = doc["candidates"]
         quote_hash = hashlib.sha256(raw).hexdigest()
-    matched = observations(native,api,grouped,bars,acked,tapes,trial,timedelta(minutes=args.horizon_minutes))
+    original_report,conflicts=augment_original_archives(native,args.original_archive,grouped,bars,acked,tapes,
+                                                        series_id=manifest["runtime"]["series_id"])
+    # Reject foreign quote identities even after merging the full originals.
+    if set(tapes)-set(grouped):
+        raise ValueError("Archive quote without original candidate")
+    matched = observations(native,api,grouped,bars,acked,tapes,trial,timedelta(minutes=args.horizon_minutes),
+                           candle_conflicts=conflicts,adaptive_compare=bool(args.adaptive_candidate_blob))
     result = {"observations":matched,"economic_report":scorer["evaluate"](matched),
               "quote_quality_report":quality_report(matched),
               "early_cost_floor_sensitivity":sensitivity_report(matched,scorer),
               "structure_price_diagnostic":structure_price_report(matched),
               "source_commit":trial["source_commit"],"native_source_blob":blob,
               "archive_sha256":hashlib.sha256(args.archive.read_bytes()).hexdigest(),
-              "input_quote_tape_sha256":quote_hash}
+              "input_quote_tape_sha256":quote_hash,
+              "original_archive_coverage":original_report,
+              "adaptive_exit_comparison":adaptive_report(matched) if args.adaptive_candidate_blob else None}
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     output = args.output or Path(os.environ["USERPROFILE"])/"Downloads"/f"R7-Wirtschaftsreplay-{stamp}.json"
     with output.open("x",encoding="utf-8") as handle:
