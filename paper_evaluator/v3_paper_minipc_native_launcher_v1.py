@@ -4053,7 +4053,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             break
                         # Do not let a burst of scanner signals consume the
                         # entire protection window before a live WAIT gets a turn.
-                        if due_live_waits:
+                        if (due_live_waits or critical_new or _due_live_rule_waits(
+                                inventory, checked, followup_retry, _originalhost_wall_clock_utc(), time.monotonic())):
                             break
                         # Preserve the progress/heartbeat window, but no fixed
                         # one-candidate/open-position prohibition. Quote freshness
@@ -4138,7 +4139,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             due_live = eligible_pending & live_waits & _due_live_rule_waits(
                                 inventory, checked, followup_retry, followup_now, time.monotonic())
                             if due_live:
-                                eligible_pending = due_live
+                                # Preserve existing fair purchased-followup rotation;
+                                # neither actual purchases nor live WAIT monopolize it.
+                                eligible_pending = due_live | (eligible_pending & due_purchases)
                     followup_dispatched = bool(eligible_pending and protection_ok and not optional_deferred
                                                and not stop_requested())
                     if followup_dispatched:

@@ -225,13 +225,21 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
         # O_EXCL immediately before a single authorized model HTTP attempt.
         preflight_budget(approval,series_id)
     prior=[]
-    for old in local_receipts.glob("*.json"):
+    if _released_model_capability is _RELEASED_MODEL_NATIVE_OWNER:
+        # Same verified live journal index used by position and WAIT phases.
+        from paper_evaluator.v3_paper_wait_observer_v1 import candidate_receipts
         try:
-            row=read(old)
-        except (OSError,ValueError):
+            prior = candidate_receipts(local_receipts, series_id, cid)
+        except (OSError, ValueError):
             raise ValueError("corrupt immutable V3 journal; human recovery required")
-        if row.get("series_id")==series_id and row.get("candidate_id")==cid:
-            prior.append(row)
+    else:
+        for old in local_receipts.glob("*.json"):
+            try:
+                row=read(old)
+            except (OSError,ValueError):
+                raise ValueError("corrupt immutable V3 journal; human recovery required")
+            if row.get("series_id")==series_id and row.get("candidate_id")==cid:
+                prior.append(row)
     if reentry:
         if prior:
             return {"status":"P1_CHILD_ALREADY_JOURNALED_NO_MODEL_RETRY",

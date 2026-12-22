@@ -6,12 +6,12 @@ UNKNOWN, never reconstructed as an early real purchase. Tick is intended for
 the ONE existing Mini-PC supervisor, not a new scheduled task.
 """
 from __future__ import annotations
-import hashlib,json,math,os,stat
+import hashlib,json,math
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from paper_evaluator.v3_experimental_paper_journal_v1 import (
-    make_receipt,store_receipt_explicitly,clock,
+    make_receipt,store_receipt_explicitly,clock,journal_original_index,
 )
 from paper_evaluator.v3_paper_minipc_one_candidate_v1 import REVISION
 
@@ -26,44 +26,17 @@ NONNEGATIVE={"spread_pct","closed_1m_volume_ratio_5",
 OPS={">":lambda a,b:a>b,">=":lambda a,b:a>=b,
      "<":lambda a,b:a<b,"<=":lambda a,b:a<=b}
 
-# Only an in-process filename/identity hint; every returned candidate
-# receipt is freshly read. The authoritative position inventory is unchanged.
-_candidate_index_root = None
-_candidate_index = {}
-
 def candidate_receipts(journal:Path,series_id:str,candidate_id:str)->list[dict]:
-    global _candidate_index_root, _candidate_index
-    if not journal.is_dir() or journal.is_symlink():
-        raise ValueError("isolated existing V3 journal required")
-    root=journal.resolve()
-    previous=_candidate_index if root==_candidate_index_root else {}
-    current={}
-    rows=[]
-    with os.scandir(root) as items:
-        for item in items:
-            if not item.name.endswith(".json"):
-                continue
-            st=item.stat(follow_symlinks=False)
-            if not stat.S_ISREG(st.st_mode):
-                raise ValueError("nonregular original journal receipt")
-            stamp=(st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
-            hint=previous.get(item.name)
-            row=None
-            if hint is not None and hint[0]==stamp:
-                identity=hint[1]
-            else:
-                row=json.loads(Path(item.path).read_text("utf-8"))
-                identity=(row.get("series_id"),row.get("candidate_id"))
-            if identity==(series_id,candidate_id):
-                if row is None:
-                    row=json.loads(Path(item.path).read_text("utf-8"))
-                if (row.get("series_id"),row.get("candidate_id"))!=identity:
-                    raise ValueError("journal candidate identity changed")
-                if row.get("revision")!=REVISION:
-                    raise ValueError("mixed revision")
-                rows.append(row)
-            current[item.name]=(stamp,identity)
-    _candidate_index_root,_candidate_index=root,current
+    # The common original index is already warmed by the native position fold.
+    # Target rows remain fresh byte reads; unrelated unchanged rows are hints.
+    entries = journal_original_index(journal, refresh=lambda name, identity: identity[:2] == (series_id, candidate_id))
+    rows = []
+    for _, raw, identity in entries.values():
+        if identity[:2] == (series_id, candidate_id):
+            row = json.loads(raw)
+            if row.get("revision") != REVISION:
+                raise ValueError("mixed revision")
+            rows.append(row)
     return rows
 
 def _wait_setup(rows:list[dict])->tuple[dict,dict,dict,int,Any]:
