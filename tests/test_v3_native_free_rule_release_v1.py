@@ -164,7 +164,8 @@ class FreeRuleNativeTests(unittest.TestCase):
                     p4=next(x for x in rows if x["phase"]=="P4_VALIDATION")
                     self.assertEqual(p4["data"]["p4_reason_codes"],["RULE_V3_SOURCE_CONTEXT_RESEARCH_PASS"])
                     self.assertEqual(p4["data"]["p4_decision"],"BUY_SCOUT")
-                    review=next(x for x in rows if x["phase"]=="FULL_REVIEW_ELIGIBILITY")
+                    review=next(x for x in rows if x["phase"]=="FULL_REVIEW_ELIGIBILITY"
+                                and x["event_key"]==p4["event_key"])
                     self.assertIn("source_assisted_entry",review["data"]["market_phase_evidence"])
 
     def test_existing_websocket_context_is_pair_specific_and_nonblocking(self):

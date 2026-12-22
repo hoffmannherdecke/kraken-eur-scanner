@@ -447,7 +447,13 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
     if admit_wait_child_free_rule:
         try:
             parent_rows=candidate_receipts(local_receipts,series_id,candidate["reentry_parent_candidate_id"])
-            review=next((r for r in parent_rows if r["phase"]=="FULL_REVIEW_ELIGIBILITY"),None)
+            # A staged Scanner has FIRST and FRESHRECHECK review receipts.
+            # Reuse the review belonging to the actual parent's P4, never an
+            # arbitrary first file in directory order.
+            parent_p4=next((r for r in parent_rows if r["phase"]=="P4_VALIDATION"),None)
+            review=next((r for r in parent_rows if parent_p4 is not None
+                         and r["phase"]=="FULL_REVIEW_ELIGIBILITY"
+                         and r["event_key"]==parent_p4["event_key"]),None)
             if review:
                 source_assisted_entry=review["data"].get("market_phase_evidence",{}).get("source_assisted_entry")
         except (ValueError,KeyError,TypeError,OSError):
