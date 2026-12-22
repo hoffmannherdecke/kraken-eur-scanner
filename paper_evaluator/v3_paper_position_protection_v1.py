@@ -1354,11 +1354,18 @@ def strategic_protection(p, q, now, policy, assembled):
             data={**receipt["data"],"exit_policy_sha256":digest,"protection_basis_id":p["basis_id"],"market_phase_evidence":evidence,**migration_data})
     risk=p["cost"]-p["qty"]*p.get("initial_stop",p["stop"])*(1-SLIPPAGE)*(1-FEE)
     net=p["qty"]*q["bid"]*(1-SLIPPAGE)*(1-FEE)-p["cost"]
-    age=(t-clock(f["known_at_utc"])).total_seconds()/60
-    # The optional structure test compares a contemporaneous midpoint with
-    # historical trade lows; a spread-only bid dip is not a trend break.
-    # Hard stops and every actual accounting/exit price still use fresh bid.
-    if age>=tr and regime=="FALLING" and (q["bid"]+q["ask"])/2<min(v[2] for v in vals[-mp:]):
+    # Keep the signed time_review_minutes field for historical policy identity,
+    # not as a holding or exit gate. Use the same witnessed momentum window.
+    # Require a closed-candle break of the preceding support AND current mid
+    # still below that support. A spread-only dip or recovered break cannot exit.
+    # Hard stops and all actual execution/accounting continue to use fresh bid.
+    prior_support=min(v[2] for v in vals[-mp-1:-1])
+    evidence.update(holding_minutes=(t-clock(f["known_at_utc"])).total_seconds()/60,
+                    prior_support_eur=prior_support, last_close_eur=vals[-1][3])
+    if regime=="FALLING" and vals[-1][3]<prior_support and (q["bid"]+q["ask"])/2<prior_support:
+        # Preserve the existing journal reason for legacy consumers; explicit
+        # evidence separates the new no-time-gate variant in economic reviews.
+        evidence["structure_exit_mode"]="CONFIRMED_MARKET_BREAK_NO_TIME_GATE"
         return {"status":"EXIT","receipt":evidenced(_trade_receipt(p,q,now,strategic_reason="MOMENTUM_STRUCTURE_TIME_EXIT")),"evidence":evidence}
     if risk>0 and net>=br*risk:
         floor=p["cost"]/(p["qty"]*(1-SLIPPAGE)*(1-FEE))

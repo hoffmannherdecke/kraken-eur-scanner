@@ -176,16 +176,26 @@ def original_exit(native, fill, exit_row, index):
             "single_observed_stop_quote_net_eur": policy_receipts, "bars_known_by_exit": known}
 
 
+# Exact historical and current optional-exit predicates. Reuse the native
+# policy arithmetic, changing only this condition for observational trials.
+_TIMED_BID = 'age>=tr and regime=="FALLING" and q["bid"]<min(v[2] for v in vals[-mp:])'
+_TIMED_MID = 'age>=tr and regime=="FALLING" and (q["bid"]+q["ask"])/2<min(v[2] for v in vals[-mp:])'
+_DYNAMIC = 'regime=="FALLING" and vals[-1][3]<prior_support and (q["bid"]+q["ask"])/2<prior_support'
+
+
 def isolated_time_variant(native, predicate):
     source = textwrap.dedent(inspect.getsource(native.strategic_protection))
-    bases = ('q["bid"]<min(v[2] for v in vals[-mp:])',
-             '(q["bid"]+q["ask"])/2<min(v[2] for v in vals[-mp:])')
-    matches = [base for base in bases if source.count(base) == 1]
+    matches = [base for base in (_TIMED_BID, _TIMED_MID, _DYNAMIC)
+               if source.count("if " + base + ":") == 1]
     if len(matches) != 1:
-        raise ValueError("Pinned native time-exit predicate is missing or ambiguous")
-    original = matches[0]
+        raise ValueError("Pinned native structure-exit condition is missing or ambiguous")
+    if predicate in (_TIMED_BID, _TIMED_MID):
+        predicate = predicate.replace("age>=tr", '(t-clock(f["known_at_utc"])).total_seconds()/60>=tr')
+    elif predicate == _DYNAMIC:
+        predicate = predicate.replace("prior_support", "min(v[2] for v in vals[-mp-1:-1])")
     namespace = vars(native).copy()
-    exec(compile(source.replace(original, predicate), "<isolated time-exit trial>", "exec"), namespace)
+    exec(compile(source.replace("if " + matches[0] + ":", "if " + predicate + ":"),
+                 "<isolated structure-exit trial>", "exec"), namespace)
     return namespace["strategic_protection"]
 
 
@@ -198,7 +208,7 @@ def conditional_windows(native, fill, index, stop_at, spread_pct, time_variants,
     history_length = 1 + max(p[k] for p in profiles.values() for k in ("atr_period", "momentum_period"))
     witnessed = {}
     decisions = collections.Counter()
-    by_arm = {arm: collections.Counter() for arm in ("A", "P1", "P2", "P2_mid", "P2_bid", "P2_no_time", "P2_no_partial")}
+    by_arm = {arm: collections.Counter() for arm in ("A", "P1", "P2", "P2_mid", "P2_bid", "P2_dynamic", "P2_no_time", "P2_no_partial")}
     for at, group in itertools.groupby(known, key=lambda row: row[0]):
         for _, minute, bar in group:
             witnessed[minute] = bar
@@ -221,7 +231,7 @@ def conditional_windows(native, fill, index, stop_at, spread_pct, time_variants,
         hard = native._trade_receipt(state, quote, at.isoformat())
         decisions["eligible"] += 1
         by_arm["A"]["HARD_STOP" if hard is not None else "HOLD"] += 1
-        for arm in ("P1", "P2", "P2_mid", "P2_bid", "P2_no_time", "P2_no_partial"):
+        for arm in ("P1", "P2", "P2_mid", "P2_bid", "P2_dynamic", "P2_no_time", "P2_no_partial"):
             config = {"candidate_id": fill["candidate_id"], **profiles[arm[:2]]}
             if arm == "P2_no_partial":
                 config["min_partial_eur"] = 1e100
@@ -256,8 +266,9 @@ def analyze(native, export, trial):
     cases = []
     end = native.clock(manifest["captured_at_utc"])
     time_variants = {
-        "P2_mid": isolated_time_variant(native, '(q["bid"] + q["ask"]) / 2 < min(v[2] for v in vals[-mp:])'),
-        "P2_bid": isolated_time_variant(native, 'q["bid"]<min(v[2] for v in vals[-mp:])'),
+        "P2_mid": isolated_time_variant(native, _TIMED_MID),
+        "P2_bid": isolated_time_variant(native, _TIMED_BID),
+        "P2_dynamic": isolated_time_variant(native, _DYNAMIC),
         "P2_no_time": isolated_time_variant(native, "False"),
     }
     for records in grouped.values():
@@ -329,7 +340,7 @@ def analyze(native, export, trial):
         "conditional_snapshot_summary": dict(summary),
         "limitations": ["Original exit quotes only establish the terminal hard-stop check.",
                         "Conditional diagnostics reset to the original state at every snapshot. Bid and ask are proxies based on trade close and pre-entry spread, never simulated fills or P&L.",
-                        "Proxy mid equals the last candle close, which cannot fall below the low of the same candle. Zero mid time exits are structural to this proxy and do not estimate strategy effectiveness.",
+                        "Proxy mid equals the last candle close, so historical timed-mid exits below the same candle low are structurally impossible. Dynamic prior-support diagnostics can differ, but remain proxy decisions, not executable trades or P&L.",
                         "No authorization, capital recycling, Stage2 execution or account changes."],
         "cases": cases,
     }

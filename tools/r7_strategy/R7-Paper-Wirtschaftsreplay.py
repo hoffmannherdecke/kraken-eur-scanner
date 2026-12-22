@@ -188,8 +188,14 @@ def replay(native, api, fill, index, frames, profile, *, early_floor=False):
                 receipt = result.get("receipt")
                 if (receipt is not None and receipt["phase"] == "PAPER_EXIT"
                         and receipt["data"].get("paper_exit_reason") == "MOMENTUM_STRUCTURE_TIME_EXIT"):
+                    mode = receipt["data"].get("market_phase_evidence", {}).get("structure_exit_mode")
+                    mp = policy["momentum_period"]
+                    support_bars = (bars[-mp-1:-1] if mode == "CONFIRMED_MARKET_BREAK_NO_TIME_GATE"
+                                    else bars[-mp:])
                     structure_basis = structure_bid_mid_diagnostic(
-                        quote, [bar["low"] for bar in bars[-policy["momentum_period"]:]])
+                        quote, [bar["low"] for bar in support_bars])
+                    if mode == "CONFIRMED_MARKET_BREAK_NO_TIME_GATE":
+                        structure_basis["structure_exit_mode"] = mode
         if receipt is None and early_floor and early_cost_floor(
                 native, state, quote, at, policy["break_even_r"]):
             # This counterfactual stop is not a genuine committed event. It
@@ -359,7 +365,8 @@ def structure_price_report(matched):
                  if row["arms"][name]["structure_price_diagnostic"] is not None]
         counts[name] = {"native_structure_exits":len(exits),
                         "possible_bid_only_spread_exits":sum(x["bid_only_possible_spread_exit"] for x in exits),
-                        "mid_confirms_structure_break":sum(x["mid_below_trade_low"] for x in exits)}
+                        "mid_confirms_structure_break":sum(x["mid_below_trade_low"] for x in exits),
+                        "dynamic_structure_exits":sum(x.get("structure_exit_mode") == "CONFIRMED_MARKET_BREAK_NO_TIME_GATE" for x in exits)}
     return {"kind":"R7_STRUCTURE_PRICE_BID_MID_DIAGNOSTIC_V1", "counts":counts,
             "productive_execution_bid_unchanged":True, "no_mid_proxy_trades_simulated":True}
 
