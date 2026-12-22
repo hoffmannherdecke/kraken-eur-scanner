@@ -737,6 +737,19 @@ try{
   project_ref='nlgzjmqgwueojlyqmoru';computer_name='MINI-PC';trading_root='C:\Users\ADMIN\Trading';artifacts=$artifacts;
   bindings=@{reader_certificate_sha256=$pin;plan_sha256=$cloud.plan_sha256;
    host_receipt_sha256=(Get-V3ReleaseSha256 ([IO.File]::ReadAllBytes($cloudJson)));start_authority=$static}}
+ # A real resolution-only CMS must be unusable by an older normal-Rebind
+ # operator, even if it ignores all newly introduced binding fields.
+ $resolveClaims=($claims|ConvertTo-Json -Depth 20 -Compress)|ConvertFrom-Json
+ $resolveClaims.scope='V3_PAPER_SAME_SERIES_REBIND_RESOLVE'
+ $resolveClaims.expires_at_utc=$null
+ $resolveClaims.bindings=[pscustomobject]@{reader_certificate_sha256=$pin;plan_sha256=('e'*64);
+  same_series_package_binding_sha256=('f'*64);resolve_only=$true}
+ SaveSigned $resolveClaims
+ $resolveRaw=[IO.File]::ReadAllBytes((Join-Path $tmp 'receipt.json'))
+ $resolveCms=[IO.File]::ReadAllBytes((Join-Path $tmp 'receipt.cms'))
+ $resolveAuth=Assert-V3OneTimeReleaseAuthorization -Payload $resolveRaw -Cms $resolveCms -ReviewedAuthorityCertificateSha256 $pin -Scope V3_PAPER_SAME_SERIES_REBIND_RESOLVE -ExpectedReleaseCommit $commit -ExpectedArtifacts $artifacts
+ Need ($resolveAuth.claims.bindings.resolve_only -eq $true) 'RESOLUTION_CMS_BINDING_MISSING'
+ Reject {Assert-V3OneTimeReleaseAuthorization -Payload $resolveRaw -Cms $resolveCms -ReviewedAuthorityCertificateSha256 $pin -Scope V3_PAPER_SAME_SERIES_REBIND -ExpectedReleaseCommit $commit -ExpectedArtifacts $artifacts} 'V3_RELEASE_SCOPE_OR_IDENTITY_HOLD'
  function ReadRuntimeFixture {
   SaveSigned $claims
   $payload=[IO.File]::ReadAllBytes((Join-Path $tmp 'receipt.json'))

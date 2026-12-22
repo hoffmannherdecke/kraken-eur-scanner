@@ -727,6 +727,7 @@ function Invoke-V3PaperSameSeries([string]$Mode,$Auth,[string]$PackageRoot,[stri
  [Security.SecureString]$PostgresPassword,[string]$CaFile,[string]$AuthorityPin,[switch]$ResolveOnly) {
  if($ResolveOnly -and $Mode -cne 'PaperSameSeriesRebind'){throw 'V3_REBIND_RESOLVE_MODE_HOLD'}
  $scope=@{PaperSameSeriesStop='V3_PAPER_SAME_SERIES_STOP';PaperSameSeriesRebind='V3_PAPER_SAME_SERIES_REBIND';PaperSameSeriesRestore='V3_PAPER_SAME_SERIES_PRECOMMIT_RESTORE'}[$Mode]
+ if($ResolveOnly){$scope='V3_PAPER_SAME_SERIES_REBIND_RESOLVE'}
  if(-not $scope -or [string]$Auth.claims.scope -cne $scope){throw 'V3_REBIND_AUTHORITY_SCOPE_HOLD'}
  $b=$Auth.claims.bindings
  Assert-V3RoutineResolveOnlyBinding $b ([bool]$ResolveOnly)
@@ -1142,7 +1143,7 @@ COMMIT;
    Write-V3PaperReceipt ($base+'.cas.not-executed.json') $row
    return @{kind='V3_SAME_SERIES_REBIND_RESOLVED_WITHOUT_ACTIVATION';writer_started=$false;retry_authorized=$false}
   }
-  if($outcome -cne 'COMMITTED'){
+  if($ResolveOnly -or $outcome -cne 'COMMITTED'){
    throw 'V3_REBIND_RESULT_UNKNOWN_NO_RETRY'
   }
   Write-V3PaperReceipt ($base+'.cas.returned.json') $row
@@ -2110,7 +2111,7 @@ function New-V3RoutineReleaseContext($Raw,[string]$PrePin,[string]$Commit,[strin
   inventory=$inventory;local=$local;stage=$stage;share=$Share;wait=$Wait;admissionpin=$AdmissionPin;
   chain=(Get-V3RoutinePhaseRows $local $Commit $Id $pre.series_id)}
 }
-function Assert-V3RoutinePriorPhaseSignature($C,[string]$Mode,[string]$ExpectedSha,[string]$Scope) {
+function Assert-V3RoutinePriorPhaseSignature($C,[string]$Mode,[string]$ExpectedSha,[string]$Scope,[switch]$AllowResolutionOnly) {
  if($ExpectedSha -cnotmatch '^[a-f0-9]{64}$'){throw 'V3_ROUTINE_PRIOR_PHASE_PIN_HOLD'}
  $stem=$Mode
  $set=$null
@@ -2131,6 +2132,11 @@ function Assert-V3RoutinePriorPhaseSignature($C,[string]$Mode,[string]$ExpectedS
  $cms=Read-V3RoutineSharedBytes $C.share ($stem+'.approval.cms') 32768 $cmsPin
  Assert-V3ReleaseCms $raw $cms $C.pin
  $a=Read-V3ReleaseJson $raw
+ if($AllowResolutionOnly -and $Mode -ceq 'PaperSameSeriesRebind' -and
+    $Scope -ceq 'V3_PAPER_SAME_SERIES_REBIND' -and [string]$a.scope -ceq 'V3_PAPER_SAME_SERIES_REBIND_RESOLVE'){
+  $Scope='V3_PAPER_SAME_SERIES_REBIND_RESOLVE'
+  Assert-V3RoutineResolveOnlyBinding $a.bindings $true
+ }
  if([string]$a.release_id -cne $C.id -or [string]$a.release_commit -cne $C.commit -or
     [string]$a.scope -cne $Scope){throw 'V3_ROUTINE_PRIOR_PHASE_SCOPE_HOLD'}
  if([string]$C.admission.kind -ceq 'V3_PAPER_ROUTINE_CMS_PACKAGE_BINDING_V1' -and
@@ -2773,7 +2779,7 @@ function Invoke-V3RoutineNotebook($C,[string]$Ca) {
     $originalStop=Get-V3RoutineStop $C
     if([string]$request.prior_approval_sha256 -cne [string]$originalStop.value.stop_approval_sha256){throw 'V3_ROUTINE_REBIND_INITIAL_STOP_PIN_HOLD'}
     $prior=Assert-V3RoutinePriorPhaseSignature $C 'PaperSameSeriesStop' ([string]$request.prior_approval_sha256) 'V3_PAPER_SAME_SERIES_STOP'
-   }else{$prior=Assert-V3RoutinePriorPhaseSignature $C $mode ([string]$request.prior_approval_sha256) $data.scope}
+   }else{$prior=Assert-V3RoutinePriorPhaseSignature $C $mode ([string]$request.prior_approval_sha256) $data.scope -AllowResolutionOnly:([bool]($request.PSObject.Properties['resolve_only'] -and $request.resolve_only -eq $true))}
    if([string]$prior.bindings.plan_sha256 -cne $C.prepin -or
       (-not $first -and [string]$prior.bindings.stop_receipt_sha256 -cne [string]$data.bindings.stop_receipt_sha256)){
     throw 'V3_ROUTINE_REBIND_REFRESH_REQUEST_BINDING_HOLD'
@@ -2841,6 +2847,7 @@ function Invoke-V3RoutineNotebook($C,[string]$Ca) {
   }
   $data.bindings['host_receipt_sha256']=Get-V3ReleaseSha256 $rr
   if($refreshing -and $request.PSObject.Properties['resolve_only'] -and $request.resolve_only -eq $true){
+   $data.scope='V3_PAPER_SAME_SERIES_REBIND_RESOLVE'
    $data.bindings['resolve_only']=$true
   }
   $files=[ordered]@{'reader.json'=$rr;'reader.cms'=$rc}
@@ -2887,7 +2894,7 @@ function Invoke-V3RoutineNotebook($C,[string]$Ca) {
    if(Test-Path -LiteralPath (Join-Path $C.share $leaf) -PathType Leaf){
     $null=Read-V3RoutineSharedBytes $C.share $leaf 16384 (Get-V3ReleaseSha256 $readyBytes)
    }else{Write-V3RoutineNewBytes (Join-Path $C.share $leaf) $readyBytes}
-   $null=Assert-V3RoutinePriorPhaseSignature $C $mode ([string]$pins['approval.json']) 'V3_PAPER_SAME_SERIES_REBIND'
+   $null=Assert-V3RoutinePriorPhaseSignature $C $mode ([string]$pins['approval.json']) $data.scope
   }
   $responseBytes=$readyBytes
   if($refreshRequestPin){
@@ -3353,8 +3360,9 @@ function Get-V3RoutineStoppedPredecessorBinding($Context,$Plan,$Transition,[stri
   $attempt=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ($base+'.cas.attempted.json'))
   if(-not (Test-V3RoutineNoRestartStop $stop)){
    $bound=Read-V3RoutineBoundStopContext $state $oldId
-   $prior=Assert-V3RoutinePriorPhaseSignature $bound.context 'PaperSameSeriesRebind' ([string]$attempt.approval_sha256) 'V3_PAPER_SAME_SERIES_REBIND'
+   $prior=Assert-V3RoutinePriorPhaseSignature $bound.context 'PaperSameSeriesRebind' ([string]$attempt.approval_sha256) 'V3_PAPER_SAME_SERIES_REBIND' -AllowResolutionOnly
    Assert-V3RoutineResolveOnlyBinding $prior.bindings ([bool]($attempt.PSObject.Properties['resolve_only'] -and $attempt.resolve_only -eq $true))
+   if(([string]$prior.scope -ceq 'V3_PAPER_SAME_SERIES_REBIND_RESOLVE') -ne [bool]($attempt.PSObject.Properties['resolve_only'] -and $attempt.resolve_only -eq $true)){throw 'V3_REBIND_RESOLVE_SIGNED_INTENT_HOLD'}
    if((Get-V3SameSeriesRecordedCas $base $attempt $bound.context.transition ([string]$bound.context.old.cas_epoch.epoch_id)).outcome -cne 'NOT_EXECUTED'){continue}
    $originalContext=[pscustomobject]@{plan=$bound.context.old;commit=$bound.context.old.repo_sha;fence=(Get-V3PaperFencePath);authorization=$bound.context.oldauth}
    $originalWriter=Assert-V3SameSeriesHost $originalContext $bound.context.pre -Stopped

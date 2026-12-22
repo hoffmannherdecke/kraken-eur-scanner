@@ -415,8 +415,9 @@ if($Mode -ceq 'Resume'){
    $null=Read-V3RoutineSelectedRequest $current (Split-Path $share -Parent)
    $attempt=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes ($pending.prefix+'.cas.attempted.json'))
    Need ([string]$context.commit -ceq $pending.commit -and [string]$attempt.state -ceq 'DISPATCH_UNKNOWN') 'V3_ENTRY_RESUME_ORIGINAL_OPERATION_HOLD'
-   $approval=Assert-V3RoutinePriorPhaseSignature $context 'PaperSameSeriesRebind' ([string]$attempt.approval_sha256) 'V3_PAPER_SAME_SERIES_REBIND'
+   $approval=Assert-V3RoutinePriorPhaseSignature $context 'PaperSameSeriesRebind' ([string]$attempt.approval_sha256) 'V3_PAPER_SAME_SERIES_REBIND' -AllowResolutionOnly
    Assert-V3RoutineResolveOnlyBinding $approval.bindings ([bool]($attempt.PSObject.Properties['resolve_only'] -and $attempt.resolve_only -eq $true))
+   Need (([string]$approval.scope -ceq 'V3_PAPER_SAME_SERIES_REBIND_RESOLVE') -eq [bool]($attempt.PSObject.Properties['resolve_only'] -and $attempt.resolve_only -eq $true)) 'V3_REBIND_RESOLVE_SIGNED_INTENT_HOLD'
    Need ([string]$approval.bindings.plan_sha256 -ceq $prePin -and
     [string]$approval.bindings.stop_receipt_sha256 -ceq $stop.sha -and
     [string]$attempt.stop_receipt_sha256 -ceq $stop.sha -and
@@ -825,7 +826,7 @@ COMMIT;
      Need ([string]$ready.files.$name -cmatch '^[a-f0-9]{64}$') 'V3_ENTRY_RESUME_REBIND_PIN_HOLD'
     }
     $priorPin=[string]$ready.files.'approval.json'
-    $approval=Assert-V3RoutinePriorPhaseSignature $context $modeName $priorPin $data.scope
+    $approval=Assert-V3RoutinePriorPhaseSignature $context $modeName $priorPin $data.scope -AllowResolutionOnly:$resolveSuperseded
     Need ([string]$approval.bindings.plan_sha256 -ceq $context.prepin -and
      [string]$approval.bindings.stop_receipt_sha256 -ceq $stop.sha -and
      [string]$approval.bindings.same_series_package_binding_sha256 -ceq $context.admissionpin -and
@@ -879,7 +880,7 @@ COMMIT;
      foreach($name in @('approval.json','approval.cms','reader.json','reader.cms')){
       Need ([string]$selected.files.$name -ceq [string]$ready.files.$name) 'V3_ENTRY_RESUME_REBIND_MARKER_HOLD'
      }
-     $approval=Assert-V3RoutinePriorPhaseSignature $context $modeName $selectedPin $data.scope
+     $approval=Assert-V3RoutinePriorPhaseSignature $context $modeName $selectedPin $(if($resolveSuperseded){'V3_PAPER_SAME_SERIES_REBIND_RESOLVE'}else{$data.scope})
      Assert-V3RoutineResolveOnlyBinding $approval.bindings $resolveSuperseded
      $reader=Read-V3RoutineSharedBytes $context.share ($address+'.reader.json') 65536 ([string]$ready.files.'reader.json')
      $cms=Read-V3RoutineSharedBytes $context.share ($address+'.reader.cms') 32768 ([string]$ready.files.'reader.cms')

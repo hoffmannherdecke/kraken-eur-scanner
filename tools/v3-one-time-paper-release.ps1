@@ -1819,6 +1819,7 @@ function Invoke-V3OneTimePaperRelease {
  if($RequireFreshAftercare -and $Mode -cne 'PaperHostReadback'){throw 'V3_PAPER_AFTERCARE_RECHECK_MODE_HOLD'}
  $scope=@{PaperOpenEpoch='CLOUD_STAGE4_EPOCH_OPEN';PaperSealEpoch='CLOUD_STAGE5_EPOCH_SEAL';PaperPrepare='V3_PAPER_PREPARE';PaperStop='V3_PAPER_STOP';PaperCas='V3_PAPER_CAS';InstallPaperCas='V3_PAPER_CAS_INSTALL';
   PaperActivate='V3_PAPER_ACTIVATE';PaperRollback='V3_PAPER_ROLLBACK';PaperPostStopFenceArchive='V3_PAPER_POSTSTOP_FENCE_ARCHIVE';PaperPostArchiveRestore='V3_PAPER_POSTARCHIVE_RESTORE';PaperHostReadback='V3_PAPER_RUNTIME';PaperRuntimeBootstrap='V3_PAPER_RUNTIME';PaperResume='V3_PAPER_RESUME';PaperSameSeriesStop='V3_PAPER_SAME_SERIES_STOP';PaperSameSeriesRebind='V3_PAPER_SAME_SERIES_REBIND';PaperSameSeriesPrepareStart='V3_PAPER_SAME_SERIES_PREPARE_START';PaperSameSeriesRestore='V3_PAPER_SAME_SERIES_PRECOMMIT_RESTORE';PaperStagePositionParameters='V3_PAPER_RUNTIME_UNTIL_REVOKED'}[$Mode]
+ if($ResolveOnly){$scope='V3_PAPER_SAME_SERIES_REBIND_RESOLVE'}
  if(-not $scope){throw 'V3_PAPER_UNKNOWN_MODE'}
  if(($Mode -ceq 'PaperStagePositionParameters') -ne [bool]($ParameterContractJson -and $ParameterOperatorCommit)){throw 'V3_PARAMETER_EXACT_MODE_INPUT_REQUIRED'}
  if($ReplaceExistingCas -and $Mode -cne 'InstallPaperCas'){throw 'V3_CAS_REPLACEMENT_MODE_HOLD'}
