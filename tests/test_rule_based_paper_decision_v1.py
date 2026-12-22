@@ -45,6 +45,20 @@ def fixture(*,volume=1.5,c1=100.0,c5=99.9,c15=99.4,atr=2.0):
     return candidate,quote,context,spec,control
 
 
+def source_fixture(name="news_sentiment",scope="market"):
+    args=fixture(volume=1.0,c1=99.8,c5=100.1,c15=99.4,atr=1.5)
+    frames=args[2]["candidate_entry_evidence"]["frames"]
+    frames["1"].update(closed_short_returns_pct={"1":0.25,"2":0.5,"5":0.6},
+                       volume_ratio_prior_5=1.4,volume_ratio_status="VALID",closed_volume_base=10.0)
+    frames["5"]["closed_low_eur"]=98.7
+    args[2]["source_assisted_entry"]={"pair":"BTC/EUR","reaction_at_utc":iso(-15),
+        "short_returns_pct":{"ret1m":0.4,"ret2m":0.5},"market_up_windows":["ret1m"],
+        "hints":[{"name":name,"scope":scope,"pairs":[] if scope=="market" else ["BTC/EUR"],
+          "source_owner":"FIXTURE","source_id":"fixture-source","hint_id":"fixture-hint",
+          "observed_at_utc":iso(-180),"known_at_utc":iso(-170),"event_at_utc":iso(-165)}]}
+    return args
+
+
 class FreeRuleTests(unittest.TestCase):
     def test_realistic_closed_continuation_can_buy_paper(self):
         args=fixture()
@@ -98,6 +112,55 @@ class FreeRuleTests(unittest.TestCase):
         self.assertEqual(d["watch_conditions"][0]["metric"],"closed_1m_close_eur")
         args[1].update(spread_pct=0.5,bid=99.5)
         self.assertEqual(assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"REJECT")
+
+    def test_v3_independent_minute_volume_and_short_risk_research(self):
+        args=fixture(volume=0.05, c1=99.8, c5=100.1, c15=99.4, atr=0.9)
+        frames=args[2]["candidate_entry_evidence"]["frames"]
+        frames["1"].update(closed_short_returns_pct={"1":0.55,"2":0.9,"5":1.4},
+                           volume_ratio_prior_5=3.0, volume_ratio_status="VALID",
+                           closed_volume_base=10.0)
+        frames["5"]["closed_low_eur"]=98.7
+        d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        self.assertEqual(d["decision"],"BUY_SCOUT")
+        self.assertEqual(d["reason_codes"],["RULE_V3_SHORT_MOMENTUM_RESEARCH_PASS"])
+        self.assertEqual(d["stop_eur"],98.7)
+        self.assertNotEqual(assess(*args,decision_at_utc=iso(0))["decision"],"BUY_SCOUT")
+        for field,value in (("closed_volume_base",0.01),("volume_ratio_status","MISSING_ZERO_BASELINE")):
+            bad=copy.deepcopy(args)
+            bad[2]["candidate_entry_evidence"]["frames"]["1"][field]=value
+            self.assertNotEqual(assess(*bad,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"BUY_SCOUT")
+        frames["15"]["atr14_eur"]=0.2
+        self.assertNotEqual(assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"BUY_SCOUT")
+
+    def test_qualified_sources_can_change_actual_free_decision(self):
+        for name,scope in (("macro_h5","market"),("news_sentiment","market"),
+                           ("polymarket_h11","sector"),("smart_money_h10","coin")):
+            with self.subTest(name=name):
+                args=source_fixture(name,scope)
+                base=copy.deepcopy(args); base[2].pop("source_assisted_entry")
+                self.assertNotEqual(assess(*base,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"BUY_SCOUT")
+                d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+                self.assertEqual(d["decision"],"BUY_SCOUT")
+                self.assertEqual(d["reason_codes"],["RULE_V3_SOURCE_CONTEXT_RESEARCH_PASS"])
+                self.assertGreaterEqual(d["risk_reward_after_costs"],1.25)
+                self.assertEqual(assess(*args,decision_at_utc=iso(0)),assess(*base,decision_at_utc=iso(0)))
+
+    def test_source_cannot_bypass_cost_risk_or_market_confirmation(self):
+        for fault in ("stale","future","pre_event_bar","other_pair","no_broad_response",
+                      "negative_price","low_volume","high_spread","low_atr","bad_stop"):
+            args=source_fixture(); ctx=args[2]["source_assisted_entry"]; f=args[2]["candidate_entry_evidence"]["frames"]
+            if fault=="stale": ctx["reaction_at_utc"]=iso(-180)
+            elif fault=="future": ctx["hints"][0]["known_at_utc"]=iso(10)
+            elif fault=="pre_event_bar": ctx["hints"][0]["event_at_utc"]=iso(-30)
+            elif fault=="other_pair": ctx["hints"][0].update(scope="coin",pairs=["ETH/EUR"])
+            elif fault=="no_broad_response":ctx["market_up_windows"]=[]
+            elif fault=="negative_price":f["1"]["closed_short_returns_pct"]["2"]=-0.1
+            elif fault=="low_volume":f["1"]["closed_volume_base"]=0.01
+            elif fault=="high_spread":args[1].update(bid=99.5,spread_pct=.5)
+            elif fault=="low_atr":f["15"]["atr14_eur"]=0.1
+            elif fault=="bad_stop":f["15"]["recent_8bar_low_eur"]=90
+            with self.subTest(fault=fault):
+                self.assertNotEqual(assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"BUY_SCOUT")
 
     def test_weak_recovery_is_watch_not_standard_buy(self):
         args=fixture(volume=2.5)

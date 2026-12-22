@@ -852,14 +852,54 @@ class LedgerLifecycle(unittest.TestCase):
 
     def test_duration_is_not_a_standalone_exit(self):
         self.fill(A); self.ack_all(); p={A[0]:self.exit_policy(A)}
+        # Long-held position, falling candles but no confirmed/retested break.
         self.witnessed_fixture(A,[A[4]*k for k in (1.008,1.007,1.006,1.005)])
-        self.quotes["ALGOEUR"]={"bid":A[4]*1.005,"ask":A[4]*1.006}
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.003,"ask":A[4]*1.004}
         self.assertEqual(self.sweep(exit_policies=p)["new_receipts"],0)
+        self.assertEqual(self.sweep(exit_policies=p)["open_positions_after"],1)
+
+    def test_confirmed_market_break_can_exit_before_former_time_gate(self):
+        self.fill(A); self.ack_all(); self.when=journal.clock(A[3])+timedelta(minutes=10)
+        p={A[0]:self.exit_policy(A)}
+        self.witnessed_fixture(A,[A[4]*k for k in (1.008,1.007,1.006,1.003)])
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.003,"ask":A[4]*1.004}
+        # The existing replay operator must retain the old paired control.
+        from runpy import run_path
+        from unittest.mock import patch
+        replay=run_path(str(Path(__file__).resolve().parents[1]/"tools/r7_strategy/R7-Originaldaten-Vergleich-v2.py"))
+        legacy=replay["isolated_time_variant"](pos,replay["_TIMED_MID"])
+        with patch.object(pos,"strategic_protection",legacy):
+            self.assertEqual(self.sweep(exit_policies=p)["open_positions_after"],1)
+        self.assertEqual(self.sweep(exit_policies=p)["open_positions_after"],0)
+        e=next(r for r in pos.position_inventory(self.j,SERIES,self.ack)["by"][A[0]] if r["phase"]=="PAPER_EXIT")
+        self.assertEqual(e["data"]["paper_exit_reason"],"MOMENTUM_STRUCTURE_TIME_EXIT")
+        evidence=e["data"]["market_phase_evidence"]
+        self.assertEqual(evidence["regime"],"FALLING")
+        self.assertLess(evidence["holding_minutes"],p[A[0]]["time_review_minutes"])
+        self.assertEqual(evidence["structure_exit_mode"],"CONFIRMED_MARKET_BREAK_NO_TIME_GATE")
+
+    def test_optional_structure_exit_requires_spread_independent_confirmation(self):
+        self.fill(A); self.ack_all(); p={A[0]:self.exit_policy(A)}
+        self.witnessed_fixture(A,[A[4]*k for k in (1.008,1.007,1.006,1.003)])
+        # Closed break has recovered on mid; a low bid alone is not enough.
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.0047,"ask":A[4]*1.0054}
+        r=self.sweep(exit_policies=p)
+        self.assertEqual(r["open_positions_after"],1)
+        self.assertEqual(r["new_receipts"],0)
         self.when+=timedelta(seconds=5); self.quotes["ALGOEUR"]={"bid":A[4]*1.003,"ask":A[4]*1.004}
         self.assertEqual(self.sweep(exit_policies=p)["open_positions_after"],0)
         e=next(r for r in pos.position_inventory(self.j,SERIES,self.ack)["by"][A[0]] if r["phase"]=="PAPER_EXIT")
         self.assertEqual(e["data"]["paper_exit_reason"],"MOMENTUM_STRUCTURE_TIME_EXIT")
-        self.assertEqual(e["data"]["market_phase_evidence"]["regime"],"FALLING")
+
+    def test_old_position_with_intact_rising_trend_stays_open(self):
+        self.fill(A,final=True); self.ack_all(); p={A[0]:self.exit_policy(A)}
+        self.witnessed_fixture(A,[A[4]*k for k in (1.12,1.13,1.14,1.15)])
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.151,"ask":A[4]*1.152}
+        r=self.sweep(exit_policies=p)
+        self.assertEqual(r["open_positions_after"],1)
+        self.assertEqual(r["new_receipts"],1) # tighten, not liquidate
+        self.assertEqual(r["positions"][0]["market_phase_evidence"]["regime"],"RISING")
+        self.assertGreater(r["positions"][0]["market_phase_evidence"]["holding_minutes"],120)
 
     def test_tightening_cancels_unused_stage2_and_policy_cannot_drift(self):
         self.fill(A); self.ack_all(); self.when=journal.clock(A[3])+timedelta(minutes=10)

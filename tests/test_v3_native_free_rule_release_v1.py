@@ -115,7 +115,14 @@ class FreeRuleNativeTests(unittest.TestCase):
                                           "eligible_for_full_model_review":True}],
                     "paper_writer_active":False,"model_http_authorized":False,
                 },candidate,SID,e,asset_pairs={"result":{"XBTEUR":{}}},
-                    metadata_observed_at=dt(0))
+                    metadata_observed_at=dt(0),optional_context={
+                        "global_market_crosscheck":{"observed_at_utc":dt(4),"known_at_utc":dt(4),
+                            "source_verified":True,"pair":candidate["pair"]},
+                        "source_assisted_entry":{"pair":candidate["pair"],"reaction_at_utc":dt(4),
+                            "short_returns_pct":{"ret1m":.4},"market_up_windows":["ret1m"],
+                            "hints":[{"name":"macro_h5","scope":"market","pairs":[],
+                              "source_owner":"FIXTURE","source_id":"fixture-source","hint_id":"fixture-hint",
+                              "observed_at_utc":dt(-160),"known_at_utc":dt(-150),"event_at_utc":dt(-140)}]}})
                 moment=[12]
                 def staged(**kwargs):
                     stage_scanner_original(journal,candidate)
@@ -152,6 +159,14 @@ class FreeRuleNativeTests(unittest.TestCase):
                 source=next(x for x in rows if x["phase"]=="SOURCE_INPUT")
                 self.assertEqual(source["data"]["source_phase"], "NATIVE_FRESH_CLOSED_OHLC" if rollover else "NATIVE_PREFLIGHT_CLOSED_OHLC_REUSED")
                 self.assertEqual(len([x for x in rows if x["phase"]=="P4_VALIDATION"]),1)
+
+                if not rollover:
+                    p4=next(x for x in rows if x["phase"]=="P4_VALIDATION")
+                    self.assertEqual(p4["data"]["p4_reason_codes"],["RULE_V3_SOURCE_CONTEXT_RESEARCH_PASS"])
+                    self.assertEqual(p4["data"]["p4_decision"],"BUY_SCOUT")
+                    review=next(x for x in rows if x["phase"]=="FULL_REVIEW_ELIGIBILITY"
+                                and x["event_key"]==p4["event_key"])
+                    self.assertIn("source_assisted_entry",review["data"]["market_phase_evidence"])
 
     def test_existing_websocket_context_is_pair_specific_and_nonblocking(self):
         from paper_evaluator.v3_paper_native_scanner_input_v1 import local_market_context
@@ -297,6 +312,13 @@ class FreeRuleNativeTests(unittest.TestCase):
             self.assertEqual(events["FAST/EUR"]["optional_source_hints"][0]["scope"],"market")
             self.assertEqual(events["FAST/EUR"]["optional_source_hints"][0]["name"],"macro_h5")
             self.assertFalse(events["FAST/EUR"]["real_money_actions_enabled"])
+            entry_context=cache["source_entry_contexts"]["FAST/EUR"]
+            self.assertEqual(entry_context["hints"][0]["name"],"macro_h5")
+            self.assertIn("ret1m",entry_context["market_up_windows"])
+            # Even a standalone early event can use the corroborated source;
+            # the discovery one-shot must not consume its P4 evidence.
+            snapshot(120,{**base,"BTC/EUR":100.5,"ETH/EUR":100.6,"FAST/EUR":101.6,"OTHER/EUR":100.8})
+            self.assertEqual(cache["source_entry_contexts"]["FAST/EUR"]["hints"][0]["name"],"macro_h5")
             # Unrelated sector, unverified/stale sources and a single H10 wallet
             # cannot create candidate hints; exact wallet consensus can.
             rows={"polymarket_h11":dict(row,source_owner="EXISTING_H11_POLYMARKET_TARGETED_CAPTURE",

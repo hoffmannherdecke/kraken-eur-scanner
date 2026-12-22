@@ -11,17 +11,21 @@ from paper_evaluator import v3_paper_minipc_selective_tick_v1 as native
 from paper_evaluator import v3_paper_position_protection_v1 as positions
 from paper_evaluator.v3_experimental_paper_journal_v1 import make_receipt, store_receipt_explicitly
 from paper_evaluator.v3_paper_wait_observer_v1 import candidate_receipts
-from tests.test_rule_based_paper_decision_v1 import fixture, iso
+from tests.test_rule_based_paper_decision_v1 import fixture, iso, source_fixture
 
 SERIES="PAPER-V3-20261106T190000Z"
 
 class WaitNativeFreshRuleTests(unittest.TestCase):
     def exercise(self, *, cash=800, current_spread=0.1, current_volume=2.2, matched_spread=None,
-                 stale=False, minute_watch=False):
+                 stale=False, minute_watch=False, source_context=False):
         now=datetime.fromisoformat(iso(0).replace("Z","+00:00"))
         parent_at=(now-timedelta(minutes=11)).isoformat()
         parent_decision=(now-timedelta(minutes=2 if minute_watch else 10)).isoformat()
         base,quote,context,_,_=fixture(volume=current_volume)
+        if source_context:
+            base,quote,context,_,_=source_fixture()
+            parent_decision=iso(-90)
+            context["source_assisted_entry"]["reaction_at_utc"]=iso(-100)
         pair=base["pair"]
         parent=dict(base,candidate_id="WAIT-PARENT-ORIGINAL",entry_origin="SCANNER",
                     event_time_utc=parent_at)
@@ -47,6 +51,8 @@ class WaitNativeFreshRuleTests(unittest.TestCase):
                  {"metric":"closed_5m_volume_ratio_5","op":">=","value":2.0},
                  {"metric":"spread_pct","op":"<=","value":0.2}]})
         ]
+        if source_context:
+            rows[2][-1]["market_phase_evidence"]={"source_assisted_entry":context["source_assisted_entry"]}
         if minute_watch:
             rows[-1][-1]["raw_watch_conditions"]=[
                 {"metric":"closed_1m_close_eur","op":">=","value":99.8},
@@ -126,6 +132,12 @@ class WaitNativeFreshRuleTests(unittest.TestCase):
         matches=[r for r in data if r["phase"]=="WAIT_RECHECK" and r["result"]=="PASS"]
         self.assertEqual(len(matches),1)
         self.assertIn("watch_closed_1m_end_utc",matches[0]["data"])
+
+    def test_wait_child_uses_actual_parent_p4_review_context(self):
+        out,fills,data=self.exercise(minute_watch=True,source_context=True)
+        self.assertEqual(len(fills),1,out)
+        p4=next(r for r in data if r["phase"]=="P4_VALIDATION" and r["candidate_id"]==fills[0]["candidate_id"])
+        self.assertEqual(p4["data"]["p4_reason_codes"],["RULE_V3_SOURCE_CONTEXT_RESEARCH_PASS"])
 
     def test_actual_budget_and_current_market_remain_required(self):
         for opts in (dict(cash=10),dict(current_spread=0.25,matched_spread=0.1),

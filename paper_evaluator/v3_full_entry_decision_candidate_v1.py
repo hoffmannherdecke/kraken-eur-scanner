@@ -440,6 +440,7 @@ def validate_free_rule_based_entry(
     *,
     decision_at_utc: str,
     slippage_pct_each_side: float = 0.08,
+    source_assisted_entry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """V3 offline no-LLM primary assessment through existing P4 guards.
 
@@ -459,6 +460,8 @@ def validate_free_rule_based_entry(
             "costmin": pair_metadata.get("costmin"),
         },
     }
+    if isinstance(source_assisted_entry, dict):
+        context["source_assisted_entry"] = source_assisted_entry
     rules_candidate = dict(candidate, action="REVIEW_ONLY_NOT_ORDER")
     quote = dict(fresh_ticker)
     # No scanner score or external paid API can authorize a positive decision.
