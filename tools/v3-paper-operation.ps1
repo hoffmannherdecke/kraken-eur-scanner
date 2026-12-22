@@ -361,8 +361,7 @@ if($Mode -ceq 'Resume'){
     $writer=Get-ScheduledTask -TaskPath '\' -TaskName 'CryptoMiniPC-V3PaperSingleWriter' -ErrorAction Stop
     $info=Get-ScheduledTaskInfo -TaskPath '\' -TaskName $writer.TaskName -ErrorAction Stop
     $hb=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes (Join-Path $state 'v3-paper-single-writer-heartbeat.json'))
-    Need ([string]$writer.State -cin @('Ready','Disabled') -and $info.LastTaskResult -eq 0 -and
-     (Test-V3RoutineCleanStopHeartbeat $hb)) 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
+    Need ([string]$writer.State -cin @('Ready','Disabled') -and (Test-V3PaperCleanStopResult $info $hb)) 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
    }
    Need (-not @(@('cas.attempted','cas.returned','cas.not-executed','same-series.prepare.attempted','same-series.prepare.completed','activate.attempted','same-series.restore.attempted','rollback.attempted') | Where-Object {Test-Path -LiteralPath ($pending.prefix+'.'+$_+'.json')}).Count) 'V3_ENTRY_RESUME_STOP_STATE_CONFLICT_HOLD'
    $ReleaseCommit=$pending.commit

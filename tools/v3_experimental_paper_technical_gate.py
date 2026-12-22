@@ -1552,7 +1552,10 @@ def _r7_original_bound_failure_error(native, failure, transition):
                 or failure["kind"] not in {_R7_ORIGINAL_BOUND_FAILURE_KIND, _R7_ORIGINAL_BOUND_STOPPED_KIND}
                 or type(failure["last_task_result"]) is not int
                 or not 0 <= failure["last_task_result"] <= 4294967295
-                or (failure["last_task_result"] == 0) != (failure["kind"] == _R7_ORIGINAL_BOUND_STOPPED_KIND)
+                or (failure["kind"] == _R7_ORIGINAL_BOUND_STOPPED_KIND
+                    and failure["last_task_result"] not in (0, 267014))
+                or (failure["kind"] == _R7_ORIGINAL_BOUND_FAILURE_KIND
+                    and failure["last_task_result"] == 0)
                 or any(not isinstance(failure[k], str) or not SHA.fullmatch(failure[k])
                        for k in ("heartbeat_sha256", "observation_sha256"))
                 or (failure["readback_error_sha256"] is not None

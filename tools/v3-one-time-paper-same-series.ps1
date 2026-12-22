@@ -135,7 +135,8 @@ function Assert-V3OriginalBoundFailurePlan($Failure) {
     ($null -ne $Failure.readback_error_sha256 -and [string]$Failure.readback_error_sha256 -cnotmatch '^[a-f0-9]{64}$') -or
     ($Failure.last_task_result -isnot [int] -and $Failure.last_task_result -isnot [long]) -or
     [long]$Failure.last_task_result -lt 0 -or [long]$Failure.last_task_result -gt 4294967295 -or
-    (([long]$Failure.last_task_result -eq 0) -ne ([string]$Failure.kind -ceq 'V3_ORIGINAL_BOUND_STOPPED_PREDECESSOR_V1'))){
+    ((([string]$Failure.kind -ceq 'V3_ORIGINAL_BOUND_STOPPED_PREDECESSOR_V1') -and $Failure.last_task_result -notin @(0,267014)) -or
+     (([string]$Failure.kind -ceq 'V3_ORIGINAL_BOUND_FAILED_PREDECESSOR_V1') -and $Failure.last_task_result -eq 0))){
   throw 'V3_ORIGINAL_BOUND_FAILED_PLAN_HOLD'
  }
  $null=Convert-V3SameSeriesFailureUtc $Failure.last_run_utc
@@ -164,7 +165,8 @@ function Assert-V3SameSeriesFailedPredecessor($Plan,$Transition,$Writer,[byte[]]
  $hb=Read-V3ReleaseJson -ObjectScopedKeys $HeartbeatBytes
  $null=Assert-V3RoutineFailedObservationIdentity $hb $Transition $Plan $last ([datetimeoffset]::UtcNow)
  if($clean){
-  if(-not (Test-V3RoutineCleanStopHeartbeat $hb)){throw 'V3_ORIGINAL_BOUND_CLEAN_STOP_HEARTBEAT_HOLD'}
+  if(-not (Test-V3PaperCleanStopResult $info $hb) -or
+     (Test-Path -LiteralPath (Join-Path 'C:\Users\ADMIN\Trading\State' ('v3-paper-routine-stop-'+[int]$hb.pid+'.json')))){throw 'V3_ORIGINAL_BOUND_CLEAN_STOP_HEARTBEAT_HOLD'}
  }elseif([string]$hb.status -cne 'HOLD' -or $hb.operating_level -ne 4 -or [string]$hb.cycle_status -cnotmatch '^HOLD_'){
   throw 'V3_ORIGINAL_BOUND_FAILED_TERMINAL_HEARTBEAT_HOLD'
  }
@@ -3418,12 +3420,18 @@ function Test-V3RoutineCleanStopHeartbeat($Heartbeat) {
  return ([string]$Heartbeat.status -ceq 'STOPPED_BY_OPERATOR' -and
   [string]$Heartbeat.cycle_status -ceq 'ROUTINE_STOP_JOURNAL_ACK_DRAINED' -and $Heartbeat.operating_level -eq 0)
 }
+# SCHED_S_TASK_TERMINATED (0x00041306) is compatible with a completed
+# cooperative drain, but is never evidence of a drain by itself.
+function Test-V3PaperCleanStopResult($Info,$Heartbeat) {
+ return ($null -ne $Info -and $null -ne $Heartbeat -and $Info.LastTaskResult -in @(0,267014) -and
+  (Test-V3RoutineCleanStopHeartbeat $Heartbeat))
+}
 function Get-V3RoutineObservedWriterState($Task,$Info,$Heartbeat,[int]$WorkerCount) {
  if($Task.State -ceq 'Running' -and $Task.Settings.Enabled -eq $true -and $WorkerCount -gt 0){return 'RUNNING'}
  if($WorkerCount -ne 0){throw 'V3_ROUTINE_WRITER_PROCESS_STATE_HOLD'}
  if($Task.State -ceq 'Disabled' -and $Task.Settings.Enabled -eq $false){return 'TRANSITION_STOPPED'}
  if($Task.State -cne 'Ready' -or $Task.Settings.Enabled -ne $true){throw 'V3_ROUTINE_WRITER_TASK_STATE_HOLD'}
- if($Info.LastTaskResult -eq 0 -and (Test-V3RoutineCleanStopHeartbeat $Heartbeat)){return 'STOPPED'}
+ if(Test-V3PaperCleanStopResult $Info $Heartbeat){return 'STOPPED'}
  if($Info.LastTaskResult -gt 0 -and [string]$Heartbeat.status -ceq 'HOLD' -and
     $Heartbeat.operating_level -eq 4 -and [string]$Heartbeat.cycle_status -cmatch '^HOLD_'){return 'FAILED'}
  throw 'V3_ROUTINE_WRITER_TERMINAL_STATE_UNPROVEN_HOLD'
@@ -3434,7 +3442,7 @@ function Get-V3RoutineFailedPredecessorObservation($Original,$Plan,$Transition,[
  $writer=Assert-V3SameSeriesHost $Original.context $Plan -AlreadyFailed:(-not $Stopped) -Stopped:$Stopped
  $info=Get-ScheduledTaskInfo -TaskPath '\' -TaskName $writer.TaskName -ErrorAction Stop
  if($writer.State -cne $(if($Stopped){'Disabled'}else{'Ready'}) -or $writer.Settings.Enabled -ne (-not $Stopped) -or
-    (([long]$info.LastTaskResult -eq 0) -ne [bool]$CleanStop) -or @(Get-V3SameSeriesWriterProcesses).Count){
+    (($CleanStop -and $info.LastTaskResult -notin @(0,267014)) -or (-not $CleanStop -and $info.LastTaskResult -eq 0)) -or @(Get-V3SameSeriesWriterProcesses).Count){
   throw 'V3_ROUTINE_FAILED_ORIGINAL_NOT_ABSENT_HOLD'
  }
  $lastRun=([datetimeoffset]$info.LastRunTime).ToUniversalTime()
@@ -3443,7 +3451,8 @@ function Get-V3RoutineFailedPredecessorObservation($Original,$Plan,$Transition,[
  $hb=Read-V3ReleaseJson -ObjectScopedKeys $hbRaw
  $at=Assert-V3RoutineFailedObservationIdentity $hb $Transition $Plan $lastRun $now
  if($CleanStop){
-  if(-not (Test-V3RoutineCleanStopHeartbeat $hb)){throw 'V3_ROUTINE_CLEAN_STOP_ORIGINAL_HEARTBEAT_HOLD'}
+  if(-not (Test-V3PaperCleanStopResult $info $hb) -or
+     (Test-Path -LiteralPath (Join-Path 'C:\Users\ADMIN\Trading\State' ('v3-paper-routine-stop-'+[int]$hb.pid+'.json')))){throw 'V3_ROUTINE_CLEAN_STOP_ORIGINAL_HEARTBEAT_HOLD'}
  }elseif([string]$hb.status -cne 'HOLD' -or $hb.operating_level -ne 4 -or [string]$hb.cycle_status -cnotmatch '^HOLD_'){
   throw 'V3_ORIGINAL_BOUND_FAILED_TERMINAL_HEARTBEAT_REQUIRED'
  }
@@ -3567,7 +3576,7 @@ function Initialize-V3RoutineReleasePreparation([string]$Root,[string]$Commit,[s
  $writerState=Get-V3RoutineObservedWriterState $task $taskInfo $observedHb (@(Get-V3SameSeriesWriterProcesses).Count)
  $stopped=$writerState -ceq 'TRANSITION_STOPPED'
  $idle=$writerState -cin @('STOPPED','FAILED','TRANSITION_STOPPED')
- $cleanStop=($writerState -ceq 'STOPPED' -or ($stopped -and $taskInfo.LastTaskResult -eq 0 -and (Test-V3RoutineCleanStopHeartbeat $observedHb)))
+ $cleanStop=($writerState -ceq 'STOPPED' -or ($stopped -and (Test-V3PaperCleanStopResult $taskInfo $observedHb)))
  $stopReuse=if($stopped){Get-V3RoutineStoppedPredecessorBinding $original.context $p $transition -AllowCommittedDiscovery}
  if($stopped -and -not $Id){throw 'V3_ROUTINE_STOP_REUSE_NEW_OPERATION_REQUIRED'}
  if($idle -and -not $Id){
