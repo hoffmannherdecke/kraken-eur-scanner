@@ -1682,6 +1682,10 @@ try{
  Need ($observed.status -ceq 'LOCAL_CONTROLLED_STOP_OBSERVED_NOT_RELEASE_PROOF' -and
   $observed.v3_auto_restart_authorized -eq $false -and $observed.native_v3_task_action_invoked -eq $false) 'ROUTINE_STOP_SUPERVISOR_BOUNDARY'
  Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now
+ $info.LastTaskResult=267014
+ Assert-V3PaperRoutinePriorHealth $hb $info $ctx $now
+ Reject {Get-V3PaperAutomaticExitClass $hb $info $ctx $now $null $null} 'V3_AUTO_RESTART_EXIT_IDENTITY_HOLD'
+ $info.LastTaskResult=0
  Reject {Get-V3PaperAutomaticExitClass $hb $info $ctx $now $null $null} 'V3_AUTO_RESTART_EXIT_IDENTITY_HOLD'
  $info.LastRunTime=$now.AddHours(-1)
  $drifted=Get-V3PaperSuccessorReadOnlyObservation 'CLOUD_COMMITTED' $marker $stoppedTask $hb $now.UtcDateTime $info
@@ -1903,6 +1907,26 @@ try{
    $final.paper_economics.status -ceq 'UNAVAILABLE' -and $final.status -ceq 'STOPPED_BY_OPERATOR') 'NESTED_STOP_HEARTBEAT_PARAMETER_BINDING_LOST'
   $ready=[pscustomobject]@{TaskName=$task.TaskName;State='Ready';Actions=@($action)}
   $null=Invoke-V3PaperControlledStop $ready $info $final $plan $approval $dir $anchor
+  # The observed scheduler result is not proof by itself. With the exact
+  # terminal heartbeat and consumed request, it works in live and Resume.
+  $info.LastTaskResult=267014
+  $r=Invoke-V3PaperControlledStop $task $info $hb $plan $approval $dir $anchor
+  Need ($r.journal_ack_drained -and -not (Test-Path -LiteralPath $req)) 'TERMINATED_RESULT_BOUND_LIVE_STOP'
+  $final=Read-V3ReleaseJson -ObjectScopedKeys (Read-V3ReleaseLocalBytes (Join-Path $dir 'v3-paper-single-writer-heartbeat.json'))
+  $r=Invoke-V3PaperControlledStop $ready $info $final $plan $approval $dir $anchor $null ([pscustomobject]@{})
+  Need ($r.journal_ack_drained -and -not $r.cloud_rebind_performed -and
+   -not (Test-Path -LiteralPath $req)) 'TERMINATED_RESULT_BOUND_RESUME_STOP'
+  Need ((Get-V3RoutineObservedWriterState ([pscustomobject]@{State='Ready';Settings=[pscustomobject]@{Enabled=$true}}) $info $final 0) -ceq 'STOPPED') 'TERMINATED_RESULT_IDLE_CLASSIFICATION'
+  $final.cycle_status='PENDING_TRADE_ACK'
+  Reject {Invoke-V3PaperControlledStop $ready $info $final $plan $approval $dir $anchor $null ([pscustomobject]@{})} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
+  $final.cycle_status='ROUTINE_STOP_JOURNAL_ACK_DRAINED'
+  $info.LastTaskResult=1
+  Reject {Assert-V3PaperStopCompletion $ready $info $final $plan $approval $dir $anchor} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
+  $info.LastTaskResult=267014
+  Write-V3PaperReceipt $req @{kind='V3_PAPER_ROUTINE_STOP_REQUEST_V1';pid=123;series_id=$plan.series_id;
+   release_commit=$plan.repo_sha;runtime_approval_sha256=$approval;requested_at_utc=$anchor.requested_at_utc}
+  Reject {Assert-V3PaperStopCompletion $ready $info $final $plan $approval $dir $anchor} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
+  Remove-Item -LiteralPath $req
   Reject {Assert-V3PaperStopCompletion $task $info $final $plan $approval $dir $anchor} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
   $fixture.workerAbsent=$false
   Reject {Assert-V3PaperStopCompletion $ready $info $final $plan $approval $dir $anchor} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
@@ -1914,6 +1938,29 @@ try{
   $final.pid=123
   $changed=[pscustomobject]@{LastRunTime=$info.LastRunTime.AddSeconds(1);LastTaskResult=0}
   Reject {Assert-V3PaperStopCompletion $ready $changed $final $plan $approval $dir $anchor} 'V3_ROUTINE_STOP_CLEAN_EXIT_NOT_CONFIRMED'
+  # Simulate completion after the cooperative timeout, just as recovery
+  # attempts to read a request that the original worker has consumed.
+  $now=[datetimeoffset]::UtcNow.AddMinutes(-3)
+  $info.LastRunTime=$now.AddMinutes(-2)
+  $anchor=New-V3PaperStopAnchor (Get-V3PaperNativeWriterIdentity) $info
+  $anchor.requested_at_utc=[datetimeoffset]::UtcNow.AddSeconds(-130).ToString('o')
+  Write-V3PaperReceipt $req @{kind='V3_PAPER_ROUTINE_STOP_REQUEST_V1';pid=123;series_id=$plan.series_id;
+   release_commit=$plan.repo_sha;runtime_approval_sha256=$approval;requested_at_utc=$anchor.requested_at_utc}
+  $fixture.raceCompleted=$false
+  function Get-ScheduledTask {
+   if($fixture.raceCompleted){return $ready}
+   return $task
+  }
+  function Stop-V3PaperStalledWriter {
+   $final.checked_at_utc=[datetimeoffset]::UtcNow.ToString('o')
+   [IO.File]::WriteAllText((Join-Path $dir 'v3-paper-single-writer-heartbeat.json'),($final|ConvertTo-Json -Depth 8 -Compress))
+   Remove-Item -LiteralPath $req
+   $fixture.raceCompleted=$true
+   throw 'FIXTURE_REQUEST_CONSUMED_AT_TIMEOUT'
+  }
+  function Start-Sleep {}
+  $r=Invoke-V3PaperControlledStop $task $info $hb $plan $approval $dir $anchor (Get-V3PaperNativeWriterIdentity) ([pscustomobject]@{})
+  Need ($fixture.raceCompleted -and $r.journal_ack_drained -and -not (Test-Path -LiteralPath $req)) 'STOP_COMPLETION_AT_TIMEOUT_RECOVERY_RACE'
   Write-Output 'V3_ORIGINAL_STOP_RESUME_AND_TERMINAL_NEGATIVES_PASS'
   Write-Output 'V3_SHARED_CONTROLLED_STOP_DRAIN_AND_PROCESS_ABSENCE_PASS'
  }finally{Remove-Item -LiteralPath $dir -Recurse -Force}

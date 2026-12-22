@@ -2038,7 +2038,7 @@ class R7OriginalBoundRecoveryTests(unittest.TestCase):
         import base64
         g = technical_gate
         check = g._r7_original_bound_failure_error
-        for mutation in (None, "wrong_cycle", "current_error", "wrong_identity", "failed_result"):
+        for mutation in (None, "terminated_result", "wrong_cycle", "current_error", "wrong_identity", "failed_result", "terminated_wrong_cycle"):
             with self.subTest(mutation=mutation):
                 n, f, t, _ = self.fixture()
                 hb = json.loads(base64.b64decode(n["failed_heartbeat_original_b64"]))
@@ -2048,7 +2048,9 @@ class R7OriginalBoundRecoveryTests(unittest.TestCase):
                 obs.update(status="STOPPED_PREDECESSOR_ORIGINALS_READY_NOT_AUTHORIZED",
                            last_heartbeat_status=hb["status"], last_task_result=0)
                 f.update(kind=g._R7_ORIGINAL_BOUND_STOPPED_KIND, last_task_result=0)
-                if mutation == "wrong_cycle":
+                if mutation in ("terminated_result", "terminated_wrong_cycle"):
+                    f["last_task_result"] = obs["last_task_result"] = 267014
+                if mutation in ("wrong_cycle", "terminated_wrong_cycle"):
                     hb["cycle_status"] = "HOLD_UNCONFIRMED"
                 elif mutation == "current_error":
                     obs["current_error_correlated"] = True
@@ -2065,7 +2067,7 @@ class R7OriginalBoundRecoveryTests(unittest.TestCase):
                     if name == "heartbeat":
                         obs["heartbeat_sha256"] = n["heartbeat_sha256"] = pin
                 n["failed_predecessor_recovery"] = f
-                if mutation is None:
+                if mutation in (None, "terminated_result"):
                     self.assertIsNone(check(n, f, t))
                 else:
                     self.assertIsNotNone(check(n, f, t))

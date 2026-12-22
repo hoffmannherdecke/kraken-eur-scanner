@@ -378,7 +378,7 @@ function Assert-V3PaperRoutinePriorHealth($Heartbeat,$TaskInfo,$Context,[datetim
  $plan=$Context.plan;$auth=$Context.authorization
  # Clean exit or an exact terminal read-only failure of this signed runtime.
  if($null -eq $TaskInfo -or $null -eq $TaskInfo.LastTaskResult -or
-    $TaskInfo.LastTaskResult -notin @(0,1) -or $null -eq $TaskInfo.LastRunTime){
+    ($TaskInfo.LastTaskResult -notin @(0,1) -and -not (Test-V3PaperCleanStopResult $TaskInfo $Heartbeat)) -or $null -eq $TaskInfo.LastRunTime){
   throw 'V3_ROUTINE_UNEXPLAINED_EXIT_HOLD'
  }
  $recovery=$null
@@ -390,7 +390,7 @@ function Assert-V3PaperRoutinePriorHealth($Heartbeat,$TaskInfo,$Context,[datetim
  $at=[datetimeoffset]::Parse([string]$Heartbeat.checked_at_utc,[Globalization.CultureInfo]::InvariantCulture)
  if($last -lt $auth.not_before -or $at -lt $last -or $at -gt $Now -or
     (-not $recovery -and -not (Test-V3PaperActiveHeartbeatState $Heartbeat) -and
-     -not ($TaskInfo.LastTaskResult -eq 0 -and (Test-V3RoutineCleanStopHeartbeat $Heartbeat))) -or
+     -not (Test-V3PaperCleanStopResult $TaskInfo $Heartbeat)) -or
     -not (Test-V3PaperHeartbeatBinding $Heartbeat $plan $Context.commit $auth.approval_sha256 $null)){
   throw 'V3_ROUTINE_PRIOR_HEALTH_IDENTITY_HOLD'
  }
