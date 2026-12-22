@@ -1813,7 +1813,8 @@ function Invoke-V3OneTimePaperRelease {
  param([string]$Mode,[string]$PackageRoot,[string]$ApprovalJson,[string]$ApprovalCms,
  [string]$AuthorityAdmissionJson,[string]$ExpectedAuthorityAdmissionSha256,[string]$ExpectedReleaseCommit,
  [string]$PaperPlanJson,[string]$RuntimeSpecJson,[string]$HostReceiptJson,[string]$HostReceiptCms,
- [Security.SecureString]$PostgresPassword,[string]$CaFile,[switch]$ReplaceExistingCas,[switch]$RequireFreshAftercare,[string]$ParameterContractJson='',[string]$ParameterOperatorCommit='',[int]$ParameterWaitSeconds=1800,[switch]$RollbackReadOnly)
+ [Security.SecureString]$PostgresPassword,[string]$CaFile,[switch]$ReplaceExistingCas,[switch]$RequireFreshAftercare,[string]$ParameterContractJson='',[string]$ParameterOperatorCommit='',[int]$ParameterWaitSeconds=1800,[switch]$RollbackReadOnly,[switch]$ResolveOnly)
+ if($ResolveOnly -and $Mode -cne 'PaperSameSeriesRebind'){throw 'V3_REBIND_RESOLVE_MODE_HOLD'}
  if($RollbackReadOnly -and $Mode -cnotin @('PaperRollback','PaperResume')){throw 'V3_ROLLBACK_READONLY_MODE_REQUIRED'}
  if($RequireFreshAftercare -and $Mode -cne 'PaperHostReadback'){throw 'V3_PAPER_AFTERCARE_RECHECK_MODE_HOLD'}
  $scope=@{PaperOpenEpoch='CLOUD_STAGE4_EPOCH_OPEN';PaperSealEpoch='CLOUD_STAGE5_EPOCH_SEAL';PaperPrepare='V3_PAPER_PREPARE';PaperStop='V3_PAPER_STOP';PaperCas='V3_PAPER_CAS';InstallPaperCas='V3_PAPER_CAS_INSTALL';
@@ -1867,7 +1868,7 @@ function Invoke-V3OneTimePaperRelease {
     throw 'V3_REBIND_SIGNED_ARTIFACTS_REQUIRED'
    }
    . (Join-Path $PSScriptRoot 'v3-one-time-paper-same-series.ps1')
-   return Invoke-V3PaperSameSeries -Mode $Mode -Auth $auth -AuthorityPin $pin -PackageRoot $PackageRoot -PlanJson $PaperPlanJson -HostReceiptJson $HostReceiptJson -HostReceiptCms $HostReceiptCms -Inventory $inventory -PostgresPassword $PostgresPassword -CaFile $CaFile
+   return Invoke-V3PaperSameSeries -Mode $Mode -Auth $auth -AuthorityPin $pin -PackageRoot $PackageRoot -PlanJson $PaperPlanJson -HostReceiptJson $HostReceiptJson -HostReceiptCms $HostReceiptCms -Inventory $inventory -PostgresPassword $PostgresPassword -CaFile $CaFile -ResolveOnly:$ResolveOnly
   }
   if($Mode -eq 'PaperPostArchiveRestore'){
    $nativePath=Join-Path $PSScriptRoot 'v3-one-time-originalhost-release.psm1'
