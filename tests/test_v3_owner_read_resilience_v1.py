@@ -184,10 +184,10 @@ class WriterControlFlow(unittest.TestCase):
                 self.assertIsNone(deadline)
 
             from paper_evaluator.v3_paper_native_scanner_input_v1 import PUBLIC_READ_RESERVE_SECONDS
-            from paper_evaluator.v3_paper_position_protection_v1 import due_purchase_followups
+            from paper_evaluator.v3_paper_position_protection_v1 import due_purchase_followups, MAX_JOURNAL_FILES
             env = load(LAUNCHER, ["_owner_http_retry_at", "_native_guard_retry_at", "_aftercare_guard_retry_at", "_publish_optional_position_report", "_writer_exception_identity", "_terminal_writer_failure_detail", "_routine_stop_request_matches",  "_PositionPriorityDeferred", "_select_followup_candidate", "_original_scanner_ready", "_original_legacy_scanner_ready", "_original_ticker_ready", "_CycleOriginalhostReadback", "_read_only_snapshot_time", "_due_live_rule_waits", "_run_repeated_paper"],
                 PUBLIC_READ_RESERVE_SECONDS=PUBLIC_READ_RESERVE_SECONDS,
-                due_purchase_followups=due_purchase_followups,
+                due_purchase_followups=due_purchase_followups, MAX_JOURNAL_FILES=MAX_JOURNAL_FILES,
                 _OriginalhostReadbackHold=ReadbackHold,
                 TransientCloudReadUnavailable=type("CloudRead", (Exception,), {}),
                 TransientCloudReceiptAckUnavailable=type("CloudAck", (Exception,), {}),

@@ -277,6 +277,7 @@ from tools.v3_experimental_paper_technical_gate import (
 from paper_evaluator.v3_paper_minipc_one_candidate_v1 import REVISION
 from paper_evaluator.v3_paper_position_protection_v1 import (
     position_inventory, active_followup_candidates, due_purchase_followups, configure_original_inventory_archive,
+    MAX_JOURNAL_FILES,
 )
 from paper_evaluator.v3_paper_native_scanner_input_v1 import (prepare_next_scanner_input,
                                                              PUBLIC_READ_RESERVE_SECONDS,
@@ -2895,6 +2896,7 @@ def _paper_original_inventory_maintenance(*, sources, params, state, native, ser
         native, params["journal"], params["ack_file"], params["capture_dir"], archive_dir,
         retention_days=inventory_limits["retention_days"],
         capture_retention_hours=inventory_limits["capture_retention_hours"],
+        journal_target_files=inventory_limits["journal_target_files"],
         retirement_guard=lambda: _one_canary_owner(params["journal"]))
     _replace_json(marker, {"kind": "R7_ORIGINAL_INVENTORY_RETENTION_V1",
                            "archive_directory": str(archive_dir),
@@ -2950,7 +2952,8 @@ def _optional_h10_probe(*,pair,token,cache):
 
 def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_identity=None,
                                status=None, run_retention=False, run_economics=True,
-                               retention_status=None, core_busy=lambda: False, source_probe=None):
+                               retention_status=None, core_busy=lambda: False, source_probe=None,
+                               retention_priority=False):
     """Run offline research on retained release bytes, outside trade decisions."""
     global _PAPER_ORIGINAL_INVENTORY_API
     # Accounting reuses the already verified historical originals. Warm that
@@ -2973,6 +2976,10 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
     disk_paths = [tempfile.gettempdir()]
     checkpoint = _background_checkpoint(disk_paths=disk_paths, delay=delay,
         source_ready=lambda: state is None or _original_scanner_ready(state), core_busy=core_busy)
+    # Journal/ACK retention is recovery work under pressure, independent of
+    # scanner availability and completion of the previous trading cycle.
+    retention_checkpoint = (_background_checkpoint(disk_paths=disk_paths, delay=delay)
+                            if retention_priority else checkpoint)
 
     def defer_remaining_bulk(error):
         # Resource pressure applies to the whole worker, not just its current
@@ -2989,7 +2996,7 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
                                     next_due_monotonic=time.monotonic() + 300)
         return True
 
-    if (run_retention or run_economics) and "capture_dir" in params:
+    if (run_retention or run_economics) and "capture_dir" in params and not retention_priority:
         try:
             # The position evidence catalog must not depend on Mistral
             # archival/analytics completing. Build it on the existing worker
@@ -3077,14 +3084,16 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
                 raise RuntimeError("Native position inventory unavailable")
             result = _paper_original_inventory_maintenance(
                 sources=sources, params=params, state=state, native=native_module,
-                series_id=spec["series_id"], checkpoint=checkpoint)
+                series_id=spec["series_id"], checkpoint=retention_checkpoint)
             if retention_status is not None:
                 retention_status.update(native_module.original_inventory_cache_usage())
                 deferred = result.get("retirement_deferred", False)
+                pressure_unresolved = (retention_priority
+                    and result.get("active_journal_files", 0) >= MAX_JOURNAL_FILES * 0.7)
                 retention_status.update(status="CHECKPOINT_VERIFIED_RETIREMENT_DEFERRED" if deferred else "COMPLETE", last_success_at_utc=
                     _originalhost_wall_clock_utc().isoformat(),
                     last_retired_files=result.get("retired_files", 0),
-                    next_due_monotonic=time.monotonic() + (300 if deferred else 3600), failure_class=None, failure_site=None)
+                    next_due_monotonic=time.monotonic() + (30 if deferred and retention_priority else 300 if deferred or pressure_unresolved else 3600), failure_class=None, failure_site=None)
         except Exception as error:
             if defer_remaining_bulk(error):
                 return
@@ -3228,6 +3237,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     attempted = set()
     next_retry = None
     economics_worker = None
+    journal_pressure = False
+    next_pressure_check = 0.0
     economics_due = time.monotonic() + 6*3600
     economics_last_closed = None
     original_retention_status = {"status":"NOT_YET_RUN", "next_due_monotonic":0.0}
@@ -3617,6 +3628,65 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             note_maintenance("POSITION_REPORT_UNAVAILABLE", _writer_exception_identity(exc)[0])
             return False
 
+    def dispatch_background(run_retention, run_economics=False, probe=False, *,
+                            closed_cases=None, source_probe=None, hint_window=None,
+                            retention_priority=False):
+        nonlocal economics_worker, economics_due, economics_last_closed, last_h10_probe_window
+        sources = globals().get("_PAPER_ECONOMICS_SOURCES", {})
+        if (not unbounded or not sources or stop_requested()
+                or not (run_retention or run_economics or probe)
+                or (economics_worker is not None and economics_worker.is_alive())):
+            return
+        now_monotonic = time.monotonic()
+        if run_economics:
+            economics_due = now_monotonic + 6*3600
+            economics_last_closed = closed_cases
+        if run_retention:
+            original_retention_status["next_due_monotonic"] = now_monotonic + 3600
+        try:
+            from threading import Thread
+            if run_economics:
+                economics_status.update(status="RUNNING",last_attempt_at_utc=_originalhost_wall_clock_utc().isoformat(),failure_class=None)
+            identity = ({"repo_sha":spec["repo_sha"],"series_id":spec["series_id"],
+                         "strategy_sha256":spec["strategy_sha256"],
+                         "sampled_at_utc":economics_status["last_attempt_at_utc"],
+                         "parameter_selection":parameter_selection} if run_economics else None)
+            if probe:
+                last_h10_probe_window = hint_window
+            economics_worker = Thread(target=_paper_economics_aftercare,
+                kwargs={"sources":sources,"spec":spec,"params":params,"state":state,
+                        "runtime_identity":identity,"status":economics_status,
+                        "run_retention":run_retention, "run_economics":run_economics,
+                        "retention_status":original_retention_status,
+                        "core_busy":lambda: not bulk_allowed and not journal_pressure,
+                        "retention_priority":retention_priority,
+                        **({"source_probe":source_probe} if source_probe else {})},
+                name="v3-paper-economics",daemon=True)
+            economics_worker.start()
+        except Exception as error:
+            economics_status.update(status="UNAVAILABLE",failure_class=type(error).__name__)
+            economics_worker = None
+
+    def pressure_maintenance():
+        # A metadata-only scan at most once per 30s. The same worker can
+        # checkpoint before the first full reconstruction, never a new writer.
+        nonlocal journal_pressure, next_pressure_check
+        now_monotonic = time.monotonic()
+        if now_monotonic >= next_pressure_check:
+            next_pressure_check = now_monotonic + 30
+            try:
+                with os.scandir(params["journal"]) as entries:
+                    count = sum(item.name.endswith(".json") for item in entries)
+            except OSError:
+                return
+            previous = journal_pressure
+            journal_pressure = count >= MAX_JOURNAL_FILES * 0.7
+            if journal_pressure and not previous:
+                original_retention_status["next_due_monotonic"] = min(
+                    original_retention_status["next_due_monotonic"], now_monotonic)
+        if journal_pressure and now_monotonic >= original_retention_status["next_due_monotonic"]:
+            dispatch_background(True, retention_priority=True)
+
     # The fixed State lock excludes a second Task process for its whole
     # lifetime. Each phase additionally keeps its original journal lock and
     # re-reads the exact active Cloud successor inside that lock.
@@ -3739,6 +3809,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # the real sweep below still enters the original native and
                     # freshly authenticated Cloud/journal lock boundary.
                     current_phase = "JOURNAL_RECONCILIATION"
+                    if unbounded:
+                        pressure_maintenance()
                     inventory = position_inventory(params["journal"], series_id, params["ack_file"])
                     seen = inventory["seen"]
                     protection_ok = True
@@ -4259,10 +4331,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # The verified historical inventory is operationally needed,
                     # unlike optional replay. Its existing warmup may unblock core
                     # accounting even when optional bulk work has to wait.
-                    run_retention = retention_due and (bulk_allowed or
+                    run_retention = retention_due and (journal_pressure or bulk_allowed or
                         inventory.get("original_history_available", True) is False)
                     closed_cases = frozenset(inventory.get("closed", ()))
-                    run_economics = (unbounded and bool(sources) and bulk_allowed and not scanner_queue_pending
+                    run_economics = (unbounded and bool(sources) and not journal_pressure and bulk_allowed and not scanner_queue_pending
                         and now_monotonic >= economics_due and (closed_cases != economics_last_closed or economics_status["status"] != "COMPLETE"))
                     # Same existing worker, at most one optional pair-specific
                     # H10 read per upstream 30-minute capture window, only if a
@@ -4272,46 +4344,14 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     hint_now=_originalhost_wall_clock_utc()
                     hint_window=int(hint_now.timestamp())//1800
                     hint_at=hint_cache.get("observed")
-                    probe=(unbounded and bulk_allowed and not scanner_queue_pending
+                    probe=(unbounded and not journal_pressure and bulk_allowed and not scanner_queue_pending
                            and bool(hint_pair) and isinstance(hint_at,datetime)
                            and 0<=(hint_now-hint_at).total_seconds()<=15
                            and hint_window!=last_h10_probe_window)
-                    if ((run_retention or run_economics or probe)
-                            and (economics_worker is None or not economics_worker.is_alive())):
-                        if run_economics:
-                            economics_due = now_monotonic + 6*3600
-                            economics_last_closed = closed_cases
-                        if run_retention:
-                            # Publish a retry deadline before dispatch; the optional
-                            # worker shortens it to one hour on failure or one day on success.
-                            original_retention_status["next_due_monotonic"] = now_monotonic + 3600
-                        try:
-                            from threading import Thread
-                            if run_economics:
-                                economics_status.update(status="RUNNING",last_attempt_at_utc=_originalhost_wall_clock_utc().isoformat(),failure_class=None)
-                            identity = None
-                            if run_economics:
-                                identity = {"repo_sha":spec["repo_sha"],"series_id":spec["series_id"],
-                                            "strategy_sha256":spec["strategy_sha256"],
-                                            "sampled_at_utc":economics_status["last_attempt_at_utc"],
-                                            "parameter_selection":parameter_selection}
-                            source_probe = None
-                            if probe:
-                                last_h10_probe_window=hint_window
-                                source_probe={"pair":hint_pair,"token":token,"cache":hint_cache}
-                            economics_worker = Thread(target=_paper_economics_aftercare,
-                                kwargs={"sources":sources,"spec":spec,"params":params,"state":state,
-                                        "runtime_identity":identity,"status":economics_status,
-                                        "run_retention":run_retention,
-                                        "run_economics":run_economics,
-                                        "retention_status":original_retention_status,
-                                        "core_busy":lambda: not bulk_allowed,
-                                        **({"source_probe":source_probe} if source_probe else {})},
-                                name="v3-paper-economics",daemon=True)
-                            economics_worker.start()
-                        except Exception as error:
-                            economics_status.update(status="UNAVAILABLE",failure_class=type(error).__name__)
-                            economics_worker = None
+                    dispatch_background(run_retention, run_economics, probe,
+                                        closed_cases=closed_cases if run_economics else None,
+                                        source_probe={"pair":hint_pair,"token":token,"cache":hint_cache} if probe else None,
+                                        hint_window=hint_window, retention_priority=journal_pressure)
                     # Classify freshness once after the last possible work/ACK,
                     # including cycles without a pending follow-up. Admission checks
                     # above never authorize work with expired quotes.
@@ -4483,6 +4523,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # again and re-enters the existing signed/Cloud guards
                     # before every effect. A persistent integrity conflict
                     # therefore remains blocked, but monitoring/rechecks live.
+                    if (current_phase == "JOURNAL_RECONCILIATION"
+                            and time.monotonic() >= original_retention_status["next_due_monotonic"]):
+                        dispatch_background(True, retention_priority=True)
                     site, detail = recovery_observation(exc, "RECHECK_ORIGINAL_STATE")
                     now = _originalhost_wall_clock_utc()
                     retry_at = now + timedelta(seconds=(5, 15, 30)[min(reconcile_attempt, 2)])

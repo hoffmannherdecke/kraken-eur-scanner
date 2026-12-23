@@ -688,6 +688,70 @@ def main():
             assert pressured["retention_days"] == 90, pressured
         finally:
             native.MAX_JOURNAL_FILES = prior_journal_limit
+        # Pressure regression: use a tiny capacity threshold, a real closed
+        # and a real open position, young final evidence and a pending ACK.
+        # The production pressure checkpoint must never rely on a successful
+        # active inventory fold or a quiet writer.
+        from unittest.mock import patch
+        from contextlib import contextmanager
+        from paper_evaluator.v3_paper_minipc_selective_tick_v1 import _one_canary_owner
+        native.configure_original_inventory_archive(None)
+        pressure_case = helpers["Scenario"](root/"pressure-case", native, capture)
+        pressure_case.add_fill("pressure-closed", "PRSA")
+        pressure_case.add_fill("pressure-open", "PRSB")
+        pressure_case.ack_all()
+        pressure_case.now = start+timedelta(minutes=5)
+        pressure_case.quotes = {"PRSAEUR":(90,0), "PRSBEUR":(100,0)}
+        pressure_case.sweep()
+        def pressure_receipt(cid, pair, phase, result, event_key, at, data):
+            native.store_receipt_explicitly(pressure_case.journal, native.make_receipt(
+                series_id=series, revision=native.REVISION, candidate_id=cid,
+                pair=pair, event_time_utc=start.isoformat(), known_at_utc=at.isoformat(),
+                phase=phase, result=result, event_key=event_key, data=data))
+        for hrs in (6,24,72):
+            pressure_receipt("pressure-closed", "PRSA/EUR", f"FOLLOWUP_{hrs}H",
+                "CENSORED", f"NOBUY{hrs}H", start+timedelta(hours=hrs),
+                {"censor_reason":"TEST_FIXTURE"})
+        pressure_case.ack_all()
+        pressure_receipt("pressure-pending", "PRSC/EUR", "SCANNER_CAPTURE",
+                         "SEEN", "FIRST", start, {})
+        pressure_archive = root/"pressure-archive"; pressure_archive.mkdir()
+        original_fold = native.position_inventory
+        with patch.object(native, "MAX_JOURNAL_FILES", 2):
+            pressure_before = pressure_case.inventory()
+            assert len(list(pressure_case.journal.glob("*.json"))) > native.MAX_JOURNAL_FILES
+            assert set(pressure_before["positions"]) == {"pressure-open"}
+            assert set(pressure_before["closed"]) == {"pressure-closed"}
+            assert len(pressure_before["pending_event_ids"]) == 1
+            targets = hook["retention_window_for_inventory"](pressure_case.journal, pressure_case.snapshots, native)
+            assert targets["journal_target_files"] == 1
+            def blocked_live_fold(path, *args, **kwargs):
+                assert path != pressure_case.journal, "pressure recovery must not depend on active fold"
+                return original_fold(path, *args, **kwargs)
+            @contextmanager
+            def unrelated_progress():
+                # Simulate another normal candidate's receipt while the
+                # verified pressure snapshot is being prepared.
+                pressure_receipt("pressure-new", "PRSD/EUR", "SCANNER_CAPTURE",
+                                 "SEEN", "FIRST", start+timedelta(days=4), {})
+                with _one_canary_owner(pressure_case.journal):
+                    yield
+            with patch.object(native, "position_inventory", side_effect=blocked_live_fold):
+                result = hook["maintain_original_inventory"](native, pressure_case.journal,
+                    pressure_case.ack, pressure_case.snapshots, pressure_archive,
+                    now=start+timedelta(days=4), retention_days=90,
+                    journal_target_files=1, retirement_guard=unrelated_progress)
+            assert result["retired_files"] == 5, result
+            pressure_after = pressure_case.inventory()
+            assert pressure_after["positions"] == pressure_before["positions"]
+            assert pressure_after["accounting"] == pressure_before["accounting"]
+            assert pressure_after["acked"] == pressure_before["acked"]
+            assert pressure_after["conflicts"] == pressure_before["conflicts"] == {}
+            assert len(pressure_after["pending_event_ids"]) == 2
+            assert all(json.loads(p.read_bytes())["candidate_id"] != "pressure-closed"
+                       for p in pressure_case.journal.glob("*.json"))
+        native.configure_original_inventory_archive(None)
+        print("OVER_CAPACITY_INDEPENDENT_VERIFIED_PRESSURE_RETIREMENT_PASS")
         failed_retention_archive = root / "failed-retention-archive"
         failed_retention_archive.mkdir()
         before_failed_retention = {name:path.read_bytes() for name,path in hook["_original_files"](*source).items()}

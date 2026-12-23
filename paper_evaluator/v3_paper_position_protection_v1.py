@@ -39,7 +39,7 @@ FEE = 0.006                  # existing V3 policy, each side
 SLIPPAGE = 0.0008            # existing free-rule P4 assumption, each side
 SCOUT_EUR = 50.0
 STAGE2_EUR = 50.0
-MAX_JOURNAL_FILES = 30000    # explicit capacity hold; no partial inventory
+MAX_JOURNAL_FILES = 30000    # active retention target, never a reconstruction veto
 MAX_CAPTURE_FILES = 30000
 MAX_RECEIPT_BYTES = 16000
 _ORIGINAL_INVENTORY_ARCHIVE: Path | None = None
@@ -694,12 +694,8 @@ def _finalize_expired_pre_model_research(*, inventory, series_id, journal, model
                     if when <= now and f"FOLLOWUP_{hrs}H" not in finals:
                         due.append((when, cid, hrs, origin, reason))
             status = "COMPLETE_DUE_BATCH" if not due else "DEFERRED_CAPACITY_OR_TIME"
-            if due and capacity and monotonic() < deadline:
-                # The actual active-file capacity, not archived history. Reserve
-                # room for the next mandatory receipt batch and do not read bytes.
-                with os.scandir(journal) as entries:
-                    capacity = min(capacity, max(0, MAX_JOURNAL_FILES-30-
-                        sum(item.name.endswith(".json") for item in entries)))
+            # A bounded finalization batch can make an entire old candidate
+            # eligible for retirement even under active-journal pressure.
             for _, cid, hrs, origin, reason in sorted(due)[:capacity]:
                 if monotonic() >= deadline:
                     break
@@ -780,8 +776,8 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path, *, checkpo
         return name not in historical or identity[0] != series_id or identity[2] in TRADE_PHASES
     entries = journal_original_index(journal, refresh=refresh, checkpoint=checkpoint,
                                      audit_history=live_memo, retain_index=live_memo)
-    if len(entries) > MAX_JOURNAL_FILES:
-        raise ValueError("active journal exceeds bounded capacity")
+    # Archive pressure must not prevent a complete original fold. The
+    # existing historical, per-receipt and integrity bounds still apply.
     for name, (_, raw, identity) in entries.items():
         previous = originals.get(name)
         if previous is not None and previous != raw:
