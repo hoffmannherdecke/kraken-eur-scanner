@@ -1045,7 +1045,8 @@ def controlled_case_path(native, api, plan, cid, records, bars, tape, horizon, *
                             addition=native.adaptive_stage2_notional(state,quote,effective_at,stage,spendable=cash,evidence=evidence)
                             growth=addition>0 and native.stage2_economics(state,quote,effective_at,stage,notional_eur=addition) is not None
                     if not growth:
-                        receipt=native.strategic_net_cost_floor(state,quote,effective_at.isoformat(),policy)
+                        receipt=native.strategic_net_cost_floor(state,quote,effective_at.isoformat(),policy,
+                            economic_context=trace.get("economic_context",{}))
                 elif mode=="PARTIAL_ONLY":
                     receipt=native._trade_receipt(state,quote,effective_at.isoformat(),partial_policy=trace.get("partial_policy"))
                 elif mode=="ANALYZED" and policy:

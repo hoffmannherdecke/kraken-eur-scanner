@@ -209,6 +209,8 @@ def economic_context_witness(context, pair):
             item=fields(hint,"name scope observed_at_utc known_at_utc event_at_utc source_owner source_id hint_id economic_direction impact_mechanism")
             if "pairs" in hint:
                 item["pairs"]=[pair] if pair in hint["pairs"] else []
+            if "causal_return_windows" in hint:
+                item["causal_return_windows"]=hint["causal_return_windows"]
             hints.append(item)
         output["source_assisted_entry"]={
             **fields(row,"pair reaction_at_utc short_returns_pct market_up_windows market_down_windows"),
@@ -467,6 +469,12 @@ def _qualified_context_hints(context, pair, now, frame, *, direction=1, return_r
             # A reaction window must start after the event was knowable.
             # Do not qualify a pre-event price rise/fall as event evidence.
             causal_windows={k for k in positive if reaction-timedelta(minutes=int(k[3:-1]))>=max(known,event)}
+            # New native witnesses include precise observed price anchors.
+            # Older immutable receipts retain their original semantics.
+            if "causal_return_windows" in hint:
+                if not isinstance(hint["causal_return_windows"],list):
+                    continue
+                causal_windows.intersection_update(hint["causal_return_windows"])
             if not causal_windows or (scope=="market" and not causal_windows.intersection(windows)):
                 continue
             result.append(hint if return_rows else name)
@@ -603,12 +611,23 @@ def adaptive_scout_allocation(*, context, pair, ask, stop, net_rr, evidence, met
         risk_load=max(0.,_number(row.get("portfolio_stop_risk_pct",0.)))/100
         concentration=max(0.,min(1.,_number(row.get("open_cost_eur",0.))/budget))
         cap=min(50.,cash/(1+fee),reference/risk)
-        amount=math.floor(100*cap*conviction*(1-concentration)/(1+risk_load))/100
-        # A smaller BUY must still meet Kraken's real minimum, not the
-        # preflight's 50 EUR assumption. Never round up past the risk cap.
+        capacity=cap*(1-concentration)/(1+risk_load)
+        amount=math.floor(100*capacity*conviction)/100
+        # A market minimum can be executable within the independently
+        # bounded capacity even if the conviction-scaled amount is smaller.
+        # Round the actual quantity down as the fill does; never exceed
+        # cash, risk, concentration or the authorized tranche ceiling.
         min_qty=float(metadata["ordermin"]); costmin=float(metadata["costmin"])
         min_cost=max(costmin,min_qty*ask)
-        if not math.isfinite(min_cost) or min_qty<=0 or costmin<0 or amount<max(.01,min_cost) or math.floor(amount/ask*1e10)/1e10<min_qty:
+        if not math.isfinite(min_cost) or min_qty<=0 or costmin<0:
+            raise ValueError("market minimum")
+        minimum=math.ceil(100*max(.01,costmin,math.ceil(min_qty*1e10)/1e10*ask))/100
+        qty=math.floor(minimum/ask*1e10)/1e10
+        if qty<min_qty or qty*ask<costmin:
+            minimum+=.01
+        amount=max(amount,round(minimum,2))
+        qty=math.floor(amount/ask*1e10)/1e10
+        if amount>capacity or qty<min_qty or qty*ask<costmin:
             amount=0.
         return {"kind":"R7_ADAPTIVE_SCOUT_ALLOCATION_V1","scout_eur":amount,
                 "reference_risk_eur":reference,"stop_risk_eur":amount*risk,

@@ -422,9 +422,21 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
                     if not any((k in short_market_up and v>0) or (k in short_market_down and v<0)
                                for k,v in returns.items()):
                         continue
-                matching.append({**hint,"pairs":[pair] if hint["scope"]!="market" else []})
+                event_known=max(utc(hint["known_at_utc"]),utc(hint["event_at_utc"]))
+                causal=[k for k in returns if utc(anchors[k]["received_at_utc"])>=event_known]
+                matching.append({**hint,"pairs":[pair] if hint["scope"]!="market" else [],
+                                 "causal_return_windows":causal})
                 direct=hint.get("economic_direction")=="POSITIVE" and hint["scope"] in ("coin","sector")
-                reaction=.5 <= strength < 1 and any(v>0 and (hint["scope"]!="market" or k in short_market_up) for k,v in returns.items())
+                # Do not consume the one discovery before P4 can observe a
+                # complete post-information minute. Earlier movement is not
+                # causal evidence. Positive relative leadership can qualify
+                # below the old half-momentum threshold; P4 still decides.
+                closed=received.replace(second=0,microsecond=0)
+                reaction=(0 < strength < 1 and (strength>=.5 or any(v>0 for v in relative))
+                          and closed-timedelta(minutes=1)>=event_known
+                          and any(v>0 and k in causal
+                                  and (hint["scope"]!="market" or k in short_market_up)
+                                  for k,v in returns.items()))
                 if (hint["hint_id"] not in used and pair not in active
                         and (direct or reaction and hint.get("economic_direction")!="NEGATIVE")):
                     # Direct catalyst can initiate a review before the

@@ -1481,12 +1481,14 @@ def _validated_strategic_policy(p, now, policy):
     return policy, ap, mp, tr, br, band, pr, pf, minimum, multiples, digest, migration_data
 
 
-def strategic_net_cost_floor(p, q, now, policy):
+def strategic_net_cost_floor(p, q, now, policy, *, economic_context=None, horizons=None):
     """Signed quote-only net protection; independent of optional candle history.
 
     Use the original break-even R trigger and current unallocated cost, not
     a new threshold. The existing journal transition still cancels unused
     Stage2 and never loosens the original stop. Hard-stop execution is first.
+    A witnessed broader continuation may defer optional tightening even
+    before enough post-entry minute bars have been observed.
     """
     f=p["fill"]; t=clock(now)
     _,_,_,_,br,_,_,_,_,_,digest,migration_data = _validated_strategic_policy(p,now,policy)
@@ -1499,6 +1501,29 @@ def strategic_net_cost_floor(p, q, now, policy):
     floor=p["cost"]/(p["qty"]*factor)
     if risk<=0 or net<br*risk or not p["stop"]<floor<q["bid"]:
         return None
+    if economic_context or horizons:
+        from paper_evaluator.rule_based_paper_decision_v1 import (
+            position_horizon_context,economic_trend,economic_market_context,
+            qualitative_thesis,economic_research_context)
+        ctx=economic_context or {}
+        mid=(q["bid"]+q["ask"])/2
+        friction=2*FEE*100+2*SLIPPAGE*100+q["spread_pct"]
+        entry=f["data"].get("market_phase_evidence",{})
+        long,_,anchors=position_horizon_context(horizons or {},ctx,f["pair"],t,
+                                                clock(f["known_at_utc"]),entry,mid,friction)
+        trend,components=economic_trend(long,friction_pct=friction)
+        market=economic_market_context(ctx,f["pair"],t)
+        thesis=qualitative_thesis(ctx,f["pair"],t,{},trend=trend,market=market,friction=friction)
+        research,_=economic_research_context(ctx,t,trend,friction)
+        prior=entry.get("trend")
+        prior=.125*max(0.,min(1.,prior))/(1+len(components)) if type(prior) in (float,int) and math.isfinite(prior) and trend>0 else 0.
+        combined=trend+.5*market+thesis["source_impulse"]+prior+research
+        supported=[(v*math.log1p(int(k)/15),long[k]["support_eur"])
+                   for k,v in components.items() if v>0 and mid>long[k]["support_eur"]]
+        if not supported and trend>=0 and combined>0:
+            supported=[(.125*row["score"],row["support_eur"]) for row in anchors.values()]
+        if supported and combined>0 and thesis["direct_direction"]!="NEGATIVE" and max(supported)[1]<floor:
+            return None
     return make_receipt(series_id=f["series_id"],revision=f["revision"],candidate_id=f["candidate_id"],pair=f["pair"],
         event_time_utc=f["event_time_utc"],known_at_utc=now,phase="PAPER_STOP_UPDATE",result="PASS",
         event_key=f'STOP_{p.get("protection_sequence",0)+1:06d}',data={
@@ -1528,7 +1553,10 @@ def strategic_protection(p, q, now, policy, assembled, *, economic_context=None,
     available=[b for b in assembled["closed_bars"] if clock(b["start_at_utc"])>=clock(f["known_at_utc"])]
     bars=available[-n:]
     if len(bars)!=n:
-        floor=None if _historical_921_control else strategic_net_cost_floor(p,q,now,original_policy)
+        from paper_evaluator.rule_based_paper_decision_v1 import horizon_observations
+        floor=None if _historical_921_control else strategic_net_cost_floor(
+            p,q,now,original_policy,economic_context=economic_context,
+            horizons=horizon_observations(available,interval=1))
         return {"status":"TIGHTEN","receipt":floor,"evidence":floor["data"]["market_phase_evidence"]} if floor else {"status":"INSUFFICIENT_WITNESSED_BARS"}
     times=[clock(b["start_at_utc"]) for b in bars]
     if any(b-a!=timedelta(minutes=1) for a,b in zip(times,times[1:])) or not 0<=(t-times[-1]-timedelta(minutes=1)).total_seconds()<=(CAPTURE_CADENCE_MINUTES+2)*60:
@@ -2205,29 +2233,34 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                     if trace is not None:
                         trace.update(strategy_mode="WARMUP",strategy_at_utc=decision_at)
                     growth=False
-                    if (adaptive_position(p) is not None and state["stage2_status"]=="PENDING"
-                            and q["bid"]>=p["trigger"] and (stage2_policies or {}).get(cid) is not None):
-                        from paper_evaluator.rule_based_paper_decision_v1 import qualitative_thesis,economic_market_context as market_score
-                        ctx={}
-                        if economic_market_context is not None:
-                            try: ctx=economic_market_context(p["fill"]["pair"]) or {}
-                            except (OSError,ValueError,TypeError,KeyError,OverflowError,AttributeError): pass
-                        # Quote freshness always governs. No synthetic bar is
-                        # inferred while the first strategy window matures.
+                    floor=strategic_net_cost_floor(p,q,decision_at,strategy)
+                    stage=(stage2_policies or {}).get(cid)
+                    stage_ready=(adaptive_position(p) is not None and state["stage2_status"]=="PENDING"
+                                 and q["bid"]>=p["trigger"] and stage is not None)
+                    ctx={}
+                    if (floor is not None or stage_ready) and economic_market_context is not None:
+                        try: ctx=economic_market_context(p["fill"]["pair"]) or {}
+                        except (OSError,ValueError,TypeError,KeyError,OverflowError,AttributeError): pass
                         decision_at=clock_now()
                         if not fresh(q,decision_at): raise ValueError("quote stale in warmup")
+                        if trace is not None:
+                            trace.update(strategy_at_utc=decision_at,economic_context=ctx)
+                    if stage_ready:
+                        from paper_evaluator.rule_based_paper_decision_v1 import qualitative_thesis,economic_market_context as market_score
                         tm=clock(decision_at)
                         thesis=qualitative_thesis(ctx,p["fill"]["pair"],tm,{},
                             market=market_score(ctx,p["fill"]["pair"],tm))
                         state["market_phase_evidence"]={"qualitative_thesis":thesis,
                             "combined_score":thesis["source_impulse"],"regime":"WARMUP"}
-                        stage=(stage2_policies or {}).get(cid)
                         amount=adaptive_stage2_notional(p,q,tm,stage,spendable=spendable,evidence=state["market_phase_evidence"])
                         growth=(amount>0 and new_receipts==0 and not inv["pending_trade_event_ids"]
                                 and stage2_economics(p,q,tm,stage,notional_eur=amount) is not None)
                         if trace is not None:
-                            trace.update(strategy_at_utc=decision_at,economic_context=ctx,warmup_stage2_economic_candidate=growth)
-                    floor=None if growth else strategic_net_cost_floor(p,q,decision_at,strategy)
+                            trace.update(warmup_stage2_economic_candidate=growth)
+                    if growth:
+                        floor=None
+                    elif floor is not None and economic_market_context is not None:
+                        floor=strategic_net_cost_floor(p,q,decision_at,strategy,economic_context=ctx)
                     if floor is not None:
                         commit_trade(p,state,floor)
                         state.update(strategy_status="TIGHTEN",market_phase_evidence=floor["data"]["market_phase_evidence"])

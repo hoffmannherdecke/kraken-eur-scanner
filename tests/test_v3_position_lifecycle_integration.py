@@ -1130,6 +1130,28 @@ class LedgerLifecycle(unittest.TestCase):
         closed=self.sweep(exit_policies=policy)
         self.assertEqual(closed["open_positions_after"],0)
 
+    def test_warmup_uses_current_broader_support_before_cost_floor(self):
+        self.fill(A); self.ack_all()
+        self.when=journal.clock(A[3])+timedelta(minutes=2)
+        policy={A[0]:self.exit_policy(A)}
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.05,"ask":A[4]*1.051}
+        closed=self.when.replace(minute=0,second=0,microsecond=0)
+        ctx={"native_closed_15m_horizons":{"pair":A[1],"last_closed_at_utc":closed.isoformat(),
+             "observed_at_utc":self.clock(),"known_at_utc":self.clock(),"horizons":{"1440":{
+             "return_pct":8.,"efficiency":.9,"range_pct":10.,"support_eur":A[4]*.998,
+             "resistance_eur":A[4]*1.09}}}}
+        held=self.sweep(exit_policies=policy,economic_market_context=lambda pair:ctx)
+        self.assertEqual(held["new_receipts"],0)
+        self.assertEqual(pos.position_inventory(self.j,SERIES,self.ack)["positions"][A[0]]["stop"],A[5])
+        # Fresh adverse information is not a reason to defer quote protection.
+        ctx["native_closed_15m_horizons"]["horizons"]["1440"]["return_pct"]=-8.
+        ctx["native_closed_15m_horizons"]["horizons"]["1440"]["efficiency"]=-.9
+        protected=self.sweep(exit_policies=policy,economic_market_context=lambda pair:ctx)
+        self.assertEqual(protected["new_receipts"],1)
+        self.ack_all();self.when+=timedelta(seconds=5)
+        self.quotes["ALGOEUR"]={"bid":A[5]*.99,"ask":A[5]}
+        self.assertEqual(self.sweep(exit_policies=policy)["open_positions_after"],0)
+
     def test_adaptive_holding_distinguishes_pullback_from_actual_trend_break(self):
         self.fill(A); self.ack_all()
         p=pos.position_inventory(self.j,SERIES,self.ack)["positions"][A[0]]

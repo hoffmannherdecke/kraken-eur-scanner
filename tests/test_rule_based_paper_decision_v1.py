@@ -97,6 +97,19 @@ class FreeRuleTests(unittest.TestCase):
         context["economic_history"]["trade_ack_complete"]=False
         self.assertEqual(size(.5)["scout_eur"],0.)
 
+    def test_market_minimum_within_risk_capacity_not_needlessly_rejected(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import adaptive_scout_allocation
+        context={"economic_history":{"pair":"BTC/EUR","trade_ack_complete":True,
+                 "spendable_cash_eur":10.,"budget_eur":800.}}
+        def size(minimum):
+            return adaptive_scout_allocation(context=context,pair="BTC/EUR",ask=100.,stop=97.,
+                net_rr=1.5,evidence={},metadata={"ordermin":minimum,"costmin":1.})
+        result=size(.08)
+        self.assertEqual(result["scout_eur"],8.)
+        self.assertLessEqual(result["stop_risk_eur"],result["reference_risk_eur"])
+        self.assertLessEqual(1.006*result["scout_eur"],10.)
+        self.assertEqual(size(.10)["scout_eur"],0.)
+
     def test_realistic_closed_continuation_can_buy_paper(self):
         args=fixture()
         decision=assess(*args,decision_at_utc=iso(0))
