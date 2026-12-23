@@ -105,6 +105,12 @@ class FreeRuleNativeTests(unittest.TestCase):
                 journal=root/"journal"; capture=root/"capture"; budget=root/"budget"
                 journal.mkdir(); capture.mkdir(); budget.mkdir()
                 c,e,q,m=fixture()
+                # This source-assisted integration witness needs an observed
+                # economic range, not the old volatility-only target. Explicit
+                # synthetic scenario; the narrow-range rejection is tested
+                # separately through actual rule entry.
+                e["frames"]["15"]["economic_horizons"]["240"].update(
+                    return_pct=4.0,efficiency=.8,range_pct=6.5)
                 candidate=dict(c,kind="CANONICAL_CANDIDATE_HANDOFF_V1",entry_origin="SCANNER",
                                action="REVIEW_ONLY_NOT_ORDER",altname="XBTEUR")
                 preflight=NativeScannerPreflight({
@@ -189,8 +195,11 @@ class FreeRuleNativeTests(unittest.TestCase):
             self.assertFalse(fused["sources"]["global_market_crosscheck"]["hard_veto"])
             other=fuse_existing_sources(ctx,decision_at_utc=dt(6),pair="ETH/EUR")
             self.assertEqual(other["sources"]["global_market_crosscheck"]["state"],"NOT_ASSOCIABLE_OTHER_PAIR")
+            retained=local_market_context(path=p,candidate={"pair":"XBTTEST/EUR"},
+                             clock=lambda:datetime.fromisoformat(dt(17)),cache=cache,universe_size=4)
+            self.assertEqual(retained["global_market_crosscheck"]["observed_at_utc"],ctx["global_market_crosscheck"]["observed_at_utc"])
             self.assertEqual(local_market_context(path=p,candidate={"pair":"XBTTEST/EUR"},
-                             clock=lambda:datetime.fromisoformat(dt(17)),cache=cache,universe_size=4),{})
+                             clock=lambda:datetime.fromisoformat(dt(182)),cache=cache,universe_size=4),{})
             self.assertEqual(local_market_context(path=p.with_name("absent.json"),candidate={"pair":"XBTTEST/EUR"},
                              clock=lambda:datetime.fromisoformat(dt(5)),cache=cache,universe_size=4),{})
 
@@ -306,7 +315,11 @@ class FreeRuleNativeTests(unittest.TestCase):
                      observed_at_utc=start.isoformat(),known_at_utc=start.isoformat(),event_time_utc=stamp,
                      official_confirmation=True,source_url="https://www.federalreserve.gov/test",event_scope="market")
             (context/"latest-verified-sources.json").write_text(json.dumps({"macro_h5":row}))
-            events=snapshot(60,{**base,"BTC/EUR":100.1,"ETH/EUR":100.2,"FAST/EUR":100.4,"OTHER/EUR":100.3})
+            # A rise observed before a full causal minute cannot consume
+            # the event's only source-assisted discovery.
+            self.assertEqual(snapshot(60,{**base,"BTC/EUR":100.1,"ETH/EUR":100.1,"FAST/EUR":100.2,"OTHER/EUR":100.1}),{})
+            snapshot(90,{**base,"BTC/EUR":100.11,"ETH/EUR":100.11,"FAST/EUR":100.23,"OTHER/EUR":100.11})
+            events=snapshot(120,{**base,"BTC/EUR":100.2,"ETH/EUR":100.2,"FAST/EUR":100.4,"OTHER/EUR":100.2})
             self.assertEqual(list(events),["FAST/EUR"])
             self.assertEqual(events["FAST/EUR"]["reasons"],["SOURCE_ASSISTED_EARLY_REVIEW"])
             self.assertEqual(events["FAST/EUR"]["optional_source_hints"][0]["scope"],"market")
@@ -317,7 +330,7 @@ class FreeRuleNativeTests(unittest.TestCase):
             self.assertIn("ret1m",entry_context["market_up_windows"])
             # Even a standalone early event can use the corroborated source;
             # the discovery one-shot must not consume its P4 evidence.
-            snapshot(120,{**base,"BTC/EUR":100.5,"ETH/EUR":100.6,"FAST/EUR":101.6,"OTHER/EUR":100.8})
+            snapshot(180,{**base,"BTC/EUR":100.5,"ETH/EUR":100.6,"FAST/EUR":101.6,"OTHER/EUR":100.8})
             self.assertEqual(cache["source_entry_contexts"]["FAST/EUR"]["hints"][0]["name"],"macro_h5")
             # Unrelated sector, unverified/stale sources and a single H10 wallet
             # cannot create candidate hints; exact wallet consensus can.
@@ -335,6 +348,60 @@ class FreeRuleNativeTests(unittest.TestCase):
             cache["h10_hint"]=rows["smart_money_h10"]
             hints=scanner.existing_source_hints(source=source,clock=lambda:now[0],read_json=lambda p:json.loads(p.read_text()),cache=cache)
             self.assertEqual({x["name"] for x in hints},{"polymarket_h11","smart_money_h10"})
+
+    def test_verified_public_news_and_polymarket_context_reaches_free_rule(self):
+        from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
+        from tests.test_rule_based_paper_decision_v1 import NOW,iso,source_fixture
+        from paper_evaluator.rule_based_paper_decision_v1 import assess,economic_context_witness
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); source=root/"State"/"events"
+            path=root/"Research"/"V3Paper"/"context"/"latest-verified-sources.json"
+            path.parent.mkdir(parents=True)
+            common=dict(source_verified=True,event_scope="market",scope_verified=True,
+                        source_id="fixture",observed_at_utc=iso(-180),known_at_utc=iso(-170))
+            rows={"news_sentiment":dict(common,source_owner="OFFICIAL_PUBLIC_MACRO_RSS",
+                       official_confirmation=True,official_primary_url="https://www.federalreserve.gov/test"),
+                  "polymarket_h11":dict(common,source_owner="EXISTING_H11_POLYMARKET_TARGETED_CAPTURE",
+                       market_id="123",observed_probability_delta=.2,market_liquidity_usd=20000,
+                       market_resolved=False)}
+            for name,row in rows.items():
+                with self.subTest(name=name):
+                    path.write_text(json.dumps({name:row}))
+                    hints=scanner.existing_source_hints(source=source,clock=lambda:NOW,
+                         read_json=lambda p:json.loads(p.read_text()),cache={})
+                    self.assertEqual(len(hints),1)
+                    args=source_fixture(name,"market")
+                    reaction=args[2]["source_assisted_entry"]
+                    reaction["hints"]=[{**hints[0],"causal_return_windows":["ret1m"]}]
+                    def decide(): return assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"]
+                    self.assertEqual(decide(),"BUY_SCOUT")
+                    witness=economic_context_witness(args[2],"BTC/EUR")
+                    self.assertEqual(witness["source_assisted_entry"]["hints"][0]["causal_return_windows"],["ret1m"])
+                    reaction["hints"][0]["causal_return_windows"]=[]
+                    self.assertNotEqual(decide(),"BUY_SCOUT")
+
+    def test_direct_verified_h10_discovers_candidate_without_prior_momentum(self):
+        from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); source=root/"State"/"events"; source.mkdir(parents=True)
+            now=datetime(2026,12,21,12,0,tzinfo=timezone.utc)
+            stamp=now.isoformat()
+            row=dict(source_verified=True,source_owner="EXISTING_H10_HYPERLIQUID_PROSPECTIVE_CAPTURE",
+                source_id="H10",event_scope="coin",pair="FAST/EUR",independent_wallet_count=3,
+                consensus_direction="LONG",approximate_net_exposure_change_quote=20000,
+                source_fill_seen_at_utc=stamp,observed_at_utc=stamp,known_at_utc=stamp)
+            (source.parent/"kraken-eur-ticker-latest.json").write_text(json.dumps({
+                "kind":"MINIPC_KRAKEN_EUR_TICKER_LATEST_V1","public_data_only":True,
+                "written_at_utc":stamp,"pair_count":1,"pairs":{"FAST/EUR":{
+                "symbol":"FAST/EUR","last_eur":100.,"received_at_utc":stamp,
+                "change24_pct":0.,"spread_pct":.1,"turnover24_est_eur":1000000}}}))
+            def events(hint):
+                return scanner.early_market_events(source=source,clock=lambda:now,
+                    read_json=lambda p:json.loads(p.read_text()),cache={"h10_hint":hint},universe_size=1)
+            got=events(row)
+            self.assertEqual(got["FAST/EUR"]["reasons"],["SOURCE_ASSISTED_EARLY_REVIEW"])
+            self.assertFalse(got["FAST/EUR"]["real_money_actions_enabled"])
+            self.assertEqual(events({**row,"consensus_direction":"SHORT"}),{})
 
     def test_native_ticker_ready_without_legacy_and_optional_h10_worker(self):
         from paper_evaluator import v3_paper_minipc_native_launcher_v1 as launcher

@@ -888,14 +888,14 @@ def _verify_first_native_model_paper_journal(*,candidate:dict[str,Any],
             <= clock(fill["known_at_utc"])):
         raise ValueError("P1 Paper fill cannot predate new episode/P4")
     ask,stop,stage2=p.get("ask_eur"),p.get("validated_stop_eur"),p.get("validated_stage2_eur")
+    from paper_evaluator.v3_paper_position_protection_v1 import valid_scout_size
     if (p.get("p4_status")!="FULL_BUY_SCOUT_CONTRACT_VALIDATED_OFFLINE_NOT_RELEASE_EVIDENCE"
             or any(type(x) not in (int,float) or not math.isfinite(x)
                    for x in (ask,stop,stage2,f.get("paper_entry_ask_eur"),
                              f.get("paper_entry_qty"),f.get("paper_entry_fee_eur")))
             or not 0<stop<ask<stage2
             or not math.isclose(f["paper_entry_ask_eur"],ask,rel_tol=1e-7)
-            or not math.isclose(f["paper_entry_qty"]*ask,50.0,rel_tol=1e-6,abs_tol=1e-5)
-            or not math.isclose(f["paper_entry_fee_eur"],0.3,abs_tol=1e-8)
+            or not valid_scout_size(f,p)
             or f.get("validated_stop_eur")!=stop
             or f.get("validated_stage2_eur")!=stage2
             or f.get("source_status")!="ASSUMED_VIRTUAL_PAPER_ASK_NOT_REAL_EXCHANGE_FILL"
@@ -903,7 +903,7 @@ def _verify_first_native_model_paper_journal(*,candidate:dict[str,Any],
             or not 1<=f["stage2_ttl_minutes"]<=60
             or type(p.get("total_cost_pct")) not in (int,float)
             or p["total_cost_pct"]<1.2):
-        raise ValueError("Paper 50 EUR scout/stop/stage2/fees contract mismatch")
+        raise ValueError("Paper bounded scout/stop/stage2/fees contract mismatch")
     for hours in (6,24,72):
         follow,_=one(f"FOLLOWUP_{hours}H")
         if follow["result"]!="PENDING":
@@ -1049,7 +1049,7 @@ def released_paper_first_scanner_rule_once(*,preflight:dict[str,Any],
         existing_context:dict[str,Any]|None=None,
         max_candidates:int|None=None,
         position_budget_contract:dict|None=None,position_ack_file:Path|None=None,
-        require_shared_paper_budget:bool=False)->dict[str,Any]:
+        require_shared_paper_budget:bool=False,economic_market_context:Callable|None=None)->dict[str,Any]:
     """Single released Scanner -> free rule P4 via existing locked OS owner.
 
     No budget, OpenAI key, model client, alternate Task or extra writer.
@@ -1089,6 +1089,7 @@ def released_paper_first_scanner_rule_once(*,preflight:dict[str,Any],
             expected_bundle_sha256=expected_bundle_sha256,
             expected_strategy_sha256=expected_strategy_sha256,
             read_active_series=read_active_series,clock_now=cloud_clock_now or clock_now)
+        economic_context={}
         if require_shared_paper_budget or position_budget_contract is not None:
             from paper_evaluator.v3_paper_position_protection_v1 import (
                 validate_position_execution_contract,scout_budget_status,shared_paper_budget)
@@ -1099,7 +1100,8 @@ def released_paper_first_scanner_rule_once(*,preflight:dict[str,Any],
             if (not isinstance(position_ack_file,Path)
                     or (contract is not None and clock(clock_now())<clock(contract["effective_from_utc"]))
                     or budget is None
-                    or not scout_budget_status(journal,series_id,position_ack_file,budget)):
+                    or not scout_budget_status(journal,series_id,position_ack_file,budget,
+                        pair=candidate.get("pair"),now=clock_now(),economic_context=economic_context)):
                 return {"status":"FIRST_SCANNER_POSITION_BUDGET_HOLD",
                         "model_http_calls":0,"orders":False,"paper_writer_active":False,
                         "real_money_actions":False}
@@ -1129,6 +1131,8 @@ def released_paper_first_scanner_rule_once(*,preflight:dict[str,Any],
             local_receipts=journal,model_reservations=model_reservations,
             allow_model=False,admit_staged_scanner_one_free_rule=True,
             acquire=acquire,clock=clock_now,existing_context=existing_context,
+            _economic_context=economic_context,
+            _economic_market_context=economic_market_context,
             **({"_native_preflight": preflight}
                if type(preflight) is NativeScannerPreflight and acquire is None else {}),
             _released_model_capability=_RELEASED_MODEL_NATIVE_OWNER)
@@ -1418,7 +1422,8 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
         capture:Callable=capture_public_1m,
         fetch:Callable=fetch_public_entry_evidence,
         ticker:Callable=evaluate.kraken_ticker,position_sweep:bool=False,
-        execution_contract:dict|None=None,require_shared_paper_budget:bool=False,observe_position_quotes:bool=False)->dict[str,Any]:
+        execution_contract:dict|None=None,require_shared_paper_budget:bool=False,observe_position_quotes:bool=False,
+        economic_market_context:Callable|None=None)->dict[str,Any]:
     """One *post-CAS* non-CANARY Paper followup using the SAME OS owner lock.
 
     The deploy-time owner must inject a trusted, fresh Supabase Cloud readback
@@ -1463,6 +1468,7 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
                 _capability=_LOCKED_SWEEP_CAPABILITY,
                 quote_observer=observer,observe_after_exit=observe_position_quotes,
                 optional_research_reservations=model_reservations if observe_position_quotes else None,
+                economic_market_context=economic_market_context,
                 **({"require_shared_paper_budget":True,"shared_budget_projection":shared_paper_budget(original,series_id,clock_now())} if require_shared_paper_budget else {}),
                 **({"execution_contract":contract} if contract is not None else {}))
         # Reuse the ORIGINAL strict restart/HTTP reservation + P4 + immutable
@@ -1530,9 +1536,11 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
                 if child is None:
                     return None
                 projection=shared_paper_budget(original,series_id,clock_now())
+                economic_context={}
                 if (projection is None
                         or (contract is not None and clock(clock_now())<clock(contract["effective_from_utc"]))
-                        or not scout_budget_status(journal,series_id,ack_file,projection["amount_eur"])):
+                        or not scout_budget_status(journal,series_id,ack_file,projection["amount_eur"],
+                            pair=child["pair"],now=clock_now(),economic_context=economic_context)):
                     return None
                 # Coin/quote already fetched by this live WAIT tick. Only the
                 # existing tradability metadata is additionally required.
@@ -1544,10 +1552,15 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
                          parent=parent,now_at_utc=clock_now())!=child:
                     return None
                 preserve_candidate_capture(capture_dir,series_id,child)
+                if economic_market_context is not None:
+                    try: economic_context.update(economic_market_context(child["pair"]) or {})
+                    except (OSError,ValueError,TypeError,KeyError,OverflowError): pass
                 result=one_candidate(candidate=child,series_id=series_id,
                     local_receipts=journal,model_reservations=model_reservations,
                     admit_wait_child_free_rule=True,wait_parent=parent,
                     acquire=lambda _: (coin,quote,meta),clock=clock_now,
+                    _economic_context=economic_context,
+                    _economic_market_context=economic_market_context,
                     _released_model_capability=_RELEASED_MODEL_NATIVE_OWNER)
                 if result.get("status")=="V3_FREE_RULE_P4_RECORDED_NO_PAPER_ACTIVATION":
                     result.update(_verify_first_native_model_paper_journal(candidate=child,

@@ -114,10 +114,11 @@ def local_market_context(*, path, candidate, clock, cache, universe_size):
                     or not isinstance(snapshot.get("pairs"), dict)):
                 return {}
             observed = utc(snapshot["written_at_utc"])
-            if not 0 <= (now-observed).total_seconds() <= 15:
+            if not 0 <= (now-observed).total_seconds() <= 180:
                 return {}
             returns = {}
             quotes = {}
+            comparison_quotes = {}
             for pair, row in snapshot["pairs"].items():
                 if not isinstance(row, dict) or row.get("symbol") != pair or not pair.endswith("/EUR"):
                     continue
@@ -127,6 +128,12 @@ def local_market_context(*, path, candidate, clock, cache, universe_size):
                     if (type(value) in (float,int) and math.isfinite(value)
                             and 0 <= (observed-received).total_seconds() <= 180):
                         returns[pair] = value
+                    bid,ask=row.get("bid_eur"),row.get("ask_eur")
+                    if (type(bid) in (float,int) and type(ask) in (float,int)
+                            and math.isfinite(bid) and math.isfinite(ask) and 0<bid<=ask
+                            and 0<=(observed-received).total_seconds()<=15):
+                        comparison_quotes[pair]={"pair":pair,"bid":bid,"ask":ask,
+                            "observed_at_utc":received.isoformat()}
                     price = row.get("last_eur")
                     # No stale last price may fabricate a recent movement.
                     if (type(price) in (float, int) and math.isfinite(price) and price > 0
@@ -146,12 +153,13 @@ def local_market_context(*, path, candidate, clock, cache, universe_size):
                     or pair_count > universe_size):
                 return {}
             cache.update(generation=generation, observed=observed, returns=returns, quotes=quotes,
+                         comparison_quotes=comparison_quotes,
                          known=clock(), pair_count=pair_count,
                          positive_pct=round(100*sum(v>0 for v in returns.values())/count,4) if count else None,
                          dispersion=statistics.pstdev(returns.values()) if count else None)
         observed, known = cache["observed"], cache["known"]
         moment = clock()
-        if not observed <= known <= moment or not 0 <= (moment-observed).total_seconds() <= 15:
+        if not observed <= known <= moment or not 0 <= (moment-observed).total_seconds() <= 180:
             return {}
         returns = cache["returns"]
         if not returns or candidate is None:
@@ -169,7 +177,7 @@ def local_market_context(*, path, candidate, clock, cache, universe_size):
                "btc_state": {"rolling_24h_pct": btc},
                "eth_state": {"rolling_24h_pct": eth},
                "market_breadth": {"positive_pct": cache["positive_pct"],
-                                  "fresh_pairs":count,"universe_pairs":cache["pair_count"]},
+                                  "fresh_pairs":count,"universe_pairs":max(cache["pair_count"],universe_size)},
                "cross_market_dispersion": {"rolling_24h_stdev_pct": cache["dispersion"]},
                "candidate_relative_strength": {"rolling_24h_pct":own,
                     "vs_btc_pct_points": own-btc if own is not None and btc is not None else None,
@@ -239,6 +247,8 @@ def existing_source_hints(*,source,clock,read_json,cache):
             if scope in ("coin","sector") and not pairs:
                 continue
             def finite(v): return type(v) in (int,float) and math.isfinite(v)
+            direction=None
+            mechanism=None
             if name=="macro_h5":
                 # Observed market reaction AFTER known scheduled/official event;
                 # the calendar itself never proves an economic surprise.
@@ -256,6 +266,13 @@ def existing_source_hints(*,source,clock,read_json,cache):
                         or not (url.hostname or "").endswith(".gov") or url.username or url.password):
                     continue
                 event_at=observed
+                # A verified primary coin-specific interpretation, not a
+                # sentiment label applied to generic macro news.
+                if (scope=="coin" and row.get("coin_relevance_verified") is True
+                        and isinstance(row.get("impact_mechanism"),str) and row["impact_mechanism"]
+                        and row.get("sentiment") in ("POSITIVE","NEGATIVE")
+                        and (row.get("direct_pair_beneficiary") is True or row["sentiment"]=="NEGATIVE")):
+                    direction=row["sentiment"]; mechanism=row["impact_mechanism"][:180]
             elif name=="polymarket_h11":
                 delta=row.get("observed_probability_delta"); liquidity=row.get("market_liquidity_usd")
                 if (owner!="EXISTING_H11_POLYMARKET_TARGETED_CAPTURE" or not row.get("market_id") or row.get("market_resolved") is not False
@@ -263,19 +280,31 @@ def existing_source_hints(*,source,clock,read_json,cache):
                         or not finite(liquidity) or liquidity<10000):
                     continue
                 event_at=observed
+                # The current macro-odds feed has no direct coin polarity.
+                # Only a verified positive-outcome association establishes it.
+                if (scope=="coin" and row.get("direct_positive_outcome_for_pair") is True
+                        and row.get("coin_relevance_verified") is True
+                        and isinstance(row.get("impact_mechanism"),str) and row["impact_mechanism"]):
+                    direction="POSITIVE" if delta>0 else "NEGATIVE"; mechanism=row["impact_mechanism"][:180]
             else:
                 net=row.get("approximate_net_exposure_change_quote",row.get("confirmed_net_buy_usd"))
                 count=row.get("independent_wallet_count")
                 if (scope!="coin" or owner!="EXISTING_H10_HYPERLIQUID_PROSPECTIVE_CAPTURE"
-                        or row.get("consensus_direction") not in ("LONG","NET_BUY")
-                        or type(count) is not int or count<3 or not finite(net) or net<=0
+                        or row.get("consensus_direction") not in ("LONG","NET_BUY","SHORT","NET_SELL")
+                        or type(count) is not int or count<3 or not finite(net)
+                        or (net<=0 if row.get("consensus_direction") in ("LONG","NET_BUY") else net>=0)
                         or not 0<=(now-utc(row["source_fill_seen_at_utc"])).total_seconds()<=1800):
                     continue
                 event_at=observed
+                # Confirmed aggregate net positioning is a distinct economic
+                # implication, not copy-trading or a guaranteed spot-flow fact.
+                direction="POSITIVE" if net>0 else "NEGATIVE"
+                mechanism="INDEPENDENT_WALLET_NET_POSITIONING"
             identity=hashlib.sha256(f"{name}|{sid}|{row.get('event_id','')}|{event_at.isoformat()}".encode()).hexdigest()[:24]
             hints.append(dict(name=name,scope=scope,pairs=pairs,source_id=sid,source_owner=owner,
                               observed_at_utc=observed.isoformat(),known_at_utc=known.isoformat(),
-                              event_at_utc=event_at.isoformat(),hint_id=identity))
+                              event_at_utc=event_at.isoformat(),hint_id=identity,
+                              **({"economic_direction":direction,"impact_mechanism":mechanism} if direction else {})))
         except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
             continue
     return hints
@@ -359,11 +388,14 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
             if (now-when).total_seconds()>1800: used.pop(ident)
         eligible_hints={}
         short_market_up=set()
+        short_market_down=set()
         for seconds,_ in EARLY_WINDOWS:
             k=f"ret{seconds//60}m"
             vv=[x[0][k] for x in moves.values() if k in x[0]]
             if len(vv)>=3 and sum(x>0 for x in vv)>len(vv)/2 and any(b.get(k,0)>0 for b in (btc,eth)):
                 short_market_up.add(k)
+            if len(vv)>=3 and sum(x<0 for x in vv)>len(vv)/2 and any(b.get(k,0)<0 for b in (btc,eth)):
+                short_market_down.add(k)
         probe=None
         # All actual matching reactions may support a current P4, regardless
         # of whether the event has already been used for one discovery.
@@ -371,17 +403,13 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
         entry_contexts = {}
         cache["source_entry_contexts"] = entry_contexts
         for pair,(returns,anchors,received,price,spread,turnover) in moves.items():
-            if not returns:
-                continue
-            strength=max(returns[k]/threshold for seconds,threshold in EARLY_WINDOWS
-                         for k in [f"ret{seconds//60}m"] if k in returns)
-            # Exploratory source-assisted recognition at half the standalone
-            # detection threshold, not a change to any P4 buy requirement.
-            if strength < .5:
-                continue
+            strength=max((returns[k]/threshold for seconds,threshold in EARLY_WINDOWS
+                         for k in [f"ret{seconds//60}m"] if k in returns),default=0.)
+            # Probe a strong subthreshold move or a positive relative leader.
+            # Existing optional probe budget and P4 requirements stay intact.
             relative=[value-benchmark[k] for k,value in returns.items() for benchmark in (btc,eth) if k in benchmark]
             rank=strength+(statistics.mean(relative) if relative else 0)*.5
-            if strength < 1 and pair not in active and (probe is None or (rank,pair)>probe):
+            if 0 < strength < 1 and (strength>=.5 or any(v>0 for v in relative)) and pair not in active and (probe is None or (rank,pair)>probe):
                 probe=(rank,pair)
             matching=[]
             for hint in hints:
@@ -391,16 +419,38 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
                 if hint["scope"]=="market":
                     # Confirm actual concurrent broad upward response, not an
                     # assumed bullish interpretation of a headline or odds.
-                    if not any(k in short_market_up and v>0 for k,v in returns.items()):
+                    if not any((k in short_market_up and v>0) or (k in short_market_down and v<0)
+                               for k,v in returns.items()):
                         continue
-                matching.append({**hint,"pairs":[pair] if hint["scope"]!="market" else []})
-                if hint["hint_id"] not in used and strength < 1 and pair not in active:
+                event_known=max(utc(hint["known_at_utc"]),utc(hint["event_at_utc"]))
+                causal=[k for k in returns if utc(anchors[k]["received_at_utc"])>=event_known]
+                matching.append({**hint,"pairs":[pair] if hint["scope"]!="market" else [],
+                                 "causal_return_windows":causal})
+                direct=hint.get("economic_direction")=="POSITIVE" and hint["scope"] in ("coin","sector")
+                # Do not consume the one discovery before P4 can observe a
+                # complete post-information minute. Earlier movement is not
+                # causal evidence. Positive relative leadership can qualify
+                # below the old half-momentum threshold; P4 still decides.
+                closed=received.replace(second=0,microsecond=0)
+                reaction=(0 < strength < 1 and (strength>=.5 or any(v>0 for v in relative))
+                          and closed-timedelta(minutes=1)>=event_known
+                          and any(v>0 and k in causal
+                                  and (hint["scope"]!="market" or k in short_market_up)
+                                  for k,v in returns.items()))
+                if (hint["hint_id"] not in used and pair not in active
+                        and (direct or reaction and hint.get("economic_direction")!="NEGATIVE")):
+                    # Direct catalyst can initiate a review before the
+                    # standalone price threshold. The same canonical P4 still
+                    # verifies liquidity, economics and the protected scout.
+                    candidate_rank=rank+int(direct)
                     current=eligible_hints.get(hint["hint_id"])
-                    if current is None or (rank,pair)>current[:2]:
-                        eligible_hints[hint["hint_id"]]=(rank,pair,hint)
+                    if current is None or (candidate_rank,pair)>current[:2]:
+                        eligible_hints[hint["hint_id"]]=(candidate_rank,pair,hint)
+                    continue
             if matching:
                 entry_contexts[pair]={"pair":pair,"reaction_at_utc":received.isoformat(),
                     "short_returns_pct":returns,"market_up_windows":sorted(short_market_up),
+                    "market_down_windows":sorted(short_market_down),
                     "hints":matching}
         cache["h10_probe_pair"]=probe[1] if probe else None
         by_pair={}
@@ -419,15 +469,15 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
             if pair in active:
                 continue
             active.add(pair)
-            strength = max(returns[k] / threshold for seconds, threshold in EARLY_WINDOWS
-                           for k in [f"ret{seconds//60}m"] if k in returns)
+            strength = max((returns[k] / threshold for seconds, threshold in EARLY_WINDOWS
+                           for k in [f"ret{seconds//60}m"] if k in returns), default=0.)
             relative = [value-benchmark[k] for k, value in returns.items()
                         for benchmark in (btc,eth) if k in benchmark]
             # Prefer relative leaders in weak markets, absolute momentum in broad
             # advances. All candidates still enter the same free technical P4.
             relative_strength = statistics.mean(relative) if relative else 0.0
             weight = 1-(breadth/100) if breadth is not None else .5
-            score = strength + weight*relative_strength
+            score = strength + weight*relative_strength + int(any(h.get("economic_direction")=="POSITIVE" for h in source_hints))
             if not math.isfinite(score):
                 continue
             for hint in source_hints: used[hint["hint_id"]]=now
@@ -443,6 +493,52 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
         return pending
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return {}
+
+
+def economic_pair_context(*,source,pair,clock,read_json,cache,universe_size):
+    """Existing native read-only sources for both P4 and open positions.
+
+    The same process cache and snapshot clocks are used. A missing optional
+    source returns no signal; the protected decision never waits on HTTP.
+    """
+    # Same native generation/deduplicated short history; if no candidate can
+    # be admitted, open positions still see new actual market reactions.
+    early_market_events(source=source,clock=clock,read_json=read_json,cache=cache,universe_size=universe_size)
+    if not universe_size:
+        universe_size=cache.get("pair_count",0)
+    context=local_market_context(path=source.parent/"kraken-eur-ticker-latest.json",
+                                 candidate={"pair":pair},clock=clock,cache=cache,
+                                 universe_size=universe_size)
+    # A cached reaction stays eligible only under the decision-time source
+    # clock checks, independently of whether it originated a scanner signal.
+    reaction=cache.get("source_entry_contexts",{}).get(pair)
+    if reaction:
+        context["source_assisted_entry"]=reaction
+    # Reuse the native verified-source file and cache; no new endpoint.
+    hints=existing_source_hints(source=source,clock=clock,read_json=read_json,cache=cache)
+    context["source_event_hints"]=[{**h,"pairs":[pair] if h["scope"]!="market" else []}
+        for h in hints if h["scope"]=="market" or pair in h["pairs"]]
+    # The existing bridge validates scope, source clock and payload for all
+    # locally available research snapshots. No new query or source owner.
+    from paper_evaluator.v3_paper_context_bridge_v1 import fuse_existing_sources
+    raw={**cache.get("source_hint_rows",{}),**context}
+    if isinstance(cache.get("h10_hint"),dict):
+        raw["smart_money_h10"]=cache["h10_hint"]
+    context["research_context"]=fuse_existing_sources(raw,decision_at_utc=clock().isoformat(),pair=pair)
+    from paper_evaluator.successor_coin_entry_evidence_v1 import native_closed_15m_horizons
+    observed_horizons=native_closed_15m_horizons(pair,clock())
+    if observed_horizons is not None:
+        context["native_closed_15m_horizons"]=observed_horizons
+    # For one bounded, non-trading comparison cohort only. The original WS
+    # Bid/Ask is independently clocked; never reconstruct from last+spread.
+    quote=cache.get("comparison_quotes",{}).get(pair)
+    if quote:
+        try:
+            if 0<=(clock()-utc(quote["observed_at_utc"])).total_seconds()<=15:
+                context["comparison_market_quote"]=quote
+        except (ValueError,TypeError,KeyError):
+            pass
+    return context
 
 
 def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: datetime,
@@ -694,8 +790,8 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
             if (len(reviews) == 1 and reviews[0]["eligible_for_full_model_review"]
                     and preflight["selected_candidates"] == [candidate]):
                 checkpoint(before_work)
-                context = local_market_context(path=source.parent / "kraken-eur-ticker-latest.json",
-                    candidate=candidate, clock=clock, cache=scan_progress.setdefault("market_context_cache", {}),
+                context = economic_pair_context(source=source,pair=pair,clock=clock,read_json=read_json,
+                    cache=scan_progress.setdefault("market_context_cache",{}),
                     universe_size=len(asset_pairs_cache["universe"]))
                 # Same already-qualified in-memory source snapshot, no new
                 # endpoint or source read. The free P4 rechecks time and scope.

@@ -98,8 +98,15 @@ def _quote_records(blobs, series_id):
         cid = rec["candidate_id"]
         at = instant(rec["at_utc"])
         quote = {k:rec[k] for k in ("pair","at_utc","observed_at_utc","bid","ask")}
-        if at in grouped[cid] and grouped[cid][at] != quote:
+        old=grouped[cid].get(at)
+        if old is not None and any(old[k]!=quote[k] for k in quote):
             raise ValueError("Conflicting decision quotes")
+        if "comparison_input" in rec:
+            if old and "comparison_input" in old and old["comparison_input"]!=rec["comparison_input"]:
+                raise ValueError("Conflicting decision input witnesses")
+            quote["comparison_input"]=rec["comparison_input"]
+        elif old and "comparison_input" in old:
+            quote["comparison_input"]=old["comparison_input"]
         grouped[cid][at] = quote
     return {"kind":"R7_ORIGINAL_DECISION_QUOTES_V1","series_id":series_id,
             "candidates":{cid:[by_at[at] for at in sorted(by_at)] for cid,by_at in sorted(grouped.items())}}

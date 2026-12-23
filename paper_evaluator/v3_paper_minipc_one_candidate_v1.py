@@ -132,7 +132,8 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
                   model_client:Callable[[str,str],tuple[dict,dict]]|None=None,
                   clock:Callable[[],str]=now,
                   _released_model_capability:object=None,
-                  _native_preflight:NativeScannerPreflight|None=None)->dict:
+                  _native_preflight:NativeScannerPreflight|None=None,
+                  _economic_context:dict|None=None,_economic_market_context=None)->dict:
     if _native_preflight is not None and (
             type(_native_preflight) is not NativeScannerPreflight
             or _released_model_capability is not _RELEASED_MODEL_NATIVE_OWNER
@@ -432,19 +433,42 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
                 candidate,coin,written_at_utc=clock())
             if first_base is not None:
                 src["initial_pit_15m_base"]=first_base
+        if admit_staged_scanner_one_free_rule or admit_wait_child_free_rule:
+            src["market_phase_evidence"]={"economic_horizons":(frames.get("15") or {}).get("economic_horizons",{}),
+                "closed_short_returns_pct":(frames.get("1") or {}).get("closed_short_returns_pct",{}),
+                "closed_1m_volume_base":(frames.get("1") or {}).get("closed_volume_base"),
+                "closed_1m_volume_status":(frames.get("1") or {}).get("volume_ratio_status"),
+                "closed_5m_high_eur":(frames.get("5") or {}).get("closed_high_eur"),
+                "closed_5m_low_eur":(frames.get("5") or {}).get("closed_low_eur"),
+                "closed_15m_volume_ratio_prior_5":(frames.get("15") or {}).get("volume_ratio_prior_5"),
+                "observed_at_utc":coin.get("observed_at_utc")}
         receipt("SOURCE_INPUT","PASS" if evidence_status=="COMPLETE" else "UNKNOWN",src)
     except Exception as exc:
         receipt("SOURCE_INPUT","ERROR",
                 {"phase_failure_class":type(exc).__name__,
                  "phase_failure_stage":"KRAKEN_COIN_TICKER_ASSETPAIRS"})
         return {"status":"UNKNOWN_SOURCE_INPUT_FAILED","paper_only":True}
+    # Refresh the existing RAM/compact ticker context at the actual P4 clock,
+    # after any public OHLC and metadata acquisition. No new HTTP calls.
+    renewed={}
+    if (admit_staged_scanner_one_free_rule or admit_wait_child_free_rule) and _economic_market_context is not None:
+        try:
+            renewed=_economic_market_context(candidate["pair"]) or {}
+            if not isinstance(renewed,dict): renewed={}
+        except (OSError,ValueError,TypeError,KeyError,OverflowError,AttributeError):
+            renewed={}
     requested_at=clock()
     native_context = (_native_preflight.optional_context(candidate,series_id,requested_at)
                       if _native_preflight is not None else {})
     # Only the existing released native preflight or an immutable WAIT parent
     # may supply this optional P4 hypothesis. Generic model context cannot.
-    source_assisted_entry = native_context.get("source_assisted_entry")
+    economic_context = {**native_context, **renewed, **(_economic_context or {})}
+    # For WAIT the earlier context was captured before the final metadata
+    # read; fresh current source observations win, never account authority.
+    economic_context.update({k:v for k,v in renewed.items() if k!="economic_history"})
+    source_assisted_entry = economic_context.get("source_assisted_entry")
     if admit_wait_child_free_rule:
+        source_assisted_entry=economic_context.get("source_assisted_entry",source_assisted_entry)
         try:
             parent_rows=candidate_receipts(local_receipts,series_id,candidate["reentry_parent_candidate_id"])
             # A staged Scanner has FIRST and FRESHRECHECK review receipts.
@@ -454,11 +478,11 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
             review=next((r for r in parent_rows if parent_p4 is not None
                          and r["phase"]=="FULL_REVIEW_ELIGIBILITY"
                          and r["event_key"]==parent_p4["event_key"]),None)
-            if review:
+            if review and not source_assisted_entry:
                 source_assisted_entry=review["data"].get("market_phase_evidence",{}).get("source_assisted_entry")
         except (ValueError,KeyError,TypeError,OSError):
-            source_assisted_entry=None
-    existing_context = {**native_context, **(existing_context or {})}
+            pass
+    existing_context = {**native_context, **(existing_context or {}), **{k:v for k,v in renewed.items() if k!="economic_history"}}
     context=fuse_existing_sources(existing_context,decision_at_utc=requested_at,
                                   pair=candidate["pair"])
     decision_candidate=candidate
@@ -532,15 +556,19 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
     # Preflight is NON-WRITING except audit receipts, no charge and no model.
     if admit_staged_scanner_one_free_rule or admit_wait_child_free_rule:
         from paper_evaluator.v3_full_entry_decision_candidate_v1 import (
-            validate_free_rule_based_entry)
+            validate_free_rule_based_entry,p4_comparison_witness)
         validated = validate_free_rule_based_entry(
             eligibility, decision_candidate, coin, quote, meta,
             decision_at_utc=requested_at, slippage_pct_each_side=0.08,
-            source_assisted_entry=source_assisted_entry)
+            source_assisted_entry=source_assisted_entry,
+            economic_context=economic_context)
+        wait_comparison_gate=None
         if admit_wait_child_free_rule:
             from paper_evaluator.v3_paper_wait_observer_v1 import verify_wait_child
             _,matched_at,deadline=verify_wait_child(journal=local_receipts,series_id=series_id,child=candidate)
             now=receipt_clock(clock())
+            wait_comparison_gate={"matched_at_utc":matched_at.isoformat(),"deadline_utc":deadline.isoformat(),
+                "checked_at_utc":now.isoformat()}
             if not matched_at<=now<deadline or (now-matched_at).total_seconds()>120:
                 validated={**validated,"decision":"REJECT","status":"WAIT_FRESH_REVIEW_EXPIRED",
                            "reason_codes":["WAIT_FRESH_REVIEW_EXPIRED"]}
@@ -565,6 +593,10 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
             "validated_stage2_eur":validated.get("stage2_trigger_eur"),
             "total_cost_pct":validated.get("total_round_trip_cost_pct"),
             "expected_remaining_move_pct":validated.get("expected_remaining_move_pct"),
+            "market_phase_evidence":{**validated.get("economic_evidence",{}),
+                "comparison_input":p4_comparison_witness(eligibility,decision_candidate,coin,quote,meta,
+                    decision_at_utc=requested_at,source_assisted_entry=source_assisted_entry,
+                    economic_context=economic_context,wait_gate=wait_comparison_gate)},
         })
         if validated["decision"]=="WAIT":
             # Derive the only WAIT grammar from the same validated free P4
@@ -573,15 +605,19 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
                 "raw_wait_ttl_minutes":validated.get("ttl_minutes"),
                 "raw_watch_conditions":validated.get("watch_conditions")})
         if validated["decision"]=="BUY_SCOUT":
+            from paper_evaluator.v3_paper_position_protection_v1 import scout_quantity
+            amount=validated.get("scout_eur",50.)
+            allocation=validated.get("economic_evidence",{}).get("adaptive_allocation")
             receipt("PAPER_FILL","PAPER_FILLED",{
                 "paper_entry_ask_eur":validated["execution_ask_eur"],
-                "paper_entry_qty":round(50/validated["execution_ask_eur"],10),
-                "paper_entry_fee_eur":round(50*0.006,6),
+                "paper_entry_qty":scout_quantity(amount,validated["execution_ask_eur"],adaptive=allocation is not None),
+                "paper_entry_fee_eur":round(amount*0.006,6),
                 "validated_stop_eur":validated["stop_eur"],
                 "validated_stage2_eur":validated["stage2_trigger_eur"],
                 "stage2_ttl_minutes":validated["stage2_ttl_minutes"],
                 "total_cost_pct":validated["total_round_trip_cost_pct"],
-                "source_status":"ASSUMED_VIRTUAL_PAPER_ASK_NOT_REAL_EXCHANGE_FILL"})
+                "source_status":"ASSUMED_VIRTUAL_PAPER_ASK_NOT_REAL_EXCHANGE_FILL",
+                "market_phase_evidence":validated.get("economic_evidence",{})})
             for h in (6,24,72):
                 receipt(f"FOLLOWUP_{h}H","PENDING",{
                     "followup_source":"KRAKEN_1M_PENDING"})

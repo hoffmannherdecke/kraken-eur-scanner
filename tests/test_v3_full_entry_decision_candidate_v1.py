@@ -68,6 +68,36 @@ class V3FullEntryDecisionCandidateTests(unittest.TestCase):
         self.assertFalse(result["orders"]); self.assertFalse(result["real_money_actions"])
         self.assertEqual(result["model_http_requests"],0)
 
+    def test_comparison_witness_reproduces_native_decision_and_omits_unrelated_inputs(self):
+        import runpy
+        from pathlib import Path
+        from tests.test_rule_based_paper_decision_v1 import source_fixture,iso
+        from paper_evaluator.v3_full_entry_decision_candidate_v1 import validate_free_rule_based_entry,p4_comparison_witness
+        from paper_evaluator import v3_paper_position_protection_v1 as native
+        candidate, quote, ctx, _, _=source_fixture()
+        ev=ctx["candidate_entry_evidence"]
+        eligibility=dict(fixture()[0],source_candidate_id=candidate["candidate_id"],pair=candidate["pair"],
+                         new_snapshot_known_at_utc=ev["known_at_utc"])
+        quote.update(pair=candidate["pair"],observed_at_utc=iso(-1),spread_pct=(100-99.9)/99.95*100)
+        meta=dict(fixture()[4],pair=candidate["pair"],observed_at_utc=iso(-1))
+        candidate["unrelated_private_field"]="NOT_FOR_EVIDENCE"
+        orig=validate_free_rule_based_entry(eligibility,candidate,ev,quote,meta,decision_at_utc=iso(0),
+                                           source_assisted_entry=ctx["source_assisted_entry"])
+        witness=p4_comparison_witness(eligibility,candidate,ev,quote,meta,decision_at_utc=iso(0),
+            source_assisted_entry=ctx["source_assisted_entry"])
+        self.assertEqual(witness["status"],"CAPTURED")
+        self.assertNotIn("unrelated_private_field",witness["candidate"])
+        replay=runpy.run_path(str(Path(__file__).resolve().parents[1]/"tools/r7_strategy/R7-Paper-Wirtschaftsreplay.py"))
+        rebuilt=replay["evaluate_p4_witness"](validate_free_rule_based_entry,witness)
+        self.assertEqual(orig,rebuilt)
+        no_source=replay["evaluate_p4_witness"](validate_free_rule_based_entry,witness,
+                                                source=None,use_original_source=False)
+        self.assertNotEqual(no_source["decision"],orig["decision"])
+        oversized=copy.deepcopy(ctx["source_assisted_entry"])
+        oversized["hints"][0]["source_id"]="a"*9000
+        self.assertEqual(p4_comparison_witness(eligibility,candidate,ev,quote,meta,decision_at_utc=iso(0),
+                         source_assisted_entry=oversized)["status"],"OMITTED_UNVALIDATED_OR_CAPACITY")
+
     def test_positive_mock_reaches_full_buy_contract_not_release(self):
         xs=fixture(); snap=copy.deepcopy(xs)
         result=validate_full_entry_decision(*xs, decision_at_utc=dt(12),

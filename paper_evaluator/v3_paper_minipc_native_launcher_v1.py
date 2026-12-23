@@ -279,7 +279,8 @@ from paper_evaluator.v3_paper_position_protection_v1 import (
     position_inventory, active_followup_candidates, due_purchase_followups, configure_original_inventory_archive,
 )
 from paper_evaluator.v3_paper_native_scanner_input_v1 import (prepare_next_scanner_input,
-                                                             PUBLIC_READ_RESERVE_SECONDS)
+                                                             PUBLIC_READ_RESERVE_SECONDS,
+                                                             economic_pair_context)
 from paper_evaluator.v3_paper_positive_source_entry_v1 import utc
 from paper_evaluator.v3_paper_cloud_receipt_sync_v1 import (
     TransientCloudReadUnavailable, TransientCloudReceiptAckUnavailable,
@@ -403,7 +404,8 @@ def dispatch_one_owned_paper_phase(*, phase: str,
         position_sweep: bool = False,
         position_execution_contract: dict | None = None,
         require_shared_paper_budget: bool = False,
-        observe_position_quotes: bool = False) -> dict[str, Any]:
+        observe_position_quotes: bool = False,
+        economic_market_context: Callable | None = None) -> dict[str, Any]:
     """Dispatch exactly ONE phase to its existing locked release-bound worker.
 
     The caller must independently verify actual Windows Task/PID ownership,
@@ -470,6 +472,8 @@ def dispatch_one_owned_paper_phase(*, phase: str,
         if not paid:
             if max_scanner_candidates is not None:
                 params["max_candidates"] = max_scanner_candidates
+            if economic_market_context is not None:
+                params["economic_market_context"]=economic_market_context
             return released_paper_first_scanner_rule_once(**params)
         # Delegate to the ORIGINAL separately budgeted native owner. It
         # already validates the complete approval BEFORE source/journal
@@ -491,6 +495,8 @@ def dispatch_one_owned_paper_phase(*, phase: str,
         if source_fetch is not None: params["fetch"] = source_fetch
         if source_ticker is not None: params["ticker"] = source_ticker
         if position_sweep: params["position_sweep"] = True
+        if economic_market_context is not None:
+            params["economic_market_context"]=economic_market_context
         if observe_position_quotes and position_sweep:
             params["observe_position_quotes"] = True
         if require_shared_paper_budget: params["require_shared_paper_budget"] = True
@@ -3522,6 +3528,12 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                       automatic_replay=False, reconciliation_pending=True)
         return site, detail
 
+    def current_economic_context(pair):
+        universe=asset_pairs_cache.get("universe") or ()
+        return economic_pair_context(source=state/"v2r4-ws-shadow-events",pair=pair,
+            clock=_originalhost_wall_clock_utc,read_json=_bounded_release_json,
+            cache=scanner_progress.setdefault("market_context_cache",{}),universe_size=len(universe))
+
     def run_phase(phase, candidate=None, preflight=None, readback=authorize, *, position_sweep=False,
                   wait_review_permitted=False):
         nonlocal current_phase, parameter_selection, ack_progress, full_ack_batch
@@ -3550,7 +3562,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 preflight=preflight, **{**params, "phase": phase,
                     **({"_cycle_originalhost": cycle_originalhost} if cycle_originalhost is not None else {}),
                     **({"position_sweep": True, "observe_position_quotes": unbounded} if position_sweep else {}),
-                    **({"_wait_review_permitted":True} if wait_review_permitted else {})})
+                    **({"_wait_review_permitted":True} if wait_review_permitted else {}),
+                    **({"economic_market_context":current_economic_context} if unbounded and
+                        (phase=="FIRST_SCANNER_MODEL_P4" or position_sweep or wait_review_permitted) else {})})
         except Exception:
             if cycle_originalhost is not None:
                 cycle_originalhost.invalidate()

@@ -16,11 +16,85 @@ from typing import Any, Callable
 
 INTERVALS = (1, 5, 15)
 MAX_ROWS = 32
+# Same Kraken 15m response (no extra request): 289 closed bars cover
+# the already implemented 72h horizon, including the initial close.
+MAX_TREND_15M_ROWS = 289
 USER_AGENT = "kraken-paper-successor-context/1.0 (public-readonly)"
 
 # Only the native V3 owner opts in. Expire each closed interval at its actual
 # next close; this is neither a quote cache nor a new history repository.
 _NATIVE_CLOSED = {}
+_ACTIVE_POSITION_PAIRS = set()
+_POSITION_15M_ATTEMPTS = {}
+
+
+def retain_native_position_pairs(pairs):
+    """Retain the existing 15m cache only for active positions across closes."""
+    _ACTIVE_POSITION_PAIRS.clear()
+    _ACTIVE_POSITION_PAIRS.update(pairs)
+    for pair in list(_POSITION_15M_ATTEMPTS):
+        if pair not in _ACTIVE_POSITION_PAIRS:
+            del _POSITION_15M_ATTEMPTS[pair]
+
+
+def refresh_native_position_15m(pair, altname, *, clock, loader):
+    """Optional one public aggregated read per active pair/closed interval.
+
+    Reuse the entry owner cache; cold start requests at most 289 closed
+    15m bars, later requests only the overlap/new bars. Missing/conflicting
+    evidence is neutral, never synthetic. The caller owns the time budget.
+    """
+    observed = clock()
+    current = native_closed_15m_horizons(pair, observed)
+    if current and "4320" in current["horizons"]:
+        return current
+    bucket = _closed_bucket(observed, 15)
+    if pair not in _ACTIVE_POSITION_PAIRS or _POSITION_15M_ATTEMPTS.get(pair) == bucket:
+        return current
+    if not altname or not altname.isalnum():
+        return current
+    _POSITION_15M_ATTEMPTS[pair] = bucket
+    key = (pair, altname, 15)
+    previous = _NATIVE_CLOSED.get(key)
+    old = {}
+    if previous and previous[0] <= previous[1] <= observed:
+        raw = next(iter(previous[2]["result"].values()))
+        old = {int(r[0]):r for r in raw if int(r[0])+900 <= previous[0].timestamp()}
+    lower = (bucket-MAX_TREND_15M_ROWS)*900
+    # Incomplete previous history needs a full 15m window, not a forever
+    # incomplete incremental cache. Otherwise include one closed overlap.
+    since = max(lower, max(old)-900) if len(old)>=MAX_TREND_15M_ROWS else lower
+    try:
+        reply=loader(altname,since)
+        received=clock()
+        if received<observed or _closed_bucket(received,15)!=bucket or reply.get("error"):
+            return current
+        result=reply["result"]
+        matches=[(k,v) for k,v in result.items() if k!="last"]
+        if len(matches)!=1 or not isinstance(matches[0][1],list):
+            return current
+        name,rows=matches[0]
+        fresh={int(r[0]):r for r in rows if lower<=int(r[0]) and int(r[0])+900<=observed.timestamp()}
+        if len(fresh)!=sum(lower<=int(r[0]) and int(r[0])+900<=observed.timestamp() for r in rows):
+            return None
+        overlap=set(old)&set(fresh)
+        # Compare actual numeric OHLCV rather than textual formatting.
+        if any(tuple(float(old[k][i]) for i in (1,2,3,4,6)) != tuple(float(fresh[k][i]) for i in (1,2,3,4,6)) for k in overlap):
+            old={}
+            _NATIVE_CLOSED.pop(key,None)
+            current=None
+        if since>lower and not overlap:
+            old={}
+        combined={**old,**fresh}
+        closed=[combined[k] for k in sorted(combined) if k>=lower][-MAX_TREND_15M_ROWS:]
+        frame=_frame(closed,15,observed)
+        if frame.get("status")!="VALID" or _utc(frame["last_closed_bar_end_utc"]).timestamp()!=bucket*900:
+            return current
+        _NATIVE_CLOSED[key]=(observed,received,{"error":[],"result":{name:closed}},frame)
+        return native_closed_15m_horizons(pair,received)
+    except (ValueError,TypeError,KeyError,AttributeError,IndexError,OverflowError,OSError,RuntimeError):
+        return current
+
 
 
 def _closed_bucket(at, interval):
@@ -33,6 +107,31 @@ def native_closed_1m_original(pair, altname, at):
         return item[0], item[1], copy.deepcopy(item[2])
     return None
 
+
+
+def native_closed_15m_horizons(pair, at):
+    """Use an existing, still-current native 15m acquisition only.
+
+    No refresh, I/O, or timestamp relabelling; a cache miss is neutral.
+    The returned observations retain the original acquisition clocks.
+    """
+    matches = []
+    for (cached_pair, _, interval), item in _NATIVE_CLOSED.items():
+        if cached_pair != pair or interval != 15:
+            continue
+        observed, known, _, frame = item
+        if (observed <= known <= at
+                and _closed_bucket(observed, 15) == _closed_bucket(at, 15)
+                and frame.get("status") == "VALID"
+                and _utc(frame["last_closed_bar_end_utc"]).timestamp()
+                    == _closed_bucket(at, 15)*900):
+            matches.append({"pair":pair, "observed_at_utc":_iso(observed),
+                            "known_at_utc":_iso(known),
+                            "last_closed_at_utc":frame["last_closed_bar_end_utc"],
+                            "horizons":copy.deepcopy(frame.get("economic_horizons",{}))})
+    if len(matches) != 1:
+        return None
+    return matches[0]
 
 
 def _utc(value: str) -> datetime:
@@ -73,7 +172,7 @@ def _normalize(rows: list[Any], interval: int, as_of: datetime) -> list[dict[str
     result.sort(key=lambda a: a["start_utc"])
     if any(result[i]["start_utc"] == result[i - 1]["start_utc"] for i in range(1, len(result))):
         raise ValueError("duplicate Kraken candle")
-    return result[-MAX_ROWS:]
+    return result[-(MAX_TREND_15M_ROWS if interval == 15 else MAX_ROWS):]
 
 
 def _contiguous(rows: list[dict], interval: int, count: int) -> bool:
@@ -121,6 +220,9 @@ def _frame(rows: list[Any], interval: int, as_of: datetime) -> dict[str, Any]:
             for minutes in (1, 2, 5) if _contiguous(candles, 1, minutes+1)
         }
     if interval == 15:
+        # Compact causal summaries, not extra persistent raw history.
+        from paper_evaluator.rule_based_paper_decision_v1 import horizon_observations
+        out["economic_horizons"] = horizon_observations(candles, interval=15)
         if _contiguous(candles, 15, 15):
             tail = candles[-15:]
             tr = [max(r["high"] - r["low"], abs(r["high"] - tail[i - 1]["close"]),
@@ -228,14 +330,15 @@ class NativeScannerPreflight(dict):
     def optional_context(self, candidate, series_id, now):
         if not self._matches(candidate, series_id):
             return {}
+        result=dict(self._optional_context)
         try:
-            # Existing local feed's own snapshot-age contract, not a BUY gate.
-            row = self._optional_context["global_market_crosscheck"]
-            if 0 <= (_utc(now)-_utc(row["observed_at_utc"])).total_seconds() <= 15:
-                return self._optional_context
+            row=result["global_market_crosscheck"]
+            if not 0 <= (_utc(now)-_utc(row["observed_at_utc"])).total_seconds() <= 15:
+                result.pop("global_market_crosscheck",None)
         except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
-            pass
-        return {}
+            result.pop("global_market_crosscheck",None)
+        # Independent reaction provenance is checked at the actual P4 clock.
+        return result
 
     def closed_evidence(self, candidate, series_id, now):
         """Reuse only while every closed interval remains the same."""
@@ -269,7 +372,8 @@ class NativeScannerPreflight(dict):
 def _native_entry_evidence(altname, pair, clock, loader, start):
     """Use actual per-interval observation clocks and refresh only a crossed close."""
     for key, item in list(_NATIVE_CLOSED.items()):
-        if item[1] > start or _closed_bucket(item[0], key[2]) != _closed_bucket(start, key[2]):
+        if item[1] > start or (_closed_bucket(item[0], key[2]) != _closed_bucket(start, key[2])
+                               and not (key[2]==15 and key[0] in _ACTIVE_POSITION_PAIRS)):
             del _NATIVE_CLOSED[key]
     observations = {}
     def acquire(interval):
@@ -290,7 +394,7 @@ def _native_entry_evidence(altname, pair, clock, loader, start):
             frame = _frame(matching[0][1], interval, observed)
             # Keep source rows only for their existing evidence windows; no
             # synthetic candle, altered source clock or new data store.
-            keep = 62 if interval == 1 else MAX_ROWS + 1
+            keep = 62 if interval == 1 else MAX_TREND_15M_ROWS + 1 if interval == 15 else MAX_ROWS + 1
             compact = {"error": [], "result": {matching[0][0]: sorted(matching[0][1], key=lambda row: int(row[0]))[-keep:]}}
             item = (observed, received, compact, frame)
             if (frame.get("status") == "VALID"

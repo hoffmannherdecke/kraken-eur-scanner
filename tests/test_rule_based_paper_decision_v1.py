@@ -60,6 +60,56 @@ def source_fixture(name="news_sentiment",scope="market"):
 
 
 class FreeRuleTests(unittest.TestCase):
+    def test_direct_economic_impulse_before_technical_momentum(self):
+        args=fixture(volume=.8,c1=99.5,c5=100.1,c15=99.7,atr=2.5)
+        args[2]["candidate_entry_evidence"]["frames"]["1"].update(
+            volume_ratio_status="VALID",closed_volume_base=10.,
+            closed_short_returns_pct={"1":0.0,"2":0.0,"5":0.0})
+        def decide():
+            return assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"]
+        self.assertEqual(decide(),"WAIT")
+        hint=dict(name="smart_money_h10",scope="coin",pairs=["BTC/EUR"],
+            source_owner="EXISTING_H10_HYPERLIQUID_PROSPECTIVE_CAPTURE",
+            source_id="fixture",hint_id="fixture",economic_direction="POSITIVE",
+            impact_mechanism="INDEPENDENT_WALLET_NET_POSITIONING",
+            observed_at_utc=iso(-5),known_at_utc=iso(-4),event_at_utc=iso(-5))
+        args[2]["source_event_hints"]=[hint]
+        self.assertEqual(decide(),"BUY_SCOUT")
+        for field,bad in (("economic_direction","NEGATIVE"),("pairs",["ETH/EUR"]),
+                          ("known_at_utc",iso(5)),("source_owner","UNKNOWN")):
+            old=hint[field]; hint[field]=bad
+            self.assertNotEqual(decide(),"BUY_SCOUT")
+            hint[field]=old
+
+    def test_allocation_responds_to_economic_conviction_and_real_minimum(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import adaptive_scout_allocation
+        context={"economic_history":{"pair":"BTC/EUR","trade_ack_complete":True,
+                 "spendable_cash_eur":100.,"budget_eur":800.}}
+        def size(impulse,minimum=.01):
+            return adaptive_scout_allocation(context=context,pair="BTC/EUR",ask=100.,stop=97.,
+                 net_rr=2.5,evidence={"qualitative_thesis":{"source_impulse":impulse}},
+                 metadata={"ordermin":minimum,"costmin":1.})
+        weak,strong=size(-.3),size(.5)
+        self.assertGreater(strong["scout_eur"],weak["scout_eur"])
+        self.assertLessEqual(strong["scout_eur"],50.)
+        self.assertLessEqual(strong["stop_risk_eur"],strong["reference_risk_eur"])
+        self.assertEqual(size(.5,minimum=.6)["scout_eur"],0.)
+        context["economic_history"]["trade_ack_complete"]=False
+        self.assertEqual(size(.5)["scout_eur"],0.)
+
+    def test_market_minimum_within_risk_capacity_not_needlessly_rejected(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import adaptive_scout_allocation
+        context={"economic_history":{"pair":"BTC/EUR","trade_ack_complete":True,
+                 "spendable_cash_eur":10.,"budget_eur":800.}}
+        def size(minimum):
+            return adaptive_scout_allocation(context=context,pair="BTC/EUR",ask=100.,stop=97.,
+                net_rr=1.5,evidence={},metadata={"ordermin":minimum,"costmin":1.})
+        result=size(.08)
+        self.assertEqual(result["scout_eur"],8.)
+        self.assertLessEqual(result["stop_risk_eur"],result["reference_risk_eur"])
+        self.assertLessEqual(1.006*result["scout_eur"],10.)
+        self.assertEqual(size(.10)["scout_eur"],0.)
+
     def test_realistic_closed_continuation_can_buy_paper(self):
         args=fixture()
         decision=assess(*args,decision_at_utc=iso(0))
@@ -210,6 +260,100 @@ class FreeRuleTests(unittest.TestCase):
         bad=copy.deepcopy(args)
         bad[0]["v2r4_fresh_recheck_context"]["trigger_receipt"]["observed_at_utc"]=iso(-500)
         self.assertEqual(assess(*bad,decision_at_utc=iso(0))["decision"],"REJECT")
+
+    def test_multihorizon_changes_actual_entry_and_does_not_inflate_atr(self):
+        def view(direction):
+            args=fixture(volume=2.5,atr=2.1)
+            frame=args[2]["candidate_entry_evidence"]["frames"]["15"]
+            frame["economic_horizons"]={str(k):{"return_pct":direction*5,
+                "efficiency":direction*.9,"range_pct":8.4} for k in (30,60,240,1440)}
+            return args
+        positive=view(1)
+        negative=view(-1)
+        a=assess(*positive,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        b=assess(*negative,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        self.assertEqual(a["decision"],"BUY_SCOUT")
+        self.assertNotEqual(b["decision"],"BUY_SCOUT")
+        self.assertGreater(a["economic_evidence"]["combined_score"],b["economic_evidence"]["combined_score"])
+        narrow=view(1)
+        for row in narrow[2]["candidate_entry_evidence"]["frames"]["15"]["economic_horizons"].values():
+            row.update(range_pct=1.,return_pct=.2)
+        d=assess(*narrow,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        self.assertNotEqual(d["decision"],"BUY_SCOUT")
+        self.assertEqual(d["economic_evidence"]["gross_scenario_pct"],1.)
+
+    def test_benchmark_and_repeated_acknowledged_loss_can_change_borderline_entry(self):
+        args=fixture(volume=2.5,atr=2.1)
+        frame=args[2]["candidate_entry_evidence"]["frames"]["15"]
+        frame["economic_horizons"]={"60":{"return_pct":0.,"efficiency":0.,"range_pct":8.4}}
+        base=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        self.assertEqual(base["decision"],"BUY_SCOUT")
+        args[2]["global_market_crosscheck"]={"pair":"BTC/EUR","source_verified":True,
+            "known_at_utc":iso(-5),"observed_at_utc":iso(-6),
+            "candidate_relative_strength":{"rolling_24h_pct":-10,"vs_btc_pct_points":-5,"vs_eth_pct_points":-5},
+            "market_breadth":{"positive_pct":15,"fresh_pairs":100,"universe_pairs":100}}
+        args[2]["economic_history"]={"pair":"BTC/EUR","day_returns_pct":[-3.,-4.,-3.,-4.,-3.,-4.]}
+        weak=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        self.assertNotEqual(weak["decision"],"BUY_SCOUT")
+        # No blacklist and stale/other-coin context is neutral.
+        args[2]["global_market_crosscheck"]["known_at_utc"]=iso(10)
+        args[2]["economic_history"]["pair"]="ETH/EUR"
+        self.assertEqual(assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"BUY_SCOUT")
+
+    def test_same_reaction_context_negative_and_future_are_distinguished(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import economic_source_score
+        _,_,context,_,_=source_fixture()
+        row=context["source_assisted_entry"]
+        frame={"last_closed_bar_end_utc":iso(-60)}
+        score,p,n=economic_source_score(context,"BTC/EUR",NOW,frame)
+        self.assertGreater(score,0)
+        row["short_returns_pct"]={"ret1m":-.4,"ret2m":-.5}
+        row["market_up_windows"]=[]
+        row["market_down_windows"]=["ret1m"]
+        score,p,n=economic_source_score(context,"BTC/EUR",NOW,frame)
+        self.assertLess(score,0)
+        self.assertEqual(n,["news_sentiment"])
+        row["hints"][0]["known_at_utc"]=iso(20)
+        self.assertEqual(economic_source_score(context,"BTC/EUR",NOW,frame),(0.,[],[]))
+
+    def test_entry_structure_is_bound_and_current_horizon_preferred_over_old_thesis(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import position_horizon_context
+        args=fixture(volume=2.5,atr=2.1)
+        row={"return_pct":5.,"efficiency":.9,"range_pct":8.4,"support_eur":95.,"resistance_eur":104.}
+        args[2]["candidate_entry_evidence"]["frames"]["15"]["economic_horizons"]={"60":row,"1440":row,"4320":row}
+        d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        self.assertEqual(d["decision"],"BUY_SCOUT")
+        entry=d["economic_evidence"]
+        self.assertEqual(entry["entry_horizon_snapshot"]["known_at_utc"],iso(-5))
+        t=NOW+timedelta(minutes=24)
+        ctx={"global_market_crosscheck":{"pair":"BTC/EUR","source_verified":True,
+            "observed_at_utc":iso(1440-5),"known_at_utc":iso(1440-1),
+            "candidate_relative_strength":{"rolling_24h_pct":4.,"vs_btc_pct_points":2.,"vs_eth_pct_points":2.},
+            "market_breadth":{"positive_pct":72.,"fresh_pairs":30,"universe_pairs":30}}}
+        fresh={"pair":"BTC/EUR","observed_at_utc":iso(1440-5),"known_at_utc":iso(1440-1),
+               "last_closed_at_utc":iso(900),"horizons":{"1440":{**row,"return_pct":-5.,"efficiency":-.9}}}
+        ctx["native_closed_15m_horizons"]=fresh
+        current,origins,anchors=position_horizon_context({},ctx,"BTC/EUR",t,NOW,entry,99.,1.5)
+        self.assertLess(current["1440"]["return_pct"],0)
+        self.assertEqual(origins["1440"],"CURRENT_NATIVE_CLOSED_15M")
+        self.assertNotIn("1440",anchors)
+        self.assertIn("4320",anchors)
+        self.assertFalse(position_horizon_context({},ctx,"BTC/EUR",t,NOW,entry,94.,1.5)[2])
+        fresh["known_at_utc"]=iso(1450)
+        self.assertFalse(position_horizon_context({},ctx,"BTC/EUR",t,NOW,entry,99.,1.5)[0])
+        self.assertFalse(position_horizon_context({}, {}, "BTC/EUR",t,NOW,entry,99.,1.5)[2])
+
+    def test_horizon_aggregation_excludes_gaps_and_keeps_24h(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import horizon_observations
+        rows=[{"start_utc":900*(100+i),"open":100+i*.1,"high":101+i*.1,
+               "low":99+i*.1,"close":100+i*.1} for i in range(97)]
+        horizons=horizon_observations(rows,interval=15)
+        self.assertIn("1440",horizons)
+        self.assertGreater(horizons["240"]["efficiency"],0)
+        del rows[-25]
+        partial=horizon_observations(rows,interval=15)
+        self.assertNotIn("1440",partial)
+        self.assertIn("60",partial)
 
     def test_normal_entrypoint_cannot_send_paid_api(self):
         args=list(fixture())

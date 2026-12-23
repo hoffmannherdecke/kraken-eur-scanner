@@ -112,6 +112,58 @@ class SuccessorCoinEntryEvidenceTests(unittest.TestCase):
         self.assertEqual(preflight.original_asset_pairs(candidate,"paper",at(-1)),{})
         self.assertEqual(preflight.original_asset_pairs(candidate,"other",at(12)),{})
 
+    def test_native_72h_uses_same_three_reads_and_expires_at_actual_boundary(self):
+        from paper_evaluator import successor_coin_entry_evidence_v1 as mod
+        mod._NATIVE_CLOSED.clear()
+        self.addCleanup(mod._NATIVE_CLOSED.clear)
+        calls=[]
+        def loader(symbol,interval):
+            calls.append(interval)
+            return {"error":[],"result":{symbol:bars(interval,n=300 if interval==15 else 24)}}
+        now=datetime.fromtimestamp(BASE+10,timezone.utc)
+        data=mod.fetch_public_entry_evidence("ETHEUR","ETH/EUR",clock=lambda:now,loader=loader,native_reuse=True)
+        self.assertIn("4320",data["frames"]["15"]["economic_horizons"])
+        current=mod.native_closed_15m_horizons("ETH/EUR",now)
+        self.assertIn("4320",current["horizons"])
+        self.assertEqual(current["known_at_utc"],now.isoformat().replace("+00:00","Z"))
+        self.assertIsNone(mod.native_closed_15m_horizons("BTC/EUR",now))
+        self.assertIsNone(mod.native_closed_15m_horizons("ETH/EUR",datetime.fromtimestamp(BASE+900,timezone.utc)))
+        self.assertEqual(calls,[1,5,15])
+
+    def test_active_position_cold_72h_and_incremental_refresh_without_scanner(self):
+        from paper_evaluator import successor_coin_entry_evidence_v1 as mod
+        from paper_evaluator.rule_based_paper_decision_v1 import position_horizon_context
+        mod._NATIVE_CLOSED.clear()
+        mod.retain_native_position_pairs({"ETH/EUR"})
+        self.addCleanup(mod._NATIVE_CLOSED.clear)
+        self.addCleanup(mod.retain_native_position_pairs,set())
+        timeline=bars(15,n=300)
+        timeline.append([BASE,"13","13.07","12.93","13.004","13.004","100","3"])
+        now=[datetime.fromtimestamp(BASE+10,timezone.utc)]
+        calls=[]
+        def loader(symbol,since):
+            calls.append(since)
+            return {"error":[],"result":{symbol:[r for r in timeline if r[0]>=since]}}
+        get=lambda:mod.refresh_native_position_15m("ETH/EUR","ETHEUR",clock=lambda:now[0],loader=loader)
+        first=get()
+        self.assertIn("4320",first["horizons"])
+        self.assertIn("1440",first["horizons"])
+        self.assertEqual(len(calls),1)
+        self.assertEqual(get(),first)
+        self.assertEqual(len(calls),1)
+        now[0]=datetime.fromtimestamp(BASE+910,timezone.utc)
+        self.assertIsNone(mod.native_closed_15m_horizons("ETH/EUR",now[0]))
+        second=get()
+        self.assertIn("4320",second["horizons"])
+        self.assertLessEqual(BASE-1800,calls[-1])
+        self.assertEqual(len(calls),2)
+        self.assertEqual(second["last_closed_at_utc"],datetime.fromtimestamp(BASE+900,timezone.utc).isoformat().replace("+00:00","Z"))
+        current, origins, _=position_horizon_context({},{"native_closed_15m_horizons":second},"ETH/EUR",
+            now[0],now[0],{},13.,1.5)
+        self.assertEqual(set(current),{"15","30","60","120","240","360","1440","4320"})
+        self.assertEqual(origins["4320"],"CURRENT_NATIVE_CLOSED_15M")
+        self.assertEqual(get(),second)
+
     def test_native_reuses_only_unchanged_closed_intervals_and_preserves_clocks(self):
         from paper_evaluator import successor_coin_entry_evidence_v1 as mod
         from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import capture_public_1m

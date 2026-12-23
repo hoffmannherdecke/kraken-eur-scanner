@@ -398,20 +398,23 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertTrue(result["coverage_complete_not_proven"])
         self.assertEqual(inventory["research_pending"], {A[0]})
 
-    def fill(self, record, final=False):
+    def fill(self, record, final=False, allocation=None):
         cid, pair, signal, entry, ask, stop, trigger, cost = record
         self.emit(record, "SCANNER_CAPTURE", "SEEN", "FIRST", {"candidate_origin":"SCANNER"}, signal)
         for key in ("FIRST", "FRESHRECHECK"):
             self.emit(record, "FULL_REVIEW_ELIGIBILITY", "PASS", key, {})
         self.emit(record, "MODEL_REQUEST", "SKIP", "FRESHRECHECK", {"source_status":"FREE_RULE_V3_P4_NO_MODEL", "model_http_attempts_reserved":0})
+        market_evidence = {"adaptive_allocation":allocation,"gross_scenario_pct":8.0} if allocation else None
+        witness = {"market_phase_evidence":market_evidence} if market_evidence else {}
+        amount = allocation["scout_eur"] if allocation else 50.
         self.emit(record, "P4_VALIDATION", "BUY_SCOUT", "FRESHRECHECK", {
             "p4_decision":"BUY_SCOUT", "p4_status":"FULL_BUY_SCOUT_CONTRACT_VALIDATED_OFFLINE_NOT_RELEASE_EVIDENCE",
             "rule_based_primary":True, "model_http_requests":0, "ask_eur":ask,
-            "validated_stop_eur":stop, "validated_stage2_eur":trigger, "total_cost_pct":cost})
+            "validated_stop_eur":stop, "validated_stage2_eur":trigger, "total_cost_pct":cost, **witness})
         self.emit(record, "PAPER_FILL", "PAPER_FILLED", "FRESHRECHECK", {
-            "paper_entry_ask_eur":ask, "paper_entry_qty":50/ask, "paper_entry_fee_eur":.3,
+            "paper_entry_ask_eur":ask, "paper_entry_qty":pos.scout_quantity(amount,ask,adaptive=True) if allocation else 50/ask, "paper_entry_fee_eur":round(amount*pos.FEE,6),
             "validated_stop_eur":stop, "validated_stage2_eur":trigger, "stage2_ttl_minutes":30,
-            "total_cost_pct":cost, "source_status":"ASSUMED_VIRTUAL_PAPER_ASK_NOT_REAL_EXCHANGE_FILL"})
+            "total_cost_pct":cost, "source_status":"ASSUMED_VIRTUAL_PAPER_ASK_NOT_REAL_EXCHANGE_FILL", **witness})
         for h in (6,24,72):
             self.emit(record, f"FOLLOWUP_{h}H", "PENDING", "FRESHRECHECK", {})
             if final:
@@ -554,6 +557,51 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertEqual(r["new_receipts"],0)
         self.assertAlmostEqual(r["accounting"]["spendable_cash_eur"],151+r["accounting"]["realized_net_pnl_eur"])
 
+    def assembled_fixture(self,pair,at,bars=()):
+        return {"kind":"KRAKEN_CLOSED_1M_PATH_CAPTURE_V1","source":"KRAKEN_SPOT_EUR_PUBLIC",
+                "pair":pair,"no_future_backfill":True,"historical_late_backfill_excluded":True,
+                "source_snapshots_with_conflicts":False,"max_original_snapshot_lag_minutes":15,
+                "captured_at_utc":at,"closed_bars":list(bars)}
+
+    def test_long_position_horizons_reuse_only_verified_memory_without_filling_gaps(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import horizon_observations
+        start=self.when.replace(second=0,microsecond=0)-timedelta(minutes=4500)
+        memo=None
+        for i in range(0,4500,225):
+            rows=[{"start_at_utc":(start+timedelta(minutes=j)).isoformat(),
+                   "open":10+j*.001,"high":10+j*.001,"low":10+j*.001,"close":10+j*.001}
+                  for j in range(i,i+225)]
+            at=(start+timedelta(minutes=i+225)).isoformat()
+            memo,path=pos.reuse_witnessed_position_horizons(memo,self.assembled_fixture(A[1],at,rows),pair=A[1])
+        self.assertEqual(len(path["closed_bars"]),4321)
+        self.assertIn("4320",horizon_observations(path["closed_bars"],interval=1))
+        # Conflicting overlap must drop old long context, not synthesize history.
+        changed={**rows[0],"open":9.,"high":9.,"low":9.,"close":9.}
+        memo,path=pos.reuse_witnessed_position_horizons(memo,self.assembled_fixture(A[1],at,[changed,*rows[1:]]),pair=A[1])
+        self.assertEqual(len(path["closed_bars"]),225)
+        self.assertNotIn("1440",horizon_observations(path["closed_bars"],interval=1))
+
+    def test_stage2_scarce_cash_prefers_stronger_review_without_changing_notional(self):
+        from unittest.mock import patch
+        early=("test-algo-early", "ALGO/EUR", B[2], B[3], *A[4:])
+        late=("test-night-late", "NIGHT/EUR", B[2], B[3], *B[4:])
+        self.fill(early); self.fill(late); self.ack_all()
+        self.when=journal.clock(B[3])+timedelta(minutes=5)
+        policies={r[0]:dict(trigger_basis="FRESH_BID",candidate_id=r[0],max_effective_price_eur=r[6]*1.003,max_position_loss_eur=10) for r in (early,late)}
+        exits={r[0]:self.exit_policy(r) for r in (early,late)}
+        self.quotes["ALGOEUR"]={"bid":early[6]*1.0001,"ask":early[6]*1.0002}
+        self.quotes["NIGHTEUR"]={"bid":late[6]*1.0001,"ask":late[6]*1.0002}
+        def review(p,*args,**kwargs):
+            score=.8 if p["fill"]["candidate_id"]==late[0] else .1
+            return {"status":"HOLD","evidence":{"combined_score":score,"regime":"RISING"}}
+        with patch("paper_evaluator.v3_paper_minipc_closed_1m_capture_v1.assemble",side_effect=lambda **kw:self.assembled_fixture(kw["pair"],kw["observed_at_utc"])), patch.object(pos,"strategic_protection",side_effect=review):
+            result=self.sweep(stage2_policies=policies,exit_policies=exits,initial_budget_eur=151)
+        self.assertEqual(result["new_receipts"],1)
+        inv=pos.position_inventory(self.j,SERIES,self.ack)
+        self.assertIsNotNone(inv["positions"][late[0]]["stage2"])
+        self.assertIsNone(inv["positions"][early[0]]["stage2"])
+        self.assertAlmostEqual(result["accounting"]["open_cost_eur"],150.9)
+
     def test_capture_catalog_unknown_read_and_integrity_conflict_rechecked(self):
         from unittest.mock import patch
         from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capture
@@ -666,6 +714,151 @@ class LedgerLifecycle(unittest.TestCase):
             _,index,_=hook["_verified_archive_index"](archive,json.loads(before))
         self.assertEqual(index["capture_dir/"+digest+".json"][0],digest)
 
+    def test_full_archive_replay_reads_verified_quote_and_candles_without_touching_originals(self):
+        import runpy
+        from collections import defaultdict
+        here=Path(__file__).resolve().parents[1]/"tools/r7_strategy"
+        aftercare=runpy.run_path(str(here/"R7-Paper-Nachbetrachtung.py"))
+        replay=runpy.run_path(str(here/"R7-Paper-Wirtschaftsreplay.py"))
+        self.fill(A); self.ack_all()
+        self.witnessed_fixture(A,[A[4]*k for k in (1.01,1.02,1.03,1.04)])
+        pos.quote_capture_observer(self.c)({"kind":"R7_ACCEPTED_SWEEP_QUOTE_V1",
+            "series_id":SERIES,"candidate_id":A[0],"pair":A[1],"at_utc":self.clock(),
+            "observed_at_utc":self.clock(),"bid":A[4],"ask":A[4]*1.001})
+        archive=self.j.parent/"full-archive";archive.mkdir()
+        aftercare["archive_original_inventory"](self.j,self.ack,self.c,archive)
+        before={x.name:hashlib.sha256(x.read_bytes()).hexdigest() for x in archive.iterdir()}
+        grouped,bars,tapes,acked=defaultdict(list),defaultdict(dict),{},set()
+        report,conflicts=replay["augment_original_archives"](pos,[archive,archive],grouped,bars,acked,tapes,series_id=SERIES)
+        self.assertIn(A[0],grouped)
+        self.assertEqual(len(tapes[A[0]]),1)
+        self.assertEqual(len(bars[A[1]]),4)
+        self.assertFalse(any(conflicts.values()))
+        self.assertEqual(before,{x.name:hashlib.sha256(x.read_bytes()).hexdigest() for x in archive.iterdir()})
+
+    def test_strategy_supplement_verifies_raw_receipts_and_witness_clocks(self):
+        import runpy
+        import zipfile
+        replay=runpy.run_path(str(Path(__file__).resolve().parents[1]/"tools/r7_strategy/R7-Paper-Wirtschaftsreplay.py"))
+        self.fill(A); self.ack_all()
+
+        def envelope(name, raw, **extra):
+            return {"name":name, "raw_utf8":raw.decode(),
+                    "sha256":hashlib.sha256(raw).hexdigest(), **extra}
+
+        receipts=[envelope(p.name,p.read_bytes(),acked=True,disputed=False)
+                  for p in self.j.glob("*.json")]
+        raw=json.dumps({"kind":"R7_ACCEPTED_SWEEP_QUOTE_V1","series_id":SERIES,
+            "candidate_id":A[0],"pair":A[1],"at_utc":self.clock(),
+            "observed_at_utc":self.clock(),"bid":A[4],"ask":A[4]*1.001}).encode()
+        quote=envelope(hashlib.sha256(raw).hexdigest()+".quote",raw)
+        minute=self.when.replace(second=0,microsecond=0)-timedelta(minutes=3)
+        at=int(minute.timestamp())
+        bar={"pair":A[1],"start_utc":at,"ohlc":[A[4]]*4,
+             "first_known_observed_sha256":[at+61,at+60,"b"*64],
+             "prospective_15m_known_observed_sha256":[at+61,at+60,"b"*64]}
+        late={**bar,"start_utc":at+60,
+              "first_known_observed_sha256":[at+1200,at+1200,"a"*64],
+              "prospective_15m_known_observed_sha256":None}
+        manifest={"kind":"R7_STRATEGY_ORIGINAL_SUPPLEMENT_V1","source_commit":REPO,
+            "series_id":SERIES,"cutoff_utc":(self.when+timedelta(minutes=30)).isoformat(),
+            "completion":"ORIGINAL_READ_COMPLETE_FOR_LOCATED_SOURCES",
+            "production_writes":False,"writer_control_actions":False,"errors":{},
+            "ack_without_read_receipt":0,"disputed_receipts":[],"quote_conflicts":0,
+            "candle_conflicts":0,"acked_ids":len(receipts),"fill_count":1,
+            "counts":{"capture_dir.quote":1}}
+        path=self.j.parent/"supplement.zip"
+
+        def write(q=quote, candles=(bar,late)):
+            with zipfile.ZipFile(path,"w") as archive:
+                archive.writestr("Auswertungsnachweis.json",json.dumps(manifest))
+                archive.writestr("verified-ack-union.json",json.dumps([r["name"][:-5] for r in receipts]))
+                for name,rows in (("original-journal.jsonl",receipts),
+                                  ("original-bid-ask.jsonl",[q]),
+                                  ("original-closed-1m-deduplicated.jsonl",candles),
+                                  ("conflicting-1m.jsonl",[])):
+                    archive.writestr(name,"".join(json.dumps(r)+"\n" for r in rows))
+
+        def load():
+            return replay["read_original_supplement"](pos,path,{"source_commit":REPO})
+
+        write()
+        before=path.read_bytes()
+        grouped,bars,acked,tapes,conflicts,coverage=load()
+        self.assertIn(A[0],grouped)
+        self.assertEqual(len(acked),len(receipts))
+        self.assertEqual(len(tapes[A[0]]),1)
+        self.assertEqual(list(bars[A[1]]),[minute])
+        self.assertFalse(conflicts)
+        self.assertEqual(coverage["projected_minute_bars"],2)
+        self.assertEqual(coverage["prospective_minute_bars"],1)
+        self.assertEqual(before,path.read_bytes())
+        write(q={**quote,"raw_utf8":quote["raw_utf8"]+" "})
+        with self.assertRaisesRegex(ValueError,"digest mismatch"):
+            load()
+        write(candles=(bar,{**late,"prospective_15m_known_observed_sha256":late["first_known_observed_sha256"]}))
+        with self.assertRaisesRegex(ValueError,"Late or inconsistent"):
+            load()
+
+    def test_existing_quote_capture_preserves_actual_protection_clock_and_policy(self):
+        self.fill(A);self.ack_all()
+        self.when=journal.clock(A[3])+timedelta(seconds=30)
+        quotes=[]
+        self.quotes["ALGOEUR"]={"bid":A[4],"ask":A[4]*1.001}
+        result=self.sweep(initial_budget_eur=800,exit_policies={A[0]:self.exit_policy(A)},
+                          quote_observer=quotes.append)
+        self.assertTrue(result["position_checks_complete"])
+        self.assertEqual(result["new_receipts"],0)
+        trace=quotes[0]["comparison_input"]
+        self.assertEqual(trace["status"],"CAPTURED")
+        self.assertEqual(trace["hard_stop_at_utc"],quotes[0]["at_utc"])
+        self.assertEqual(trace["strategy_mode"],"WARMUP")
+        self.assertEqual(trace["exit_policy"],self.exit_policy(A))
+        self.assertLess(len(json.dumps(quotes[0]).encode()),4096)
+
+    def test_controlled_stage2_and_portfolio_paths_are_offline_and_budgeted(self):
+        import runpy
+        root=Path(__file__).resolve().parents[1]/"tools/r7_strategy"
+        replay=runpy.run_path(str(root/"R7-Paper-Wirtschaftsreplay.py"))
+        api=runpy.run_path(str(root/"R7-Originaldaten-Vergleich-v2.py"))
+        start=journal.clock(A[3]); cid=A[0]; pair=A[1]
+        decision={"decision":"BUY_SCOUT","execution_ask_eur":100.,"stop_eur":97.0,
+                  "stage2_trigger_eur":100.3,"stage2_ttl_minutes":30,"total_round_trip_cost_pct":1.6}
+        row={"series_id":SERIES,"revision":REV,"candidate_id":cid,"pair":pair,
+             "event_time_utc":A[2],"event_key":"FRESHRECHECK","known_at_utc":start.isoformat()}
+        plan={"record":row,"witness":{"fresh_ticker":{"observed_at_utc":start.isoformat()},
+                                     "pair_metadata":{"costmin":.45,"ordermin":.001}},
+              "ADAPTIVE":decision}
+        comparison={"kind":"R7_MARKET_ONLY_COMPARISON_INPUT_V1","status":"CAPTURED",
+                    "economic_context":{},"exit_policy":None,
+                    "stage2_policy_template":{"max_price_over_trigger_pct":2.,"max_position_loss_eur":10.},
+                    "pending_trade_acks":0}
+        tape=[{"at_utc":(start+timedelta(seconds=t)).isoformat(),
+               "observed_at_utc":(start+timedelta(seconds=t)).isoformat(),
+               "pair":pair,"bid":bid,"ask":bid+.1,"comparison_input":comparison}
+              for t,bid in ((30,100.4),(60,96.9))]
+        path=lambda **kw:replay["controlled_case_path"](pos,api,plan,cid,[],{},tape,timedelta(minutes=2),arm="ADAPTIVE",**kw)
+        with_stage=path()
+        no_stage=path(allow_stage2=False)
+        self.assertEqual(with_stage["status"],"COMPLETE_TERMINAL",with_stage)
+        self.assertEqual(with_stage["stage2_count"],1)
+        self.assertEqual(no_stage["stage2_count"],0)
+        self.assertEqual(no_stage["status"],"COMPLETE_TERMINAL")
+        self.assertLess(with_stage["net_eur"],no_stage["net_eur"])
+        reduced=path(risk_distance=.02)
+        self.assertEqual(reduced["status"],"COMPLETE_TERMINAL",reduced)
+        self.assertLess(reduced["events"][0]["cost_delta"],with_stage["events"][0]["cost_delta"])
+        # A portfolio that can pay only the scout must use the fully re-run
+        # no-Stage2 branch, not the original Stage2 path with a scaled PnL.
+        report=replay["controlled_portfolio_schedule"]({cid:with_stage},60.,no_stage2_paths={cid:no_stage})
+        self.assertEqual(report["status"],"CAPITAL_SCHEDULE_FEASIBLE")
+        self.assertEqual(report["stage2_declined_for_cash"],1)
+        self.assertAlmostEqual(report["realized_net_eur"],no_stage["net_eur"])
+        self.assertEqual(list(self.j.iterdir()),[])
+        # Lost native context is not silently treated as a hold.
+        tape[0].pop("comparison_input")
+        self.assertEqual(path()["status"],"ORIGINAL_STRATEGIC_INPUT_MISSING")
+
     def test_unknown_quote_failure_isolated_from_other_hard_stop(self):
         class UnknownFixture(Exception):
             pass
@@ -733,6 +926,35 @@ class LedgerLifecycle(unittest.TestCase):
                     observed_at_utc=self.clock(),captured_at_utc=self.clock(),closed_bars=rows,orders=False,real_money_actions=False)
         raw=(json.dumps(report,sort_keys=True,separators=(",",":"))+"\n").encode()
         (self.c/(hashlib.sha256(raw).hexdigest()+".json")).write_bytes(raw)
+
+    def test_adaptive_stage2_during_warmup_and_protection(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import adaptive_scout_allocation
+        rec=("adaptive-scout","ALGO/EUR",A[2],A[3],100.,97.,100.4,1.46)
+        allocation=adaptive_scout_allocation(context={"economic_history":{"pair":rec[1],
+            "trade_ack_complete":True,"spendable_cash_eur":100.,"budget_eur":800.}},
+            pair=rec[1],ask=100.,stop=97.,net_rr=2.5,
+            evidence={"qualitative_thesis":{"source_impulse":.5}},
+            metadata={"ordermin":.01,"costmin":1.})
+        self.fill(rec,allocation=allocation); self.ack_all()
+        before=pos.position_inventory(self.j,SERIES,self.ack)
+        self.assertFalse(before["conflicts"])
+        self.when=journal.clock(rec[3])+timedelta(minutes=1)
+        self.quotes["ALGOEUR"]={"bid":100.5,"ask":100.6}
+        policy={rec[0]:dict(trigger_basis="FRESH_BID",candidate_id=rec[0],
+                   max_effective_price_eur=101.2,max_position_loss_eur=4.)}
+        result=self.sweep(exit_policies={rec[0]:self.exit_policy(rec)},stage2_policies=policy,
+                          initial_budget_eur=800.)
+        self.assertEqual(result["new_receipts"],1)
+        after=pos.position_inventory(self.j,SERIES,self.ack)
+        self.assertFalse(after["conflicts"])
+        add=next(r for r in after["by"][rec[0]] if r["phase"]=="PAPER_STAGE2")
+        self.assertGreater(add["data"]["paper_stage2_qty"],0.)
+        self.assertLess(add["data"]["paper_stage2_qty"]*add["data"]["paper_stage2_fill_eur"],50.)
+        self.assertEqual(after["positions"][rec[0]]["stop"],97.)
+        self.assertEqual(self.sweep(stage2_policies=policy,initial_budget_eur=800.)["new_receipts"],0)
+        self.ack_all(); self.when+=timedelta(seconds=5)
+        self.quotes["ALGOEUR"]={"bid":96.,"ask":96.1}
+        self.assertEqual(self.sweep(initial_budget_eur=800.)["open_positions_after"],0)
 
     def test_persistent_profit_stop_restart_and_gap(self):
         self.fill(A,final=True); self.fill(B); self.ack_all()
@@ -831,7 +1053,7 @@ class LedgerLifecycle(unittest.TestCase):
         elapsed=[0.0]; calls=[]; duration=[12.0]
         def assemble(**kw):
             calls.append(kw["pair"]); elapsed[0]+=duration[0]
-            return {}
+            return self.assembled_fixture(kw["pair"],kw["observed_at_utc"])
         with patch.object(capture,"assemble",side_effect=assemble), \
              patch.object(pos,"strategic_protection",return_value={"status":"HOLD"}):
             result=self.sweep(exit_policies=policies,monotonic=lambda:elapsed[0])
@@ -890,6 +1112,77 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertEqual(self.sweep(exit_policies=p)["open_positions_after"],0)
         e=next(r for r in pos.position_inventory(self.j,SERIES,self.ack)["by"][A[0]] if r["phase"]=="PAPER_EXIT")
         self.assertEqual(e["data"]["paper_exit_reason"],"MOMENTUM_STRUCTURE_TIME_EXIT")
+
+    def test_signed_net_floor_can_protect_during_warmup_and_keeps_hard_stop_priority(self):
+        self.fill(A); self.ack_all()
+        self.when=journal.clock(A[3])+timedelta(minutes=2)
+        policy={A[0]:self.exit_policy(A)}
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.05,"ask":A[4]*1.051}
+        report=self.sweep(exit_policies=policy)
+        self.assertEqual(report["new_receipts"],1)
+        rows=pos.position_inventory(self.j,SERIES,self.ack)["by"][A[0]]
+        change=next(row for row in rows if row["phase"]=="PAPER_STOP_UPDATE")
+        self.assertEqual(change["data"]["market_phase_evidence"]["protection_mode"],"NET_COST_FLOOR_WITHOUT_OPTIONAL_MARKET_BARS")
+        self.assertGreater(change["data"]["validated_stop_eur"],A[5])
+        self.assertEqual(report["positions"][0]["stage2_status"],"CANCELLED_AFTER_PROTECTION")
+        self.ack_all();self.when+=timedelta(seconds=10)
+        self.quotes["ALGOEUR"]={"bid":A[5]*.99,"ask":A[5]}
+        closed=self.sweep(exit_policies=policy)
+        self.assertEqual(closed["open_positions_after"],0)
+
+    def test_warmup_uses_current_broader_support_before_cost_floor(self):
+        self.fill(A); self.ack_all()
+        self.when=journal.clock(A[3])+timedelta(minutes=2)
+        policy={A[0]:self.exit_policy(A)}
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.05,"ask":A[4]*1.051}
+        closed=self.when.replace(minute=0,second=0,microsecond=0)
+        ctx={"native_closed_15m_horizons":{"pair":A[1],"last_closed_at_utc":closed.isoformat(),
+             "observed_at_utc":self.clock(),"known_at_utc":self.clock(),"horizons":{"1440":{
+             "return_pct":8.,"efficiency":.9,"range_pct":10.,"support_eur":A[4]*.998,
+             "resistance_eur":A[4]*1.09}}}}
+        held=self.sweep(exit_policies=policy,economic_market_context=lambda pair:ctx)
+        self.assertEqual(held["new_receipts"],0)
+        self.assertEqual(pos.position_inventory(self.j,SERIES,self.ack)["positions"][A[0]]["stop"],A[5])
+        # Fresh adverse information is not a reason to defer quote protection.
+        ctx["native_closed_15m_horizons"]["horizons"]["1440"]["return_pct"]=-8.
+        ctx["native_closed_15m_horizons"]["horizons"]["1440"]["efficiency"]=-.9
+        protected=self.sweep(exit_policies=policy,economic_market_context=lambda pair:ctx)
+        self.assertEqual(protected["new_receipts"],1)
+        self.ack_all();self.when+=timedelta(seconds=5)
+        self.quotes["ALGOEUR"]={"bid":A[5]*.99,"ask":A[5]}
+        self.assertEqual(self.sweep(exit_policies=policy)["open_positions_after"],0)
+
+    def test_adaptive_holding_distinguishes_pullback_from_actual_trend_break(self):
+        self.fill(A); self.ack_all()
+        p=pos.position_inventory(self.j,SERIES,self.ack)["positions"][A[0]]
+        at=self.when.replace(second=0,microsecond=0)
+        q={"bid":A[4]*1.018,"ask":A[4]*1.019,"spread_pct":.1,
+           "observed_at":at,"received_at":at}
+        policy=self.exit_policy(A)
+        # 60-minute witnessed upward structure with a sharp final local
+        # retracement but above earlier support. Same quote and policy for
+        # exact historical comparison with PR921.
+        def path(closes):
+            return {"kind":"KRAKEN_CLOSED_1M_PATH_CAPTURE_V1","source":"KRAKEN_SPOT_EUR_PUBLIC",
+                "pair":A[1],"no_future_backfill":True,"historical_late_backfill_excluded":True,
+                "source_snapshots_with_conflicts":False,"max_original_snapshot_lag_minutes":15,
+                "captured_at_utc":at.isoformat(),"closed_bars":[
+                    {"start_at_utc":(at-timedelta(minutes=len(closes)-i)).isoformat(),
+                     "open":x,"close":x,"high":x*1.001,"low":x*.999} for i,x in enumerate(closes)]}
+        closes=[A[4]*(1+i*.0006) for i in range(58)]+[A[4]*1.035,A[4]*1.033,A[4]*1.030,A[4]*1.018]
+        assembled=path(closes)
+        old=pos.strategic_protection(p,q,at.isoformat(),policy,assembled,_historical_921_control=True)
+        new=pos.strategic_protection(p,q,at.isoformat(),policy,assembled)
+        self.assertEqual(old["status"],"EXIT")
+        self.assertNotEqual(new["status"],"EXIT")
+        self.assertTrue(new["evidence"]["broader_trend_intact"])
+        # The exact same current quote in a sustained weakening structure
+        # cannot be held merely because it was once bought.
+        falling=[A[4]*(1.065-i*.0005) for i in range(58)]+[A[4]*1.035,A[4]*1.033,A[4]*1.030,A[4]*1.018]
+        broken=pos.strategic_protection(p,q,at.isoformat(),policy,path(falling))
+        self.assertEqual(broken["status"],"EXIT")
+        hard={**q,"bid":p["stop"]*.99,"ask":p["stop"]}
+        self.assertEqual(pos._trade_receipt(p,hard,at.isoformat())["data"]["paper_exit_reason"],"STOP")
 
     def test_old_position_with_intact_rising_trend_stays_open(self):
         self.fill(A,final=True); self.ack_all(); p={A[0]:self.exit_policy(A)}
