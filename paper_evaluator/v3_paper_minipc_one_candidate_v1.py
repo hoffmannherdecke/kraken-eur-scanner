@@ -133,7 +133,7 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
                   clock:Callable[[],str]=now,
                   _released_model_capability:object=None,
                   _native_preflight:NativeScannerPreflight|None=None,
-                  _economic_context:dict|None=None)->dict:
+                  _economic_context:dict|None=None,_economic_market_context=None)->dict:
     if _native_preflight is not None and (
             type(_native_preflight) is not NativeScannerPreflight
             or _released_model_capability is not _RELEASED_MODEL_NATIVE_OWNER
@@ -448,13 +448,25 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
                 {"phase_failure_class":type(exc).__name__,
                  "phase_failure_stage":"KRAKEN_COIN_TICKER_ASSETPAIRS"})
         return {"status":"UNKNOWN_SOURCE_INPUT_FAILED","paper_only":True}
+    # Refresh the existing RAM/compact ticker context at the actual P4 clock,
+    # after any public OHLC and metadata acquisition. No new HTTP calls.
+    renewed={}
+    if (admit_staged_scanner_one_free_rule or admit_wait_child_free_rule) and _economic_market_context is not None:
+        try:
+            renewed=_economic_market_context(candidate["pair"]) or {}
+            if not isinstance(renewed,dict): renewed={}
+        except (OSError,ValueError,TypeError,KeyError,OverflowError,AttributeError):
+            renewed={}
     requested_at=clock()
     native_context = (_native_preflight.optional_context(candidate,series_id,requested_at)
                       if _native_preflight is not None else {})
     # Only the existing released native preflight or an immutable WAIT parent
     # may supply this optional P4 hypothesis. Generic model context cannot.
-    source_assisted_entry = native_context.get("source_assisted_entry")
-    economic_context = {**native_context, **(_economic_context or {})}
+    economic_context = {**native_context, **renewed, **(_economic_context or {})}
+    # For WAIT the earlier context was captured before the final metadata
+    # read; fresh current source observations win, never account authority.
+    economic_context.update({k:v for k,v in renewed.items() if k!="economic_history"})
+    source_assisted_entry = economic_context.get("source_assisted_entry")
     if admit_wait_child_free_rule:
         source_assisted_entry=economic_context.get("source_assisted_entry",source_assisted_entry)
         try:
@@ -470,7 +482,7 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
                 source_assisted_entry=review["data"].get("market_phase_evidence",{}).get("source_assisted_entry")
         except (ValueError,KeyError,TypeError,OSError):
             pass
-    existing_context = {**native_context, **(existing_context or {})}
+    existing_context = {**native_context, **(existing_context or {}), **{k:v for k,v in renewed.items() if k!="economic_history"}}
     context=fuse_existing_sources(existing_context,decision_at_utc=requested_at,
                                   pair=candidate["pair"])
     decision_candidate=candidate
@@ -593,10 +605,13 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
                 "raw_wait_ttl_minutes":validated.get("ttl_minutes"),
                 "raw_watch_conditions":validated.get("watch_conditions")})
         if validated["decision"]=="BUY_SCOUT":
+            from paper_evaluator.v3_paper_position_protection_v1 import scout_quantity
+            amount=validated.get("scout_eur",50.)
+            allocation=validated.get("economic_evidence",{}).get("adaptive_allocation")
             receipt("PAPER_FILL","PAPER_FILLED",{
                 "paper_entry_ask_eur":validated["execution_ask_eur"],
-                "paper_entry_qty":round(50/validated["execution_ask_eur"],10),
-                "paper_entry_fee_eur":round(50*0.006,6),
+                "paper_entry_qty":scout_quantity(amount,validated["execution_ask_eur"],adaptive=allocation is not None),
+                "paper_entry_fee_eur":round(amount*0.006,6),
                 "validated_stop_eur":validated["stop_eur"],
                 "validated_stage2_eur":validated["stage2_trigger_eur"],
                 "stage2_ttl_minutes":validated["stage2_ttl_minutes"],

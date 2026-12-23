@@ -888,14 +888,14 @@ def _verify_first_native_model_paper_journal(*,candidate:dict[str,Any],
             <= clock(fill["known_at_utc"])):
         raise ValueError("P1 Paper fill cannot predate new episode/P4")
     ask,stop,stage2=p.get("ask_eur"),p.get("validated_stop_eur"),p.get("validated_stage2_eur")
+    from paper_evaluator.v3_paper_position_protection_v1 import valid_scout_size
     if (p.get("p4_status")!="FULL_BUY_SCOUT_CONTRACT_VALIDATED_OFFLINE_NOT_RELEASE_EVIDENCE"
             or any(type(x) not in (int,float) or not math.isfinite(x)
                    for x in (ask,stop,stage2,f.get("paper_entry_ask_eur"),
                              f.get("paper_entry_qty"),f.get("paper_entry_fee_eur")))
             or not 0<stop<ask<stage2
             or not math.isclose(f["paper_entry_ask_eur"],ask,rel_tol=1e-7)
-            or not math.isclose(f["paper_entry_qty"]*ask,50.0,rel_tol=1e-6,abs_tol=1e-5)
-            or not math.isclose(f["paper_entry_fee_eur"],0.3,abs_tol=1e-8)
+            or not valid_scout_size(f,p)
             or f.get("validated_stop_eur")!=stop
             or f.get("validated_stage2_eur")!=stage2
             or f.get("source_status")!="ASSUMED_VIRTUAL_PAPER_ASK_NOT_REAL_EXCHANGE_FILL"
@@ -903,7 +903,7 @@ def _verify_first_native_model_paper_journal(*,candidate:dict[str,Any],
             or not 1<=f["stage2_ttl_minutes"]<=60
             or type(p.get("total_cost_pct")) not in (int,float)
             or p["total_cost_pct"]<1.2):
-        raise ValueError("Paper 50 EUR scout/stop/stage2/fees contract mismatch")
+        raise ValueError("Paper bounded scout/stop/stage2/fees contract mismatch")
     for hours in (6,24,72):
         follow,_=one(f"FOLLOWUP_{hours}H")
         if follow["result"]!="PENDING":
@@ -1049,7 +1049,7 @@ def released_paper_first_scanner_rule_once(*,preflight:dict[str,Any],
         existing_context:dict[str,Any]|None=None,
         max_candidates:int|None=None,
         position_budget_contract:dict|None=None,position_ack_file:Path|None=None,
-        require_shared_paper_budget:bool=False)->dict[str,Any]:
+        require_shared_paper_budget:bool=False,economic_market_context:Callable|None=None)->dict[str,Any]:
     """Single released Scanner -> free rule P4 via existing locked OS owner.
 
     No budget, OpenAI key, model client, alternate Task or extra writer.
@@ -1132,6 +1132,7 @@ def released_paper_first_scanner_rule_once(*,preflight:dict[str,Any],
             allow_model=False,admit_staged_scanner_one_free_rule=True,
             acquire=acquire,clock=clock_now,existing_context=existing_context,
             _economic_context=economic_context,
+            _economic_market_context=economic_market_context,
             **({"_native_preflight": preflight}
                if type(preflight) is NativeScannerPreflight and acquire is None else {}),
             _released_model_capability=_RELEASED_MODEL_NATIVE_OWNER)
@@ -1559,6 +1560,7 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
                     admit_wait_child_free_rule=True,wait_parent=parent,
                     acquire=lambda _: (coin,quote,meta),clock=clock_now,
                     _economic_context=economic_context,
+                    _economic_market_context=economic_market_context,
                     _released_model_capability=_RELEASED_MODEL_NATIVE_OWNER)
                 if result.get("status")=="V3_FREE_RULE_P4_RECORDED_NO_PAPER_ACTIVATION":
                     result.update(_verify_first_native_model_paper_journal(candidate=child,

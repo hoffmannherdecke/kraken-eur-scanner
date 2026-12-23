@@ -472,6 +472,8 @@ def dispatch_one_owned_paper_phase(*, phase: str,
         if not paid:
             if max_scanner_candidates is not None:
                 params["max_candidates"] = max_scanner_candidates
+            if economic_market_context is not None:
+                params["economic_market_context"]=economic_market_context
             return released_paper_first_scanner_rule_once(**params)
         # Delegate to the ORIGINAL separately budgeted native owner. It
         # already validates the complete approval BEFORE source/journal
@@ -3562,7 +3564,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     **({"position_sweep": True, "observe_position_quotes": unbounded} if position_sweep else {}),
                     **({"_wait_review_permitted":True} if wait_review_permitted else {}),
                     **({"economic_market_context":current_economic_context} if unbounded and
-                        (position_sweep or wait_review_permitted) else {})})
+                        (phase=="FIRST_SCANNER_MODEL_P4" or position_sweep or wait_review_permitted) else {})})
         except Exception:
             if cycle_originalhost is not None:
                 cycle_originalhost.invalidate()

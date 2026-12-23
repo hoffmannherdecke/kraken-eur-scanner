@@ -138,7 +138,7 @@ def verified_spot_metadata(altname: str, pair: str, ticker: dict, *,
         if 0 <= (now_utc() - utc(observed_at_utc)).total_seconds() <= 60:
             _NATIVE_ASSET_PAIRS[(pair, altname)] = ({"result": dict(entries)}, observed_at_utc)
     return {"pair": pair, "status": "online", "spot": True, "quote": "EUR",
-            "minimum_order_passed": True, "observed_at_utc": observed_at_utc}
+            "minimum_order_passed": True, "ordermin":ordermin, "costmin":costmin, "observed_at_utc": observed_at_utc}
 
 
 def select_fresh_continuity(runtime: Path, control: dict, started: datetime,

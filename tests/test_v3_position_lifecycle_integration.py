@@ -398,20 +398,23 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertTrue(result["coverage_complete_not_proven"])
         self.assertEqual(inventory["research_pending"], {A[0]})
 
-    def fill(self, record, final=False):
+    def fill(self, record, final=False, allocation=None):
         cid, pair, signal, entry, ask, stop, trigger, cost = record
         self.emit(record, "SCANNER_CAPTURE", "SEEN", "FIRST", {"candidate_origin":"SCANNER"}, signal)
         for key in ("FIRST", "FRESHRECHECK"):
             self.emit(record, "FULL_REVIEW_ELIGIBILITY", "PASS", key, {})
         self.emit(record, "MODEL_REQUEST", "SKIP", "FRESHRECHECK", {"source_status":"FREE_RULE_V3_P4_NO_MODEL", "model_http_attempts_reserved":0})
+        market_evidence = {"adaptive_allocation":allocation,"gross_scenario_pct":8.0} if allocation else None
+        witness = {"market_phase_evidence":market_evidence} if market_evidence else {}
+        amount = allocation["scout_eur"] if allocation else 50.
         self.emit(record, "P4_VALIDATION", "BUY_SCOUT", "FRESHRECHECK", {
             "p4_decision":"BUY_SCOUT", "p4_status":"FULL_BUY_SCOUT_CONTRACT_VALIDATED_OFFLINE_NOT_RELEASE_EVIDENCE",
             "rule_based_primary":True, "model_http_requests":0, "ask_eur":ask,
-            "validated_stop_eur":stop, "validated_stage2_eur":trigger, "total_cost_pct":cost})
+            "validated_stop_eur":stop, "validated_stage2_eur":trigger, "total_cost_pct":cost, **witness})
         self.emit(record, "PAPER_FILL", "PAPER_FILLED", "FRESHRECHECK", {
-            "paper_entry_ask_eur":ask, "paper_entry_qty":50/ask, "paper_entry_fee_eur":.3,
+            "paper_entry_ask_eur":ask, "paper_entry_qty":pos.scout_quantity(amount,ask,adaptive=True) if allocation else 50/ask, "paper_entry_fee_eur":round(amount*pos.FEE,6),
             "validated_stop_eur":stop, "validated_stage2_eur":trigger, "stage2_ttl_minutes":30,
-            "total_cost_pct":cost, "source_status":"ASSUMED_VIRTUAL_PAPER_ASK_NOT_REAL_EXCHANGE_FILL"})
+            "total_cost_pct":cost, "source_status":"ASSUMED_VIRTUAL_PAPER_ASK_NOT_REAL_EXCHANGE_FILL", **witness})
         for h in (6,24,72):
             self.emit(record, f"FOLLOWUP_{h}H", "PENDING", "FRESHRECHECK", {})
             if final:
@@ -923,6 +926,35 @@ class LedgerLifecycle(unittest.TestCase):
                     observed_at_utc=self.clock(),captured_at_utc=self.clock(),closed_bars=rows,orders=False,real_money_actions=False)
         raw=(json.dumps(report,sort_keys=True,separators=(",",":"))+"\n").encode()
         (self.c/(hashlib.sha256(raw).hexdigest()+".json")).write_bytes(raw)
+
+    def test_adaptive_stage2_during_warmup_and_protection(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import adaptive_scout_allocation
+        rec=("adaptive-scout","ALGO/EUR",A[2],A[3],100.,97.,100.4,1.46)
+        allocation=adaptive_scout_allocation(context={"economic_history":{"pair":rec[1],
+            "trade_ack_complete":True,"spendable_cash_eur":100.,"budget_eur":800.}},
+            pair=rec[1],ask=100.,stop=97.,net_rr=2.5,
+            evidence={"qualitative_thesis":{"source_impulse":.5}},
+            metadata={"ordermin":.01,"costmin":1.})
+        self.fill(rec,allocation=allocation); self.ack_all()
+        before=pos.position_inventory(self.j,SERIES,self.ack)
+        self.assertFalse(before["conflicts"])
+        self.when=journal.clock(rec[3])+timedelta(minutes=1)
+        self.quotes["ALGOEUR"]={"bid":100.5,"ask":100.6}
+        policy={rec[0]:dict(trigger_basis="FRESH_BID",candidate_id=rec[0],
+                   max_effective_price_eur=101.2,max_position_loss_eur=4.)}
+        result=self.sweep(exit_policies={rec[0]:self.exit_policy(rec)},stage2_policies=policy,
+                          initial_budget_eur=800.)
+        self.assertEqual(result["new_receipts"],1)
+        after=pos.position_inventory(self.j,SERIES,self.ack)
+        self.assertFalse(after["conflicts"])
+        add=next(r for r in after["by"][rec[0]] if r["phase"]=="PAPER_STAGE2")
+        self.assertGreater(add["data"]["paper_stage2_qty"],0.)
+        self.assertLess(add["data"]["paper_stage2_qty"]*add["data"]["paper_stage2_fill_eur"],50.)
+        self.assertEqual(after["positions"][rec[0]]["stop"],97.)
+        self.assertEqual(self.sweep(stage2_policies=policy,initial_budget_eur=800.)["new_receipts"],0)
+        self.ack_all(); self.when+=timedelta(seconds=5)
+        self.quotes["ALGOEUR"]={"bid":96.,"ask":96.1}
+        self.assertEqual(self.sweep(initial_budget_eur=800.)["open_positions_after"],0)
 
     def test_persistent_profit_stop_restart_and_gap(self):
         self.fill(A,final=True); self.fill(B); self.ack_all()

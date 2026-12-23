@@ -140,12 +140,20 @@ class WaitNativeFreshRuleTests(unittest.TestCase):
         self.assertEqual(p4["data"]["p4_reason_codes"],["RULE_V3_SOURCE_CONTEXT_RESEARCH_PASS"])
 
     def test_actual_budget_and_current_market_remain_required(self):
-        for opts in (dict(cash=10),dict(current_spread=0.25,matched_spread=0.1),
+        for opts in (dict(cash=0),dict(current_spread=0.25,matched_spread=0.1),
                      dict(current_volume=1.5,matched_spread=0.1),dict(stale=True),
                      dict(current_spread=0.25),dict(current_volume=1.5)):
             with self.subTest(**opts):
                 out,fills,_=self.exercise(**opts)
                 self.assertFalse(fills,out)
+
+    def test_verified_small_cash_funds_only_risk_sized_paper_scout(self):
+        out,fills,data=self.exercise(cash=10)
+        self.assertEqual(len(fills),1,out)
+        d=fills[0]["data"]
+        self.assertLess(d["paper_entry_qty"]*d["paper_entry_ask_eur"]+d["paper_entry_fee_eur"],10)
+        self.assertGreater(d["paper_entry_qty"],0)
+        self.assertEqual(d["market_phase_evidence"]["adaptive_allocation"]["kind"],"R7_ADAPTIVE_SCOUT_ALLOCATION_V1")
 
     def test_spread_improves_on_same_closed_bar_without_duplicate_fill(self):
         out,fills,_=self.exercise(matched_spread=0.25)

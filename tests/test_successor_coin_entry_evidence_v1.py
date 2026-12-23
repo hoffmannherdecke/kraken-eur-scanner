@@ -160,7 +160,7 @@ class SuccessorCoinEntryEvidenceTests(unittest.TestCase):
         self.assertEqual(second["last_closed_at_utc"],datetime.fromtimestamp(BASE+900,timezone.utc).isoformat().replace("+00:00","Z"))
         current, origins, _=position_horizon_context({},{"native_closed_15m_horizons":second},"ETH/EUR",
             now[0],now[0],{},13.,1.5)
-        self.assertEqual(set(current),{"15","30","60","240","1440","4320"})
+        self.assertEqual(set(current),{"15","30","60","120","240","360","1440","4320"})
         self.assertEqual(origins["4320"],"CURRENT_NATIVE_CLOSED_15M")
         self.assertEqual(get(),second)
 

@@ -60,6 +60,43 @@ def source_fixture(name="news_sentiment",scope="market"):
 
 
 class FreeRuleTests(unittest.TestCase):
+    def test_direct_economic_impulse_before_technical_momentum(self):
+        args=fixture(volume=.8,c1=99.5,c5=100.1,c15=99.7,atr=2.5)
+        args[2]["candidate_entry_evidence"]["frames"]["1"].update(
+            volume_ratio_status="VALID",closed_volume_base=10.,
+            closed_short_returns_pct={"1":0.0,"2":0.0,"5":0.0})
+        def decide():
+            return assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"]
+        self.assertEqual(decide(),"WAIT")
+        hint=dict(name="smart_money_h10",scope="coin",pairs=["BTC/EUR"],
+            source_owner="EXISTING_H10_HYPERLIQUID_PROSPECTIVE_CAPTURE",
+            source_id="fixture",hint_id="fixture",economic_direction="POSITIVE",
+            impact_mechanism="INDEPENDENT_WALLET_NET_POSITIONING",
+            observed_at_utc=iso(-5),known_at_utc=iso(-4),event_at_utc=iso(-5))
+        args[2]["source_event_hints"]=[hint]
+        self.assertEqual(decide(),"BUY_SCOUT")
+        for field,bad in (("economic_direction","NEGATIVE"),("pairs",["ETH/EUR"]),
+                          ("known_at_utc",iso(5)),("source_owner","UNKNOWN")):
+            old=hint[field]; hint[field]=bad
+            self.assertNotEqual(decide(),"BUY_SCOUT")
+            hint[field]=old
+
+    def test_allocation_responds_to_economic_conviction_and_real_minimum(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import adaptive_scout_allocation
+        context={"economic_history":{"pair":"BTC/EUR","trade_ack_complete":True,
+                 "spendable_cash_eur":100.,"budget_eur":800.}}
+        def size(impulse,minimum=.01):
+            return adaptive_scout_allocation(context=context,pair="BTC/EUR",ask=100.,stop=97.,
+                 net_rr=2.5,evidence={"qualitative_thesis":{"source_impulse":impulse}},
+                 metadata={"ordermin":minimum,"costmin":1.})
+        weak,strong=size(-.3),size(.5)
+        self.assertGreater(strong["scout_eur"],weak["scout_eur"])
+        self.assertLessEqual(strong["scout_eur"],50.)
+        self.assertLessEqual(strong["stop_risk_eur"],strong["reference_risk_eur"])
+        self.assertEqual(size(.5,minimum=.6)["scout_eur"],0.)
+        context["economic_history"]["trade_ack_complete"]=False
+        self.assertEqual(size(.5)["scout_eur"],0.)
+
     def test_realistic_closed_continuation_can_buy_paper(self):
         args=fixture()
         decision=assess(*args,decision_at_utc=iso(0))

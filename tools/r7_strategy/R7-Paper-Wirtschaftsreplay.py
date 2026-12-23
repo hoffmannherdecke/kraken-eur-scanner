@@ -870,6 +870,13 @@ def controlled_entry_comparison(native,grouped,acked,*,baseline=None,checkpoint=
                                      ("total_round_trip_cost_pct","total_cost_pct"),("expected_remaining_move_pct","expected_remaining_move_pct")):
                         if current[k]!=row["data"][actual]:
                             raise ValueError("buy contract mismatch")
+                if current["decision"]=="BUY_SCOUT":
+                    size=current.get("economic_evidence",{}).get("adaptive_allocation")
+                    if size!=row["data"].get("market_phase_evidence",{}).get("adaptive_allocation"):
+                        raise ValueError("deployed allocation mismatch")
+                    fills=[r for e,r in records if r["phase"]=="PAPER_FILL" and r["result"]=="PAPER_FILLED" and e in acked]
+                    if size is not None and (len(fills)!=1 or not native.valid_scout_size(fills[0]["data"],row["data"])):
+                        raise ValueError("deployed fill size not verified")
                 if current["decision"]=="WAIT":
                     wait=[r for e,r in records if r["phase"]=="WAIT_WATCH" and r["event_key"]==row["event_key"] and e in acked]
                     if (len(wait)!=1 or wait[0]["data"]["raw_watch_conditions"]!=current["watch_conditions"]
@@ -885,19 +892,26 @@ def controlled_entry_comparison(native,grouped,acked,*,baseline=None,checkpoint=
                 changes["PR921_TO_ADAPTIVE"][base["decision"]+"->"+current["decision"]]+=1
             ctx=witness.get("economic_context",{})
             variants={}
-            for key in ("global_market_crosscheck","economic_history"):
-                if key in ctx:
-                    variants[key]=({k:v for k,v in ctx.items() if k!=key},witness.get("source_assisted_entry"))
-            for key in ctx.get("research_context",{}).get("sources",{}):
-                modified=copy.deepcopy(ctx)
-                del modified["research_context"]["sources"][key]
-                variants[key]=(modified,witness.get("source_assisted_entry"))
             source=witness.get("source_assisted_entry")
-            if source:
-                for key in sorted({h.get("name") for h in source.get("hints",[]) if h.get("name")}):
-                    modified=copy.deepcopy(source)
-                    modified["hints"]=[h for h in modified["hints"] if h.get("name")!=key]
-                    variants[key]=(ctx,modified)
+            names=set(ctx.get("research_context",{}).get("sources",{}))
+            names.update(h.get("name") for h in ctx.get("source_event_hints",[]) if h.get("name"))
+            names.update(h.get("name") for h in (source or {}).get("hints",[]) if h.get("name"))
+            names.update(k for k in ("global_market_crosscheck","economic_history") if k in ctx)
+            for name in sorted(names):
+                modified=copy.deepcopy(ctx)
+                if name=="economic_history":
+                    # Ablate learned/cohort outcomes, not spendable cash,
+                    # total exposure or ACK authority required for execution.
+                    if name in modified: modified[name].pop("day_returns_pct",None)
+                else:
+                    modified.pop(name,None)
+                modified.get("research_context",{}).get("sources",{}).pop(name,None)
+                if "source_event_hints" in modified:
+                    modified["source_event_hints"]=[h for h in modified["source_event_hints"] if h.get("name")!=name]
+                hints=copy.deepcopy(source)
+                if hints:
+                    hints["hints"]=[h for h in hints.get("hints",[]) if h.get("name")!=name]
+                variants[name]=(modified,hints)
             source_variants={}
             for name,(context,hints) in variants.items():
                 without=evaluate_p4_witness(validate_free_rule_based_entry,witness,context=context,
@@ -945,20 +959,25 @@ def controlled_case_path(native, api, plan, cid, records, bars, tape, horizon, *
             return {"status":"ENTRY_EXECUTION_CLOCK_UNPROVEN"}
         price=decision["execution_ask_eur"]
         factor=(1-native.SLIPPAGE)*(1-native.FEE)
-        notional=native.SCOUT_EUR
+        notional=decision.get("scout_eur",native.SCOUT_EUR)
         if risk_distance is not None:
             risk=1+native.FEE-decision["stop_eur"]/price*factor
             cap=native.SCOUT_EUR*(1+native.FEE-(1-risk_distance)*factor)
             if risk<=0:
                 return {"status":"INVALID_SCOUT_RISK"}
-            notional=min(notional,cap/risk)
+            notional=min(native.SCOUT_EUR,cap/risk)
+            history=witness.get("economic_context",{}).get("economic_history",{})
+            if type(history.get("spendable_cash_eur")) in (float,int):
+                notional=min(notional,history["spendable_cash_eur"]/(1+native.FEE))
             meta=witness["pair_metadata"]
             if notional<max(float(meta.get("costmin") or 0),float(meta.get("ordermin") or 0)*price):
                 return {"status":"NO_IMMEDIATE_SCOUT","decision":"SKIP_UNDER_OBSERVED_MINIMUM",
                     "events":[],"net_eur":0.,"fees_eur":0.,"capital_eur_minutes":0.}
         fill={**row,"phase":"PAPER_FILL","result":"PAPER_FILLED",
               "known_at_utc":start.isoformat(),"data":{
-                "paper_entry_ask_eur":price,"paper_entry_qty":round(notional/price,10),
+                "paper_entry_ask_eur":price,"paper_entry_qty":
+                    (native.scout_quantity(notional,price,adaptive=True)
+                     if arm!="PR921" and decision.get("economic_evidence",{}).get("adaptive_allocation") else round(notional/price,10)),
                 "paper_entry_fee_eur":round(notional*native.FEE,6),
                 "validated_stop_eur":decision["stop_eur"],"validated_stage2_eur":decision["stage2_trigger_eur"],
                 "stage2_ttl_minutes":decision["stage2_ttl_minutes"],
@@ -1012,7 +1031,21 @@ def controlled_case_path(native, api, plan, cid, records, bars, tape, horizon, *
                     if not at<=effective_at or not 0<=(effective_at-quote["observed_at"]).total_seconds()<=QUOTE_AGE_SECONDS:
                         return {"status":"ORIGINAL_STRATEGY_CLOCK_INVALID"}
                 if mode=="WARMUP" and adaptive and policy:
-                    receipt=native.strategic_net_cost_floor(state,quote,effective_at.isoformat(),policy)
+                    # Re-evaluate the exact prospective warmup opportunity
+                    # from the same clock, source inputs and spendable capital.
+                    growth=False
+                    if native.adaptive_position(state):
+                        from paper_evaluator.rule_based_paper_decision_v1 import qualitative_thesis,economic_market_context
+                        context=trace.get("economic_context",{})
+                        thesis=qualitative_thesis(context,pair,effective_at,{},market=economic_market_context(context,pair,effective_at))
+                        evidence={"qualitative_thesis":thesis,"combined_score":thesis["source_impulse"],"regime":"WARMUP"}
+                        stage=trace.get("stage2_policy")
+                        cash=trace.get("spendable_before_stage2_eur")
+                        if stage and cash is not None and trace.get("stage2_global_gate"):
+                            addition=native.adaptive_stage2_notional(state,quote,effective_at,stage,spendable=cash,evidence=evidence)
+                            growth=addition>0 and native.stage2_economics(state,quote,effective_at,stage,notional_eur=addition) is not None
+                    if not growth:
+                        receipt=native.strategic_net_cost_floor(state,quote,effective_at.isoformat(),policy)
                 elif mode=="PARTIAL_ONLY":
                     receipt=native._trade_receipt(state,quote,effective_at.isoformat(),partial_policy=trace.get("partial_policy"))
                 elif mode=="ANALYZED" and policy:
@@ -1049,8 +1082,13 @@ def controlled_case_path(native, api, plan, cid, records, bars, tape, horizon, *
                     if omit_source is not None:
                         import copy
                         context=copy.deepcopy(context)
-                        context.pop(omit_source,None)
+                        if omit_source=="economic_history":
+                            context.get(omit_source,{}).pop("day_returns_pct",None)
+                        else:
+                            context.pop(omit_source,None)
                         context.get("research_context",{}).get("sources",{}).pop(omit_source,None)
+                        if "source_event_hints" in context:
+                            context["source_event_hints"]=[h for h in context["source_event_hints"] if h.get("name")!=omit_source]
                         if context.get("source_assisted_entry"):
                             context["source_assisted_entry"]["hints"]=[h for h in context["source_assisted_entry"].get("hints",[]) if h.get("name")!=omit_source]
                     result=native.strategic_protection(state,quote,effective_at.isoformat(),policy,assembled,
@@ -1087,6 +1125,16 @@ def controlled_case_path(native, api, plan, cid, records, bars, tape, horizon, *
                         data=native.stage2_economics(state,quote,effective_at,stage,
                             notional_eur=min(native.STAGE2_EUR,notional))
                         receipt={"phase":"PAPER_STAGE2","data":data} if data else None
+                    elif adaptive and native.adaptive_position(state):
+                        # Individual path uses the available recorded cash;
+                        # portfolio model later decides actual joint funding.
+                        cash=trace.get("spendable_before_stage2_eur")
+                        if cash is None and market_only:
+                            cash=plan["witness"].get("economic_context",{}).get("economic_history",{}).get("budget_eur")
+                        if cash is None:
+                            return {"status":"STAGE2_CAPITAL_CONTEXT_MISSING"}
+                        addition=native.adaptive_stage2_notional(state,quote,effective_at,stage,spendable=cash,evidence=evidence)
+                        receipt=native._trade_receipt(state,quote,effective_at.isoformat(),stage2_policy=stage,stage2_notional=addition)
                     else:
                         receipt=native._trade_receipt(state,quote,effective_at.isoformat(),stage2_policy=stage)
             capital+=state["cost"]*max(0.,(effective_at-last).total_seconds())/60

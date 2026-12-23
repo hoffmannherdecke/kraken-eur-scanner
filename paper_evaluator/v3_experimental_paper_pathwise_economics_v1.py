@@ -63,7 +63,7 @@ def estimate_closed_1m_paper_path(
         ask=_n(entry_ask_eur)
         stop=_n(stop_eur)
         stage2=_n(stage2_trigger_eur)
-        scout=_n(scout_eur);stage2_nominal=_n(stage2_eur)
+        scout=_n(scout_eur);stage2_nominal=_n(stage2_eur,True)
         fee=_n(taker_fee_pct_each_side,True)/100
         spread=_n(spread_assumption_pct,True)/100
         slip=_n(slippage_pct_each_side,True)/100
@@ -105,7 +105,8 @@ def estimate_closed_1m_paper_path(
         if not seq or seq[-1][0]+timedelta(minutes=1)<target:
             return {**out,"status":"CENSORED_INCOMPLETE_HORIZON_PRICE_PATH",
                     "valid_post_entry_bars":len(seq)}
-        # Conservative euro notionals are 50/50, entry fees additional.
+        # Default reference notionals are 50/50; a scout-only estimate
+        # explicitly has a zero Stage2 amount.
         fill1=ask*(1+slip)
         q1=scout/fill1
         entry_total=scout*(1+fee)
@@ -133,11 +134,11 @@ def estimate_closed_1m_paper_path(
                 stop_clock=at.isoformat()
                 exit_at=at
                 exit_trade_price=min(op,stop)
-                ambig=hi>=stage2 and not stage2_done
+                ambig=stage2_nominal>0 and hi>=stage2 and not stage2_done
                 break
             # Stage2 is NOT a free immediate second buy. It requires a
             # later timestamped public-price confirmation while TTL valid.
-            if not stage2_done and at<early_window and hi>=stage2:
+            if stage2_nominal>0 and not stage2_done and at<early_window and hi>=stage2:
                 stage2_fill=max(stage2,op)*(1+spread/2+slip)
                 qty+=stage2_nominal/stage2_fill
                 entry_total+=stage2_nominal*(1+fee)

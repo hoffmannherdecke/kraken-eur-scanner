@@ -63,6 +63,11 @@ def _record_horizon_from_rows(*,journal:Path,series_id:str,candidate_id:str,
     entry=clock(fill["known_at_utc"])
     post_fill_bars=[bar for bar in captured_1m["closed_bars"]
                     if clock(bar["start_at_utc"]) >= entry]
+    allocation=f.get("market_phase_evidence",{}).get("adaptive_allocation")
+    # The historical fixed-size estimate remains intact. For a new adaptive
+    # scout, model only the actual scout amount; do not impute a 50 EUR add.
+    # Actual Stage2, partial and exit effects remain in the journal and replay.
+    kwargs={"scout_eur":allocation["scout_eur"],"stage2_eur":0.} if allocation else {}
     data=estimate_closed_1m_paper_path(
         candidate_id=candidate_id,pair=fill["pair"],
         entry_at_utc=fill["known_at_utc"],
@@ -71,7 +76,7 @@ def _record_horizon_from_rows(*,journal:Path,series_id:str,candidate_id:str,
         stage2_trigger_eur=f["validated_stage2_eur"],
         stage2_ttl_minutes=f["stage2_ttl_minutes"],
         closed_1m_bars=post_fill_bars,
-        horizon_minutes=horizon_hours*60,
+        horizon_minutes=horizon_hours*60,**kwargs,
     )
     status=data["status"]
     if status=="CENSORED_HORIZON_NOT_YET_MATURE":
@@ -102,6 +107,9 @@ def _record_horizon_from_rows(*,journal:Path,series_id:str,candidate_id:str,
             "STOP_FIRST_IF_AMBIGUOUS" if data.get("stop_first_when_bar_ambiguous")
             else "CONSERVATIVE_1M_PATH_NO_INTRABAR_ORDER_PROVEN"),
     }
+    if allocation:
+        outcome_data.update(economic_estimate_kind="ADAPTIVE_SCOUT_ONLY_NOT_ACTUAL_POSITION_PNL",
+                            estimate_scout_eur=allocation["scout_eur"],estimate_stage2_eur=0.)
     if not mature:
         outcome_data["censor_reason"]=status
     receipt=make_receipt(

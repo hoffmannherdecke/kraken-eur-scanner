@@ -469,6 +469,9 @@ def p4_comparison_witness(eligibility, candidate, evidence, ticker, metadata, *,
         else:
             context.pop("source_assisted_entry",None)
         ctx=economic_context_witness(context,candidate["pair"])
+        # Entry consumes the original closed frame, not the duplicate live
+        # position cache. Keep the compact witness under its established cap.
+        ctx.pop("native_closed_15m_horizons",None)
         witness={"kind":"R7_P4_COMPARISON_INPUT_V1","status":"CAPTURED",
             "decision_at_utc":decision_at_utc,"candidate":can,
             "eligibility":fields(eligibility,
@@ -515,7 +518,7 @@ def validate_free_rule_based_entry(
     Called only by separately authorized successor integration. Source-only:
     no orders, Paper writers, model calls, storage, or CAS.
     """
-    from paper_evaluator.rule_based_paper_decision_v1 import assess
+    from paper_evaluator.rule_based_paper_decision_v1 import assess,adaptive_scout_allocation
     context = {
         "candidate_entry_evidence": entry_evidence,
         "kraken_pair_metadata": {
@@ -529,7 +532,7 @@ def validate_free_rule_based_entry(
         },
     }
     if isinstance(economic_context,dict):
-        context.update({k:economic_context[k] for k in ("global_market_crosscheck","economic_history","research_context") if k in economic_context})
+        context.update({k:economic_context[k] for k in ("global_market_crosscheck","economic_history","research_context","source_event_hints") if k in economic_context})
     if isinstance(source_assisted_entry, dict):
         context["source_assisted_entry"] = source_assisted_entry
     rules_candidate = dict(candidate, action="REVIEW_ONLY_NOT_ORDER")
@@ -551,6 +554,26 @@ def validate_free_rule_based_entry(
         slippage_pct_each_side=slippage_pct_each_side)
     # Explicitly not the model or release decision, even for P4 BUY.
     result["economic_evidence"] = rules.get("economic_evidence",{})
+    if result["decision"]=="BUY_SCOUT":
+        # Actual native metadata now carries exact cost/quantity minima.
+        # Old inactive fixtures and archived historical P4 inputs without
+        # these values retain the original fixed-notional semantics.
+        history=context.get("economic_history",{})
+        if all(k in pair_metadata for k in ("ordermin","costmin")):
+            allocation=adaptive_scout_allocation(context=context,pair=candidate["pair"],
+                ask=result["execution_ask_eur"],stop=result["stop_eur"],
+                net_rr=result["risk_reward_after_costs"],evidence=result["economic_evidence"],metadata=pair_metadata)
+            if allocation is not None:
+                result["economic_evidence"]["adaptive_allocation"]=allocation
+                if allocation["scout_eur"]<=0:
+                    result.update(decision="REJECT",status="FAIL_CLOSED_NONEXECUTABLE_BUY_AS_REJECT",
+                                  reason_codes=["RULE_RISK_SIZED_ORDER_MINIMUM_OR_CAPITAL_UNAVAILABLE"])
+                else:
+                    result["scout_eur"]=allocation["scout_eur"]
+        elif "spendable_cash_eur" in history and (history["spendable_cash_eur"] is None
+                or history["spendable_cash_eur"]<SCOUT_EUR*1.006):
+            result.update(decision="REJECT",status="FAIL_CLOSED_NONEXECUTABLE_BUY_AS_REJECT",
+                          reason_codes=["RULE_EXACT_ORDER_MINIMUM_AND_CAPITAL_REQUIRED"])
     result["rule_based_primary"] = True
     result["model_http_requests"] = 0
     return result

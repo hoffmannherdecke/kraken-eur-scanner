@@ -48,7 +48,7 @@ def horizon_observations(bars, *, interval):
     if interval not in (1, 15):
         return {}
     result = {}
-    for minutes in (15, 30, 60, 240, 1440, 4320):
+    for minutes in (15, 30, 60, 120, 240, 360, 1440, 4320):
         if minutes % interval:
             continue
         count = minutes // interval + 1
@@ -88,7 +88,7 @@ def economic_trend(horizons, *, friction_pct):
     """
     weighted = []
     observed = {}
-    for key in ("15","30","60","240","1440","4320"):
+    for key in ("15","30","60","120","240","360","1440","4320"):
         try:
             row = horizons[key]
             move, eff, span = (_number(row[k]) for k in ("return_pct","efficiency","range_pct"))
@@ -127,7 +127,7 @@ def qualified_horizon_snapshot(snapshot, pair, now, *, decision_at=None):
         elif not known<=decision_at<=now or (decision_at-known).total_seconds()>MAX_EVIDENCE_AGE_SECONDS:
             return {}
         result={}
-        for key in ("15","30","60","240","1440","4320"):
+        for key in ("15","30","60","120","240","360","1440","4320"):
             row=snapshot["horizons"].get(key)
             if not isinstance(row,dict):
                 continue
@@ -151,7 +151,7 @@ def position_horizon_context(horizons, context, pair, now, fill_at, entry, mid, 
     horizon not yet observed anew they supply only a declining support
     anchor, corroborated by the current market, never a hard-stop override.
     """
-    current={k:v for k,v in horizons.items() if k in ("15","30","60","240","1440","4320")}
+    current={k:v for k,v in horizons.items() if k in ("15","30","60","120","240","360","1440","4320")}
     origins={k:"WITNESSED_CLOSED_1M" for k in current}
     fresh=qualified_horizon_snapshot(context.get("native_closed_15m_horizons"),pair,now)
     for k,v in fresh.items():
@@ -206,19 +206,25 @@ def economic_context_witness(context, pair):
         row=context["source_assisted_entry"]
         hints=[]
         for hint in row.get("hints",[]):
-            item=fields(hint,"name scope observed_at_utc known_at_utc event_at_utc source_owner source_id hint_id")
+            item=fields(hint,"name scope observed_at_utc known_at_utc event_at_utc source_owner source_id hint_id economic_direction impact_mechanism")
             if "pairs" in hint:
                 item["pairs"]=[pair] if pair in hint["pairs"] else []
             hints.append(item)
         output["source_assisted_entry"]={
             **fields(row,"pair reaction_at_utc short_returns_pct market_up_windows market_down_windows"),
             "hints":hints}
+    if "source_event_hints" in context:
+        output["source_event_hints"]=[]
+        for hint in context["source_event_hints"]:
+            item=fields(hint,"name scope observed_at_utc known_at_utc event_at_utc source_owner source_id hint_id economic_direction impact_mechanism")
+            item["pairs"]=[pair] if pair in hint.get("pairs",[]) else []
+            output["source_event_hints"].append(item)
     if "native_closed_15m_horizons" in context:
         row=context["native_closed_15m_horizons"]
         output["native_closed_15m_horizons"]={
             **fields(row,"pair observed_at_utc known_at_utc last_closed_at_utc"),
             "horizons":{k:fields(v,"return_pct efficiency range_pct support_eur resistance_eur")
-                        for k,v in row.get("horizons",{}).items() if k in ("15","30","60","240","1440","4320")}}
+                        for k,v in row.get("horizons",{}).items() if k in ("15","30","60","120","240","360","1440","4320")}}
     return output
 
 
@@ -233,21 +239,24 @@ def economic_market_context(context, pair, now):
         return 0.0
     try:
         observed,known = (_utc(row[k]) for k in ("observed_at_utc","known_at_utc"))
-        if not observed <= known <= now or not 0 <= (now-observed).total_seconds() <= 15:
+        if not observed <= known <= now or not 0 <= (now-observed).total_seconds() <= 180:
             return 0.0
         rel=row.get("candidate_relative_strength",{})
         breadth=row.get("market_breadth",{})
-        own=_number(rel["rolling_24h_pct"])
+        own=rel.get("rolling_24h_pct")
+        own=_number(own) if own is not None else None
         b=_number(breadth["positive_pct"])
         count,universe=(_number(breadth[k]) for k in ("fresh_pairs","universe_pairs"))
         if not 0<count<=universe or not 0<=b<=100:
             return 0.0
         relative=[]
         for k in ("vs_btc_pct_points","vs_eth_pct_points"):
-            try: relative.append(math.tanh(_number(rel[k])/max(2,abs(own))))
+            try: relative.append(math.tanh(_number(rel[k])/max(2,abs(own or 0))))
             except (KeyError,ValueError,TypeError): pass
-        result=(math.tanh(own/5)+(sum(relative)/len(relative) if relative else 0)
-                +(2*b/100-1)*count/universe)/3
+        observations=[(2*b/100-1)*count/universe]
+        if own is not None: observations.append(math.tanh(own/5))
+        if relative: observations.append(sum(relative)/len(relative))
+        result=math.fsum(observations)/len(observations)
         return max(-1.0,min(1.0,result))
     except (ValueError,KeyError,TypeError,OverflowError,ZeroDivisionError):
         return 0.0
@@ -311,7 +320,7 @@ def economic_research_context(context,now,trend,friction):
                 # Only explicitly exchange-attributed flows; generic network
                 # transfers have no assumed economic direction.
                 direction={"EXCHANGE_NET_INFLOW":-1,"EXCHANGE_NET_OUTFLOW":1}.get(v.get("netflow_direction"),0)
-                weighted[name]=.10*direction*abs(trend)*(1-age/21600)
+                weighted[name]=.10*direction*(1-age/21600)
         except (KeyError,ValueError,TypeError,OverflowError,AttributeError):
             continue
     return max(-.25,min(.25,math.fsum(weighted.values()))),weighted
@@ -334,7 +343,7 @@ def _entry_economics(context,evidence,candidate,now,ask,atr,costs):
     # coverage; real native 15m responses normally supply these summaries.
     old_gross=4*atr/ask*100
     ranges=[]
-    for key in ("30","60","240","1440","4320"):
+    for key in ("30","60","120","240","360","1440","4320"):
         if key in components:
             try: ranges.append(_number(horizons[key]["range_pct"]))
             except (KeyError,ValueError,TypeError): pass
@@ -433,6 +442,8 @@ def _qualified_context_hints(context, pair, now, frame, *, direction=1, return_r
     for hint in hints:
         try:
             name, scope = hint["name"], hint["scope"]
+            if hint.get("economic_direction") in ("POSITIVE","NEGATIVE") and hint["economic_direction"] != ("POSITIVE" if direction>0 else "NEGATIVE"):
+                continue
             if name not in ("macro_h5", "news_sentiment", "polymarket_h11", "smart_money_h10"):
                 continue
             if scope == "market":
@@ -485,6 +496,127 @@ def economic_source_score(context,pair,now,frame):
             continue
     return max(-.25,min(.25,math.fsum(contributions.values()))),positive,negative
 
+
+def qualitative_thesis(context, pair, now, frame, *, trend=0., market=0., friction=1.5):
+    """Interpret evidence as competing economic mechanisms, not additive votes.
+    
+    Direct source implications can precede a price reaction. Ambiguous market
+    announcements/odds are not directional until a causal reaction exists.
+    Source provenance is checked again; same-source conflicts stay unresolved.
+    No forecast or automatic source promotion. This is a Paper hypothesis.
+    """
+    sources={}
+    for hint in context.get("source_event_hints",[]):
+        try:
+            name=hint["name"]; scope=hint["scope"]
+            if scope not in ("coin","sector") or pair not in hint["pairs"]:
+                continue
+            if name not in ("news_sentiment","smart_money_h10","polymarket_h11"):
+                continue
+            direction=hint["economic_direction"]
+            if direction not in ("POSITIVE","NEGATIVE") or not hint.get("impact_mechanism"):
+                continue
+            obs,known,event=(_utc(hint[k]) for k in ("observed_at_utc","known_at_utc","event_at_utc"))
+            max_age=900 if name=="polymarket_h11" else 1800
+            if not obs<=known<=now or not event<=known or not 0<=(now-max(obs,event)).total_seconds()<=max_age:
+                continue
+            if not all(isinstance(hint.get(k),str) and hint[k] for k in ("source_owner","source_id","hint_id")):
+                continue
+            # This context originates exclusively in the native qualified source
+            # owner; never interpret an arbitrary market headline/odds mapping.
+            if name=="smart_money_h10" and hint["source_owner"]!="EXISTING_H10_HYPERLIQUID_PROSPECTIVE_CAPTURE":
+                continue
+            if name=="polymarket_h11" and hint["source_owner"]!="EXISTING_H11_POLYMARKET_TARGETED_CAPTURE":
+                continue
+            item={"name":name,"direction":direction,"source_id":hint["source_id"],
+                  "impact_mechanism":hint["impact_mechanism"],
+                  "known_at_utc":hint["known_at_utc"],"observed_at_utc":hint["observed_at_utc"],
+                  "freshness":max(0.,1-(now-max(obs,event)).total_seconds()/max_age)}
+            prior=sources.get(name)
+            if prior and prior["direction"]!=direction:
+                item["direction"]="CONFLICT"
+            sources[name]=item
+        except (KeyError,ValueError,TypeError,OverflowError,AttributeError):
+            continue
+    reaction_context={**context}
+    if isinstance(context.get("source_assisted_entry"),dict):
+        entry=context["source_assisted_entry"]
+        reaction_context["source_assisted_entry"]={**entry,"hints":[h for h in entry.get("hints",[]) if isinstance(h,dict) and h.get("name") not in sources]}
+    reaction,positive,negative=economic_source_score(reaction_context,pair,now,frame)
+    # Independent directly relevant source is not required to have positive
+    # momentum. Opposing evidence lowers conviction; repeated claims are not
+    # multiple independent votes. Related broad reactions are corroboration.
+    pos=max((r["freshness"] for r in sources.values() if r["direction"]=="POSITIVE"),default=0.)
+    neg=max((r["freshness"] for r in sources.values() if r["direction"]=="NEGATIVE"),default=0.)
+    direction=("CONFLICT" if pos and neg else "POSITIVE" if pos else "NEGATIVE" if neg else "UNRESOLVED")
+    if direction=="POSITIVE":
+        scenario="DIRECT_CATALYST_OR_CAPITAL_ACCUMULATION"
+    elif direction=="NEGATIVE":
+        scenario="DIRECT_THESIS_DETERIORATION"
+    elif direction=="CONFLICT":
+        scenario="CONFLICTING_DIRECT_INFORMATION"
+    elif trend>0 and market>0:
+        scenario="RELATIVE_LEADERSHIP_OR_TREND_CONTINUATION"
+    elif trend<0 and market>0:
+        scenario="POSSIBLE_ROTATION_OR_RECOVERY"
+    elif trend<0 and market<0:
+        scenario="BROAD_DETERIORATION"
+    else:
+        scenario="PRICE_STRUCTURE_WITH_UNCERTAINTY"
+    # The direct implication supersedes interpreting a same-source reaction
+    # as a duplicate vote. Direction matters; certainty is never assumed.
+    return {"scenario":scenario,"direct_direction":direction,
+            "direct_sources":list(sources.values()),"direct_support":pos,"direct_opposition":neg,
+            "reaction_score":reaction,"reaction_positive":positive,"reaction_negative":negative,
+            "source_impulse":max(-1.,min(1.,pos-neg+reaction)),
+            "scenario_is_hypothesis":True}
+
+def adaptive_scout_allocation(*, context, pair, ask, stop, net_rr, evidence, metadata):
+    """Scale actual new Paper scouts inside the existing 50 EUR ceiling.
+    
+    The prespecified 2%-stop sensitivity supplies an all-in EUR risk ceiling,
+    not a stop-distance override. Weak/uncertain opportunity scales down;
+    strong evidence can use all of the existing tranche if risk permits.
+    Unreconciled cash cannot fund anything. No external budget mutation.
+    """
+    row=context.get("economic_history",{})
+    if not isinstance(row,dict) or not all(k in row for k in ("trade_ack_complete","spendable_cash_eur","budget_eur","pair")):
+        return None
+    if row["pair"]!=pair or row["trade_ack_complete"] is not True:
+        return {"kind":"R7_ADAPTIVE_SCOUT_ALLOCATION_V1","scout_eur":0.,"reason":"CAPITAL_UNVERIFIED"}
+    try:
+        cash=_number(row["spendable_cash_eur"]); budget=_number(row["budget_eur"])
+        if cash<=0 or budget<=0: raise ValueError("no capital")
+        fee=FEE_PCT_PER_SIDE/100; slip=SLIPPAGE_PCT_PER_SIDE/100
+        factor=(1-slip)*(1-fee)
+        risk=1+fee-stop/ask*factor
+        reference=50*(1+fee-.98*factor)
+        if risk<=0: raise ValueError("risk")
+        # No optimized weights: use cost-adjusted payout ratio and qualitative
+        # direction to scale conviction relative to the existing 1.25 R floor.
+        rr=max(0.,_number(net_rr))
+        thesis=evidence.get("qualitative_thesis",{})
+        impulse=_number(thesis.get("source_impulse",0.))
+        conviction=max(0.,min(1.,rr/(rr+1.25)*(1+max(-.5,min(.5,impulse)))))
+        # Existing aggregate stop risk and capital concentration can only
+        # reduce, never increase the new tranche.
+        risk_load=max(0.,_number(row.get("portfolio_stop_risk_pct",0.)))/100
+        concentration=max(0.,min(1.,_number(row.get("open_cost_eur",0.))/budget))
+        cap=min(50.,cash/(1+fee),reference/risk)
+        amount=math.floor(100*cap*conviction*(1-concentration)/(1+risk_load))/100
+        # A smaller BUY must still meet Kraken's real minimum, not the
+        # preflight's 50 EUR assumption. Never round up past the risk cap.
+        min_qty=float(metadata["ordermin"]); costmin=float(metadata["costmin"])
+        min_cost=max(costmin,min_qty*ask)
+        if not math.isfinite(min_cost) or min_qty<=0 or costmin<0 or amount<max(.01,min_cost) or math.floor(amount/ask*1e10)/1e10<min_qty:
+            amount=0.
+        return {"kind":"R7_ADAPTIVE_SCOUT_ALLOCATION_V1","scout_eur":amount,
+                "reference_risk_eur":reference,"stop_risk_eur":amount*risk,
+                "max_scout_eur":50.,"cash_before_eur":cash,"minimum_order_eur":min_cost,
+                "ordermin":min_qty,"costmin":costmin,
+                "conviction":conviction,"reason":"RISK_AND_OPPORTUNITY_SIZED" if amount else "NO_RISK_SIZED_MINIMUM"}
+    except (ValueError,KeyError,TypeError,OverflowError,ZeroDivisionError):
+        return {"kind":"R7_ADAPTIVE_SCOUT_ALLOCATION_V1","scout_eur":0.,"reason":"CAPITAL_OR_RISK_UNVERIFIED"}
 
 def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v3_paper_entry_profile=False):
     """Return executable V2R4-compatible decision using closed public data.
@@ -605,6 +737,11 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
         if v3_paper_entry_profile:
             hypothetical_gross_pct,economic_score,economic_evidence = _entry_economics(
                 context,evidence,candidate,now,ask,atr,costs_pct)
+        thesis={}
+        if v3_paper_entry_profile:
+            thesis=qualitative_thesis(context,candidate["pair"],now,f1,
+                trend=economic_evidence.get("trend",0.),market=economic_evidence.get("market",0.),friction=costs_pct)
+            economic_evidence["qualitative_thesis"]=thesis
         net_pct = hypothetical_gross_pct-costs_pct
         # All-in downside includes costs, consistent with P4 revalidation.
         net_rr = net_pct/(risk_pct+costs_pct) if v3_paper_entry_profile and economic_evidence.get("horizons") else net_pct/risk_pct
@@ -692,7 +829,10 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
             # while negative multi-horizon/market/history evidence raises
             # the required net edge rather than creating a permanent veto.
             # Correlated releases are not independent directional votes.
-            economic_score += source_score
+            # Source implication itself may justify an early exploratory scout
+            # before technical momentum has formed; an adverse source may
+            # invalidate the thesis even when price indicators look good.
+            economic_score += thesis.get("source_impulse",source_score)
             economic_evidence["source_score"]=round(source_score,6)
             economic_evidence["qualified_positive_sources"]=hints
             economic_evidence["qualified_negative_sources"]=negative_hints
@@ -715,15 +855,38 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
                         _number(f1["closed_volume_base"])*c1>=_number(spec["entry"]["scout_notional_eur"]))
                     if aligned and actual_liquid and volume>=.7 and spread<=buy_spread_ceiling and low<bid and not weak_recovery:
                         context_buy=True
+                    # A directly attributable catalyst is a distinct economic
+                    # opportunity, not a technical confirmation of 1/2/5m.
+                    # Still require fresh executable liquidity, structural
+                    # invalidation, no chase and the same all-in economics.
+                    if (thesis.get("direct_direction")=="POSITIVE"
+                            and thesis.get("direct_support",0)>0
+                            and not weak_recovery and actual_liquid
+                            and ask>=c1*.995 and low<bid and spread<=MAX_SPREAD_PCT):
+                        context_buy=True
+                    # Relative leadership or an emerging recovery can start
+                    # without all three short candles aligned, but it needs
+                    # actual positive price/market response, rather than hope.
+                    if (thesis.get("scenario") in ("RELATIVE_LEADERSHIP_OR_TREND_CONTINUATION","POSSIBLE_ROTATION_OR_RECOVERY")
+                            and actual_liquid and c1>=c15 and ask>=c1*.995
+                            and economic_evidence.get("market",0)>0 and low<bid
+                            and spread<=buy_spread_ceiling and not weak_recovery
+                            and any(type(v) in (float,int) and v>0 for v in short.values())):
+                        context_buy=True
                 if base_buy or experimental_buy or context_buy:
                     net_rr=net_pct/downside
         if base_buy or experimental_buy or context_buy:
             trigger = max(ask*1.003, high5*1.001)
-            if trigger <= ask or (trigger-ask)/ask*100 > 2:
+            if v3_paper_entry_profile and trigger>ask*1.02 and economic_score>0:
+                # The distant previous high is not a reason to block a valid
+                # scout; Stage2 must still clear its actual current price,
+                # economic, signed risk and fresh-bid gates later.
+                trigger=ask*1.02
+            if trigger <= ask or (trigger-ask)/ask*100 > 2+1e-8:
                 return _reject("RULE_STAGE2_CONFIRMATION_TOO_FAR", "No valid near-term Stage 2 level.")
             return {
                 "decision": "BUY_SCOUT", "setup_lane": "CONTINUITY",
-                "summary": "Paper-only closed-candle continuation with structural stop, volume and cost coverage; ATR reward is a research assumption.",
+                "summary": "Paper-only economic thesis supported by executable price, structural risk and cost coverage; opportunity is a scenario, not a forecast.",
                 "reason_codes": ["RULE_V3_SOURCE_CONTEXT_RESEARCH_PASS" if context_buy
                                  else "RULE_V3_SHORT_MOMENTUM_RESEARCH_PASS" if experimental_buy
                                  else "RULE_EARLY_MOMENTUM_COST_AND_RISK_PASS" if early and not standard
@@ -733,7 +896,7 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
                 "expected_remaining_move_pct": round(hypothetical_gross_pct, 4),
                 "risk_reward_after_costs": round(net_rr, 4),
                 "stage2_trigger_eur": round(trigger, 10),
-                "stage2_ttl_minutes": 30,
+                "stage2_ttl_minutes": 60 if v3_paper_entry_profile and thesis.get("direct_direction")=="POSITIVE" else 30,
                 "watch_conditions": [],
                 **({"economic_evidence":economic_evidence} if v3_paper_entry_profile else {}),
             }
