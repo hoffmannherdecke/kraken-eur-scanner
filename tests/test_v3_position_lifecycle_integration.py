@@ -733,6 +733,70 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertFalse(any(conflicts.values()))
         self.assertEqual(before,{x.name:hashlib.sha256(x.read_bytes()).hexdigest() for x in archive.iterdir()})
 
+    def test_strategy_supplement_verifies_raw_receipts_and_witness_clocks(self):
+        import runpy
+        import zipfile
+        replay=runpy.run_path(str(Path(__file__).resolve().parents[1]/"tools/r7_strategy/R7-Paper-Wirtschaftsreplay.py"))
+        self.fill(A); self.ack_all()
+
+        def envelope(name, raw, **extra):
+            return {"name":name, "raw_utf8":raw.decode(),
+                    "sha256":hashlib.sha256(raw).hexdigest(), **extra}
+
+        receipts=[envelope(p.name,p.read_bytes(),acked=True,disputed=False)
+                  for p in self.j.glob("*.json")]
+        raw=json.dumps({"kind":"R7_ACCEPTED_SWEEP_QUOTE_V1","series_id":SERIES,
+            "candidate_id":A[0],"pair":A[1],"at_utc":self.clock(),
+            "observed_at_utc":self.clock(),"bid":A[4],"ask":A[4]*1.001}).encode()
+        quote=envelope(hashlib.sha256(raw).hexdigest()+".quote",raw)
+        minute=self.when.replace(second=0,microsecond=0)-timedelta(minutes=3)
+        at=int(minute.timestamp())
+        bar={"pair":A[1],"start_utc":at,"ohlc":[A[4]]*4,
+             "first_known_observed_sha256":[at+61,at+60,"b"*64],
+             "prospective_15m_known_observed_sha256":[at+61,at+60,"b"*64]}
+        late={**bar,"start_utc":at+60,
+              "first_known_observed_sha256":[at+1200,at+1200,"a"*64],
+              "prospective_15m_known_observed_sha256":None}
+        manifest={"kind":"R7_STRATEGY_ORIGINAL_SUPPLEMENT_V1","source_commit":REPO,
+            "series_id":SERIES,"cutoff_utc":(self.when+timedelta(minutes=30)).isoformat(),
+            "completion":"ORIGINAL_READ_COMPLETE_FOR_LOCATED_SOURCES",
+            "production_writes":False,"writer_control_actions":False,"errors":{},
+            "ack_without_read_receipt":0,"disputed_receipts":[],"quote_conflicts":0,
+            "candle_conflicts":0,"acked_ids":len(receipts),"fill_count":1,
+            "counts":{"capture_dir.quote":1}}
+        path=self.j.parent/"supplement.zip"
+
+        def write(q=quote, candles=(bar,late)):
+            with zipfile.ZipFile(path,"w") as archive:
+                archive.writestr("Auswertungsnachweis.json",json.dumps(manifest))
+                archive.writestr("verified-ack-union.json",json.dumps([r["name"][:-5] for r in receipts]))
+                for name,rows in (("original-journal.jsonl",receipts),
+                                  ("original-bid-ask.jsonl",[q]),
+                                  ("original-closed-1m-deduplicated.jsonl",candles),
+                                  ("conflicting-1m.jsonl",[])):
+                    archive.writestr(name,"".join(json.dumps(r)+"\n" for r in rows))
+
+        def load():
+            return replay["read_original_supplement"](pos,path,{"source_commit":REPO})
+
+        write()
+        before=path.read_bytes()
+        grouped,bars,acked,tapes,conflicts,coverage=load()
+        self.assertIn(A[0],grouped)
+        self.assertEqual(len(acked),len(receipts))
+        self.assertEqual(len(tapes[A[0]]),1)
+        self.assertEqual(list(bars[A[1]]),[minute])
+        self.assertFalse(conflicts)
+        self.assertEqual(coverage["projected_minute_bars"],2)
+        self.assertEqual(coverage["prospective_minute_bars"],1)
+        self.assertEqual(before,path.read_bytes())
+        write(q={**quote,"raw_utf8":quote["raw_utf8"]+" "})
+        with self.assertRaisesRegex(ValueError,"digest mismatch"):
+            load()
+        write(candles=(bar,{**late,"prospective_15m_known_observed_sha256":late["first_known_observed_sha256"]}))
+        with self.assertRaisesRegex(ValueError,"Late or inconsistent"):
+            load()
+
     def test_unknown_quote_failure_isolated_from_other_hard_stop(self):
         class UnknownFixture(Exception):
             pass

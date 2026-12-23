@@ -1,6 +1,7 @@
 """Generate paired A/P1/P2 replay observations and apply the existing R7 economic scorer.
 
-Inputs: existing R7 export ZIP, pinned R7 source root, versioned trial and,
+Inputs: existing R7 export ZIP or R7_STRATEGY_ORIGINAL_SUPPLEMENT_V1 ZIP,
+pinned R7 source root, versioned trial and,
 when available, locally retained original decision quotes as JSON:
 {"kind":"R7_ORIGINAL_DECISION_QUOTES_V1","series_id":"...",
  "candidates":{"<candidate_id>":[{"at_utc":"...","observed_at_utc":"...",
@@ -20,6 +21,7 @@ import inspect
 import os
 import runpy
 import sys
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -509,6 +511,145 @@ def augment_original_archives(native, directories, grouped, bars, acked, tapes, 
             "quote_candidates":len(tapes)},conflicting
 
 
+def read_original_supplement(native, path, trial):
+    """Read the Mini-PC's verified, deduplicated original supplement, offline.
+
+    Journal and quote bytes are independently hash-checked. Candle rows are
+    host-verified projections, not original snapshot bytes: their recorded
+    witness clocks are used without claiming independent snapshot verification.
+    Late historical closes and price-only data never supply decision quotes.
+    """
+    grouped = collections.defaultdict(list)
+    bars = collections.defaultdict(dict)
+    tapes = collections.defaultdict(list)
+    conflicts = collections.defaultdict(set)
+    with zipfile.ZipFile(path) as archive:
+        names = archive.namelist()
+        if len(set(names)) != len(names):
+            raise ValueError("Duplicate supplement ZIP member")
+        manifest = json.loads(archive.read("Auswertungsnachweis.json"))
+        if (manifest["kind"] != "R7_STRATEGY_ORIGINAL_SUPPLEMENT_V1"
+                or manifest["source_commit"] != trial["source_commit"]
+                or manifest["completion"] != "ORIGINAL_READ_COMPLETE_FOR_LOCATED_SOURCES"
+                or manifest["production_writes"] is not False
+                or manifest["writer_control_actions"] is not False
+                or any((manifest["errors"], manifest["ack_without_read_receipt"],
+                        manifest["disputed_receipts"], manifest["quote_conflicts"]))):
+            raise ValueError("Incomplete, conflicting or mismatched supplement")
+        series, cutoff = manifest["series_id"], native.clock(manifest["cutoff_utc"])
+
+        def rows(name):
+            with archive.open(name) as handle:
+                for line in handle:
+                    yield json.loads(line)
+
+        def originals(name):
+            for envelope in rows(name):
+                raw = envelope["raw_utf8"].encode("utf-8")
+                if hashlib.sha256(raw).hexdigest() != envelope["sha256"]:
+                    raise ValueError("Supplement original digest mismatch")
+                yield envelope, json.loads(raw)
+
+        ack_list = json.loads(archive.read("verified-ack-union.json"))
+        acked = set(ack_list)
+        seen = set()
+        for envelope, row in originals("original-journal.jsonl"):
+            eid = native.event_id(row)
+            if (envelope["name"] != eid+".json" or eid in seen or eid not in acked
+                    or envelope["acked"] is not True or envelope["disputed"] is not False
+                    or row["series_id"] != series or row["orders"] is not False
+                    or row["real_money_actions"] is not False
+                    or native.clock(row["known_at_utc"]) > cutoff):
+                raise ValueError("Supplement journal identity, time or ACK mismatch")
+            seen.add(eid)
+            grouped[row["candidate_id"]].append((eid, row))
+        if seen != acked or len(seen) != len(ack_list) or len(seen) != manifest["acked_ids"]:
+            raise ValueError("Supplement journal/ACK inventory mismatch")
+
+        fills = {}
+        for cid, records in grouped.items():
+            entries = [r for _,r in records if r["phase"] == "PAPER_FILL" and r["result"] == "PAPER_FILLED"]
+            if len(entries) == 1:
+                fills[cid] = entries[0]
+        if len(fills) != manifest["fill_count"]:
+            raise ValueError("Supplement fill inventory mismatch")
+        pairs = {r["pair"] for r in fills.values()}
+        seen_quotes = set()
+        for envelope, row in originals("original-bid-ask.jsonl"):
+            digest = envelope["sha256"]
+            at = native.clock(row["at_utc"])
+            if (envelope["name"] != digest+".quote" or digest in seen_quotes
+                    or row["kind"] != "R7_ACCEPTED_SWEEP_QUOTE_V1" or row["series_id"] != series
+                    or at > cutoff):
+                raise ValueError("Supplement quote identity mismatch")
+            seen_quotes.add(digest)
+            native._quote(row, row["at_utc"], row["at_utc"], row["pair"], QUOTE_AGE_SECONDS)
+            fill = fills.get(row["candidate_id"])
+            if fill is None:
+                continue
+            if row["pair"] != fill["pair"]:
+                raise ValueError("Supplement fill/quote pair mismatch")
+            if at > native.clock(fill["known_at_utc"]):
+                tapes[row["candidate_id"]].append(row)
+        if len(seen_quotes) != manifest["counts"]["capture_dir.quote"]:
+            raise ValueError("Supplement quote inventory mismatch")
+        for tape in tapes.values():
+            tape.sort(key=lambda q:native.clock(q["at_utc"]))
+            if any(native.clock(a["at_utc"]) == native.clock(b["at_utc"]) for a,b in zip(tape,tape[1:])):
+                raise ValueError("Conflicting supplement decision clocks")
+
+        def minute_clock(epoch):
+            if type(epoch) is not int or epoch % 60:
+                raise ValueError("Invalid projected candle start")
+            return datetime.fromtimestamp(epoch, timezone.utc)
+
+        def witness(value, minute):
+            captured, observed = (datetime.fromtimestamp(x, timezone.utc) for x in value[:2])
+            digest = value[2]
+            if (len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)
+                    or not minute+MINUTE <= observed <= captured <= cutoff):
+                raise ValueError("Invalid projected candle witness")
+            return captured
+
+        for row in rows("conflicting-1m.jsonl"):
+            conflicts[row["pair"]].add(minute_clock(row["start_utc"]))
+        if sum(map(len, conflicts.values())) != manifest["candle_conflicts"]:
+            raise ValueError("Supplement candle conflict inventory mismatch")
+        previous = None
+        candle_count = prospective_count = 0
+        for row in rows("original-closed-1m-deduplicated.jsonl"):
+            pair, minute = row["pair"], minute_clock(row["start_utc"])
+            index_key = (pair, minute)
+            if ((previous is not None and index_key <= previous)
+                    or minute in conflicts.get(pair, ())):
+                raise ValueError("Duplicate, unsorted or disputed projected candle")
+            previous = index_key
+            candle_count += 1
+            first = witness(row["first_known_observed_sha256"], minute)
+            o,h,l,c = row["ohlc"]
+            if (not all(type(v) in (float,int) and math.isfinite(v) for v in (o,h,l,c))
+                    or not 0 < l <= min(o,c) <= max(o,c) <= h):
+                raise ValueError("Invalid projected candle prices")
+            prospective = row["prospective_15m_known_observed_sha256"]
+            if prospective is None:
+                continue
+            captured = witness(prospective, minute)
+            if captured < first or captured-minute-MINUTE > 15*MINUTE:
+                raise ValueError("Late or inconsistent prospective candle witness")
+            prospective_count += 1
+            if pair in pairs:
+                bars[pair][minute] = (captured, {"start_at_utc":minute.isoformat(),
+                    "open":o, "high":h, "low":l, "close":c})
+    coverage = {"supplement_kind":manifest["kind"], "series_id":series,
+                "distinct_receipts":len(seen), "distinct_original_quotes":len(seen_quotes),
+                "quote_candidates":len(tapes), "projected_minute_bars":candle_count,
+                "prospective_minute_bars":prospective_count,
+                "candle_evidence":"HOST_VERIFIED_PROJECTION_NOT_INDEPENDENT_RAW_SNAPSHOT_HASH",
+                "ack_evidence":"HOST_VERIFIED_ACK_UNION_MATCHES_ORIGINAL_RECEIPT_IDENTITIES",
+                "cutoff_utc":manifest["cutoff_utc"]}
+    return grouped, bars, acked, tapes, conflicts, coverage
+
+
 def adaptive_report(matched):
     paired=[c for c in matched["cases"] if set(c.get("adaptive_exit_comparison",{}))=={"PR921","ADAPTIVE"}]
     result={"scope":"MATCHED_EXISTING_SCOUT_EXIT_POLICIES_ONLY",
@@ -588,20 +729,27 @@ def main():
         raise ValueError("Unexpected R7 module source")
     baseline=(load_pinned_baseline_position_module(args.baseline_position_module,trial["native_position_module_git_blob"])
               if args.adaptive_candidate_blob else None)
-    manifest, grouped, bars, acked, _ = api["read_evidence"](args.archive,trial)
-    tapes = {}
+    with zipfile.ZipFile(args.archive) as archive:
+        supplement = "Auswertungsnachweis.json" in archive.namelist()
     quote_hash = None
-    if args.quotes:
-        raw = args.quotes.read_bytes()
-        doc = json.loads(raw)
-        if doc["kind"] != "R7_ORIGINAL_DECISION_QUOTES_V1" or doc["series_id"] != manifest["runtime"]["series_id"]:
-            raise ValueError("Quote tape series or format mismatch")
-        if set(doc["candidates"])-set(grouped):
-            raise ValueError("Quote tape contains unknown candidates")
-        tapes = doc["candidates"]
-        quote_hash = hashlib.sha256(raw).hexdigest()
-    original_report,conflicts=augment_original_archives(native,args.original_archive,grouped,bars,acked,tapes,
-                                                        series_id=manifest["runtime"]["series_id"])
+    if supplement:
+        if args.quotes or args.original_archive:
+            parser.error("Use a verified supplement alone; do not merge it with other tapes")
+        grouped,bars,acked,tapes,conflicts,original_report = read_original_supplement(native,args.archive,trial)
+    else:
+        manifest, grouped, bars, acked, _ = api["read_evidence"](args.archive,trial)
+        tapes = {}
+        if args.quotes:
+            raw = args.quotes.read_bytes()
+            doc = json.loads(raw)
+            if doc["kind"] != "R7_ORIGINAL_DECISION_QUOTES_V1" or doc["series_id"] != manifest["runtime"]["series_id"]:
+                raise ValueError("Quote tape series or format mismatch")
+            if set(doc["candidates"])-set(grouped):
+                raise ValueError("Quote tape contains unknown candidates")
+            tapes = doc["candidates"]
+            quote_hash = hashlib.sha256(raw).hexdigest()
+        original_report,conflicts=augment_original_archives(native,args.original_archive,grouped,bars,acked,tapes,
+                                                            series_id=manifest["runtime"]["series_id"])
     # Reject foreign quote identities even after merging the full originals.
     if set(tapes)-set(grouped):
         raise ValueError("Archive quote without original candidate")
