@@ -630,7 +630,7 @@ def restore_original_inventory(manifest, destination):
 
 
 def retention_window_for_inventory(journal, capture, native):
-    """Use the existing local hard bounds to shorten retention before pressure."""
+    """Use the existing local thresholds to trigger retirement before pressure."""
     journal_count = sum(1 for _ in Path(journal).glob("*.json"))
     capture_count = sum(1 for _ in Path(capture).glob("*.json"))
     journal_limit = native.MAX_JOURNAL_FILES
@@ -642,7 +642,8 @@ def retention_window_for_inventory(journal, capture, native):
     days = 90 if utilization >= 0.85 else 180 if utilization >= 0.70 else 365
     return {"retention_days": days, "capture_retention_hours": 12 if utilization >= 0.70 else 24, "journal_files": journal_count,
             "capture_files": capture_count, "journal_capacity": journal_limit,
-            "capture_capacity": capture_limit, "maximum_utilization": utilization}
+            "capture_capacity": capture_limit, "maximum_utilization": utilization,
+            "journal_target_files": max(1, int(journal_limit * 0.6)) if journal_count >= journal_limit * 0.7 else None}
 
 
 def _retire_optional_captures(native, journal, ack_file, capture, archive_dir, *,
@@ -764,19 +765,29 @@ def _retire_optional_captures(native, journal, ack_file, capture, archive_dir, *
 
 
 def maintain_original_inventory(native, journal, ack_file, capture, archive_dir, *,
-                                now=None, retention_days=365, retirement_guard=None, capture_retention_hours=None):
+                                now=None, retention_days=365, retirement_guard=None, capture_retention_hours=None,
+                                journal_target_files=None):
     """Checkpoint to the existing Mistral store, prove readback, then retire old closed originals."""
     if type(retention_days) is not int or retention_days < 90:
         raise ValueError("Paper original retention must be at least 90 days")
+    pressure = journal_target_files is not None
+    if pressure and (type(journal_target_files) is not int or journal_target_files < 1):
+        raise ValueError("positive active journal target required")
+    # Pressure maintenance is the same archive/restore transaction, but
+    # prioritizes journal and ACK, not unrelated mutable lock/capture files.
+    def selected_paths():
+        files = _original_files(journal, ack_file, None if pressure else capture)
+        return ({name: path for name, path in files.items()
+                 if name == "ack.json" or name.endswith(".json")} if pressure else files)
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         raise ValueError("timezone-aware retention clock required")
     archive_dir = Path(archive_dir).resolve(strict=True)
     series_id = json.loads(ack_file.read_bytes())["series_id"]
     has_prior_archive = any(archive_dir.glob("R7-Originalbestand-*.json"))
-    native.configure_original_inventory_archive(archive_dir if has_prior_archive else None,
+    native.configure_original_inventory_archive(archive_dir if has_prior_archive or pressure else None,
                                                 defer_cache_miss=True)
-    if (capture_retention_hours is not None and retirement_guard is not None
+    if (not pressure and capture_retention_hours is not None and retirement_guard is not None
             and sum(1 for _ in journal.glob("*.json")) < native.MAX_JOURNAL_FILES * 0.7):
         if type(capture_retention_hours) is not int or capture_retention_hours < 2:
             raise ValueError("bounded optional capture retention required")
@@ -784,9 +795,12 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
             now=now, retention_hours=capture_retention_hours, retirement_guard=retirement_guard)
     if has_prior_archive:
         native.prepare_original_inventory_archive(archive_dir, checkpoint=_background_checkpoint)
-    retirement_ack = _ack_checkpoint(ack_file.read_bytes())
-    retirement_paths = _original_files(journal, ack_file, capture)
-    manifest = archive_original_inventory(journal, ack_file, capture, archive_dir)
+    ack_snapshot = ack_file.read_bytes()
+    retirement_ack = _ack_checkpoint(ack_snapshot)
+    retirement_paths = selected_paths()
+    manifest = (archive_original_inventory(journal, ack_file, capture, archive_dir,
+                selected=retirement_paths, ack_snapshot=ack_snapshot) if pressure else
+                archive_original_inventory(journal, ack_file, capture, archive_dir))
     # Only new immutable parts are fetched after a checkpoint; verified old
     # partitions are reused by the native per-part and snapshot caches.
     native.configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
@@ -795,11 +809,13 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
     # the retirement snapshot. Do not compare two different live generations
     # or delete/rewrite across them. Verify the isolated delta first.
     def retirement_advanced():
-        current = _original_files(journal, ack_file, capture)
+        current = selected_paths()
         ack_now = _verify_ack_progress(retirement_ack, ack_file.read_bytes())
         if not retirement_paths.keys() <= current.keys():
             raise ValueError("Selected original disappeared during retention")
-        return current.keys() != retirement_paths.keys() or ack_now != retirement_ack
+        # Under pressure a verified immutable checkpoint is sufficient. The
+        # selected candidate lineages are checked again under the owner lock.
+        return not pressure and (current.keys() != retirement_paths.keys() or ack_now != retirement_ack)
 
     def deferred_retirement():
         with tempfile.TemporaryDirectory(prefix="r7-retention-delta-") as temp:
@@ -814,12 +830,26 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
 
     if retirement_advanced():
         return deferred_retirement()
-    before = native.position_inventory(journal, series_id, ack_file, checkpoint=_background_checkpoint)
+    if pressure:
+        # The complete verified archive (including its ACK history) is the
+        # snapshot authority. Do not require the live inventory to have
+        # completed first, or a quiet writer during archive/restore.
+        with tempfile.TemporaryDirectory(prefix="r7-retention-snapshot-") as temp:
+            isolated = Path(temp) / "journal"
+            isolated.mkdir()
+            snapshot_ack = Path(temp) / "ack.json"
+            snapshot_ack.write_bytes(ack_snapshot)
+            before = native.position_inventory(isolated, series_id, snapshot_ack,
+                                               checkpoint=_background_checkpoint)
+    else:
+        before = native.position_inventory(journal, series_id, ack_file, checkpoint=_background_checkpoint)
+    if not before["original_history_available"] or before["acked_without_local"]:
+        return deferred_retirement()
     if retirement_advanced():
         return deferred_retirement()
     # Complete isolated restore is the release condition for local retirement.
     try:
-        original = _original_files(journal, ack_file, capture)
+        original = retirement_paths if pressure else selected_paths()
         manifests = sorted(archive_dir.glob("R7-Originalbestand-*.json"))
         manifest_names = {item.name for item in manifests}
         verified_before = {name for path, name in _RESTORE_VERIFIED_MANIFESTS
@@ -846,7 +876,7 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
                     raise RuntimeError("active original differs from verified archive")
         if retirement_advanced():
             return deferred_retirement()
-        if _original_digest(original["ack.json"].read_bytes()) not in archive_acks:
+        if _original_digest(ack_snapshot if pressure else original["ack.json"].read_bytes()) not in archive_acks:
             raise RuntimeError("active ACK checkpoint missing from verified archive")
         for target in restore_targets:
             with tempfile.TemporaryDirectory(prefix="r7-retention-restore-") as temp:
@@ -881,14 +911,15 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
         native.configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
         raise
     native.configure_original_inventory_archive(archive_dir, defer_cache_miss=True)
-    archived_view = native.position_inventory(journal, series_id, ack_file, checkpoint=_background_checkpoint)
-    if retirement_advanced():
-        return deferred_retirement()
-    if archived_view != before:
-        raise RuntimeError("verified Mistral archive changes active position inventory")
+    if not pressure:
+        archived_view = native.position_inventory(journal, series_id, ack_file, checkpoint=_background_checkpoint)
+        if retirement_advanced():
+            return deferred_retirement()
+        if archived_view != before:
+            raise RuntimeError("verified Mistral archive changes active position inventory")
 
     cutoff = now - timedelta(days=retention_days)
-    removable_candidates = set()
+    removable_candidates = {}
     for candidate_id, rows in before["by"].items():
         _background_checkpoint()
         ids = {native.event_id(row) for row in rows}
@@ -896,17 +927,32 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
         if (candidate_id not in before["positions"]
                 and candidate_id not in before["conflicts"]
                 and candidate_id not in before["research_pending"]
-                and ids <= before["acked"] and last < cutoff):
-            removable_candidates.add(candidate_id)
+                and ids <= before["acked"]):
+            # Pressure can shorten local residence, never the evidence horizon.
+            # Require all three unique final horizons and the existing live
+            # reentry window to be past before retiring younger candidates.
+            final_horizons = [row["phase"] for row in rows
+                              if row["phase"] in native.FINAL_HORIZONS
+                              and row["result"] in ("MATURE_COMPLETE", "CENSORED")]
+            younger_final = (pressure and len(final_horizons) == 3
+                             and set(final_horizons) == native.FINAL_HORIZONS
+                             and last < now - timedelta(hours=4))
+            if last < cutoff or younger_final:
+                removable_candidates[candidate_id] = last
     # Prepare the destructive subset outside the owner lock. Native retirement
     # uses small batches, while offline isolated restore retains its full check.
     removals = []
     batch_limit = 1024 if retirement_guard is not None else float("inf")
+    if pressure:
+        batch_limit = min(batch_limit, max(0, len(retirement_paths)-1-journal_target_files))
+    selected_candidates = set()
     # Retire a closed candidate's fill FIRST. If power/IO fails mid-batch
     # and Mistral is temporarily absent, remaining exit/stop receipts without
     # a fill are quarantined, never misread as a new open position. Every
     # selected receipt was already verified in the complete archive.
-    for cid in sorted(removable_candidates):
+    for cid in sorted(removable_candidates, key=lambda cid: (removable_candidates[cid], cid)):
+        if len(removals) >= batch_limit:
+            break
         rows = sorted(before["by"][cid], key=lambda row: (row["phase"] != "PAPER_FILL", native.event_id(row)))
         for row in rows:
             _background_checkpoint()
@@ -919,11 +965,12 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
             if digest is None or _original_digest(path.read_bytes()) != digest:
                 raise RuntimeError("journal original not present byte-for-byte in verified archive")
             removals.append((path, digest, rid))
+            selected_candidates.add(cid)
             if len(removals) >= batch_limit:
                 break
         if len(removals) >= batch_limit:
             break
-    if len(removals) < batch_limit:
+    if not pressure and len(removals) < batch_limit:
         for path in sorted(capture.glob("*.json")):
             _background_checkpoint()
             raw = path.read_bytes()
@@ -954,7 +1001,29 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
         ack = _verify_ack_progress(retirement_ack, ack_file.read_bytes())
         expected_journal = {name for name in retirement_paths if name.startswith("journal/") and name.endswith(".json")}
         live_journal = {"journal/"+path.name for path in journal.glob("*.json")}
-        if ack != retirement_ack or live_journal != expected_journal:
+        changed = ack != retirement_ack or live_journal != expected_journal
+        if pressure and changed and expected_journal <= live_journal:
+            # Other candidates and monotone ACKs may advance. A candidate
+            # selected for retirement must still have the exact same lineage.
+            added = live_journal - expected_journal
+            changed = len(added) > 1024
+            if not changed:
+                for name in added:
+                    path = journal / Path(name).name
+                    row = native._json(path, native.MAX_RECEIPT_BYTES)
+                    if (native.event_id(row) != path.stem
+                            or row["candidate_id"] in selected_candidates):
+                        changed = True
+                        break
+        if pressure and not changed:
+            for cid in selected_candidates:
+                for row in before["by"][cid]:
+                    name = "journal/" + native.event_id(row) + ".json"
+                    if name in retirement_paths:
+                        path = retirement_paths[name]
+                        if path.is_symlink() or _original_digest(path.read_bytes()) != archived_digests[name]:
+                            raise ValueError("selected candidate lineage changed before retirement")
+        if changed:
             # Release the native lock before the optional restore.
             guard.close()
             return deferred_retirement()
@@ -972,17 +1041,17 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
     # The complete verified archive remains the authority for retired IDs.
     # An advancing native writer is not a failed retirement equivalence;
     # the isolated restore and exact locked byte/ACK commit prove the subset.
-    final = native.position_inventory(journal, series_id, ack_file, checkpoint=_background_checkpoint)
-    if retirement_guard is None and final != before:
+    final = (None if pressure else native.position_inventory(journal, series_id, ack_file, checkpoint=_background_checkpoint))
+    if retirement_guard is None and not pressure and final != before:
         raise RuntimeError("local retirement changed the archive-backed position inventory")
     if retirement_guard is not None:
         retired_names = {"journal/" + path.name for path, _, rid in removals if rid is not None}
         live_names = {"journal/" + path.name for path in journal.glob("*.json")}
-        if (_ack_checkpoint(ack_file.read_bytes()) == ack and live_names == expected_journal-retired_names
+        if (not pressure and _ack_checkpoint(ack_file.read_bytes()) == ack and live_names == expected_journal-retired_names
                 and final != before):
             raise RuntimeError("local retirement changed the archive-backed position inventory")
     return {"status": "VERIFIED_ORIGINALS_RETIRED", "manifest": str(manifest),
-            "retired_files": retired, "retirement_deferred": len(removals) >= batch_limit,
+            "retired_files": retired, "retirement_deferred": (bool(retired) and len(removals) >= batch_limit),
             "active_journal_files": len(list(journal.glob("*.json"))),
             "active_ack_ids": len(ack["acked"]), "archive_manifest_count": len(manifests),
             "active_capture_files": len(list(capture.glob("*.json"))),
