@@ -544,16 +544,19 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
     # Preflight is NON-WRITING except audit receipts, no charge and no model.
     if admit_staged_scanner_one_free_rule or admit_wait_child_free_rule:
         from paper_evaluator.v3_full_entry_decision_candidate_v1 import (
-            validate_free_rule_based_entry)
+            validate_free_rule_based_entry,p4_comparison_witness)
         validated = validate_free_rule_based_entry(
             eligibility, decision_candidate, coin, quote, meta,
             decision_at_utc=requested_at, slippage_pct_each_side=0.08,
             source_assisted_entry=source_assisted_entry,
             economic_context=economic_context)
+        wait_comparison_gate=None
         if admit_wait_child_free_rule:
             from paper_evaluator.v3_paper_wait_observer_v1 import verify_wait_child
             _,matched_at,deadline=verify_wait_child(journal=local_receipts,series_id=series_id,child=candidate)
             now=receipt_clock(clock())
+            wait_comparison_gate={"matched_at_utc":matched_at.isoformat(),"deadline_utc":deadline.isoformat(),
+                "checked_at_utc":now.isoformat()}
             if not matched_at<=now<deadline or (now-matched_at).total_seconds()>120:
                 validated={**validated,"decision":"REJECT","status":"WAIT_FRESH_REVIEW_EXPIRED",
                            "reason_codes":["WAIT_FRESH_REVIEW_EXPIRED"]}
@@ -578,7 +581,10 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
             "validated_stage2_eur":validated.get("stage2_trigger_eur"),
             "total_cost_pct":validated.get("total_round_trip_cost_pct"),
             "expected_remaining_move_pct":validated.get("expected_remaining_move_pct"),
-            "market_phase_evidence":validated.get("economic_evidence",{}),
+            "market_phase_evidence":{**validated.get("economic_evidence",{}),
+                "comparison_input":p4_comparison_witness(eligibility,decision_candidate,coin,quote,meta,
+                    decision_at_utc=requested_at,source_assisted_entry=source_assisted_entry,
+                    economic_context=economic_context,wait_gate=wait_comparison_gate)},
         })
         if validated["decision"]=="WAIT":
             # Derive the only WAIT grammar from the same validated free P4

@@ -431,6 +431,73 @@ def validate_full_entry_decision(
         full_e2e_economic_outcome_required=True,
     )
 
+def p4_comparison_witness(eligibility, candidate, evidence, ticker, metadata, *,
+                          decision_at_utc, source_assisted_entry=None, economic_context=None,
+                          wait_gate=None):
+    """Compact original P4 inputs for offline same-clock comparisons.
+
+    Optional audit data never gates a live decision. No raw history, network
+    call, credentials, duplicate writer, or post-decision source is used.
+    """
+    import json
+    from paper_evaluator.rule_based_paper_decision_v1 import economic_context_witness
+    from paper_evaluator.v3_experimental_paper_journal_v1 import _validate_tree
+    def fields(row,names):
+        return {k:row[k] for k in names.split() if k in row}
+    try:
+        can=fields(candidate,"candidate_id pair altname event_time_utc entry_origin reentry_parent_candidate_id reentry_parent_event_key")
+        if "v2r4_fresh_recheck_context" in candidate:
+            trigger=candidate["v2r4_fresh_recheck_context"]
+            can["v2r4_fresh_recheck_context"]={
+                **fields(trigger,"kind"),
+                "trigger_receipt":fields(trigger.get("trigger_receipt",{}),
+                    "kind candidate_id pair observed_at_utc paper_only matched expired real_money_actions_enabled next_action")}
+        coin=fields(evidence,"kind pair status observed_at_utc known_at_utc")
+        frame_fields=("status interval_min last_closed_bar_end_utc closed_close_eur closed_high_eur "
+            "closed_low_eur closed_volume_base volume_ratio_prior_5 volume_ratio_prior_4 volume_ratio_status "
+            "atr14_eur recent_8bar_low_eur closed_short_returns_pct economic_horizons")
+        coin["frames"]={k:fields(v,frame_fields) for k,v in evidence["frames"].items()}
+        if "initial_pit_closed_15m_ohlc" in evidence:
+            coin["initial_pit_closed_15m_ohlc"]=[fields(b,"start_utc open high low close volume")
+                for b in evidence["initial_pit_closed_15m_ohlc"][-4:]]
+        if "original_interval_observations" in evidence:
+            coin["original_interval_observations"]={k:fields(v,"observed_at_utc known_at_utc")
+                for k,v in evidence["original_interval_observations"].items()}
+        context=dict(economic_context or {})
+        if source_assisted_entry is not None:
+            context["source_assisted_entry"]=source_assisted_entry
+        else:
+            context.pop("source_assisted_entry",None)
+        ctx=economic_context_witness(context,candidate["pair"])
+        witness={"kind":"R7_P4_COMPARISON_INPUT_V1","status":"CAPTURED",
+            "decision_at_utc":decision_at_utc,"candidate":can,
+            "eligibility":fields(eligibility,
+                "kind status source_candidate_id pair original_candidate_historical_only new_snapshot_known_at_utc "
+                "request_model_recheck_only base_15m_bars approval_to_call_model checks original_candidate_fresh "
+                "exact_full_model_consumer_required prior_wait_recheck_kind fresh_bar_closed_after_expiry "
+                "original_wait_and_expiry_immutable new_closed_15m_bar_after_candidate baseline_v2r4_decision_unchanged "
+                "new_closed_5m_bar_after_candidate same_clock_comparison_required standard_unmodified_checks "
+                "standard_review_kind standard_review_status standard_review_permission standard_volume_floor "
+                "experimental_volume_floor old_standard_all_other_checks_passed old_standard_volume_check_failed "
+                "same_clock_baseline source_5m_volume_ratio decision_at_utc expired_at_utc fresh_post_expiry_15m_close "
+                "fresh_close_at_utc prior_closed_15m_base_end_at_utc observed_relative_volume_ratio"),
+            "entry_evidence":coin,
+            "fresh_ticker":fields(ticker,"pair bid ask spread_pct observed_at_utc"),
+            "pair_metadata":fields(metadata,"pair status spot quote minimum_order_passed ordermin costmin observed_at_utc"),
+            "source_assisted_entry":ctx.pop("source_assisted_entry",None),
+            "economic_context":ctx,"wait_gate":wait_gate}
+        _validate_tree(witness)
+        raw=json.dumps(witness,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
+        # Existing 16,000-byte journal envelope and Cloud limits remain hard.
+        # Typical captures are only a few KiB; overflow is a research omission,
+        # not a reason to block or change an otherwise valid Paper decision.
+        if len(raw)>7500:
+            raise ValueError("comparison witness capacity")
+        return json.loads(raw)
+    except (ValueError,TypeError,KeyError,AttributeError,OverflowError,RecursionError):
+        return {"kind":"R7_P4_COMPARISON_INPUT_V1","status":"OMITTED_UNVALIDATED_OR_CAPACITY"}
+
+
 def validate_free_rule_based_entry(
     review_eligibility: dict[str, Any],
     candidate: dict[str, Any],

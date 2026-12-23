@@ -9,7 +9,21 @@ when available, locally retained original decision quotes as JSON:
 Quotes are supplied in original decision order and are never inferred from candles.
 Default maturity is 120 min. The replay compares exit policies on the same initial
 scout fill, models immediate acknowledgment of simulated receipts, and does not
-simulate Stage2. It creates no real or production receipts.
+simulate Stage2 in the legacy A/P1/P2 exit-only study. It creates no real or
+production receipts.
+
+Controlled prospective comparison (offline, not a second writer):
+use the exact protected PR921 reference modules separately, with
+--baseline-position-module, --baseline-entry-module, --baseline-rule-module,
+--adaptive-candidate-blob (the installed adaptive position Git blob),
+and --controlled-all-horizons (30m, 1h, 2h, 6h, 24h, 72h). The trial's
+source_commit identifies the evidence export, and its reference position blob
+must identify PR921 in this comparison mode. The same captured decision
+inputs are used by both policies. Quote/path gaps, omitted inputs, and
+unobserved WAIT descendants remain censored. Capital/size, partial exit,
+Stage2 and source ablations are research arms, not changes to signed limits.
+The comparison covers matched witnessed opportunities, not a complete
+alternative market opportunity universe.
 """
 import argparse
 import hashlib
@@ -483,6 +497,10 @@ def augment_original_archives(native, directories, grouped, bars, acked, tapes, 
                 old=target.get(at)
                 if old and any(old[k]!=row[k] for k in ("bid","ask","observed_at_utc")):
                     raise ValueError("conflicting original quote")
+                if old and "comparison_input" in old:
+                    if "comparison_input" in row and old["comparison_input"]!=row["comparison_input"]:
+                        raise ValueError("conflicting original comparison input")
+                    row={**row,"comparison_input":old["comparison_input"]}
                 target[at]=row
             elif name.startswith("capture_dir/") and name.endswith(".json") and row.get("kind")=="KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1":
                 if name!=f"capture_dir/{hashlib.sha256(raw).hexdigest()}.json" or row["kind"]!="KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1" or row["source"]!="KRAKEN_SPOT_EUR_PUBLIC" or row["orders"] is not False or row["real_money_actions"] is not False:
@@ -679,6 +697,583 @@ def adaptive_report(matched):
     return result
 
 
+def historical_capital_sensitivity(native, grouped, acked, tapes, *, checkpoint=lambda:None):
+    """Actual ledger economics only, no fitted parameter or invented execution.
+
+    Risk budgets use the 2% and 4% stop-distance scenarios predeclared in the
+    01.12.2026 research, not a threshold selected from these outcomes.
+    Proportional resizing holds all observed execution prices and transitions
+    fixed. Report partial minimum violations explicitly; it is NOT a native
+    execution or counterfactual entry/exit/portfolio claim.
+    """
+    factor=(1-native.SLIPPAGE)*(1-native.FEE)
+    arms={name:[] for name in ("ACTUAL","RISK_2PCT","RISK_4PCT")}
+    stage_diagnostic=collections.Counter()
+    partial_deltas=[]
+    included=0
+    for cid,records in grouped.items():
+        checkpoint()
+        trades=sorted((r for eid,r in records if r["phase"] in
+            ("PAPER_FILL","PAPER_STAGE2","PAPER_STOP_UPDATE","PAPER_PARTIAL_EXIT","PAPER_EXIT")
+            and eid in acked),key=lambda r:native.clock(r["known_at_utc"]))
+        if (len([r for r in trades if r["phase"]=="PAPER_FILL"])!=1
+                or len([r for r in trades if r["phase"]=="PAPER_EXIT"])!=1
+                or any(eid not in acked for eid,r in records if r["phase"] in
+                    ("PAPER_FILL","PAPER_STAGE2","PAPER_STOP_UPDATE","PAPER_PARTIAL_EXIT","PAPER_EXIT"))):
+            continue
+        fill=next(r for r in trades if r["phase"]=="PAPER_FILL")
+        exit_=next(r for r in trades if r["phase"]=="PAPER_EXIT")
+        d=fill["data"]
+        initial=d["paper_entry_qty"]*d["paper_entry_ask_eur"]+d["paper_entry_fee_eur"]
+        risk=initial-d["paper_entry_qty"]*d["validated_stop_eur"]*factor
+        if not risk>0:
+            continue
+        included+=1
+        cancellation=min(native.clock(exit_["known_at_utc"]),
+            native.clock(fill["known_at_utc"])+MINUTE*d["stage2_ttl_minutes"],
+            *(native.clock(r["known_at_utc"]) for r in trades if r["phase"] in ("PAPER_PARTIAL_EXIT","PAPER_STOP_UPDATE")))
+        hit=False
+        for q in tapes.get(cid,[]):
+            at=native.clock(q["at_utc"])
+            if native.clock(fill["known_at_utc"])<at<cancellation:
+                try:
+                    native._quote(q,q["at_utc"],q["at_utc"],fill["pair"],QUOTE_AGE_SECONDS)
+                except (KeyError,ValueError,TypeError):
+                    continue
+                hit |= q["bid"]>=d["validated_stage2_eur"]
+        stage_diagnostic["observed_trigger_before_cancellation" if hit else "no_observed_trigger_not_proof_of_no_hit"]+=1
+        stage_diagnostic["actual_stage2_fills"]+=sum(r["phase"]=="PAPER_STAGE2" for r in trades)
+        for r in trades:
+            if r["phase"]=="PAPER_PARTIAL_EXIT":
+                px=exit_["data"]["paper_exit_bid_eur"]
+                # Same actual terminal price, no claim stop/holding path stays same.
+                sold=r["data"]["position_exit_qty"]
+                no_partial=sold*px*(1-native.FEE)-r["data"]["position_released_cost_eur"]
+                partial_deltas.append(r["data"]["position_net_pnl_eur"]-no_partial)
+        scales={"ACTUAL":1.0}
+        for distance in (.02,.04):
+            cap=native.SCOUT_EUR*((1+native.FEE)-(1-distance)*factor)
+            scales[f"RISK_{int(distance*100)}PCT"]=min(1.0,cap/risk)
+        for name,scale in scales.items():
+            for r in trades:
+                data=r["data"];phase=r["phase"]; cost_delta=net=fee=0.; invalid_partial=False
+                if phase=="PAPER_FILL":
+                    cost_delta=initial;fee=data["paper_entry_fee_eur"]
+                elif phase=="PAPER_STAGE2":
+                    cost_delta=data["paper_stage2_qty"]*data["paper_stage2_fill_eur"]+data["paper_stage2_fee_eur"]
+                    fee=data["paper_stage2_fee_eur"]
+                elif phase in ("PAPER_PARTIAL_EXIT","PAPER_EXIT"):
+                    cost_delta=-(data["position_released_cost_eur"] if phase=="PAPER_PARTIAL_EXIT" else data["position_cost_eur"])
+                    net=data["position_net_pnl_eur"];fee=data["paper_exit_fee_eur"]
+                    if phase=="PAPER_PARTIAL_EXIT":
+                        px=data["paper_exit_bid_eur"]*(1-native.FEE)
+                        invalid_partial=min(data["position_exit_qty"],data["position_remaining_qty"])*px*scale<15.
+                arms[name].append((native.clock(r["known_at_utc"]),cid,cost_delta*scale,net*scale,fee*scale,invalid_partial))
+    reports={}
+    for name,events in arms.items():
+        balance=realized=peak=drawdown=peak_capital=fees=0.
+        for at,cid,cost,net,fee,_ in sorted(events):
+            balance+=cost;realized+=net;fees+=fee;peak=max(peak,realized)
+            drawdown=max(drawdown,peak-realized);peak_capital=max(peak_capital,balance)
+        reports[name]={"closed_cases":included,"net_eur":realized,"fees_eur":fees,
+            "peak_actual_schedule_cost_eur":peak_capital,"realized_only_drawdown_eur":drawdown,
+            "partial_minimum_15_eur_violations":sum(e[-1] for e in events)}
+    return {"scope":"ACTUAL_ACKED_CLOSED_TRANSITIONS_FIXED_PRICE_LINEAR_SENSITIVITY_NOT_EXECUTABLE",
+            "risk_scenario_provenance":"2026-12-01_WIRTSCHAFTLICHE_FORSCHUNG_2_AND_4_PERCENT",
+            "arms":reports,"stage2_observed_trigger_diagnostic":dict(stage_diagnostic),
+            "stage2_cap_and_missing_quotes":"NO_HISTORICAL_COUNTERFACTUAL_STAGE2_EXECUTION_CLAIM",
+            "actual_partial_versus_same_terminal_price_delta_eur":partial_deltas,
+            "profitability_proven":False}
+
+
+PR921_ENTRY_BLOBS={"rule":"75bbe9dd87e587962b43a3782c6c138b109aeddc",
+                   "entry":"2af59c29d271028faaf99c7279660a805475029d"}
+
+
+def load_pinned_entry_comparison(rule_path, entry_path):
+    """Exact immutable prior source, only loaded by the offline research path.
+
+    Inject the old rule ONLY into the old wrapper's private import namespace;
+    never swap sys.modules in the running V3 process or mutate strategy state.
+    """
+    import builtins
+    import types
+    def load(path,kind,namespace=None):
+        if path is None or not path.is_file() or path.is_symlink():
+            raise ValueError("Exact regular PR921 reference file required")
+        raw=path.read_bytes().replace(b"\r\n",b"\n")
+        digest=hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()
+        if digest!=PR921_ENTRY_BLOBS[kind]:
+            raise ValueError("PR921 entry reference blob mismatch")
+        module=types.ModuleType("r7_pr921_"+kind)
+        if namespace is not None:
+            module.__dict__["__builtins__"]=namespace
+        exec(compile(raw,str(path),"exec"),module.__dict__)
+        return module
+    rule=load(rule_path,"rule")
+    original_import=builtins.__import__
+    def private_import(name,*args,**kwargs):
+        if name=="paper_evaluator.rule_based_paper_decision_v1":
+            return rule
+        return original_import(name,*args,**kwargs)
+    entry=load(entry_path,"entry",{**vars(builtins),"__import__":private_import})
+    return entry.validate_free_rule_based_entry
+
+
+def evaluate_p4_witness(validator,witness,*,baseline=False,context=None,source=None,
+                        use_original_source=True):
+    """Re-run only the pure original validator at the original decision clock."""
+    kwargs={"decision_at_utc":witness["decision_at_utc"],"slippage_pct_each_side":.08,
+            "source_assisted_entry":witness.get("source_assisted_entry") if use_original_source else source}
+    if not baseline:
+        kwargs["economic_context"]=witness.get("economic_context",{}) if context is None else context
+    result=validator(*(witness[k] for k in ("eligibility","candidate","entry_evidence","fresh_ticker","pair_metadata")),**kwargs)
+    gate=witness.get("wait_gate")
+    if gate is not None:
+        clock=lambda k:datetime.fromisoformat(gate[k].replace("Z","+00:00"))
+        matched,deadline,checked=(clock(k) for k in ("matched_at_utc","deadline_utc","checked_at_utc"))
+        if not matched<=checked<deadline or (checked-matched).total_seconds()>120:
+            result={**result,"decision":"REJECT","status":"WAIT_FRESH_REVIEW_EXPIRED",
+                    "reason_codes":["WAIT_FRESH_REVIEW_EXPIRED"]}
+    return result
+
+
+def controlled_entry_comparison(native,grouped,acked,*,baseline=None,checkpoint=lambda:None):
+    """Paired P4 decisions and individual source/horizon ablations, no trades.
+
+    Reproduction of the deployed decision is required before a comparison.
+    Only exact-candidate inputs and ACKed P4 receipts qualify. Price outcomes
+    and WAIT descendants are separate hypotheses, not fabricated fills.
+    """
+    import copy
+    from paper_evaluator.v3_full_entry_decision_candidate_v1 import validate_free_rule_based_entry
+    counts=collections.Counter(); changes=collections.defaultdict(collections.Counter)
+    plans={}; cases=[]
+    for cid,records in sorted(grouped.items()):
+        checkpoint()
+        p4=[(eid,r) for eid,r in records if r["phase"]=="P4_VALIDATION"]
+        for eid,row in p4:
+            witness=row["data"].get("market_phase_evidence",{}).get("comparison_input",{})
+            if eid not in acked or witness.get("status")!="CAPTURED":
+                counts["MISSING_OR_UNACKED_PIT_INPUT"]+=1;continue
+            if len(p4)!=1 or witness.get("kind")!="R7_P4_COMPARISON_INPUT_V1":
+                counts["AMBIGUOUS_P4"]+=1;continue
+            try:
+                if (witness["candidate"]["candidate_id"]!=cid or witness["candidate"]["pair"]!=row["pair"]
+                        or native.clock(witness["decision_at_utc"])>native.clock(row["known_at_utc"])):
+                    raise ValueError("comparison identity")
+                current=evaluate_p4_witness(validate_free_rule_based_entry,witness)
+                if current["decision"]!=row["data"]["p4_decision"] or current["status"]!=row["data"]["p4_status"]:
+                    raise ValueError("decision mismatch")
+                if current["decision"]=="BUY_SCOUT":
+                    for k,actual in (("stop_eur","validated_stop_eur"),("stage2_trigger_eur","validated_stage2_eur"),
+                                     ("total_round_trip_cost_pct","total_cost_pct"),("expected_remaining_move_pct","expected_remaining_move_pct")):
+                        if current[k]!=row["data"][actual]:
+                            raise ValueError("buy contract mismatch")
+                if current["decision"]=="WAIT":
+                    wait=[r for e,r in records if r["phase"]=="WAIT_WATCH" and r["event_key"]==row["event_key"] and e in acked]
+                    if (len(wait)!=1 or wait[0]["data"]["raw_watch_conditions"]!=current["watch_conditions"]
+                            or wait[0]["data"]["raw_wait_ttl_minutes"]!=current["ttl_minutes"]):
+                        raise ValueError("wait contract mismatch")
+                if current["decision"] not in ("BUY_SCOUT","WAIT","REJECT"):
+                    raise ValueError("unknown decision")
+            except (KeyError,ValueError,TypeError,OverflowError,AttributeError):
+                counts["DEPLOYED_DECISION_NOT_REPRODUCED"]+=1;continue
+            counts["REPRODUCED"]+=1
+            base=evaluate_p4_witness(baseline,witness,baseline=True) if baseline else None
+            if base is not None:
+                changes["PR921_TO_ADAPTIVE"][base["decision"]+"->"+current["decision"]]+=1
+            ctx=witness.get("economic_context",{})
+            variants={}
+            for key in ("global_market_crosscheck","economic_history"):
+                if key in ctx:
+                    variants[key]=({k:v for k,v in ctx.items() if k!=key},witness.get("source_assisted_entry"))
+            for key in ctx.get("research_context",{}).get("sources",{}):
+                modified=copy.deepcopy(ctx)
+                del modified["research_context"]["sources"][key]
+                variants[key]=(modified,witness.get("source_assisted_entry"))
+            source=witness.get("source_assisted_entry")
+            if source:
+                for key in sorted({h.get("name") for h in source.get("hints",[]) if h.get("name")}):
+                    modified=copy.deepcopy(source)
+                    modified["hints"]=[h for h in modified["hints"] if h.get("name")!=key]
+                    variants[key]=(ctx,modified)
+            source_variants={}
+            for name,(context,hints) in variants.items():
+                without=evaluate_p4_witness(validate_free_rule_based_entry,witness,context=context,
+                                            source=hints,use_original_source=False)
+                source_variants[name]=without
+                changes[name][without["decision"]+"->"+current["decision"]]+=1
+            for key in witness["entry_evidence"]["frames"]["15"].get("economic_horizons",{}):
+                modified=copy.deepcopy(witness)
+                del modified["entry_evidence"]["frames"]["15"]["economic_horizons"][key]
+                without=evaluate_p4_witness(validate_free_rule_based_entry,modified)
+                changes["HORIZON_"+key][without["decision"]+"->"+current["decision"]]+=1
+            case={"candidate_id":cid,"pair":row["pair"],"known_at_utc":row["known_at_utc"],
+                  "adaptive":current["decision"],"pr921":base["decision"] if base else None,
+                  "origin":witness["candidate"].get("entry_origin","SCANNER")}
+            cases.append(case)
+            if base is not None and base["decision"] in ("BUY_SCOUT","WAIT","REJECT"):
+                plans[cid]={"record":row,"witness":witness,"PR921":base,"ADAPTIVE":current,
+                    "source_variants":source_variants}
+    return {"scope":"IDENTICAL_CAPTURED_P4_INPUTS_NO_PRODUCTION_ACTION","counts":dict(counts),
+            "reference_blobs":PR921_ENTRY_BLOBS if baseline else None,
+            "decision_changes":{k:dict(v) for k,v in changes.items()},"cases":cases,
+            "economic_effect":"NOT_INFERRED_FROM_DECISION_CHANGES","profitability_proven":False},plans
+
+
+def controlled_case_path(native, api, plan, cid, records, bars, tape, horizon, *,
+                         arm, risk_distance=None, allow_stage2=True, allow_partial=True,
+                         checkpoint=lambda:None,omit_source=None):
+    """Same recorded market conditions; a pure isolated synthetic position.
+
+    Exact strategy times/context for actual sweeps, explicitly simulated
+    decisions for prospective non-invested comparison observations.
+    A missing strategy clock, ambiguous witness or quote gap censors the
+    outcome. No new exchange requests, journal operations or trading authority.
+    """
+    decision=plan[arm]
+    if decision["decision"]!="BUY_SCOUT":
+        return {"status":"NO_IMMEDIATE_SCOUT","decision":decision["decision"],"events":[],
+                "net_eur":0.,"fees_eur":0.,"capital_eur_minutes":0.}
+    row=plan["record"]; witness=plan["witness"]; pair=row["pair"]
+    fills=[r for _,r in records if r["phase"]=="PAPER_FILL" and r["result"]=="PAPER_FILLED"]
+    start=native.clock(fills[0]["known_at_utc"] if len(fills)==1 else row["known_at_utc"])
+    fresh=witness["fresh_ticker"]
+    try:
+        if not 0<=(start-native.clock(fresh["observed_at_utc"])).total_seconds()<=QUOTE_AGE_SECONDS:
+            return {"status":"ENTRY_EXECUTION_CLOCK_UNPROVEN"}
+        price=decision["execution_ask_eur"]
+        factor=(1-native.SLIPPAGE)*(1-native.FEE)
+        notional=native.SCOUT_EUR
+        if risk_distance is not None:
+            risk=1+native.FEE-decision["stop_eur"]/price*factor
+            cap=native.SCOUT_EUR*(1+native.FEE-(1-risk_distance)*factor)
+            if risk<=0:
+                return {"status":"INVALID_SCOUT_RISK"}
+            notional=min(notional,cap/risk)
+            meta=witness["pair_metadata"]
+            if notional<max(float(meta.get("costmin") or 0),float(meta.get("ordermin") or 0)*price):
+                return {"status":"NO_IMMEDIATE_SCOUT","decision":"SKIP_UNDER_OBSERVED_MINIMUM",
+                    "events":[],"net_eur":0.,"fees_eur":0.,"capital_eur_minutes":0.}
+        fill={**row,"phase":"PAPER_FILL","result":"PAPER_FILLED",
+              "known_at_utc":start.isoformat(),"data":{
+                "paper_entry_ask_eur":price,"paper_entry_qty":round(notional/price,10),
+                "paper_entry_fee_eur":round(notional*native.FEE,6),
+                "validated_stop_eur":decision["stop_eur"],"validated_stage2_eur":decision["stage2_trigger_eur"],
+                "stage2_ttl_minutes":decision["stage2_ttl_minutes"],
+                "total_cost_pct":decision["total_round_trip_cost_pct"],
+                "market_phase_evidence":decision.get("economic_evidence",{})}}
+        state=api["position"](fill,native)
+        state.update(trigger=decision["stage2_trigger_eur"],original_cost_pct=decision["total_round_trip_cost_pct"])
+        frames,gap=check_quotes(native,[q for q in tape if native.clock(q["at_utc"])>start],start,horizon,pair)
+        if not frames:
+            return {"status":gap or "MISSING_ORIGINAL_QUOTES"}
+        if gap not in (None,"QUOTE_COVERAGE_GAP_OVER_60_SECONDS","MATURE_DECISION_QUOTE_PATH_MISSING"):
+            return {"status":gap}
+        events=[{"at":start.isoformat(),"type":"SCOUT","cost_delta":state["cost"],"net":0.,
+                 "fee":fill["data"]["paper_entry_fee_eur"]}]
+        fees=events[0]["fee"];realized=capital=0.;last=start;partial_count=stage_count=0
+        # The time index preserves original witnesses. Nothing from a later
+        # archive capture is admitted at an earlier observed timestamp.
+        witnessed=sorted((captured,minute,bar) for minute,(captured,bar) in bars.items() if minute>=start-4320*MINUTE)
+        known={};cursor=0
+        adaptive=arm!="PR921"
+        strategy_model="EXACT_OPEN_SWEEP_CLOCKS_AND_MARKET_ONLY_SENSITIVITY"
+        for at,q in frames:
+            checkpoint()
+            while cursor<len(witnessed) and witnessed[cursor][0]<=at:
+                captured,minute,bar=witnessed[cursor]
+                known[minute]=(captured,bar);cursor+=1
+            trace=q.get("comparison_input",{})
+            captured=trace.get("status")=="CAPTURED"
+            market_only=captured and trace.get("kind")=="R7_MARKET_ONLY_COMPARISON_INPUT_V1"
+            direct=captured and trace.get("kind")=="R7_POSITION_COMPARISON_INPUT_V1"
+            received=trace.get("quote_received_at_utc",q["at_utc"]) if direct else q["at_utc"]
+            quote=native._quote(q,received,received,pair,QUOTE_AGE_SECONDS)
+            state["pending_trade_ack"]=["OBSERVED_ACK_PENDING"] if trace.get("pending_trade_acks",0) else []
+            receipt=native._trade_receipt(state,quote,at.isoformat())
+            evidence={}
+            effective_at=at
+            if receipt is None:
+                if not (direct or market_only):
+                    return {"status":"ORIGINAL_STRATEGIC_INPUT_MISSING"}
+                policy=trace.get("exit_policy")
+                if policy is not None:
+                    policy=dict(policy,candidate_id=cid)
+                mode=trace.get("strategy_mode") if direct else ("ANALYZED" if policy else "NO_POLICY")
+                if market_only and policy:
+                    required=max(policy["atr_period"],policy["momentum_period"])+1
+                    first=start.replace(second=0,microsecond=0)
+                    if first<start: first+=MINUTE
+                    mode="WARMUP" if at<first+required*MINUTE else "ANALYZED"
+                if direct and mode in ("ANALYZED","WARMUP","PARTIAL_ONLY"):
+                    effective_at=native.clock(trace["strategy_at_utc"])
+                    if not at<=effective_at or not 0<=(effective_at-quote["observed_at"]).total_seconds()<=QUOTE_AGE_SECONDS:
+                        return {"status":"ORIGINAL_STRATEGY_CLOCK_INVALID"}
+                if mode=="WARMUP" and adaptive and policy:
+                    receipt=native.strategic_net_cost_floor(state,quote,effective_at.isoformat(),policy)
+                elif mode=="PARTIAL_ONLY":
+                    receipt=native._trade_receipt(state,quote,effective_at.isoformat(),partial_policy=trace.get("partial_policy"))
+                elif mode=="ANALYZED" and policy:
+                    # Capture clocks can advance between hard-stop and
+                    # strategy passes; admit only by the recorded path clock.
+                    until=native.clock(trace["path"]["captured_at_utc"]) if direct else effective_at
+                    if until>effective_at:
+                        return {"status":"STRATEGY_PATH_FUTURE"}
+                    while cursor<len(witnessed) and witnessed[cursor][0]<=until:
+                        cap,minute,bar=witnessed[cursor]
+                        known[minute]=(cap,bar);cursor+=1
+                    if direct:
+                        bounds=trace["path"]
+                        selected=[] if bounds["count"]==0 else [
+                            known[m][1] for m in sorted(known) if
+                            native.clock(bounds["first"])<=m<=native.clock(bounds["last"])
+                            and known[m][0]<=until]
+                        if len(selected)!=bounds["count"]:
+                            return {"status":"ORIGINAL_STRATEGIC_PATH_NOT_RECREATED"}
+                    else:
+                        latest=max((m for m,(cap,_) in known.items() if cap<=until),default=None)
+                        selected=[]
+                        if latest is not None:
+                            for offset in range(4321):
+                                item=known.get(latest-offset*MINUTE)
+                                if item is None or item[0]>until or latest-offset*MINUTE<start:break
+                                selected.append(item[1])
+                            selected.reverse()
+                    assembled={"kind":"KRAKEN_CLOSED_1M_PATH_CAPTURE_V1","source":"KRAKEN_SPOT_EUR_PUBLIC",
+                        "pair":pair,"no_future_backfill":True,"historical_late_backfill_excluded":True,
+                        "source_snapshots_with_conflicts":False,"max_original_snapshot_lag_minutes":15,
+                        "captured_at_utc":until.isoformat(),"closed_bars":selected}
+                    context=trace.get("economic_context",{})
+                    if omit_source is not None:
+                        import copy
+                        context=copy.deepcopy(context)
+                        context.pop(omit_source,None)
+                        context.get("research_context",{}).get("sources",{}).pop(omit_source,None)
+                        if context.get("source_assisted_entry"):
+                            context["source_assisted_entry"]["hints"]=[h for h in context["source_assisted_entry"].get("hints",[]) if h.get("name")!=omit_source]
+                    result=native.strategic_protection(state,quote,effective_at.isoformat(),policy,assembled,
+                        **({"economic_context":context} if adaptive else {}))
+                    if result["status"] not in ("HOLD","TIGHTEN","PARTIAL","EXIT"):
+                        return {"status":"STRATEGIC_EVIDENCE_"+result["status"]}
+                    receipt=result.get("receipt");evidence=result.get("evidence",{})
+                elif mode not in ("NO_POLICY","WARMUP"):
+                    return {"status":"STRATEGY_NOT_EVALUATED_OR_DEFERRED"}
+                if receipt and receipt["phase"]=="PAPER_PARTIAL_EXIT" and not allow_partial:
+                    receipt=None
+                # Stage2 is always after protection, never rearmed. On market-
+                # only tapes this is explicitly a simulated observation.
+                stage=trace.get("stage2_policy")
+                if market_only and trace.get("stage2_policy_template"):
+                    template=trace["stage2_policy_template"]
+                    stage={"candidate_id":cid,"trigger_basis":"FRESH_BID",
+                        "max_effective_price_eur":state["trigger"]*(1+template["max_price_over_trigger_pct"]/100),
+                        "max_position_loss_eur":template["max_position_loss_eur"]}
+                stage_gate=(trace.get("stage2_global_gate") is True if direct else not state["pending_trade_ack"])
+                economic_clear=not adaptive or not (evidence.get("combined_score",0)<0 and evidence.get("regime")!="RISING")
+                if (receipt is None and allow_stage2 and stage and stage_gate and economic_clear
+                        and native._stage2_state(state,effective_at)=="PENDING" and quote["bid"]>=state["trigger"]):
+                    stage_clock=trace.get("stage2_at_utc",trace.get("stage2_considered_at_utc")) if direct else at.isoformat()
+                    if stage_clock is None:
+                        return {"status":"STAGE2_DECISION_CLOCK_MISSING"}
+                    stage_at=native.clock(stage_clock)
+                    if not effective_at<=stage_at or not 0<=(stage_at-quote["observed_at"]).total_seconds()<=QUOTE_AGE_SECONDS:
+                        return {"status":"STAGE2_DECISION_CLOCK_INVALID"}
+                    effective_at=stage_at
+                    if risk_distance is not None and adaptive:
+                        # Keep both research tranches below the existing
+                        # authorization and reuse the exact Stage2 risk guard.
+                        data=native.stage2_economics(state,quote,effective_at,stage,
+                            notional_eur=min(native.STAGE2_EUR,notional))
+                        receipt={"phase":"PAPER_STAGE2","data":data} if data else None
+                    else:
+                        receipt=native._trade_receipt(state,quote,effective_at.isoformat(),stage2_policy=stage)
+            capital+=state["cost"]*max(0.,(effective_at-last).total_seconds())/60
+            last=effective_at
+            if receipt is not None:
+                data=receipt["data"];phase=receipt["phase"];fee=net=cost_delta=0.
+                state["last_transition_at"]=effective_at
+                if data.get("exit_policy_sha256"):
+                    state["protection_policy_sha256"]=data["exit_policy_sha256"]
+                if phase=="PAPER_STOP_UPDATE":
+                    state.update(stop=data["validated_stop_eur"],protection_sequence=data["protection_sequence"])
+                elif phase=="PAPER_STAGE2":
+                    cost_delta=data["position_cost_eur"]-state["cost"];fee=data["paper_stage2_fee_eur"]
+                    state.update(qty=data["position_remaining_qty"],cost=data["position_cost_eur"],stage2=receipt)
+                    stage_count+=1
+                elif phase=="PAPER_PARTIAL_EXIT":
+                    cost_delta=-data["position_released_cost_eur"];net=data["position_net_pnl_eur"];fee=data["paper_exit_fee_eur"]
+                    state.update(qty=data["position_remaining_qty"],cost=data["position_remaining_cost_eur"],partial=receipt)
+                    partial_count+=1
+                elif phase=="PAPER_EXIT":
+                    cost_delta=-state["cost"];net=data["position_net_pnl_eur"];fee=data["paper_exit_fee_eur"]
+                    state.update(qty=0,cost=0)
+                else:
+                    return {"status":"UNKNOWN_REPLAY_TRANSITION"}
+                realized+=net;fees+=fee
+                if phase!="PAPER_STOP_UPDATE":
+                    events.append({"at":effective_at.isoformat(),"type":phase,"cost_delta":cost_delta,"net":net,"fee":fee,
+                        "sweep_key":trace.get("sweep_key",effective_at.isoformat()),
+                        "stage2_score":evidence.get("combined_score",0.)})
+                if phase=="PAPER_EXIT":
+                    return {"status":"COMPLETE_TERMINAL","events":events,"net_eur":realized,"fees_eur":fees,
+                        "capital_eur_minutes":capital,"stage2_count":stage_count,"partial_count":partial_count,
+                        "decision":decision["decision"],"scope":strategy_model}
+            marked=realized+state["qty"]*quote["bid"]*factor-state["cost"]
+            if effective_at>=start+horizon:
+                return {"status":"COMPLETE_HORIZON_MARK","events":events,"net_eur":marked,"fees_eur":fees,
+                    "capital_eur_minutes":capital,"stage2_count":stage_count,"partial_count":partial_count,
+                    "unrealized_net_eur":marked-realized,"decision":decision["decision"],"scope":strategy_model}
+        return {"status":gap or "HORIZON_NOT_MATURE"}
+    except (ValueError,TypeError,KeyError,AttributeError,OverflowError,ZeroDivisionError):
+        return {"status":"ORIGINAL_INPUT_NOT_REPLAYABLE"}
+
+
+def controlled_portfolio_schedule(paths,budget,*,no_stage2_paths=None):
+    """Cash-constrained same-sweep schedule on the completed paired cohort.
+
+    Decline an unfunded scout; if Stage2 cannot be funded, switch that case
+    to its independently replayed NO_STAGE2 path. No same-sweep sale credit.
+    If the alternative path lacks evidence, withhold portfolio economics.
+    """
+    no_stage2_paths=no_stage2_paths or {}
+    selected=dict(paths)
+    skipped=set();switched=set();issues=[]
+    def group_clock(event):
+        return datetime.fromisoformat(event.get("sweep_key",event["at"]).replace("Z","+00:00"))
+    events=[(group_clock(e),cid,e) for cid,p in paths.items() for e in p["events"]]
+    cost=realized=peak=drawdown=maximum=fees=0.
+    key=lambda t:(t[0],t[2]["at"],t[1],t[2]["type"])
+    events.sort(key=key)
+    while events:
+        at=events[0][0];j=0
+        while j<len(events) and events[j][0]==at:j+=1
+        batch,events=events[:j],events[j:]
+        available=max(0.,budget+realized-cost)
+        ordered=sorted(batch,key=lambda t:(0 if t[2]["type"]=="PAPER_STAGE2" else 1 if t[2]["type"]=="SCOUT" else 2,
+            -t[2].get("stage2_score",0.),t[2]["at"],t[1]))
+        for _,cid,e in ordered:
+            if cid in skipped:continue
+            add=max(0.,e["cost_delta"])
+            if add>available+1e-8:
+                if e["type"]=="SCOUT":
+                    skipped.add(cid);selected.pop(cid,None)
+                    events=[t for t in events if t[1]!=cid]
+                    continue
+                replacement=no_stage2_paths.get(cid)
+                if (e["type"]!="PAPER_STAGE2" or cid in switched or not replacement
+                        or replacement["status"] not in ("COMPLETE_TERMINAL","COMPLETE_HORIZON_MARK")):
+                    issues.append({"candidate_id":cid,"at_utc":at.isoformat(),"status":"UNFUNDED_ALTERNATIVE_PATH_UNPROVEN"})
+                    continue
+                switched.add(cid);selected[cid]=replacement
+                events=[t for t in events if t[1]!=cid]
+                # Prior transitions were identical before the omitted Stage2.
+                # Preserve realized cash already booked. Requeue only its
+                # independently calculated later transitions.
+                events.extend((group_clock(x),cid,x) for x in replacement["events"] if x["at"]>e["at"])
+                events.sort(key=key)
+                continue
+            available-=add
+            cost+=e["cost_delta"];realized+=e["net"];fees+=e["fee"]
+            maximum=max(maximum,cost);peak=max(peak,realized);drawdown=max(drawdown,peak-realized)
+    return {"scope":"MATCHED_OBSERVATION_COHORT_NOT_COMPLETE_MARKET_OPPORTUNITY_SET",
+            "status":"CAPITAL_CONFLICT_NO_ECONOMIC_PORTFOLIO_CLAIM" if issues else "CAPITAL_SCHEDULE_FEASIBLE",
+            "budget_eur":budget,"capital_conflicts":issues,"scouts_skipped_for_cash":len(skipped),
+            "stage2_declined_for_cash":len(switched),"peak_committed_cost_eur":maximum if not issues else None,
+            "realized_only_drawdown_eur":drawdown if not issues else None,"realized_net_eur":realized if not issues else None,
+            "net_including_horizon_marks_eur":math.fsum(p["net_eur"] for p in selected.values()) if not issues else None,
+            "fees_eur":fees if not issues else None,"remaining_cost_eur":cost if not issues else None}
+
+
+def controlled_lifecycle_comparison(native,baseline,api,plans,grouped,bars,tapes,conflicts,horizon,*,checkpoint=lambda:None):
+    """Compare exact prior/current logic plus prespecified one-change arms.
+
+    Each candidate is admitted to a paired economic cohort only when ALL
+    variants have complete original observation paths (or terminal exits).
+    WAIT paths are labeled immediate-scout comparisons, not full counterfactual
+    WAIT descendant enrollment. Unobserved alternative candidates are censored.
+    """
+    labels=("PR921","ADAPTIVE","ADAPTIVE_RISK_2PCT","ADAPTIVE_RISK_4PCT","ADAPTIVE_NO_STAGE2","ADAPTIVE_NO_PARTIAL")
+    counts=collections.Counter();cases=[];matched={key:{} for key in labels};no_stage={key:{} for key in labels};budgets=set()
+    source_effects=collections.defaultdict(list)
+    for cid,plan in plans.items():
+        checkpoint()
+        row=plan["record"]
+        if not any(plan[a]["decision"]=="BUY_SCOUT" for a in ("PR921","ADAPTIVE")):
+            counts["NO_IMMEDIATE_SCOUT_EITHER_ARM"]+=1;continue
+        start=native.clock(row["known_at_utc"])
+        actual_fills=[r for _,r in grouped[cid] if r["phase"]=="PAPER_FILL"]
+        if len(actual_fills)==1: start=native.clock(actual_fills[0]["known_at_utc"])
+        if any(start<=m<=start+horizon+MINUTE for m in conflicts.get(row["pair"],())):
+            counts["CONFLICTING_ORIGINAL_CANDLES"]+=1;continue
+        if plan["witness"]["candidate"].get("entry_origin")=="WAIT_RECHECK":
+            parent=plans.get(plan["witness"]["candidate"].get("reentry_parent_candidate_id"))
+            if not parent or not all(parent[a]["decision"]=="WAIT" for a in ("PR921","ADAPTIVE")) or parent["PR921"].get("watch_conditions")!=parent["ADAPTIVE"].get("watch_conditions"):
+                counts["COUNTERFACTUAL_WAIT_LINEAGE_UNPROVEN"]+=1;continue
+        budget=plan["witness"].get("economic_context",{}).get("economic_history",{}).get("budget_eur")
+        if type(budget) not in (int,float) or not math.isfinite(budget) or budget<=0:
+            counts["NO_VERIFIED_COMMON_BUDGET"]+=1;continue
+        outcomes={}
+        for name in labels:
+            arm="PR921" if name=="PR921" else "ADAPTIVE"
+            model=baseline if arm=="PR921" else native
+            outcomes[name]=controlled_case_path(model,api,plan,cid,grouped[cid],bars.get(row["pair"],{}),
+                tapes.get(cid,[]),horizon,arm=arm,
+                risk_distance=.02 if name.endswith("2PCT") else .04 if name.endswith("4PCT") else None,
+                allow_stage2=name!="ADAPTIVE_NO_STAGE2",allow_partial=name!="ADAPTIVE_NO_PARTIAL",checkpoint=checkpoint)
+        case={"candidate_id":cid,"pair":row["pair"],"arms":outcomes}
+        cases.append(case)
+        if all(v["status"] in ("COMPLETE_TERMINAL","COMPLETE_HORIZON_MARK","NO_IMMEDIATE_SCOUT") for v in outcomes.values()):
+            counts["COMPLETE_ALL_ARMS"]+=1;budgets.add(budget)
+            for name in labels:
+                matched[name][cid]=outcomes[name]
+                if outcomes[name].get("stage2_count"):
+                    if name=="ADAPTIVE":
+                        no_stage[name][cid]=outcomes["ADAPTIVE_NO_STAGE2"]
+                    else:
+                        arm="PR921" if name=="PR921" else "ADAPTIVE"
+                        no_stage[name][cid]=controlled_case_path(baseline if arm=="PR921" else native,api,plan,cid,
+                            grouped[cid],bars.get(row["pair"],{}),tapes.get(cid,[]),horizon,arm=arm,
+                            risk_distance=.02 if name.endswith("2PCT") else .04 if name.endswith("4PCT") else None,
+                            allow_stage2=False,allow_partial=name!="ADAPTIVE_NO_PARTIAL",checkpoint=checkpoint)
+            variants=dict(plan.get("source_variants",{}))
+            for tick in tapes.get(cid,[]):
+                ctx=tick.get("comparison_input",{}).get("economic_context",{})
+                present=set(ctx)&{"global_market_crosscheck","economic_history"}
+                present.update(ctx.get("research_context",{}).get("sources",{}))
+                present.update(h.get("name") for h in ctx.get("source_assisted_entry",{}).get("hints",[]) if h.get("name"))
+                for name in present:variants.setdefault(name,plan["ADAPTIVE"])
+            for name,alternative in variants.items():
+                ablated=controlled_case_path(native,api,{**plan,"ADAPTIVE":alternative},cid,
+                    grouped[cid],bars.get(row["pair"],{}),tapes.get(cid,[]),horizon,arm="ADAPTIVE",
+                    omit_source=name,checkpoint=checkpoint)
+                if ablated["status"] in ("COMPLETE_TERMINAL","COMPLETE_HORIZON_MARK","NO_IMMEDIATE_SCOUT"):
+                    source_effects[name].append(outcomes["ADAPTIVE"]["net_eur"]-ablated["net_eur"])
+                else:
+                    counts["SOURCE_"+name+":"+ablated["status"]]+=1
+        else:
+            for name,v in outcomes.items():
+                if v["status"] not in ("COMPLETE_TERMINAL","COMPLETE_HORIZON_MARK","NO_IMMEDIATE_SCOUT"):
+                    counts[name+":"+v["status"]]+=1
+    result={"scope":"CONTROLLED_SAME_OBSERVATION_IMMEDIATE_SCOUT_AND_LIFECYCLE_RESEARCH",
+        "horizon_minutes":horizon.total_seconds()/60,"counts":dict(counts),"cases":cases,
+        "arms":{},"profitability_proven":False,"wait_scope":"NO_FABRICATED_COUNTERFACTUAL_WAIT_ENROLLMENT",
+        "ack_scope":"OBSERVED_ORIGINAL_ACK_GATES_NO_SIMULATED_CLOUD_WRITES",
+        "source_economic_effects":{name:{"matched_cases":len(values),"paired_net_delta_eur":math.fsum(values)}
+                                   for name,values in source_effects.items()}}
+    for name in labels:
+        subset=matched[name]
+        result["arms"][name]={"matched_candidates":len(subset),
+            "net_eur":math.fsum(p["net_eur"] for p in subset.values()) if subset else None,
+            "fees_eur":math.fsum(p["fees_eur"] for p in subset.values()) if subset else None,
+            "capital_eur_minutes":math.fsum(p["capital_eur_minutes"] for p in subset.values()) if subset else None,
+            "stage2_count":sum(p.get("stage2_count",0) for p in subset.values()),
+            "partial_count":sum(p.get("partial_count",0) for p in subset.values()),
+            "portfolio":controlled_portfolio_schedule(subset,next(iter(budgets)),no_stage2_paths=no_stage[name]) if subset and len(budgets)==1 else {"status":"NO_COMMON_COMPLETE_CAPITAL_COHORT"}}
+    return result
+
+
 def load_pinned_baseline_position_module(path, expected_blob):
     """Use actual PR921 source, not a behaviour flag in the candidate module."""
     from importlib.util import spec_from_file_location, module_from_spec
@@ -706,6 +1301,9 @@ def main():
                         help="Existing verified full R7-Originalbestand directory; read-only.")
     parser.add_argument("--adaptive-candidate-blob",help="Exact candidate module Git blob for an offline PR921/adaptive comparison.")
     parser.add_argument("--baseline-position-module",type=Path,help="Separate exact protected PR921 position source, required with --adaptive-candidate-blob.")
+    parser.add_argument("--baseline-entry-module",type=Path)
+    parser.add_argument("--baseline-rule-module",type=Path)
+    parser.add_argument("--controlled-all-horizons",action="store_true")
     parser.add_argument("--horizon-minutes",type=int,choices=(30,60,120,360,1440,4320),default=120)
     parser.add_argument("--output",type=Path)
     args = parser.parse_args()
@@ -765,6 +1363,17 @@ def main():
               "input_quote_tape_sha256":quote_hash,
               "original_archive_coverage":original_report,
               "adaptive_exit_comparison":adaptive_report(matched) if args.adaptive_candidate_blob else None}
+    result["historical_capital_sensitivity"]=historical_capital_sensitivity(native,grouped,acked,tapes)
+    if bool(args.baseline_entry_module)!=bool(args.baseline_rule_module):
+        parser.error("Both exact PR921 entry reference files are required")
+    base_entry=load_pinned_entry_comparison(args.baseline_rule_module,args.baseline_entry_module) if args.baseline_entry_module else None
+    result["controlled_entry_comparison"],plans=controlled_entry_comparison(native,grouped,acked,baseline=base_entry)
+    if base_entry:
+        if baseline is None:
+            parser.error("Controlled full comparison also requires exact PR921 position reference")
+        horizons=(30,60,120,360,1440,4320) if args.controlled_all_horizons else (args.horizon_minutes,)
+        result["controlled_lifecycle_comparisons"]={str(h):controlled_lifecycle_comparison(
+            native,baseline,api,plans,grouped,bars,tapes,conflicts,timedelta(minutes=h)) for h in horizons}
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     output = args.output or Path(os.environ["USERPROFILE"])/"Downloads"/f"R7-Wirtschaftsreplay-{stamp}.json"
     with output.open("x",encoding="utf-8") as handle:

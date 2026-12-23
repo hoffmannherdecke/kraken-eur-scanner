@@ -174,6 +174,54 @@ def position_horizon_context(horizons, context, pair, now, fill_at, entry, mid, 
     return current,origins,anchors
 
 
+def economic_context_witness(context, pair):
+    """Only fields actually consumed by the strategy; no source fetch or secret.
+
+    Keep original PIT clocks, numeric values and source identities. A source
+    absent from the decision stays absent. Large unrelated sector membership
+    lists are projected to the exact candidate-pair membership predicate.
+    """
+    def fields(row, names):
+        return {k:row[k] for k in names.split() if k in row} if isinstance(row,dict) else {}
+    output={}
+    if "global_market_crosscheck" in context:
+        row=context["global_market_crosscheck"]
+        output["global_market_crosscheck"]={
+            **fields(row,"pair source_verified source_owner source_id observed_at_utc known_at_utc"),
+            "candidate_relative_strength":fields(row.get("candidate_relative_strength"),"rolling_24h_pct vs_btc_pct_points vs_eth_pct_points"),
+            "market_breadth":fields(row.get("market_breadth"),"positive_pct fresh_pairs universe_pairs")}
+    if "economic_history" in context:
+        output["economic_history"]=fields(context["economic_history"],
+            "pair day_returns_pct open_cost_eur budget_eur portfolio_stop_risk_pct spendable_cash_eur portfolio_open_cost_eur trade_ack_complete")
+    if "research_context" in context:
+        sources=context["research_context"].get("sources",{})
+        output["research_context"]={"sources":{name:{
+            **fields(sources[name],"state source_owner source_id observed_at_utc known_at_utc"),
+            "values":fields(sources[name].get("values"),names)}
+            for name,names in (
+                ("market_phase_radar","confidence regime"),
+                ("derivatives_h2","funding_venue basis_venue funding_rate_pct basis_pct open_interest_delta_pct"),
+                ("onchain_h8","netflow_direction")) if name in sources}}
+    if "source_assisted_entry" in context:
+        row=context["source_assisted_entry"]
+        hints=[]
+        for hint in row.get("hints",[]):
+            item=fields(hint,"name scope observed_at_utc known_at_utc event_at_utc source_owner source_id hint_id")
+            if "pairs" in hint:
+                item["pairs"]=[pair] if pair in hint["pairs"] else []
+            hints.append(item)
+        output["source_assisted_entry"]={
+            **fields(row,"pair reaction_at_utc short_returns_pct market_up_windows market_down_windows"),
+            "hints":hints}
+    if "native_closed_15m_horizons" in context:
+        row=context["native_closed_15m_horizons"]
+        output["native_closed_15m_horizons"]={
+            **fields(row,"pair observed_at_utc known_at_utc last_closed_at_utc"),
+            "horizons":{k:fields(v,"return_pct efficiency range_pct support_eur resistance_eur")
+                        for k,v in row.get("horizons",{}).items() if k in ("15","30","60","240","1440","4320")}}
+    return output
+
+
 def economic_market_context(context, pair, now):
     """Fresh, scoped Kraken benchmark and breadth, with coverage-aware weight.
 

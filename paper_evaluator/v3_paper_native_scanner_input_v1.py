@@ -118,6 +118,7 @@ def local_market_context(*, path, candidate, clock, cache, universe_size):
                 return {}
             returns = {}
             quotes = {}
+            comparison_quotes = {}
             for pair, row in snapshot["pairs"].items():
                 if not isinstance(row, dict) or row.get("symbol") != pair or not pair.endswith("/EUR"):
                     continue
@@ -127,6 +128,12 @@ def local_market_context(*, path, candidate, clock, cache, universe_size):
                     if (type(value) in (float,int) and math.isfinite(value)
                             and 0 <= (observed-received).total_seconds() <= 180):
                         returns[pair] = value
+                    bid,ask=row.get("bid_eur"),row.get("ask_eur")
+                    if (type(bid) in (float,int) and type(ask) in (float,int)
+                            and math.isfinite(bid) and math.isfinite(ask) and 0<bid<=ask
+                            and 0<=(observed-received).total_seconds()<=15):
+                        comparison_quotes[pair]={"pair":pair,"bid":bid,"ask":ask,
+                            "observed_at_utc":received.isoformat()}
                     price = row.get("last_eur")
                     # No stale last price may fabricate a recent movement.
                     if (type(price) in (float, int) and math.isfinite(price) and price > 0
@@ -146,6 +153,7 @@ def local_market_context(*, path, candidate, clock, cache, universe_size):
                     or pair_count > universe_size):
                 return {}
             cache.update(generation=generation, observed=observed, returns=returns, quotes=quotes,
+                         comparison_quotes=comparison_quotes,
                          known=clock(), pair_count=pair_count,
                          positive_pct=round(100*sum(v>0 for v in returns.values())/count,4) if count else None,
                          dispersion=statistics.pstdev(returns.values()) if count else None)
@@ -483,6 +491,15 @@ def economic_pair_context(*,source,pair,clock,read_json,cache,universe_size):
     observed_horizons=native_closed_15m_horizons(pair,clock())
     if observed_horizons is not None:
         context["native_closed_15m_horizons"]=observed_horizons
+    # For one bounded, non-trading comparison cohort only. The original WS
+    # Bid/Ask is independently clocked; never reconstruct from last+spread.
+    quote=cache.get("comparison_quotes",{}).get(pair)
+    if quote:
+        try:
+            if 0<=(clock()-utc(quote["observed_at_utc"])).total_seconds()<=15:
+                context["comparison_market_quote"]=quote
+        except (ValueError,TypeError,KeyError):
+            pass
     return context
 
 

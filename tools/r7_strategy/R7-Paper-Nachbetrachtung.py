@@ -1242,6 +1242,10 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
         if latest_only:
             horizon_results = {str(h): primary if h == horizon_minutes else compare(h) for h in HORIZONS}
             result["horizon_results"] = horizon_results
+            result["historical_capital_sensitivity"]=replay["historical_capital_sensitivity"](
+                native,grouped,acked,tapes,checkpoint=_background_checkpoint)
+            result["controlled_entry_comparison"],_=replay["controlled_entry_comparison"](
+                native,grouped,acked,checkpoint=_background_checkpoint)
             result["runtime_identity_at_report"] = manifest["runtime"]
             result["journal_phase_counts"] = {}
             result["original_case_events"] = {}

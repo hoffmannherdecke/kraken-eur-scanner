@@ -797,6 +797,65 @@ class LedgerLifecycle(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"Late or inconsistent"):
             load()
 
+    def test_existing_quote_capture_preserves_actual_protection_clock_and_policy(self):
+        self.fill(A);self.ack_all()
+        self.when=journal.clock(A[3])+timedelta(seconds=30)
+        quotes=[]
+        self.quotes["ALGOEUR"]={"bid":A[4],"ask":A[4]*1.001}
+        result=self.sweep(initial_budget_eur=800,exit_policies={A[0]:self.exit_policy(A)},
+                          quote_observer=quotes.append)
+        self.assertTrue(result["position_checks_complete"])
+        self.assertEqual(result["new_receipts"],0)
+        trace=quotes[0]["comparison_input"]
+        self.assertEqual(trace["status"],"CAPTURED")
+        self.assertEqual(trace["hard_stop_at_utc"],quotes[0]["at_utc"])
+        self.assertEqual(trace["strategy_mode"],"WARMUP")
+        self.assertEqual(trace["exit_policy"],self.exit_policy(A))
+        self.assertLess(len(json.dumps(quotes[0]).encode()),4096)
+
+    def test_controlled_stage2_and_portfolio_paths_are_offline_and_budgeted(self):
+        import runpy
+        root=Path(__file__).resolve().parents[1]/"tools/r7_strategy"
+        replay=runpy.run_path(str(root/"R7-Paper-Wirtschaftsreplay.py"))
+        api=runpy.run_path(str(root/"R7-Originaldaten-Vergleich-v2.py"))
+        start=journal.clock(A[3]); cid=A[0]; pair=A[1]
+        decision={"decision":"BUY_SCOUT","execution_ask_eur":100.,"stop_eur":97.0,
+                  "stage2_trigger_eur":100.3,"stage2_ttl_minutes":30,"total_round_trip_cost_pct":1.6}
+        row={"series_id":SERIES,"revision":REV,"candidate_id":cid,"pair":pair,
+             "event_time_utc":A[2],"event_key":"FRESHRECHECK","known_at_utc":start.isoformat()}
+        plan={"record":row,"witness":{"fresh_ticker":{"observed_at_utc":start.isoformat()},
+                                     "pair_metadata":{"costmin":.45,"ordermin":.001}},
+              "ADAPTIVE":decision}
+        comparison={"kind":"R7_MARKET_ONLY_COMPARISON_INPUT_V1","status":"CAPTURED",
+                    "economic_context":{},"exit_policy":None,
+                    "stage2_policy_template":{"max_price_over_trigger_pct":2.,"max_position_loss_eur":10.},
+                    "pending_trade_acks":0}
+        tape=[{"at_utc":(start+timedelta(seconds=t)).isoformat(),
+               "observed_at_utc":(start+timedelta(seconds=t)).isoformat(),
+               "pair":pair,"bid":bid,"ask":bid+.1,"comparison_input":comparison}
+              for t,bid in ((30,100.4),(60,96.9))]
+        path=lambda **kw:replay["controlled_case_path"](pos,api,plan,cid,[],{},tape,timedelta(minutes=2),arm="ADAPTIVE",**kw)
+        with_stage=path()
+        no_stage=path(allow_stage2=False)
+        self.assertEqual(with_stage["status"],"COMPLETE_TERMINAL",with_stage)
+        self.assertEqual(with_stage["stage2_count"],1)
+        self.assertEqual(no_stage["stage2_count"],0)
+        self.assertEqual(no_stage["status"],"COMPLETE_TERMINAL")
+        self.assertLess(with_stage["net_eur"],no_stage["net_eur"])
+        reduced=path(risk_distance=.02)
+        self.assertEqual(reduced["status"],"COMPLETE_TERMINAL",reduced)
+        self.assertLess(reduced["events"][0]["cost_delta"],with_stage["events"][0]["cost_delta"])
+        # A portfolio that can pay only the scout must use the fully re-run
+        # no-Stage2 branch, not the original Stage2 path with a scaled PnL.
+        report=replay["controlled_portfolio_schedule"]({cid:with_stage},60.,no_stage2_paths={cid:no_stage})
+        self.assertEqual(report["status"],"CAPITAL_SCHEDULE_FEASIBLE")
+        self.assertEqual(report["stage2_declined_for_cash"],1)
+        self.assertAlmostEqual(report["realized_net_eur"],no_stage["net_eur"])
+        self.assertEqual(list(self.j.iterdir()),[])
+        # Lost native context is not silently treated as a hold.
+        tape[0].pop("comparison_input")
+        self.assertEqual(path()["status"],"ORIGINAL_STRATEGIC_INPUT_MISSING")
+
     def test_unknown_quote_failure_isolated_from_other_hard_stop(self):
         class UnknownFixture(Exception):
             pass
