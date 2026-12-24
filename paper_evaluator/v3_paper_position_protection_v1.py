@@ -102,6 +102,22 @@ def _same(a, b) -> bool:
     return math.isclose(a, b, rel_tol=1e-8, abs_tol=1e-9)
 
 
+def _witnessed_structural_stop(data, new_stop):
+    """Recognize the existing strategic support cap, not an arbitrary below-cost stop."""
+    evidence = data.get("market_phase_evidence")
+    if not isinstance(evidence, dict) or evidence.get("broader_trend_intact") is not True:
+        return False
+    thesis = evidence.get("qualitative_thesis")
+    if not isinstance(thesis, dict) or not isinstance(thesis.get("direct_direction"), str) or thesis["direct_direction"] == "NEGATIVE":
+        return False
+    try:
+        # The producer rounds its strictly positive score to six decimals.
+        _number(evidence["combined_score"], zero=True)
+        return _number(evidence["relevant_support_eur"]) == new_stop
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
 def event_id(row: dict) -> str:
     return hashlib.sha256("|".join(str(row[k]) for k in (
         "series_id", "candidate_id", "phase", "event_key")).encode()).hexdigest()
@@ -960,7 +976,8 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path, *, checkpo
                         or not stop<new_stop<_number(d["bid_eur"])
                         or not _same(_number(d["position_remaining_qty"]),bqty)
                         or not _same(_number(d["position_cost_eur"]),bcost)
-                        or new_stop*bqty*(1-SLIPPAGE)*(1-FEE)<bcost-1e-8):
+                        or (new_stop*bqty*(1-SLIPPAGE)*(1-FEE)<bcost-1e-8
+                            and not _witnessed_structural_stop(d, new_stop))):
                     raise ValueError("unreconciled persistent protection chain")
                 stop, previous_time = new_stop,t
                 trade_ids.append(event_id(u))

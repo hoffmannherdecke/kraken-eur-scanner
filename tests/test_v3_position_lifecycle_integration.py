@@ -956,6 +956,53 @@ class LedgerLifecycle(unittest.TestCase):
         self.quotes["ALGOEUR"]={"bid":96.,"ask":96.1}
         self.assertEqual(self.sweep(initial_budget_eur=800.)["open_positions_after"],0)
 
+    def test_existing_structural_stop_below_cost_reconstructs_and_protects(self):
+        from unittest.mock import patch
+        self.fill(A); self.ack_all()
+        before=pos.position_inventory(self.j,SERIES,self.ack)
+        original=before["positions"][A[0]]
+        support=A[4]*.998
+        self.assertGreater(support,original["stop"])
+        self.assertLess(support*original["qty"]*(1-pos.SLIPPAGE)*(1-pos.FEE),original["cost"])
+        self.witnessed_fixture(A,[A[4]*k for k in (1.12,1.13,1.14,1.15)])
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.151,"ask":A[4]*1.152}
+        from paper_evaluator import rule_based_paper_decision_v1 as rules
+        horizon={"support_eur":support,"resistance_eur":A[4]*1.2}
+        with patch.object(rules,"position_horizon_context",return_value=({"1440":horizon},{},{})), \
+             patch.object(rules,"economic_trend",return_value=(.8,{"1440":.8})):
+            report=self.sweep(exit_policies={A[0]:self.exit_policy(A)})
+        self.assertEqual(report["new_receipts"],1)
+        self.ack_all()
+        inv=pos.position_inventory(self.j,SERIES,self.ack,checkpoint=lambda:None)
+        self.assertFalse(inv["conflicts"])
+        self.assertEqual(inv["positions"][A[0]]["stop"],support)
+        self.assertFalse(inv["pending_trade_event_ids"])
+        stop=next(row for row in inv["by"][A[0]] if row["phase"]=="PAPER_STOP_UPDATE")
+        self.assertTrue(stop["data"]["market_phase_evidence"]["broader_trend_intact"])
+        for evidence in ({}, {**stop["data"]["market_phase_evidence"],"broader_trend_intact":False},
+                         {**stop["data"]["market_phase_evidence"],"relevant_support_eur":support*.99}):
+            self.assertFalse(pos._witnessed_structural_stop({"market_phase_evidence":evidence},support))
+        self.when+=timedelta(seconds=5)
+        self.quotes["ALGOEUR"]={"bid":support*.99,"ask":support}
+        self.assertEqual(self.sweep()["open_positions_after"],0)
+        self.ack_all()
+        final=pos.position_inventory(self.j,SERIES,self.ack,checkpoint=lambda:None)
+        self.assertFalse(final["conflicts"])
+        self.assertIn(A[0],final["closed"])
+
+    def test_below_cost_stop_without_structural_evidence_remains_conflict(self):
+        self.fill(A); self.ack_all()
+        state=pos.position_inventory(self.j,SERIES,self.ack)["positions"][A[0]]
+        self.emit(A,"PAPER_STOP_UPDATE","PASS","STOP_000001",{
+            "previous_stop_eur":state["stop"],"validated_stop_eur":A[4]*.998,
+            "bid_eur":A[4]*1.05,"ask_eur":A[4]*1.051,
+            "position_remaining_qty":state["qty"],"position_cost_eur":state["cost"],
+            "protection_basis_id":state["basis_id"],"protection_sequence":1,
+            "exit_policy_sha256":"a"*64,"market_phase_evidence":{},
+            "input_known_at_utc":self.clock()},self.clock())
+        self.ack_all()
+        self.assertIn(A[0],pos.position_inventory(self.j,SERIES,self.ack)["conflicts"])
+
     def test_persistent_profit_stop_restart_and_gap(self):
         self.fill(A,final=True); self.fill(B); self.ack_all()
         p={A[0]:self.exit_policy(A)}; self.witnessed_fixture(A,[A[4]*k for k in (1.12,1.13,1.14,1.15)])
