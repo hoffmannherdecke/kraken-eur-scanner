@@ -506,14 +506,14 @@ class OriginalScannerTests(unittest.TestCase):
                                  {"pit": "fixture"})
                 self.assertIsNone(scanner.prepare_next_scanner_input(**args))
                 self.assertEqual(fetch.call_count, 4)
-                self.assertEqual(budgets, [10.5, 10.5, 10.5, 10.5, 31.5])
+                self.assertEqual(budgets, [10.5, 10.5, 10.5, 10.5, 10.5])
                 # A deferred read must never run the ticker or create a review.
                 attempted.clear(); budgets.clear(); plan.reset_mock()
                 class PriorityDeferred(Exception):
                     pass
                 def protect(seconds):
                     budgets.append(seconds)
-                    if seconds == 31.5:
+                    if len(budgets) == 5:
                         raise PriorityDeferred()
                 args["before_public_read"] = protect
                 with patch.object(scanner, "kraken_ticker") as ticker:
@@ -521,7 +521,7 @@ class OriginalScannerTests(unittest.TestCase):
                         scanner.prepare_next_scanner_input(**args)
                     ticker.assert_not_called()
                     plan.assert_not_called()
-                self.assertEqual(budgets, [10.5, 10.5, 10.5, 10.5, 31.5])
+                self.assertEqual(budgets, [10.5, 10.5, 10.5, 10.5, 10.5])
 
     def test_scanner_reuses_real_pair_metadata_and_preserves_observation_time(self):
         from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
@@ -823,7 +823,8 @@ class OriginalScannerTests(unittest.TestCase):
                 path.touch(); events[path]=event
             pairs={"result":{p+"EUR":{"status":"online","wsname":p+"/EUR","quote":"EUR","altname":p+"EUR"}
                              for p in ("FAIL","GOOD")}}
-            def ticker(alias):
+            def ticker(alias, *, timeout):
+                self.assertEqual(timeout, scanner.PUBLIC_READ_TIMEOUT_SECONDS)
                 if alias=="FAILEUR":
                     raise OSError("isolated candidate transport failure")
                 return {"ask":1.0}
