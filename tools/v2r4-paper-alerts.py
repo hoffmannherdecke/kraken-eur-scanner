@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Idempotent Slack outbox for the active V2R4 PAPER series."""
 from __future__ import annotations
-import hashlib, json, math, os, re, urllib.parse, urllib.request
+import hashlib, json, math, os, re, sys, urllib.parse, urllib.request
+from pathlib import Path
 from datetime import datetime, timezone
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from paper_evaluator.v3_paper_position_protection_v1 import valid_scout_size
 
 SERIES_PREFIX="V2R4"
 LIFECYCLE_TYPES={"STAGE2_FILLED","TRAIL_TIER","CLOSED","DATA_GAP_UNVERIFIED"}
@@ -227,11 +231,21 @@ def _v3_buy_from_originals(url,key,sid,row):
     qty=numeric(f.get("paper_entry_qty"))
     fee=numeric(f.get("paper_entry_fee_eur"))
     original_ask=numeric(pd.get("ask_eur"))
+    # The original entry and its authorizing P4 carry the same adaptive
+    # risk/size witness. Reuse the writer's validation, never infer an amount.
+    adaptive = isinstance(f.get("market_phase_evidence"), dict) and "adaptive_allocation" in f["market_phase_evidence"]
+    p4_adaptive = isinstance(pd.get("market_phase_evidence"), dict) and "adaptive_allocation" in pd["market_phase_evidence"]
+    size_ok = (adaptive and p4_adaptive
+               and isinstance(f["market_phase_evidence"]["adaptive_allocation"],dict)
+               and isinstance(pd["market_phase_evidence"]["adaptive_allocation"],dict)
+               and valid_scout_size(f,pd)
+               if adaptive or p4_adaptive else
+               abs(ask*qty-50.0)<=0.001 and abs(fee-0.30)<=0.00001)
     if (not 0<stop<ask<stage2 or qty<=0
             or abs(ask-original_ask)>1e-6*ask
             or abs(stop-numeric(pd.get("validated_stop_eur")))>1e-8
             or abs(stage2-numeric(pd.get("validated_stage2_eur")))>1e-8
-            or abs(ask*qty-50.0)>0.001 or abs(fee-0.30)>0.00001):
+            or not size_ok):
         raise RuntimeError("V3_ALERT_FILL_MODEL_P4_ECONOMICS_MISMATCH")
     stamp=row.get("source_known_at")
     try:
@@ -247,7 +261,7 @@ def _v3_buy_from_originals(url,key,sid,row):
     except (TypeError,AttributeError,ValueError,OverflowError):
         raise RuntimeError("V3_ALERT_FILL_SOURCE_CLOCK_INVALID")
     return {"candidate_id":cid,"pair":pair,"event_id":event,
-            "ask":ask,"stop":stop,"stage2":stage2,"fee":fee,
+            "ask":ask,"stop":stop,"stage2":stage2,"fee":fee,"scout_eur":ask*qty,
             "stamp":stamp}
 
 
@@ -256,7 +270,7 @@ def _v3_buy_text(user,buy):
         f"<@{user}> KRYPTOSIGNAL | {buy['pair']} | V3 PAPER BUY_SCOUT\n"
         f"Original-Cloud-Fill: Entry {fmt(buy['ask'])} EUR | "
         f"Stop {fmt(buy['stop'])} EUR | Stage 2 {fmt(buy['stage2'])} EUR | "
-        f"Scout 50 EUR, Gebuehr {fmt(buy['fee'],2)} EUR\n"
+        f"Scout {fmt(buy['scout_eur'],2)} EUR, Gebuehr {fmt(buy['fee'],6)} EUR\n"
         "Nur Paper-Test und bestaetigter Journal-Fill – keine Echtgeldorder."
     )
 
