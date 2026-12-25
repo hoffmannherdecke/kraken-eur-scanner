@@ -122,6 +122,41 @@ class AlertRouterTests(unittest.TestCase):
         self.assertFalse(any("phase=eq.MODEL_RESPONSE" in path
                              for path in self.request_paths))
 
+    def test_adaptive_original_scout_and_fee_are_verified_and_reported(self):
+        # Original 24 December PUMP amount/ask/quantity/fee/stop/trigger
+        # and P4 allocation witness (Cloud original).
+        self.arrange_free_rule_fill()
+        fill=self.src["fill"]["payload"]["data"]
+        p4=self.src["p4"]["payload"]["data"]
+        ask, amount, stop = 0.002784, 15.85, 0.002672
+        allocation={"kind":"R7_ADAPTIVE_SCOUT_ALLOCATION_V1","scout_eur":amount,
+            "ordermin":1700,"costmin":0.45,"cash_before_eur":683.0527723111468,
+            "reference_risk_eur":1.632964800000003,
+            "stop_risk_eur":0.8361146818390803}
+        fill.update(paper_entry_ask_eur=ask, paper_entry_qty=5693.2471264367,
+            paper_entry_fee_eur=0.0951, validated_stop_eur=stop,
+            validated_stage2_eur=0.002800798,
+            market_phase_evidence={"adaptive_allocation":dict(allocation)})
+        p4.update(ask_eur=ask,validated_stop_eur=stop,validated_stage2_eur=0.002800798,
+            p4_status="FULL_BUY_SCOUT_CONTRACT_VALIDATED_OFFLINE_NOT_RELEASE_EVIDENCE",
+            market_phase_evidence={"adaptive_allocation":dict(allocation)})
+        self.run_relay()
+        self.assertIn("Scout 15.85 EUR",self.sent[0])
+        self.assertIn("Gebuehr 0.0951 EUR",self.sent[0])
+        self.assertEqual(self.run_relay()["delivered"],0)
+        self.receipts.clear(); self.sent.clear()
+        for problem in ("fee","witness","missing"):
+            with self.subTest(problem=problem):
+                fill["paper_entry_fee_eur"]=0.0951
+                fill["market_phase_evidence"]={"adaptive_allocation":dict(allocation)}
+                if problem=="fee": fill["paper_entry_fee_eur"]=0.30
+                if problem=="witness": fill["market_phase_evidence"]["adaptive_allocation"]["scout_eur"]=20
+                if problem=="missing": fill.pop("market_phase_evidence")
+                with self.assertRaisesRegex(RuntimeError,"ECONOMICS_MISMATCH"):
+                    self.run_relay()
+                self.assertEqual(self.sent,[])
+                self.assertEqual(self.receipts,[])
+
     def test_free_rule_missing_foreign_or_charged_request_blocks_delivery(self):
         for problem in ("missing","foreign_episode","reservation","provider_calls"):
             with self.subTest(problem=problem):
