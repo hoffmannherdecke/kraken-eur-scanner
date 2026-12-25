@@ -1107,7 +1107,7 @@ class LedgerLifecycle(unittest.TestCase):
             self.assertTrue(result["position_checks_complete"])
             self.assertTrue(result["strategy_checks_complete"])
             self.assertEqual(len(calls),2)  # two 12s analyses, no fixed shared 10s cap
-            duration[0]=30.0
+            duration[0]=48.0
             first=[]
             for _ in range(2):
                 calls.clear(); elapsed[0]=0.0
@@ -1118,6 +1118,63 @@ class LedgerLifecycle(unittest.TestCase):
                 self.assertEqual(len(calls),1)
                 first.append(calls[0])
             self.assertEqual(set(first),{A[1],B[1]})
+
+    def test_many_open_positions_share_locked_original_index_and_individual_lineage(self):
+        from unittest.mock import patch
+        from paper_evaluator import v3_paper_minipc_selective_tick_v1 as native
+        records = [((f"p{i}",) + (A if i%2==0 else B)[1:]) for i in range(10)]
+        for record in records:
+            self.fill(record)
+        self.ack_all()
+        reservations = self.j.parent / "reservations"
+        reservations.mkdir(exist_ok=True)
+        def sweep():
+            return native.released_paper_followup_tick_once(
+                candidate=None, series_id=SERIES, journal=self.j, capture_dir=self.c,
+                model_reservations=reservations, ack_file=self.ack,
+                expected_repo_sha="a"*40, expected_bundle_sha256="b"*64,
+                expected_strategy_sha256="c"*64, read_active_series=lambda _: {},
+                clock_now=self.clock, ticker=self.ticker, capture=self.no_capture,
+                position_sweep=True, protection_recheck_only=True)
+        glob=Path.glob
+        def forbid_journal_rescan(path, pattern):
+            if path==self.j and pattern=="*.json":
+                raise AssertionError("per-position full journal read")
+            return glob(path,pattern)
+        with patch.object(native,"_require_released_paper_cloud",return_value={}), \
+             patch.object(Path,"glob",new=forbid_journal_rescan), \
+             patch.object(pos,"journal_original_index",wraps=pos.journal_original_index) as index:
+            report=sweep()
+            self.assertTrue(report["position_checks_complete"])
+            self.assertEqual(len(report["positions"]),10)
+            self.assertEqual(len(self.calls),2) # Same pair, same real quote, ten independent lineages.
+            self.assertEqual(index.call_count,1)
+        # One altered free-rule lineage must not disable the other nine positions.
+        for path in self.j.glob("*.json"):
+            original=json.loads(path.read_text())
+            if original["candidate_id"]=="p0" and original["phase"]=="MODEL_REQUEST":
+                original["data"]["source_status"]="FOREIGN"
+                path.write_text(json.dumps(original))
+                break
+        with patch.object(native,"_require_released_paper_cloud",return_value={}):
+            report=sweep()
+        self.assertFalse(report["position_checks_complete"])
+        self.assertFalse(report["new_intake_allowed_before_recheck"])
+        self.assertEqual(sum(r["status"]=="HOLD_VALID" for r in report["positions"]),9)
+
+    def test_recheck_keeps_hard_stops_without_restarting_strategic_analysis(self):
+        from unittest.mock import patch
+        self.fill(A); self.fill(B); self.ack_all()
+        self.quotes["ALGOEUR"]={"bid":A[5]*.99,"ask":A[5]}
+        with patch.object(pos,"strategic_protection",side_effect=AssertionError("repeated analysis")):
+            report=self.sweep(protection_recheck_only=True,
+                exit_policies={A[0]:self.exit_policy(A),B[0]:self.exit_policy(B)})
+        self.assertTrue(report["protection_recheck_only"])
+        self.assertTrue(report["position_checks_complete"])
+        self.assertFalse(report["strategy_checks_complete"])
+        self.assertFalse(report["new_intake_allowed_before_recheck"]) # real stop needs ACK
+        self.assertEqual(report["new_receipts"],1)
+        self.assertEqual(report["open_positions_after"],1)
 
     def test_duration_is_not_a_standalone_exit(self):
         self.fill(A); self.ack_all(); p={A[0]:self.exit_policy(A)}
