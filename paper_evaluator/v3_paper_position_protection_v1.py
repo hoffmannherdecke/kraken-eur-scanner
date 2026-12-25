@@ -747,7 +747,7 @@ def _inventory_checkpoint():
     pass
 
 
-def position_inventory(journal: Path, series_id: str, ack_file: Path, *, checkpoint=_inventory_checkpoint) -> dict:
+def position_inventory(journal: Path, series_id: str, ack_file: Path, *, checkpoint=_inventory_checkpoint, _local_index_observer=None) -> dict:
     """Extend the AP2 inventory: a complete journal fold, not a follow-up list.
 
     Invalid trade lineage is quarantined per candidate; no such candidate can
@@ -792,6 +792,8 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path, *, checkpo
         return name not in historical or identity[0] != series_id or identity[2] in TRADE_PHASES
     entries = journal_original_index(journal, refresh=refresh, checkpoint=checkpoint,
                                      audit_history=live_memo, retain_index=live_memo)
+    if _local_index_observer is not None:
+        _local_index_observer(entries)
     # Archive pressure must not prevent a complete original fold. The
     # existing historical, per-receipt and integrity bounds still apply.
     for name, (_, raw, identity) in entries.items():
@@ -2044,7 +2046,8 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                        require_shared_paper_budget: bool=False, shared_budget_projection: dict | None=None, monotonic=time.monotonic,
                        quote_observer: Callable | None = None, observe_after_exit: bool = False,
                        optional_research_reservations: Path | None = None,
-                       economic_market_context: Callable | None = None) -> dict:
+                       economic_market_context: Callable | None = None,
+                       _local_index_observer=None, protection_recheck_only=False) -> dict:
     """One call from the existing authenticated/locked FOLLOWUP wrapper.
 
     All positions are attempted before any research capture. No model or Cloud
@@ -2053,6 +2056,10 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
     """
     if _capability is not _LOCKED_SWEEP_CAPABILITY:
         raise ValueError("original locked owner required")
+    if type(protection_recheck_only) is not bool:
+        raise ValueError("exact protection recheck mode required")
+    if protection_recheck_only:
+        capture_budget_seconds = 0
     if type(max_quote_age_seconds) is not int or not 1 <= max_quote_age_seconds <= 120:
         raise ValueError("bounded technical quote age required")
     if not 0 <= capture_budget_seconds <= 30:
@@ -2061,7 +2068,8 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
         raise ValueError("exact shared Paper budget mode required")
     if require_shared_paper_budget and initial_budget_eur is not None:
         raise ValueError("fixed budget forbidden in shared budget mode")
-    inv = position_inventory(journal, series_id, ack_file)
+    inv = position_inventory(journal, series_id, ack_file,
+        **({"_local_index_observer": _local_index_observer} if _local_index_observer is not None else {}))
     if execution_contract is not None:
         if initial_budget_eur is not None or any(x is not None for x in (exit_policies,stage2_policies,partial_policies)):
             raise ValueError("cannot combine approved contract and injected policy")
@@ -2186,13 +2194,14 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
     # attempts. Existing policy and individual ACK requirements still apply.
     global _LAST_STRATEGY_FIRST
     # Quote freshness, not a rigid shared analysis budget, determines the
-    # available window. Preserve room for the original maximum ticker read
-    # and its Kraken slot; optional work must not consume the admission window.
-    from paper_evaluator.evaluate import HTTP_JSON_TIMEOUT_SECONDS, KRAKEN_PUBLIC_SLOT_WAIT_SECONDS, http_json
+    # available window. Reserve the actual bounded scanner preparation read
+    # (including its Kraken slot) instead of the unrelated default HTTP timeout.
+    from paper_evaluator.evaluate import KRAKEN_PUBLIC_SLOT_WAIT_SECONDS, http_json
+    from paper_evaluator.v3_paper_native_scanner_input_v1 import PUBLIC_READ_RESERVE_SECONDS
     from urllib.parse import urlencode
     margin = min((max_quote_age_seconds - (clock(clock_now())-q["observed_at"]).total_seconds()
                   for _, _, q, _ in eligible), default=0.0)
-    analysis_deadline = monotonic() + max(0, margin - HTTP_JSON_TIMEOUT_SECONDS - KRAKEN_PUBLIC_SLOT_WAIT_SECONDS - 2)
+    analysis_deadline = monotonic() + max(0, margin - PUBLIC_READ_RESERVE_SECONDS - 2)
     # Identical pair/minute windows in one sweep consume the same original
     # evidence. Reuse only an already authenticated, earlier observation;
     # never refresh its timestamp or reuse it between sweeps.
@@ -2214,7 +2223,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
     offset = ((ids.index(previous[1]) + 1) % len(ids)
               if ids and previous and previous[0] == scope and previous[1] in ids else 0)
     analysis_order = eligible[offset:] + eligible[:offset]
-    if analysis_order:
+    if analysis_order and not protection_recheck_only:
         _LAST_STRATEGY_FIRST = (scope, analysis_order[0][0])
     for cid, p, q, state in analysis_order:
         policy = (partial_policies or {}).get(cid)
@@ -2232,6 +2241,11 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                 optional_strategy_pending.add(cid)
                 state.update(strategy_status="STRATEGIC_POLICY_INTEGRITY_HOLD", strategy_failure_class=type(exc).__name__)
                 continue
+        if protection_recheck_only:
+            state["strategy_status"] = "STRATEGIC_ANALYSIS_ALREADY_ATTEMPTED_THIS_CYCLE"
+            optional_strategy_pending.add(cid)
+            strategy_complete = False
+            continue
         try:
             decision_at = clock_now()
             if not fresh(q, decision_at):
@@ -2388,7 +2402,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             state["status"] in {"HOLD_VALID", "STAGE2_LOCAL_ACK_PENDING"} and fresh(q, moment)
             for _, _, q, state in eligible) and len(eligible) == len(results))
 
-    stage2_allowed = strategy_authority_ok and new_receipts == 0 and not inv["pending_trade_event_ids"] and protection_clear()
+    stage2_allowed = not protection_recheck_only and strategy_authority_ok and new_receipts == 0 and not inv["pending_trade_event_ids"] and protection_clear()
     def stage2_priority(item):
         evidence=item[3].get("market_phase_evidence",{})
         score=evidence.get("combined_score")
@@ -2449,6 +2463,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
              if new_receipts or any(r["status"] == "POSITION_CHECK_UNKNOWN" for r in results) else inv)
     complete = not inv["conflicts"] and not after["conflicts"] and all(
         r["status"] in {"HOLD_VALID", "CLOSED_LOCAL_ACK_PENDING", "STAGE2_LOCAL_ACK_PENDING", "PARTIAL_LOCAL_ACK_PENDING", "PROTECTION_LOCAL_ACK_PENDING"} for r in results)
+    checks_at_decision_complete = complete
     moment = clock(clock_now())
     # A slow sweep must not call every old quote current. No fabricated freshness.
     complete = complete and all(r["last_valid_quote_at_utc"] is not None and
@@ -2567,6 +2582,9 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
     return {"kind": "V3_NATIVE_POSITION_PROTECTION_CANDIDATE_V1", "series_id": series_id,
             "checked_at_utc": final.isoformat(), "positions": results,
             "position_checks_complete": complete, "strategy_checks_complete": strategy_complete,
+            "position_checks_at_decision_complete": checks_at_decision_complete,
+            "strategy_authority_verified": strategy_authority_ok,
+            **({"protection_recheck_only": True} if protection_recheck_only else {}),
             "new_intake_allowed_before_recheck": complete and strategy_authority_ok and trade_pending == 0 and budget_ready,
             "new_intake_requires_ack_recheck": after_ack_ready, "intake_block_reason": intake_reason,
             "strategy_optional_pending_count": len(optional_strategy_pending),
