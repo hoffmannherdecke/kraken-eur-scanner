@@ -23,9 +23,15 @@ def batch(journal:Path,series_id:str,acked:set[str],limit:int=30,*,prioritize_tr
     trade_phases={"PAPER_FILL","PAPER_STAGE2","PAPER_PARTIAL_EXIT","PAPER_STOP_UPDATE","PAPER_EXIT"}
     if not journal.is_dir() or journal.is_symlink():
         raise ValueError("separate existing V3 host journal required")
-    for p in sorted(journal.glob("*.json")):
-        if p.is_symlink() or not p.is_file():
+    # The directory listing already supplies file type on Windows. Do not
+    # issue two additional path-stat calls for every ACKed receipt.
+    with os.scandir(journal) as entries:
+        originals = sorted((entry for entry in entries if entry.name.endswith(".json")),
+                           key=lambda entry: entry.name)
+    for entry in originals:
+        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
             raise ValueError("unsafe V3 receipt path")
+        p = Path(entry.path)
         # In the native locked path the position/journal fold independently
         # validates originals. ACK enumeration need not reparse already ACKed
         # bytes; only immutable, still-pending receipts can be posted.

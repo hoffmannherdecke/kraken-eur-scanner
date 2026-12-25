@@ -197,9 +197,9 @@ def http_json(url, method="GET", headers=None, body=None, timeout=HTTP_JSON_TIME
         report_public_rate_limit(url,payload)
     return payload
 
-def kraken_ticker(altname):
+def kraken_ticker(altname, *, timeout=HTTP_JSON_TIMEOUT_SECONDS):
     q=urllib.parse.urlencode({"pair":altname})
-    data=http_json("https://api.kraken.com/0/public/Ticker?"+q,headers={"User-Agent":"paper-evaluator/2.0"})
+    data=http_json("https://api.kraken.com/0/public/Ticker?"+q,headers={"User-Agent":"paper-evaluator/2.0"},timeout=timeout)
     if data.get("error"):
         raise RuntimeError("Kraken ticker: "+repr(data["error"]))
     row=next(iter(data["result"].values()))

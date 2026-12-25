@@ -406,7 +406,8 @@ def dispatch_one_owned_paper_phase(*, phase: str,
         position_execution_contract: dict | None = None,
         require_shared_paper_budget: bool = False,
         observe_position_quotes: bool = False,
-        economic_market_context: Callable | None = None) -> dict[str, Any]:
+        economic_market_context: Callable | None = None,
+        protection_recheck_only: bool = False) -> dict[str, Any]:
     """Dispatch exactly ONE phase to its existing locked release-bound worker.
 
     The caller must independently verify actual Windows Task/PID ownership,
@@ -437,6 +438,7 @@ def dispatch_one_owned_paper_phase(*, phase: str,
         common["cloud_clock_now"] = cloud_clock_now
 
     if (type(position_sweep) is not bool or type(require_shared_paper_budget) is not bool or
+            type(protection_recheck_only) is not bool or (protection_recheck_only and not position_sweep) or
             (position_sweep and (phase!="FOLLOWUP_6H24H72H" or candidate is not None)) or
             (require_shared_paper_budget and phase not in ("FIRST_SCANNER_MODEL_P4","FOLLOWUP_6H24H72H"))):
         raise ValueError("position-sweep is restricted to the existing native followup owner")
@@ -496,6 +498,7 @@ def dispatch_one_owned_paper_phase(*, phase: str,
         if source_fetch is not None: params["fetch"] = source_fetch
         if source_ticker is not None: params["ticker"] = source_ticker
         if position_sweep: params["position_sweep"] = True
+        if protection_recheck_only: params["protection_recheck_only"] = True
         if economic_market_context is not None:
             params["economic_market_context"]=economic_market_context
         if observe_position_quotes and position_sweep:
@@ -3412,6 +3415,12 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         # Evidence of returned work, not permission and not a heartbeat clock.
         if not isinstance(report, dict):
             return
+        if position_sweep and report.get("protection_recheck_only") is not True:
+            if type(report.get("strategy_checks_complete")) is bool:
+                cycle_timing["strategy_checks_complete"] = report["strategy_checks_complete"]
+                cycle_timing["strategy_optional_pending_count"] = report.get("strategy_optional_pending_count", 0)
+                if report["strategy_checks_complete"] and report.get("position_checks_complete") is True:
+                    work_progress["strategy_sweep_completed_at_utc"] = _originalhost_wall_clock_utc().isoformat()
         if position_sweep and report.get("position_checks_complete") is True:
             work_progress["position_sweep_completed_at_utc"] = _originalhost_wall_clock_utc().isoformat()
             optional = (report.get("research") or {}).get("optional_horizons", {})
@@ -3444,7 +3453,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             "HOLD": 4,
             "EXPIRED": 4,
         }.get(status)
-        if operating_level == 1 and cycle_status in (
+        if operating_level == 1 and (cycle_timing.get("strategy_checks_complete") is False or cycle_status in (
                 "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL", "POSITION_CAPITAL_EXHAUSTED",
                 "POSITION_STRATEGY_EVIDENCE_PENDING", "SCANNER_CANDIDATE_DEFERRED",
                 "SCANNER_CANDIDATE_DATA_UNAVAILABLE_NO_REPLAY",
@@ -3452,7 +3461,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 "FOLLOWUP_CANDIDATE_DEFERRED", "FOLLOWUP_SELECTION_UNAVAILABLE",
                 "FOLLOWUP_PUBLIC_OHLC_TEMPORARILY_UNAVAILABLE",
                 "FOLLOWUP_RECENT_CAPTURE_CAPACITY_DEFERRED", "POSITION_REPORT_UNAVAILABLE",
-                "STOP_DRAINING_ACKS"):
+                "STOP_DRAINING_ACKS")):
             operating_level = 2
         if unbounded and failure_detail is not None and status in (
                 "STARTING_UNVERIFIED", "DEGRADED_SCANNER_INPUT", "DEGRADED_FOLLOWUP_SOURCE",
@@ -3546,7 +3555,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             cache=scanner_progress.setdefault("market_context_cache",{}),universe_size=len(universe))
 
     def run_phase(phase, candidate=None, preflight=None, readback=authorize, *, position_sweep=False,
-                  wait_review_permitted=False):
+                  wait_review_permitted=False, protection_recheck_only=False):
         nonlocal current_phase, parameter_selection, ack_progress, full_ack_batch
         current_phase = phase
         if deadline is not None:
@@ -3573,6 +3582,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 preflight=preflight, **{**params, "phase": phase,
                     **({"_cycle_originalhost": cycle_originalhost} if cycle_originalhost is not None else {}),
                     **({"position_sweep": True, "observe_position_quotes": unbounded} if position_sweep else {}),
+                    **({"protection_recheck_only": True} if protection_recheck_only else {}),
                     **({"_wait_review_permitted":True} if wait_review_permitted else {}),
                     **({"economic_market_context":current_economic_context} if unbounded and
                         (phase=="FIRST_SCANNER_MODEL_P4" or position_sweep or wait_review_permitted) else {})})
@@ -3581,7 +3591,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 cycle_originalhost.invalidate()
             raise
         finally:
-            label = "POSITION_SWEEP" if position_sweep else phase
+            label = "POSITION_RECHECK" if protection_recheck_only else "POSITION_SWEEP" if position_sweep else phase
             phase_seconds[label] = round(phase_seconds.get(label, 0) + time.monotonic() - started, 3)
         if phase == "CLOUD_RECEIPT_ACK":
             if not isinstance(result, dict):
@@ -3902,11 +3912,41 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     new_pending = set()
                     now_monotonic = time.monotonic()
                     intake_retry = {cid: value for cid, value in intake_retry.items() if value[0] > now_monotonic}
+                    # If the completed strategy/ACK cycle uses the quote
+                    # window, do not restart all optional analysis merely to
+                    # obtain fresh protection for current candidate work.
+                    # At most one existing locked hard-stop recheck, no new
+                    # exposure until its exact accounting/ACK gates pass.
+                    intake_rechecked = False
+                    recheckable_stale = (sweep is not None
+                        and sweep.get("position_checks_at_decision_complete") is True
+                        and sweep.get("strategy_authority_verified") is True
+                        and not sweep_quotes_fresh(sweep, PUBLIC_READ_RESERVE_SECONDS))
+                    if (unbounded and sweep is not None
+                            and type(sweep.get("strategy_checks_complete")) is bool
+                            and (recheckable_stale or (protection_ok and (intake_ok
+                                 or sweep.get("intake_block_reason") == "POSITION_BUDGET_UNVERIFIED")))
+                            and not any(inventory[k] for k in ("conflicts", "acked_without_local", "pending_trade_event_ids"))
+                            and inventory.get("original_history_available", True) is True
+                            and _original_scanner_ready(state)
+                            and (not sweep_quotes_fresh(sweep, PUBLIC_READ_RESERVE_SECONDS)
+                                 or sweep.get("intake_block_reason") == "POSITION_BUDGET_UNVERIFIED")
+                            and not stop_requested()):
+                        sweep = run_phase("FOLLOWUP_6H24H72H", position_sweep=True,
+                                          protection_recheck_only=True)
+                        position_report_ok = publish_position_projection(sweep) and position_report_ok
+                        protection_ok = sweep.get("position_checks_complete") is True
+                        if sweep.get("new_receipts", 0) or sweep.get("new_intake_requires_ack_recheck") is True:
+                            run_phase("CLOUD_RECEIPT_ACK")
+                            inventory = position_inventory(params["journal"], series_id, params["ack_file"])
+                            seen = inventory["seen"]
+                        intake_ok = protection_ok and intake_after_ack(sweep, inventory)
+                        intake_rechecked = True
                     quotes_expired = protection_ok and not sweep_quotes_fresh(sweep)
                     protection_ok = protection_ok and not quotes_expired
                     intake_ok = intake_ok and protection_ok
                     cycle_status = ("POSITION_STRATEGY_EVIDENCE_PENDING"
-                                    if sweep and sweep.get("strategy_optional_pending_count", 0)
+                                    if cycle_timing.get("strategy_checks_complete") is False
                                     else "WAITING_FOR_FRESH_ELIGIBLE_SCANNER_INPUT")
                     legacy_scanner_ready = _original_legacy_scanner_ready(state)
                     scanner_ready = legacy_scanner_ready or _original_ticker_ready(state)
@@ -3918,9 +3958,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # verified progress before preparing signals; otherwise a
                     # consistently slow empty-position core could starve intake.
                     if unbounded and intake_ok and scanner_ready and not stop_requested():
-                        from paper_evaluator.evaluate import HTTP_JSON_TIMEOUT_SECONDS, KRAKEN_PUBLIC_SLOT_WAIT_SECONDS
-                        ticker_reserve = HTTP_JSON_TIMEOUT_SECONDS + KRAKEN_PUBLIC_SLOT_WAIT_SECONDS
-                        if (time.monotonic()-cycle_started + ticker_reserve >= 70
+                        ticker_reserve = PUBLIC_READ_RESERVE_SECONDS
+                        if ((intake_rechecked or time.monotonic()-cycle_started + ticker_reserve >= 70)
                                 and sweep_quotes_fresh(sweep, ticker_reserve)):
                             publish("HEALTHY", cycle_status)
                             progress_started = time.monotonic()
