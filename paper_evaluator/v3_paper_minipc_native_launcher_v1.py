@@ -3005,11 +3005,13 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
             # archival/analytics completing. Build it on the existing worker
             # before optional remote work; no partial catalog is published.
             from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import (
-                original_capture_catalog, enable_original_capture_catalog)
+                original_capture_catalog, enable_original_capture_catalog,
+                MIN_LOCAL_CAPTURE_RETENTION_HOURS)
             catalog = original_capture_catalog(params["capture_dir"])
             if catalog is None:
                 catalog = enable_original_capture_catalog(params["capture_dir"])
-            catalog.build(checkpoint=warm_checkpoint, recent_since=_originalhost_wall_clock_utc()-timedelta(hours=2))
+            catalog.build(checkpoint=warm_checkpoint, recent_since=_originalhost_wall_clock_utc()
+                          -timedelta(hours=MIN_LOCAL_CAPTURE_RETENTION_HOURS))
         except Exception as error:
             if status is not None:
                 status.update(status="UNAVAILABLE", failure_class=type(error).__name__)
