@@ -12,7 +12,7 @@ import re
 from urllib.parse import urlencode
 
 from market_data.universe import online_eur_universe
-from paper_evaluator.evaluate import (http_json, kraken_ticker, HTTP_JSON_TIMEOUT_SECONDS,
+from paper_evaluator.evaluate import (http_json, kraken_ticker,
                                      KRAKEN_PUBLIC_SLOT_WAIT_SECONDS)
 from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence, NativeScannerPreflight
 from paper_evaluator.v3_p3_ab_five_bounded_research import verified_spot_metadata
@@ -771,8 +771,8 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
             evidence = fetch_public_entry_evidence(alt, pair, clock=checked_clock, loader=load_ohlc, native_reuse=True)
             if guard_error is not None:
                 raise guard_error
-            checkpoint(before_public_read, HTTP_JSON_TIMEOUT_SECONDS + KRAKEN_PUBLIC_SLOT_WAIT_SECONDS)
-            ticker = dict(kraken_ticker(alt), pair=pair, observed_at_utc=checked_clock().isoformat())
+            checkpoint(before_public_read, PUBLIC_READ_RESERVE_SECONDS)
+            ticker = dict(kraken_ticker(alt, timeout=PUBLIC_READ_TIMEOUT_SECONDS), pair=pair, observed_at_utc=checked_clock().isoformat())
             checkpoint(before_work)
             rows = asset_pairs_cache["rows"]
             matching_raw = {key: row for key, row in rows.items()
