@@ -1067,6 +1067,56 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertTrue(all(hashlib.sha256(r["canonical_json"].encode()).hexdigest()==r["sha256"]
                             for r in envelopes))
 
+    def test_native_warm_catalog_supports_long_held_positions_across_pairs(self):
+        import os
+        from unittest.mock import patch
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capture
+        from paper_evaluator import v3_paper_minipc_native_launcher_v1 as launcher
+        third = ("test-third", "ETH/EUR", *B[2:])
+        records = [A, ("test-algo-second", *A[1:]), B,
+                   ("test-night-second", *B[1:]), third]
+        for record in records:
+            self.fill(record)
+        self.ack_all()
+        now = self.when.replace(second=0, microsecond=0)
+        # 250 continuous minutes, witnessed prospectively in five-minute
+        # captures (not retrospectively downloaded today's history).
+        for record in (A, B, third):
+            for i in range(50):
+                self.when = now - timedelta(minutes=245-5*i)
+                closes = [record[4]*(1.12 + (5*i+j)*.00012) for j in range(5)]
+                before = set(self.c.glob("*.json"))
+                self.witnessed_fixture(record, closes)
+                new = set(self.c.glob("*.json")) - before
+                self.assertEqual(len(new), 1)
+                path = new.pop()
+                os.utime(path, (self.when.timestamp(), self.when.timestamp()))
+            self.quotes[record[1].replace("/", "")] = {
+                "bid": record[4]*1.151, "ask": record[4]*1.152}
+        self.when = now
+        with patch.object(launcher, "_originalhost_wall_clock_utc", return_value=now), \
+             patch.object(launcher, "_background_windows_priority"), \
+             patch.object(launcher, "_paper_economics_mistral", side_effect=OSError()):
+            launcher._paper_economics_aftercare(sources={}, spec={"series_id": SERIES},
+                params={"capture_dir": self.c}, run_retention=False, run_economics=True)
+        self.addCleanup(capture._capture_catalogs.pop, self.c.resolve(), None)
+        catalog = capture.original_capture_catalog(self.c)
+        self.assertIsNotNone(catalog)
+        path = capture.assemble(snapshots=self.c, pair=A[1],
+            entry_at_utc=(now-timedelta(minutes=248)).isoformat(),
+            observed_at_utc=now.isoformat())
+        self.assertEqual(len(path["closed_bars"]), 248)
+        with patch.object(capture, "assemble", wraps=capture.assemble) as reads:
+            result = self.sweep(exit_policies={r[0]: self.exit_policy(r) for r in records})
+        self.assertTrue(result["position_checks_complete"])
+        self.assertTrue(result["strategy_checks_complete"], result["positions"])
+        self.assertEqual(result["strategy_optional_pending_count"], 0)
+        self.assertEqual(reads.call_count, 3)
+        self.assertEqual([row["strategy_status"] for row in result["positions"]], ["TIGHTEN"]*5)
+        self.assertFalse(pos.position_inventory(self.j, SERIES, self.ack)["conflicts"])
+        with self.assertRaises(capture.CaptureReadBudgetExceeded):
+            list(catalog.paths(now-timedelta(hours=13), now, A[1]))
+
     def test_equal_pair_windows_reuse_authenticated_bars_within_sweep(self):
         from unittest.mock import patch
         from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capture

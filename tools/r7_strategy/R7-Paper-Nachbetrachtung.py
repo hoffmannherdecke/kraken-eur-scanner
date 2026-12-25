@@ -638,9 +638,10 @@ def retention_window_for_inventory(journal, capture, native):
     if (type(journal_limit) is not int or type(capture_limit) is not int
             or journal_limit <= 0 or capture_limit <= 0):
         raise ValueError("existing bounded inventory capacities required")
+    from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import MIN_LOCAL_CAPTURE_RETENTION_HOURS
     utilization = max(journal_count / journal_limit, capture_count / capture_limit)
     days = 90 if utilization >= 0.85 else 180 if utilization >= 0.70 else 365
-    return {"retention_days": days, "capture_retention_hours": 12 if utilization >= 0.70 else 24, "journal_files": journal_count,
+    return {"retention_days": days, "capture_retention_hours": MIN_LOCAL_CAPTURE_RETENTION_HOURS if utilization >= 0.70 else 24, "journal_files": journal_count,
             "capture_files": capture_count, "journal_capacity": journal_limit,
             "capture_capacity": capture_limit, "maximum_utilization": utilization,
             "journal_target_files": max(1, int(journal_limit * 0.6)) if journal_count >= journal_limit * 0.7 else None}
