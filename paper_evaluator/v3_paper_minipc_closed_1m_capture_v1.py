@@ -40,6 +40,10 @@ _capture_catalogs = {}
 _assembly_work = OrderedDict()
 _MAX_ASSEMBLY_WORK = 16
 _MAX_ASSEMBLY_FILES = 30000
+# The shortest existing local original retention window under storage pressure.
+# Native warmup must cover this locally retained history, not just recent
+# quote reuse: position decisions request a rolling >=240-minute path.
+MIN_LOCAL_CAPTURE_RETENTION_HOURS = 12
 
 
 
