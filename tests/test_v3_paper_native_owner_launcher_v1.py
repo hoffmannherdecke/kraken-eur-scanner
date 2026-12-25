@@ -2570,9 +2570,9 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             candidate = {"candidate_id": "fixture-pending"}
             cycle_rows = []
             phase_calls = []
-            backlog = cycle_case in ("candidate_backlog", "candidate_fault_backlog", "open_position_backlog", "empty_fast_backlog", "slow_core_backlog")
-            fast_backlog = cycle_case in ("open_position_backlog", "empty_fast_backlog", "slow_core_backlog")
-            open_position = cycle_case == "open_position_backlog"
+            backlog = cycle_case in ("candidate_backlog", "candidate_fault_backlog", "open_position_backlog", "empty_fast_backlog", "slow_core_backlog", "slow_position_ack_backlog")
+            fast_backlog = cycle_case in ("open_position_backlog", "empty_fast_backlog", "slow_core_backlog", "slow_position_ack_backlog")
+            open_position = cycle_case in ("open_position_backlog", "slow_position_ack_backlog")
             pending_trade = [False]
             faults = cycle_case == "candidate_fault_backlog"
             followup_times = []
@@ -2671,7 +2671,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                         if kwargs.get("position_sweep"):
                             clock[0] += 50 if cycle_case == "slow_core_backlog" else (1 if fast_backlog else 4)
                         elif kwargs["phase"] == "CLOUD_RECEIPT_ACK":
-                            clock[0] += 1 if fast_backlog else 4
+                            clock[0] += 52 if cycle_case == "slow_position_ack_backlog" and len(phase_calls)==2 else (1 if fast_backlog else 4)
                             pending_trade[0] = False
                             scanner_path = root / "State/v2r4-ws-shadow-heartbeat.json"
                             current = json.loads(scanner_path.read_text())
@@ -2707,7 +2707,11 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                         positions = ([{"remaining_qty": 1, "last_valid_quote_at_utc": (now+timedelta(seconds=clock[0])).isoformat()}]
                                      if open_position or cycle_case in ("position_quote_stale", "position_quote_stale_after_scan", "position_priority_before_prepare", "position_priority_after_prepare", "position_priority_followup", "position_priority_during_prepare", "position_priority_ack_pending", "position_quote_stale_without_candidate") else [])
                         return dict(position_checks_complete=True, new_intake_allowed_before_recheck=not pending_trade[0],
-                                    new_intake_requires_ack_recheck=pending_trade[0], positions=positions)
+                                    new_intake_requires_ack_recheck=pending_trade[0], positions=positions,
+                                    **({"strategy_checks_complete":not kwargs.get("protection_recheck_only",False),
+                                        "strategy_optional_pending_count":0,
+                                        "protection_recheck_only":kwargs.get("protection_recheck_only",False)}
+                                       if cycle_case=="slow_position_ack_backlog" else {}))
                     if kwargs["phase"] == "CLOUD_RECEIPT_ACK":
                         if cycle_case in ("position_quote_stale", "position_quote_stale_after_scan", "position_priority_before_prepare", "position_priority_after_prepare", "position_priority_followup", "position_priority_during_prepare", "position_priority_ack_pending", "position_quote_stale_without_candidate"):
                             if cycle_case == "position_quote_stale" and not cycle_rows:
@@ -2758,7 +2762,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                         if len(admitted) == 9 and len(cycle_rows) >= 30:
                             raise StopAfterProof()
                     elif backlog:
-                        if "cycle_timing" in payload:
+                        if "seconds" in payload.get("cycle_timing",{}):
                             cycle_rows.append(payload)
                             if len(admitted) == 9 and len(followups) >= 3:
                                 raise StopAfterProof()
@@ -2840,7 +2844,12 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                     scan_indices = [i for i, phase in enumerate(phase_calls) if phase == "FIRST_SCANNER_MODEL_P4"]
                     self.assertTrue(all("CLOUD_RECEIPT_ACK" in phase_calls[a+1:b]
                                         for a,b in zip(scan_indices, scan_indices[1:])))
-                    self.assertLess(admitted[0][1], 100 if cycle_case == "slow_core_backlog" else 60)  # freshest original
+                    self.assertLess(admitted[0][1], 100 if cycle_case in ("slow_core_backlog","slow_position_ack_backlog") else 60)  # freshest original
+                    if cycle_case == "slow_position_ack_backlog":
+                        self.assertEqual(phase_calls[:4],["FOLLOWUP_6H24H72H","CLOUD_RECEIPT_ACK",
+                            "FOLLOWUP_6H24H72H","FIRST_SCANNER_MODEL_P4"])
+                        self.assertTrue(any("POSITION_RECHECK" in row["cycle_timing"]["phase_seconds"] for row in cycle_rows))
+                        self.assertTrue(all("strategy_sweep_completed_at_utc" in row["work_progress"] for row in cycle_rows))
                     if open_position:
                         self.assertIn("FOLLOWUP_6H24H72H",phase_calls[scan_indices[0]+1:scan_indices[1]])
                         self.assertFalse(pending_trade[0])
@@ -2934,6 +2943,9 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
 
     def test_open_positions_and_new_fill_allow_serial_acknowledged_scanner_decisions(self):
         self.exercise_loop(["ok"] * 100, expect_effect=True, cycle_case="open_position_backlog", fresh_readbacks=True)
+
+    def test_slow_ack_with_open_positions_rechecks_protection_before_intake(self):
+        self.exercise_loop(["ok"] * 100, expect_effect=True, cycle_case="slow_position_ack_backlog", fresh_readbacks=True)
 
     def test_cycle_restriction_retained_and_recovered_without_restart(self):
         for case in ("scanner_failure", "expired", "position_quote_stale", "position_quote_stale_after_scan",
