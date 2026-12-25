@@ -731,10 +731,52 @@ def _require_released_paper_cloud(*,series_id:str,
 
 
 
+def _position_lineage_snapshot(journal, model_reservations, series_id, entries):
+    """Use the locked inventory's exact local bytes, not a second disk scan."""
+    from collections import defaultdict
+    rows, reservations = defaultdict(list), defaultdict(list)
+    for name, (_, raw, identity) in entries.items():
+        if identity[0] == series_id:
+            rows[identity[1]].append((journal / name, raw))
+    for path in model_reservations.glob("*.reserved.json"):
+        if path.is_symlink() or not 0 < path.stat().st_size <= 4096:
+            raise ValueError("unverified native model reservation")
+        item = json.loads(path.read_bytes())
+        if item.get("series_id") == series_id:
+            reservations[item.get("candidate_id")].append(item)
+    return rows, reservations
+
+
+def _lineage_rows(journal, candidate_id, snapshot=None, *, fresh_parent=False):
+    if snapshot is not None:
+        for path, raw in snapshot[0].get(candidate_id, ()):
+            # An old P1 parent may be on the historical cache path. Retain
+            # its original exact physical read, but only for its own files.
+            if fresh_parent and (path.is_symlink() or path.read_bytes() != raw):
+                raise ValueError("P1 parent original changed")
+            yield path, raw, json.loads(raw)
+        return
+    for path in journal.glob("*.json"):
+        if path.is_symlink() or not 0 < path.stat().st_size <= 16000:
+            raise ValueError("noncanonical immutable V3 receipt file")
+        raw = path.read_bytes()
+        yield path, raw, json.loads(raw)
+
+
+def _lineage_reservations(model_reservations, candidate_id, snapshot=None):
+    if snapshot is not None:
+        yield from snapshot[1].get(candidate_id, ())
+        return
+    for path in model_reservations.glob("*.reserved.json"):
+        if path.is_symlink() or not 0 < path.stat().st_size <= 4096:
+            raise ValueError("unverified native model reservation")
+        yield json.loads(path.read_bytes())
+
+
 def _verify_first_native_model_paper_journal(*,candidate:dict[str,Any],
         series_id:str,journal:Path,model_reservations:Path,
         approval:dict[str,Any]|None=None,
-        free_rule:bool=False)->dict[str,Any]:
+        free_rule:bool=False, _position_lineage=None)->dict[str,Any]:
     """Independent disk readback WHILE the existing native writer lock is held.
 
     A callback's successful P4 flag, test model, or synthetic receipt cannot
@@ -749,11 +791,7 @@ def _verify_first_native_model_paper_journal(*,candidate:dict[str,Any],
             or not model_reservations.is_dir() or model_reservations.is_symlink()):
         raise ValueError("native paper audit roots or candidate absent")
     rows=[]
-    for path in journal.glob("*.json"):
-        if path.is_symlink() or not 0<path.stat().st_size<=16000:
-            raise ValueError("noncanonical immutable V3 receipt file")
-        raw=path.read_bytes()
-        row=json.loads(raw)
+    for path, raw, row in _lineage_rows(journal, candidate["candidate_id"], _position_lineage):
         if (row.get("series_id"),row.get("candidate_id")) != (
                 series_id,candidate["candidate_id"]):
             continue
@@ -850,10 +888,7 @@ def _verify_first_native_model_paper_journal(*,candidate:dict[str,Any],
                 or not isinstance(response["data"].get("model_response_at_utc"),str)):
             raise ValueError("model budget, response or P4 original incomplete")
     reservations=[]
-    for path in model_reservations.glob("*.reserved.json"):
-        if path.is_symlink() or not 0<path.stat().st_size<=4096:
-            raise ValueError("unverified native model reservation")
-        item=json.loads(path.read_text("utf-8"))
+    for item in _lineage_reservations(model_reservations, candidate["candidate_id"], _position_lineage):
         if (item.get("series_id"),item.get("candidate_id"))==(
                 series_id,candidate["candidate_id"]):
             reservations.append(item)
@@ -1423,7 +1458,7 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
         fetch:Callable=fetch_public_entry_evidence,
         ticker:Callable=evaluate.kraken_ticker,position_sweep:bool=False,
         execution_contract:dict|None=None,require_shared_paper_budget:bool=False,observe_position_quotes:bool=False,
-        economic_market_context:Callable|None=None)->dict[str,Any]:
+        economic_market_context:Callable|None=None, protection_recheck_only:bool=False)->dict[str,Any]:
     """One *post-CAS* non-CANARY Paper followup using the SAME OS owner lock.
 
     The deploy-time owner must inject a trusted, fresh Supabase Cloud readback
@@ -1437,6 +1472,7 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
     stay on HOLD before any public Kraken request or journal mutation.
     """
     if (type(position_sweep) is not bool or type(require_shared_paper_budget) is not bool
+            or type(protection_recheck_only) is not bool or (protection_recheck_only and not position_sweep)
             or (position_sweep and candidate is not None)
             or (execution_contract is not None and not (position_sweep or require_shared_paper_budget))):
         raise ValueError("exact position-sweep mode required")
@@ -1457,14 +1493,30 @@ def released_paper_followup_tick_once(*,candidate:dict[str,Any]|None,series_id:s
             if observe_position_quotes:
                 from paper_evaluator.v3_paper_position_protection_v1 import quote_capture_observer
                 observer = quote_capture_observer(capture_dir)
+            # Construct lazily after the sweep's independent ledger fold. The
+            # original owner lock excludes all competing writer transitions.
+            # Other positions' stop writes cannot change a different entry chain.
+            lineage = None
+            local_entries = None
+            def remember_local_index(entries):
+                nonlocal local_entries
+                local_entries = entries
+            def authorize_position(original):
+                nonlocal lineage
+                if lineage is None:
+                    if local_entries is None:
+                        raise ValueError("locked local original index missing")
+                    lineage = _position_lineage_snapshot(journal, model_reservations, series_id, local_entries)
+                return plan_canary_resume(candidate=original, series_id=series_id,
+                    journal=journal, model_reservations=model_reservations, ack_file=ack_file,
+                    _released_planner_capability=_RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK,
+                    _position_protection_only=True, _position_lineage=lineage)
             return run_position_sweep(
                 series_id=series_id,journal=journal,capture_dir=capture_dir,ack_file=ack_file,
                 clock_now=clock_now,ticker=ticker,capture=capture,
-                authorize_candidate=lambda original: plan_canary_resume(
-                    candidate=original,series_id=series_id,journal=journal,
-                    model_reservations=model_reservations,ack_file=ack_file,
-                    _released_planner_capability=_RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK,
-                    _position_protection_only=True),
+                authorize_candidate=authorize_position,
+                _local_index_observer=remember_local_index,
+                protection_recheck_only=protection_recheck_only,
                 _capability=_LOCKED_SWEEP_CAPABILITY,
                 quote_observer=observer,observe_after_exit=observe_position_quotes,
                 optional_research_reservations=model_reservations if observe_position_quotes else None,
@@ -1783,7 +1835,7 @@ def plan_canary_resume(*,candidate:dict[str,Any],series_id:str,
                        journal:Path,model_reservations:Path,
                        ack_file:Path,
                        _released_planner_capability:object=None,
-                       _position_protection_only:bool=False)->dict[str,Any]:
+                       _position_protection_only:bool=False,_position_lineage=None)->dict[str,Any]:
     """Read-only journal/reservation/ACK restart gate, never a model replay.
 
     An HTTP reservation may have spent money even with no model response.
@@ -1797,7 +1849,8 @@ def plan_canary_resume(*,candidate:dict[str,Any],series_id:str,
     is_released=(isinstance(series_id,str)
                  and re.fullmatch(r"PAPER-V3-[0-9]{8}T[0-9]{6}Z",series_id)
                  and _released_planner_capability is _RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK)
-    if type(_position_protection_only) is not bool or (_position_protection_only and not is_released):
+    if (type(_position_protection_only) is not bool or (_position_protection_only and not is_released)
+            or (_position_lineage is not None and not _position_protection_only)):
         raise ValueError("position protection requires existing released owner")
     if (not (is_canary or is_released)
             or not isinstance(candidate,dict)
@@ -1820,10 +1873,7 @@ def plan_canary_resume(*,candidate:dict[str,Any],series_id:str,
                 or not isinstance(state.get("acked"),list)):
             raise ValueError("foreign or invalid cloud ACK identity")
     rows=[]
-    for p in journal.glob("*.json"):
-        if p.is_symlink() or p.stat().st_size>16000:
-            raise ValueError("unverified immutable receipt path")
-        row=json.loads(p.read_text("utf-8"))
+    for p, _, row in _lineage_rows(journal, candidate["candidate_id"], _position_lineage):
         if (row.get("series_id"),row.get("candidate_id"))!=(
                 series_id,candidate["candidate_id"]):
             continue
@@ -1841,10 +1891,7 @@ def plan_canary_resume(*,candidate:dict[str,Any],series_id:str,
         rows.append(row)
     # A reservation without a journalled result is ambiguous after a crash.
     reserved=[]
-    for p in model_reservations.glob("*.reserved.json"):
-        if p.is_symlink() or p.stat().st_size>4096:
-            raise ValueError("invalid model reservation")
-        item=json.loads(p.read_text("utf-8"))
+    for item in _lineage_reservations(model_reservations, candidate["candidate_id"], _position_lineage):
         if (item.get("series_id"),item.get("candidate_id"))==(
                 series_id,candidate["candidate_id"]):
             if (item.get("kind")!="V3_PAPER_MODEL_HTTP_RESERVED_BEFORE_NETWORK_V1"
@@ -1887,14 +1934,13 @@ def plan_canary_resume(*,candidate:dict[str,Any],series_id:str,
         # An isolated new Paper child receipt is not sufficient authority
         # for a followup without its original, source-clock-bound P1 basis.
         parent=[]
-        for path in journal.glob("*.json"):
-            obj=json.loads(path.read_text("utf-8"))
+        for path, _, obj in _lineage_rows(journal, candidate.get("reentry_parent_candidate_id"), _position_lineage, fresh_parent=True):
             if (obj.get("series_id"),obj.get("candidate_id"))!=(
                     series_id,candidate.get("reentry_parent_candidate_id")):
                 continue
             eid=hashlib.sha256("|".join(str(obj[k]) for k in
                 ("series_id","candidate_id","phase","event_key")).encode()).hexdigest()
-            if (path.is_symlink() or path.stem!=eid or
+            if ((_position_lineage is None and path.is_symlink()) or path.stem!=eid or
                     obj.get("kind")!="V3_EXPERIMENTAL_PAPER_CANDIDATE_EVENT_V1"
                     or obj.get("revision")!=REVISION or obj.get("orders") is not False
                     or obj.get("real_money_actions") is not False):
@@ -1940,7 +1986,7 @@ def plan_canary_resume(*,candidate:dict[str,Any],series_id:str,
         try:
             _verify_first_native_model_paper_journal(
                 candidate=candidate,series_id=series_id,journal=journal,
-                model_reservations=model_reservations,free_rule=True)
+                model_reservations=model_reservations,free_rule=True, _position_lineage=_position_lineage)
             if p4["result"]=="WAIT":
                 _wait_setup(rows)
         except (OSError,ValueError,KeyError,TypeError,OverflowError):
