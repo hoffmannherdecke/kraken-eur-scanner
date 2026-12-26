@@ -3128,13 +3128,18 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
             if defer_remaining_bulk(error):
                 return
             if retention_status is not None:
+                # A temporary Mistral/IO failure must not hold the next
+                # historical accounting warmup for the entire hourly cadence.
+                # Keep the existing five-minute bounded retry; integrity
+                # failures remain fail-closed on the ordinary maintenance cadence.
+                retry_seconds = 300 if isinstance(error, (OSError, subprocess.SubprocessError)) else 3600
                 retention_status.update(status="UNAVAILABLE",
-                    next_due_monotonic=time.monotonic() + 3600,
+                    next_due_monotonic=time.monotonic() + retry_seconds,
                     failure_class=type(error).__name__, failure_site=_writer_exception_identity(error)[1])
     if run_economics:
         try:
             if status is not None:
-                status.update(status="RUNNING",failure_class=None,failure_site=None)
+                status.update(status="RUNNING",failure_class=None,failure_site=None,retryable_io=False)
             enter("REPORT")
             if retention_requested():
                 raise _BackgroundRetentionRequested("urgent original inventory work requested")
@@ -3165,7 +3170,8 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
         except Exception as error:
             if status is not None:
                 _, site = _writer_exception_identity(error)
-                status.update(status="UNAVAILABLE", failure_class=type(error).__name__, failure_site=site)
+                status.update(status="UNAVAILABLE", failure_class=type(error).__name__, failure_site=site,
+                              retryable_io=isinstance(error, (OSError, subprocess.SubprocessError)))
             if defer_remaining_bulk(error):
                 return
         else:
@@ -3731,8 +3737,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             if worker_runs_economics:
                 if economics_status.get("status") == "RUNNING":
                     economics_status.update(status="UNAVAILABLE",failure_class="BACKGROUND_WORKER_EXITED")
-                if economics_status.get("status") == "DEFERRED" or economics_status.get("failure_class") in {
-                        "_BackgroundResourceDeferred", "MemoryError", "BACKGROUND_WORKER_EXITED"}:
+                if (economics_status.get("status") == "DEFERRED"
+                        or economics_status.get("retryable_io") is True
+                        or economics_status.get("failure_class") in {
+                            "_BackgroundResourceDeferred", "MemoryError", "BACKGROUND_WORKER_EXITED"}):
                     economics_due = min(economics_due, now_monotonic + 300)
         if retention_requested:
             run_retention, run_economics, probe, retention_priority = True, False, False, True
@@ -3752,7 +3760,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             if run_economics:
                 economics_status.update(status="RUNNING",phase="PREPARATION",
                     last_attempt_at_utc=_originalhost_wall_clock_utc().isoformat(),
-                    last_progress_at_utc=None,failure_class=None,failure_site=None)
+                    last_progress_at_utc=None,failure_class=None,failure_site=None,retryable_io=False)
             identity = ({"repo_sha":spec["repo_sha"],"series_id":spec["series_id"],
                          "strategy_sha256":spec["strategy_sha256"],
                          "sampled_at_utc":economics_status["last_attempt_at_utc"],
