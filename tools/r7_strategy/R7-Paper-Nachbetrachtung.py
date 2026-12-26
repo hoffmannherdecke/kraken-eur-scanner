@@ -16,7 +16,7 @@ import time
 import zipfile
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
-from itertools import chain
+from contextlib import ExitStack
 from pathlib import Path
 from collections import defaultdict
 
@@ -149,7 +149,8 @@ def evaluate_native_aftercare(native, trial, runtime_identity, journal, ack_file
                 "original_sha256":{"ack":hashlib.sha256(ack).hexdigest()},
                 "journal_count":counts["journal"],"capture_count":counts["capture_dir"],
                 "quote_count":counts["quotes"]}))
-        return evaluate_aftercare(native,trial,archive,observation_dir,snapshot_dir,output,horizon_minutes,latest_only=latest_only)
+        return evaluate_aftercare(native,trial,archive,observation_dir,snapshot_dir,output,horizon_minutes,latest_only=latest_only,
+                                  unified_retention=True)
 
 
 def optional_aftercare(evaluate, *args, **kwargs):
@@ -629,10 +630,17 @@ def restore_original_inventory(manifest, destination):
         stage.rename(destination)
 
 
+def _capture_inventory_count(capture):
+    # Both immutable candle snapshots AND decision quotes consume the same
+    # local capture directory, metadata scan time and retention capacity.
+    with os.scandir(capture) as entries:
+        return sum(entry.name.endswith((".json", ".quote")) for entry in entries)
+
+
 def retention_window_for_inventory(journal, capture, native):
     """Use the existing local thresholds to trigger retirement before pressure."""
     journal_count = sum(1 for _ in Path(journal).glob("*.json"))
-    capture_count = sum(1 for _ in Path(capture).glob("*.json"))
+    capture_count = _capture_inventory_count(capture)
     journal_limit = native.MAX_JOURNAL_FILES
     capture_limit = native.MAX_CAPTURE_FILES
     if (type(journal_limit) is not int or type(capture_limit) is not int
@@ -688,9 +696,14 @@ def _retire_optional_captures(native, journal, ack_file, capture, archive_dir, *
     closed = None
     size = 0
     more_pending = False
-    for _, name, path in candidates:
-        _background_checkpoint()
-        raw = path.read_bytes()
+    for n, (_, name, path) in enumerate(candidates):
+        if path.suffix != ".quote" or n % 8 == 0:
+            _background_checkpoint()
+        # Quote size is an original producer contract, not a lifetime ceiling.
+        with path.open("rb") as handle:
+            raw = handle.read(4097) if path.suffix == ".quote" else handle.read()
+        if path.suffix == ".quote" and len(raw) > 4096:
+            raise ValueError("capture quote exceeds original member limit")
         if _original_digest(raw) != path.stem:
             raise ValueError("capture original digest mismatch during retirement")
         item = json.loads(raw)
@@ -1055,12 +1068,14 @@ def maintain_original_inventory(native, journal, ack_file, capture, archive_dir,
             "retired_files": retired, "retirement_deferred": (bool(retired) and len(removals) >= batch_limit),
             "active_journal_files": len(list(journal.glob("*.json"))),
             "active_ack_ids": len(ack["acked"]), "archive_manifest_count": len(manifests),
-            "active_capture_files": len(list(capture.glob("*.json"))),
+            "active_capture_files": _capture_inventory_count(capture),
             "retention_days": retention_days}
 
 
 def retained_quote_blobs(adapter, output, series, candidates, *, available=(), missing=None):
     """Recover original quotes through the existing Mistral case reports."""
+    available = set(available)
+    unresolved = defaultdict(set)
     for index, report in enumerate(sorted(output.glob("R7-Wirkungsfall-*.json")), 1):
         _background_checkpoint()
         if index > 4096 or report.is_symlink() or report.stat().st_size > 524288:
@@ -1084,9 +1099,8 @@ def retained_quote_blobs(adapter, output, series, candidates, *, available=(), m
                     any(not isinstance(key, str) or len(key) != 64 or
                         any(c not in "0123456789abcdef" for c in key) for key in retired)):
                 raise ValueError("Invalid historical quote inventory")
-            unavailable = set(retired) - set(available)
-            if unavailable and missing is not None:
-                missing[cid] = len(unavailable)
+            if missing is not None:
+                unresolved[cid].update(set(retired) - available)
             continue
         digest = case["original_archive_sha256"]
         if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
@@ -1102,7 +1116,14 @@ def retained_quote_blobs(adapter, output, series, candidates, *, available=(), m
             raise ValueError("Retained quote inventory mismatch")
         if any(json.loads(raw)["candidate_id"] != cid for _, raw in blobs):
             raise ValueError("Retained quote candidate mismatch")
-        yield from blobs
+        for key, raw in blobs:
+            yield key, raw
+            available.add(key)
+    if missing is not None:
+        for cid, keys in unresolved.items():
+            unavailable = keys - available
+            if unavailable:
+                missing[cid] = len(unavailable)
 
 
 def candidate_windows(adapter, rows, bars, conflicts=None):
@@ -1244,7 +1265,8 @@ def actual_case_economics(native, adapter, rows, acked, quotes):
             "post_exit_quotes":{str(h):post_exit.get(str(h)) for h in HORIZONS}}
 
 
-def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, output, horizon_minutes, *, latest_only=False):
+def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, output, horizon_minutes, *,
+                       latest_only=False, unified_retention=False):
     global _AFTERCARE_RESULT_CACHE
     adapter = components("R7-Paper-Beobachtung.py")
     api = components("R7-Originaldaten-Vergleich-v2.py")
@@ -1252,7 +1274,7 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
     scorer = components("R7-Paper-Lernvergleich-v3.py")
     if horizon_minutes not in HORIZONS:
         raise ValueError("Unsupported comparison horizon")
-    with tempfile.TemporaryDirectory(prefix="r7-aftercare-") as directory:
+    with tempfile.TemporaryDirectory(prefix="r7-aftercare-") as directory, ExitStack() as stack:
         augmented = Path(directory)/"verified.zip"
         adapter["augment"](archive,snapshot_dir,augmented,checkpoint=_background_checkpoint)
         manifest, grouped, bars, acked, _ = api["read_evidence"](
@@ -1262,20 +1284,23 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
         series = manifest["runtime"]["series_id"]
         missing_retained_quotes = {}
         if observation_dir.resolve() == snapshot_dir.resolve():
-            # Quote blobs are small and bounded by the existing archive limit.
-            # Collect their digests after byte verification, before attempting
-            # the optional historical compact-case recovery.
-            original_quotes = list(adapter["archived_quote_blobs"](augmented))
-            tape = adapter["_quote_records"](chain(
-                original_quotes,
-                retained_quote_blobs(adapter, output, series, grouped,
-                    available={key for key, _ in original_quotes}, missing=missing_retained_quotes),
-            ), series)
+            # Load verified original bytes progressively, with the original
+            # canonical digest, and only materialize the case being replayed.
+            available = set()
+            def quote_blobs():
+                for key, raw in adapter["archived_quote_blobs"](augmented, checkpoint=_background_checkpoint):
+                    available.add(key)
+                    yield key, raw
+                yield from retained_quote_blobs(adapter, output, series, grouped,
+                    available=available, missing=missing_retained_quotes)
+            tapes = stack.enter_context(adapter["quote_index"](
+                Path(directory)/"quotes.sqlite", checkpoint=_background_checkpoint))
+            tapes.load(quote_blobs(), series)
+            quote_digest = tapes.fingerprint()
         else:
-            tape = adapter["quote_tape"](observation_dir,series)
-        tapes = tape["candidates"]
+            tapes = adapter["quote_tape"](observation_dir,series)["candidates"]
+            quote_digest = api["fingerprint"](tapes)
         journal_digest = api["fingerprint"]({cid:sorted(rows) for cid,rows in grouped.items()})
-        quote_digest = api["fingerprint"](tapes)
         retained_cases = sorted(p.name for p in output.glob("R7-Wirkungsfall-*.json")) if latest_only else []
         result_key = None
         previous_result = {}
@@ -1330,7 +1355,7 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
                         raw = adapter["encode"](result)
                         publish_report(path,raw)
                     retention = trial.get("observation_retention")
-                    if retention and observation_dir.resolve() == snapshot_dir.resolve():
+                    if retention and not unified_retention and observation_dir.resolve() == snapshot_dir.resolve():
                         retain_completed_quotes(adapter,augmented,grouped,acked,result["observations"],output,snapshot_dir,
                             series,retention,datetime.now(timezone.utc),result["horizon_results"],result["actual_case_economics"])
                     _AFTERCARE_RESULT_CACHE = (str(path.resolve()),result_key,_original_digest(raw))
@@ -1403,7 +1428,7 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
                        "R7-Wirkung-"+hashlib.sha256(raw).hexdigest()+".json")
         publish_report(path,raw)
         retention = trial.get("observation_retention")
-        if latest_only and retention and observation_dir.resolve() == snapshot_dir.resolve():
+        if latest_only and retention and not unified_retention and observation_dir.resolve() == snapshot_dir.resolve():
             retain_completed_quotes(adapter,augmented,grouped,acked,matched,output,snapshot_dir,
                                     series,retention,datetime.now(timezone.utc),horizon_results,result["actual_case_economics"])
         if latest_only:
