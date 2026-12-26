@@ -16,6 +16,27 @@ from paper_evaluator.v3_experimental_paper_journal_v1 import (
 )
 from paper_evaluator.v3_paper_minipc_one_candidate_v1 import REVISION
 
+
+def estimate_actual_fill_path(fill, observed_at_utc, closed_1m_bars, horizon_hours):
+    """Same estimate for the live journal and verified offline archive report.
+
+    Callers independently establish prospective candle provenance. This is
+    never the realized P&L of the actual position or its Stage2/partial exits.
+    """
+    f=fill["data"]
+    allocation=f.get("market_phase_evidence",{}).get("adaptive_allocation")
+    kwargs={"scout_eur":allocation["scout_eur"],"stage2_eur":0.} if allocation else {}
+    result=estimate_closed_1m_paper_path(
+        candidate_id=fill["candidate_id"],pair=fill["pair"],
+        entry_at_utc=fill["known_at_utc"],observed_at_utc=observed_at_utc,
+        entry_ask_eur=f["paper_entry_ask_eur"],stop_eur=f["validated_stop_eur"],
+        stage2_trigger_eur=f["validated_stage2_eur"],stage2_ttl_minutes=f["stage2_ttl_minutes"],
+        closed_1m_bars=closed_1m_bars,horizon_minutes=horizon_hours*60,**kwargs)
+    if allocation:
+        result.update(economic_estimate_kind="ADAPTIVE_SCOUT_ONLY_NOT_ACTUAL_POSITION_PNL",
+                      estimate_scout_eur=allocation["scout_eur"],estimate_stage2_eur=0.)
+    return result
+
 def record_horizon(*,journal:Path,series_id:str,candidate_id:str,
                    captured_1m:dict[str,Any],horizon_hours:int)->dict:
     if horizon_hours not in (6,24,72):
@@ -49,7 +70,6 @@ def _record_horizon_from_rows(*,journal:Path,series_id:str,candidate_id:str,
     if fill is None:
         raise ValueError("no economic buy; use separate no-BUY opportunity observer")
     require_prospective_assembled_path(assembled=captured_1m,pair=fill["pair"],allow_excluded_conflicts=True)
-    f=fill["data"]
     if (captured_1m.get("kind")!="KRAKEN_CLOSED_1M_PATH_CAPTURE_V1"
             or captured_1m.get("pair")!=fill["pair"]
             or captured_1m.get("source")!="KRAKEN_SPOT_EUR_PUBLIC"
@@ -63,21 +83,8 @@ def _record_horizon_from_rows(*,journal:Path,series_id:str,candidate_id:str,
     entry=clock(fill["known_at_utc"])
     post_fill_bars=[bar for bar in captured_1m["closed_bars"]
                     if clock(bar["start_at_utc"]) >= entry]
-    allocation=f.get("market_phase_evidence",{}).get("adaptive_allocation")
-    # The historical fixed-size estimate remains intact. For a new adaptive
-    # scout, model only the actual scout amount; do not impute a 50 EUR add.
-    # Actual Stage2, partial and exit effects remain in the journal and replay.
-    kwargs={"scout_eur":allocation["scout_eur"],"stage2_eur":0.} if allocation else {}
-    data=estimate_closed_1m_paper_path(
-        candidate_id=candidate_id,pair=fill["pair"],
-        entry_at_utc=fill["known_at_utc"],
-        observed_at_utc=now_at,entry_ask_eur=f["paper_entry_ask_eur"],
-        stop_eur=f["validated_stop_eur"],
-        stage2_trigger_eur=f["validated_stage2_eur"],
-        stage2_ttl_minutes=f["stage2_ttl_minutes"],
-        closed_1m_bars=post_fill_bars,
-        horizon_minutes=horizon_hours*60,**kwargs,
-    )
+    allocation=fill["data"].get("market_phase_evidence",{}).get("adaptive_allocation")
+    data=estimate_actual_fill_path(fill,now_at,post_fill_bars,horizon_hours)
     status=data["status"]
     if status=="CENSORED_HORIZON_NOT_YET_MATURE":
         return {"status":"HORIZON_NOT_MATURE_NO_PREMATURE_FINAL",
