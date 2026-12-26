@@ -2979,7 +2979,7 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
     """Run offline research on retained release bytes, outside trade decisions."""
     global _PAPER_ORIGINAL_INVENTORY_API
     # Accounting reuses the already verified historical originals. Warm that
-    # cache BEFORE the optional full catalog, retention/restore and replay.
+    # cache before retirement and replay, without changing catalog ordering.
     # This never retires an original or authorizes a trade.
     priority_error = None
     try:
@@ -3019,6 +3019,14 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
     checkpoint = _background_checkpoint(disk_paths=disk_paths, delay=delay,
         source_ready=lambda: state is None or _original_scanner_ready(state), core_busy=core_busy,
         retention_requested=retention_requested, progress=progress)
+    # Cold archive verification is a prerequisite for authoritative accounting
+    # and intake, not optional retirement or replay. Every core cycle resets
+    # bulk_allowed, so using core_busy here delays each bounded batch while the
+    # very same core is waiting for the verified snapshot. Keep the existing
+    # low-priority worker, bounded yield and RAM/disk checks, but no additional
+    # core-demand sleeps or self-preemption during this enabling read.
+    archive_warmup_checkpoint = _background_checkpoint(disk_paths=disk_paths, delay=delay,
+                                                      progress=progress)
     # Retention is local/offline recovery, not dependent on a fresh market feed.
     # Never preempt an already running retention job for its own priority request.
     retention_checkpoint = _background_checkpoint(disk_paths=disk_paths, delay=delay,
@@ -3088,7 +3096,7 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
             archive_dir, _ = _paper_original_inventory_archive(sources, state)
             disk_paths.append(archive_dir)
             if any(archive_dir.glob("R7-Originalbestand-*.json")):
-                native_module.prepare_original_inventory_archive(archive_dir, checkpoint=retention_checkpoint)
+                native_module.prepare_original_inventory_archive(archive_dir, checkpoint=archive_warmup_checkpoint)
                 if retention_status is not None:
                     retention_status.update(native_module.original_inventory_cache_usage())
         except Exception as error:
@@ -3120,13 +3128,18 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
             if defer_remaining_bulk(error):
                 return
             if retention_status is not None:
+                # A temporary Mistral/IO failure must not hold the next
+                # historical accounting warmup for the entire hourly cadence.
+                # Keep the existing five-minute bounded retry; integrity
+                # failures remain fail-closed on the ordinary maintenance cadence.
+                retry_seconds = 300 if isinstance(error, (OSError, subprocess.SubprocessError)) else 3600
                 retention_status.update(status="UNAVAILABLE",
-                    next_due_monotonic=time.monotonic() + 3600,
+                    next_due_monotonic=time.monotonic() + retry_seconds,
                     failure_class=type(error).__name__, failure_site=_writer_exception_identity(error)[1])
     if run_economics:
         try:
             if status is not None:
-                status.update(status="RUNNING",failure_class=None,failure_site=None)
+                status.update(status="RUNNING",failure_class=None,failure_site=None,retryable_io=False)
             enter("REPORT")
             if retention_requested():
                 raise _BackgroundRetentionRequested("urgent original inventory work requested")
@@ -3157,7 +3170,8 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
         except Exception as error:
             if status is not None:
                 _, site = _writer_exception_identity(error)
-                status.update(status="UNAVAILABLE", failure_class=type(error).__name__, failure_site=site)
+                status.update(status="UNAVAILABLE", failure_class=type(error).__name__, failure_site=site,
+                              retryable_io=isinstance(error, (OSError, subprocess.SubprocessError)))
             if defer_remaining_bulk(error):
                 return
         else:
@@ -3723,8 +3737,10 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             if worker_runs_economics:
                 if economics_status.get("status") == "RUNNING":
                     economics_status.update(status="UNAVAILABLE",failure_class="BACKGROUND_WORKER_EXITED")
-                if economics_status.get("status") == "DEFERRED" or economics_status.get("failure_class") in {
-                        "_BackgroundResourceDeferred", "MemoryError", "BACKGROUND_WORKER_EXITED"}:
+                if (economics_status.get("status") == "DEFERRED"
+                        or economics_status.get("retryable_io") is True
+                        or economics_status.get("failure_class") in {
+                            "_BackgroundResourceDeferred", "MemoryError", "BACKGROUND_WORKER_EXITED"}):
                     economics_due = min(economics_due, now_monotonic + 300)
         if retention_requested:
             run_retention, run_economics, probe, retention_priority = True, False, False, True
@@ -3744,7 +3760,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             if run_economics:
                 economics_status.update(status="RUNNING",phase="PREPARATION",
                     last_attempt_at_utc=_originalhost_wall_clock_utc().isoformat(),
-                    last_progress_at_utc=None,failure_class=None,failure_site=None)
+                    last_progress_at_utc=None,failure_class=None,failure_site=None,retryable_io=False)
             identity = ({"repo_sha":spec["repo_sha"],"series_id":spec["series_id"],
                          "strategy_sha256":spec["strategy_sha256"],
                          "sampled_at_utc":economics_status["last_attempt_at_utc"],

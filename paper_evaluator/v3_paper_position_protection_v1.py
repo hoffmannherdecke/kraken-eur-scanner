@@ -348,17 +348,45 @@ def _verified_archived_originals(directory: Path, *, allow_cold=False, checkpoin
         yield from cache[2]
         return
     retained, retained_bytes = [], 0
+    ack_basis = []
     # Verify away from the core-path lock. Only publish a whole verified
     # snapshot; no partial manifests, changed bytes or local retirement.
     try:
         for name, raw in _read_verified_archived_originals(directory, checkpoint=checkpoint):
-            if name.startswith("journal/") or name.startswith("ack.json:"):
-                # Bound the snapshot itself as well as the separate partition
-                # cache. Never retain an arbitrarily large uncached inventory.
-                retained_bytes += len(raw) + 128
-                if retained_bytes > MAX_ARCHIVE_POSITION_CACHE_BYTES:
-                    raise ArchivePositionCacheCapacityDeferred("verified original inventory position cache capacity exceeded")
+            if name.startswith("ack.json:"):
+                # Every archived original has already passed the manifest,
+                # partition and member checks. Validate every ACK before
+                # dropping a redundant subset from this *position cache*.
+                # Retain exact original bytes, never synthesize an ACK or
+                # change the on-disk archive. Incomparable and foreign-series
+                # checkpoints stay distinct so the later series gate cannot
+                # mistake them for an authenticated current-series union.
+                a = json.loads(raw)
+                if not isinstance(a, dict) or not isinstance(a.get("series_id"), str):
+                    raise ValueError("foreign or ambiguous original ACK")
+                series = a["series_id"]
+                ids = _validated_ack_ids(a, series)
+                if any(old_series == series and ids <= old_ids
+                       for _, _, old_series, old_ids in ack_basis):
+                    continue
+                kept = []
+                for old_name, old_raw, old_series, old_ids in ack_basis:
+                    if old_series == series and old_ids <= ids:
+                        retained_bytes -= len(old_raw) + 128
+                    else:
+                        kept.append((old_name, old_raw, old_series, old_ids))
+                ack_basis = kept
+                ack_basis.append((name, raw, series, ids))
+            elif name.startswith("journal/"):
                 retained.append((name, raw))
+            else:
+                continue
+            # Bound the complete position snapshot, not redundant historical
+            # ACK copies. The separate full partition cache keeps its bound.
+            retained_bytes += len(raw) + 128
+            if retained_bytes > MAX_ARCHIVE_POSITION_CACHE_BYTES:
+                raise ArchivePositionCacheCapacityDeferred("verified original inventory position cache capacity exceeded")
+        retained.extend((name, raw) for name, raw, _, _ in ack_basis)
         if _archive_directory_signature(directory) != signature:
             raise OSError("original inventory changed during verification")
     except (ValueError, MemoryError):
@@ -386,19 +414,28 @@ def original_inventory_cache_usage():
             "archive_position_cache_limit_bytes": MAX_ARCHIVE_POSITION_CACHE_BYTES}
 
 
+def _validated_ack_ids(a, series_id: str) -> set[str]:
+    if not isinstance(a, dict):
+        raise ValueError("foreign or ambiguous original ACK")
+    row = a.get("acked")
+    if (a.get("series_id") != series_id or a.get("revision") != REVISION
+            or not isinstance(row, list) or any(not isinstance(x, str) or not HEX.fullmatch(x) for x in row)):
+        raise ValueError("foreign or ambiguous original ACK")
+    ids = set(row)
+    if len(row) != len(ids):
+        raise ValueError("foreign or ambiguous original ACK")
+    return ids
+
+
 def _ack_ids(ack_file: Path, series_id: str, archived=()) -> set[str]:
     ids: set[str] = set()
-    sources = []
     if ack_file.exists():
-        sources.append(_json(ack_file, 8_000_000))
-    sources.extend(json.loads(raw) for name, raw in archived if name.startswith("ack.json:"))
-    for a in sources:
-        row = a.get("acked")
-        if (a.get("series_id") != series_id or a.get("revision") != REVISION
-                or not isinstance(row, list) or any(not isinstance(x, str) or not HEX.fullmatch(x) for x in row)
-                or len(row) != len(set(row))):
-            raise ValueError("foreign or ambiguous original ACK")
-        ids.update(row)
+        ids.update(_validated_ack_ids(_json(ack_file, 8_000_000), series_id))
+    # Stream even the explicit historical/offline path. Do not retain parsed
+    # copies of hundreds of historical ACK lists in a single working set.
+    for name, raw in archived:
+        if name.startswith("ack.json:"):
+            ids.update(_validated_ack_ids(json.loads(raw), series_id))
     return ids
 
 
