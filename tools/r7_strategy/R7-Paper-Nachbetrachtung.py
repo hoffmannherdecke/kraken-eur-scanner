@@ -520,7 +520,7 @@ def verified_original_inventory(manifest):
         with _ORIGINAL_ARCHIVE_CACHE_LOCK:
             cached = _ORIGINAL_PART_CACHE.get(cache_key)
         if cached is not None:
-            if cached[0] != tuple(sorted(expected)):
+            if cached[0] != tuple(sorted(expected.items())):
                 raise ValueError("Original partition inventory mismatch")
             members = cached[1]
         else:
@@ -547,7 +547,7 @@ def verified_original_inventory(manifest):
             member_bytes = sum(len(data) for _, data in members)
             with _ORIGINAL_ARCHIVE_CACHE_LOCK:
                 if _ORIGINAL_PART_CACHE_BYTES + member_bytes <= _ORIGINAL_PART_CACHE_LIMIT:
-                    _ORIGINAL_PART_CACHE[cache_key] = (tuple(sorted(expected)), tuple(members))
+                    _ORIGINAL_PART_CACHE[cache_key] = (tuple(sorted(expected.items())), tuple(members))
                     _ORIGINAL_PART_CACHE_BYTES += member_bytes
         for name, data in members:
             if name in names:
@@ -1136,6 +1136,42 @@ def candidate_windows(adapter, rows, bars, conflicts=None):
             "windows":windows}
 
 
+
+def actual_fill_horizon_estimates(adapter, rows, acked, bars, conflicts, observed):
+    """Recover archived actual-fill research without writing journal receipts."""
+    from paper_evaluator.v3_paper_minipc_followup_v1 import estimate_actual_fill_path
+    fills = [(eid,row) for eid,row in rows if row["phase"] == "PAPER_FILL" and row["result"] == "PAPER_FILLED"]
+    if len(fills) != 1 or fills[0][0] not in acked:
+        return None
+    _,fill = fills[0]
+    entry = adapter["instant"](fill["known_at_utc"])
+    minute = timedelta(minutes=1)
+    first = entry.replace(second=0,microsecond=0)
+    if first < entry:
+        first += minute
+    index = bars.get(fill["pair"],{})
+    disputed = conflicts.get(fill["pair"],set())
+    result = {}
+    for h in (6,24,72):
+        _background_checkpoint()
+        end = first + timedelta(hours=h)
+        if observed < end:
+            # Leave not-yet-due horizons uncached so the next verified
+            # generation can evaluate them after their prospective cutoff.
+            continue
+        if any(first <= at < end for at in disputed):
+            result[str(h)] = {"status":"CENSORED_ORIGINAL_CLOSED_1M_CONFLICT",
+                              "net_pnl_eur":None,"net_return_pct":None}
+            continue
+        witnessed = [row for at,(captured,row) in sorted(index.items())
+                     if first <= at < end and at+minute <= captured <= min(observed,at+16*minute)]
+        try:
+            result[str(h)] = estimate_actual_fill_path(fill,observed.isoformat(),witnessed,h)
+        except (ValueError,TypeError,KeyError,OverflowError):
+            result[str(h)] = {"status":"UNKNOWN_INVALID_ORIGINAL_FILL_EVIDENCE",
+                              "net_pnl_eur":None,"net_return_pct":None}
+    return result
+
 def actual_case_economics(native, adapter, rows, acked, quotes):
     """Original receipts only; witnessed marks are not a reconstructed peak."""
     order = {"PAPER_FILL":0,"PAPER_STAGE2":1,"PAPER_PARTIAL_EXIT":2,"PAPER_EXIT":3}
@@ -1262,7 +1298,20 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
             # six full replays after all original evidence was reverified.
             runtime_identity = {key: value for key, value in manifest["runtime"].items()
                                 if key != "sampled_at_utc"}
-            result_key = api["fingerprint"]({"trial":trial,"runtime":runtime_identity,
+            report_at = datetime.now(timezone.utc)
+            due_fill_horizons = []
+            for cid, rows in grouped.items():
+                _background_checkpoint()
+                for eid,row in rows:
+                    if row["phase"] == "PAPER_FILL" and row["result"] == "PAPER_FILLED" and eid in acked:
+                        entry = adapter["instant"](row["known_at_utc"])
+                        first = entry.replace(second=0,microsecond=0)
+                        if first < entry:
+                            first += timedelta(minutes=1)
+                        due_fill_horizons.append((cid, [h for h in (6,24,72)
+                            if report_at >= first+timedelta(hours=h)]))
+            result_key = api["fingerprint"]({"due_actual_fill_horizons":sorted(due_fill_horizons),
+                "trial":trial,"runtime":runtime_identity,
                 "horizon":horizon_minutes,"journal":journal_digest,"ack":manifest["original_sha256"]["ack"],
                 "quotes":quote_digest,"bars":bar_digests,"conflicts":manifest["conflicting_original_candles"],
                 "missing":missing_retained_quotes,"retained":retained_cases})
@@ -1290,7 +1339,7 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
             _background_checkpoint()
             previous_cases = previous_result.get("horizon_results", {}).get(str(horizon), {}).get("observations", {}).get("cases", ())
             matched = replay["observations"](native,api,grouped,bars,acked,tapes,trial,timedelta(minutes=horizon),
-                                              candle_conflicts=conflicts, previous_cases=previous_cases)
+                                              candle_conflicts=conflicts, previous_cases=previous_cases, checkpoint=_background_checkpoint)
             return {"observations":matched,"economic_report":scorer["evaluate"](matched),
                     "quote_quality_report":replay["quality_report"](matched),
                     "early_cost_floor_sensitivity":replay["sensitivity_report"](matched,scorer),
@@ -1320,6 +1369,7 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
             result["journal_phase_counts"] = {}
             result["original_case_events"] = {}
             result["actual_case_economics"] = {}
+            result["actual_fill_horizon_estimates"] = {}
             result["candidate_price_windows"] = {}
             result["retained_original_cases"] = retained_cases
             for cid,rows in sorted(grouped.items()):
@@ -1340,6 +1390,9 @@ def evaluate_aftercare(native, trial, archive, observation_dir, snapshot_dir, ou
                     actual = {"status":"INCOMPLETE_ORIGINAL_TRADE_EVIDENCE"}
                 if actual is not None:
                     result["actual_case_economics"][cid] = actual
+                estimates = actual_fill_horizon_estimates(adapter,rows,acked,bars,conflicts,report_at)
+                if estimates is not None:
+                    result["actual_fill_horizon_estimates"][cid] = estimates
                 for eid,row in rows:
                     key = row["phase"] + ":" + row["result"]
                     counts = result["journal_phase_counts"].setdefault(key,{"total":0,"acked":0})
