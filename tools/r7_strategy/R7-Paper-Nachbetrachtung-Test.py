@@ -11,6 +11,95 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 
+def growing_quote_inventory(adapter, compare, hook, native, trial, archive, root, start, series):
+    """The actual 26 Dec inventory shape, including the 905 local/archive overlap."""
+    source = root / "large-local"
+    source.mkdir()
+    original = root / "large-original.zip"
+    augmented = root / "large-augmented.zip"
+    output = root / "large-report"
+    output.mkdir()
+    def raw_quote(n):
+        at = (start + timedelta(seconds=n)).isoformat()
+        return adapter["encode"]({"kind":"R7_ACCEPTED_SWEEP_QUOTE_V1","series_id":series,
+            "candidate_id":f"scale-{n % 128:03}","pair":"CCC/EUR","at_utc":at,
+            "observed_at_utc":at,"bid":100,"ask":100.2})
+    with zipfile.ZipFile(archive) as base, zipfile.ZipFile(original, "w", zipfile.ZIP_DEFLATED) as saved:
+        manifest = json.loads(base.read("manifest.json"))
+        for member in base.infolist():
+            if member.filename != "manifest.json":
+                saved.writestr(member.filename, base.read(member))
+        for n in range(3746):
+            raw = raw_quote(n)
+            saved.writestr("quotes/"+hashlib.sha256(raw).hexdigest()+".quote", raw)
+        saved.writestr("manifest.json", adapter["encode"](dict(manifest, quote_count=3746)))
+    for n in range(3746-905, 47969):
+        raw = raw_quote(n)
+        (source/(hashlib.sha256(raw).hexdigest()+".quote")).write_bytes(raw)
+    assert len(list(source.glob("*.quote"))) == 45128
+    from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capture
+    limits = hook["retention_window_for_inventory"](root, source, native)
+    assert limits["capture_files"] == 45128 and limits["maximum_utilization"] > 1
+    assert limits["capture_retention_hours"] == capture.MIN_LOCAL_CAPTURE_RETENTION_HOURS
+    checks = []
+    catalog = capture.OriginalCaptureCatalog(source)
+    catalog.build(checkpoint=lambda: checks.append(1), recent_since=start)
+    assert not list(catalog.paths(start,start+timedelta(days=1),"CCC/EUR"))
+    assert 0 < len(checks) < 400, len(checks)
+    adapter["augment"](original, source, augmented)
+    expected = adapter["_quote_records"](adapter["archived_quote_blobs"](augmented), series)["candidates"]
+    assert sum(map(len, expected.values())) == 47969
+    assert len(expected) == 128
+    with adapter["quote_index"](root/"large-index.sqlite") as index:
+        index.load(adapter["archived_quote_blobs"](augmented), series)
+        assert index.fingerprint() == compare["fingerprint"](expected)
+        assert index.get("scale-042") == expected["scale-042"]
+        assert index.get("missing", []) == []
+    # The full aftercare consumer must also publish a report with all six
+    # horizons, without a second archive/retirement authority.
+    configured_trial = dict(trial, observation_retention={"minimum_hours":72,"maximum_case_reports":1})
+    from unittest.mock import patch
+    with patch.dict(hook["evaluate_aftercare"].__globals__, {
+        "retain_completed_quotes":lambda *a, **k: (_ for _ in ()).throw(AssertionError("parallel quote retention"))
+    }):
+        result = hook["evaluate_aftercare"](native, configured_trial, original, source, source, output,
+                                            30, latest_only=True, unified_retention=True)
+        doc = json.loads(result.read_bytes())
+        assert doc["decision_quotes_sha256"] == compare["fingerprint"](expected)
+        assert set(doc["horizon_results"]) == {"30","60","120","360","1440","4320"}
+        assert hook["evaluate_aftercare"](native, configured_trial, original, source, source, output,
+                                          30, latest_only=True, unified_retention=True) == result
+        assert len(list(source.glob("*.quote"))) == 45128
+    # Keep hash, per-record size, timestamp conflict and witness rules intact.
+    raw = raw_quote(0)
+    row = json.loads(raw)
+    witness = adapter["encode"](dict(row, comparison_input={"witness":1}))
+    def blob(data):
+        return hashlib.sha256(data).hexdigest(), data
+    with adapter["quote_index"](root/"conflict-index.sqlite") as index:
+        index.load([blob(witness), blob(raw)], series)
+        assert index.get(row["candidate_id"])[0]["comparison_input"] == {"witness":1}
+        for invalid in [blob(adapter["encode"](dict(row,bid=99))),
+                        blob(adapter["encode"](dict(row,comparison_input={"witness":2}))),
+                        ("0"*64, raw), blob(b"x"*4097), blob(adapter["encode"](dict(row,series_id="foreign")))]:
+            try:
+                index.load([invalid], series)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Invalid quote accepted")
+    # Duplicate filename with different local bytes is not silently discarded.
+    duplicate = source/(hashlib.sha256(raw_quote(3745)).hexdigest()+".quote")
+    duplicate.write_bytes(raw_quote(3746))
+    try:
+        adapter["augment"](original, source, root/"bad-overlap.zip")
+    except ValueError as exc:
+        assert str(exc) == "Active and archived original quote bytes differ"
+    else:
+        raise AssertionError("Conflicting local/archive overlap accepted")
+    print("47969_DISTINCT_45128_LOCAL_3746_ARCHIVED_QUOTES_SIX_HORIZONS_AND_INTEGRITY_PASS")
+
+
 def main():
     hook = runpy.run_path(str(HERE/"R7-Paper-Nachbetrachtung.py"))
     compare = runpy.run_path(str(HERE/"R7-Originaldaten-Vergleich-v2.py"))
@@ -79,6 +168,7 @@ def main():
 
         report_args = (native,trial,archive,observed,scenario.snapshots,root,30)
         adapter = runpy.run_path(str(HERE/"R7-Paper-Beobachtung.py"))
+        growing_quote_inventory(adapter, compare, hook, native, trial, archive, root, start, series)
         replay_probe_values = []
         evaluate_aftercare = hook["evaluate_aftercare"]
         def replay_probe(*args, **kwargs):
@@ -679,7 +769,7 @@ def main():
             source[0], source[2], native)
         assert retention_window["retention_days"] == 365, retention_window
         assert retention_window["journal_files"] == len(list(source[0].glob("*.json")))
-        assert retention_window["capture_files"] == len(list(source[2].glob("*.json")))
+        assert retention_window["capture_files"] == sum(1 for p in source[2].iterdir() if p.suffix in (".json",".quote"))
         prior_journal_limit = native.MAX_JOURNAL_FILES
         try:
             native.MAX_JOURNAL_FILES = max(1, retention_window["journal_files"])
