@@ -2979,7 +2979,7 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
     """Run offline research on retained release bytes, outside trade decisions."""
     global _PAPER_ORIGINAL_INVENTORY_API
     # Accounting reuses the already verified historical originals. Warm that
-    # cache BEFORE the optional full catalog, retention/restore and replay.
+    # cache before retirement and replay, without changing catalog ordering.
     # This never retires an original or authorizes a trade.
     priority_error = None
     try:
@@ -3019,6 +3019,14 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
     checkpoint = _background_checkpoint(disk_paths=disk_paths, delay=delay,
         source_ready=lambda: state is None or _original_scanner_ready(state), core_busy=core_busy,
         retention_requested=retention_requested, progress=progress)
+    # Cold archive verification is a prerequisite for authoritative accounting
+    # and intake, not optional retirement or replay. Every core cycle resets
+    # bulk_allowed, so using core_busy here delays each bounded batch while the
+    # very same core is waiting for the verified snapshot. Keep the existing
+    # low-priority worker, bounded yield and RAM/disk checks, but no additional
+    # core-demand sleeps or self-preemption during this enabling read.
+    archive_warmup_checkpoint = _background_checkpoint(disk_paths=disk_paths, delay=delay,
+                                                      progress=progress)
     # Retention is local/offline recovery, not dependent on a fresh market feed.
     # Never preempt an already running retention job for its own priority request.
     retention_checkpoint = _background_checkpoint(disk_paths=disk_paths, delay=delay,
@@ -3088,7 +3096,7 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
             archive_dir, _ = _paper_original_inventory_archive(sources, state)
             disk_paths.append(archive_dir)
             if any(archive_dir.glob("R7-Originalbestand-*.json")):
-                native_module.prepare_original_inventory_archive(archive_dir, checkpoint=retention_checkpoint)
+                native_module.prepare_original_inventory_archive(archive_dir, checkpoint=archive_warmup_checkpoint)
                 if retention_status is not None:
                     retention_status.update(native_module.original_inventory_cache_usage())
         except Exception as error:
