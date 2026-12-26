@@ -2826,6 +2826,10 @@ class _BackgroundResourceDeferred(OSError):
     pass
 
 
+class _BackgroundRetentionRequested(_BackgroundResourceDeferred):
+    """Yield the existing worker to urgent original-inventory maintenance."""
+
+
 def _background_windows_priority():
     """Existing worker only: Windows background mode lowers CPU, I/O and memory priority."""
     if os.name == "nt":
@@ -2852,7 +2856,9 @@ def _background_memory_available():
     return info.avail_phys >= 1024**3 and info.load < 90
 
 
-def _background_checkpoint(*, disk_paths=(), memory_available=_background_memory_available, delay=0.02, source_ready=lambda: True, core_busy=lambda: False):
+def _background_checkpoint(*, disk_paths=(), memory_available=_background_memory_available, delay=0.02,
+                           source_ready=lambda: True, core_busy=lambda: False,
+                           retention_requested=lambda: False, progress=lambda: None):
     """Bound the optional worker's demand; resume the same traversal after a short pause."""
     import shutil
     checks = 0
@@ -2864,10 +2870,22 @@ def _background_checkpoint(*, disk_paths=(), memory_available=_background_memory
         # Always yield between bounded file/record batches, including when
         # the machine is healthy. Do not hold any writer lock over this wait.
         time.sleep(delay)
-        while core_busy():
+        # Continuous core work must not starve this already low-priority
+        # worker. Yield at most half a second per bounded batch, then let Windows
+        # background CPU/I/O priority arbitrate (conservative cooperative
+        # pacing when Windows priority is unavailable).
+        for _ in range(2):
+            if retention_requested():
+                raise _BackgroundRetentionRequested("urgent original inventory work requested")
+            if not core_busy():
+                break
             time.sleep(0.25)
+        if retention_requested():
+            raise _BackgroundRetentionRequested("urgent original inventory work requested")
         if not memory_available():
             for _ in range(10):
+                if retention_requested():
+                    raise _BackgroundRetentionRequested("urgent original inventory work requested")
                 time.sleep(1)
                 if memory_available():
                     break
@@ -2879,6 +2897,7 @@ def _background_checkpoint(*, disk_paths=(), memory_available=_background_memory
             for path in disk_paths:
                 if shutil.disk_usage(path).free < 1024**3:
                     raise _BackgroundResourceDeferred("optional work deferred for free disk space")
+        progress()
     return checkpoint
 
 
@@ -2956,7 +2975,7 @@ def _optional_h10_probe(*,pair,token,cache):
 def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_identity=None,
                                status=None, run_retention=False, run_economics=True,
                                retention_status=None, core_busy=lambda: False, source_probe=None,
-                               retention_priority=False):
+                               retention_priority=False, retention_requested=lambda: False):
     """Run offline research on retained release bytes, outside trade decisions."""
     global _PAPER_ORIGINAL_INVENTORY_API
     # Accounting reuses the already verified historical originals. Warm that
@@ -2975,23 +2994,50 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
     delay = 0.02 if priority_error else 0.001
     if source_probe is not None and not core_busy():
         _optional_h10_probe(**source_probe)
-    warm_checkpoint = _background_checkpoint(delay=delay)
     disk_paths = [tempfile.gettempdir()]
+    # The catalog and original archive warmup are core-enabling readers.
+    # Record real completed checkpoints, not merely a live Python thread.
+    phase = "PREPARATION"
+    last_progress = -float("inf")
+    def progress(force=False):
+        nonlocal last_progress
+        now = time.monotonic()
+        if force or now-last_progress >= 30:
+            last_progress = now
+            at = _originalhost_wall_clock_utc().isoformat()
+            if run_economics and status is not None and status.get("status") == "RUNNING":
+                status.update(phase=phase, last_progress_at_utc=at)
+            if run_retention and retention_status is not None and phase in {"ARCHIVE_WARMUP","RETENTION"}:
+                retention_status.update(phase=phase, last_progress_at_utc=at)
+    def enter(next_phase):
+        nonlocal phase
+        phase = next_phase
+        progress(force=True)
+
+    warm_checkpoint = _background_checkpoint(delay=delay, retention_requested=retention_requested,
+                                              progress=progress)
     checkpoint = _background_checkpoint(disk_paths=disk_paths, delay=delay,
-        source_ready=lambda: state is None or _original_scanner_ready(state), core_busy=core_busy)
-    # Journal/ACK retention is recovery work under pressure, independent of
-    # scanner availability and completion of the previous trading cycle.
-    retention_checkpoint = (_background_checkpoint(disk_paths=disk_paths, delay=delay)
-                            if retention_priority else checkpoint)
+        source_ready=lambda: state is None or _original_scanner_ready(state), core_busy=core_busy,
+        retention_requested=retention_requested, progress=progress)
+    # Retention is local/offline recovery, not dependent on a fresh market feed.
+    # Never preempt an already running retention job for its own priority request.
+    retention_checkpoint = _background_checkpoint(disk_paths=disk_paths, delay=delay,
+        core_busy=(lambda: False) if retention_priority else core_busy, progress=progress)
 
     def defer_remaining_bulk(error):
         # Resource pressure applies to the whole worker, not just its current
         # component. Preserve the existing retry cadence and completed work.
         if not isinstance(error, (_BackgroundResourceDeferred, MemoryError)):
             return False
+        if isinstance(error, _BackgroundRetentionRequested):
+            if run_economics and status is not None:
+                status.update(status="DEFERRED", failure_class=type(error).__name__)
+            if run_retention and retention_status is not None and phase != "REPORT":
+                retention_status.update(status="DEFERRED", next_due_monotonic=time.monotonic())
+            return True
         if run_economics and status is not None and status.get("status") != "COMPLETE":
             status.update(status="UNAVAILABLE", failure_class=type(error).__name__)
-        if run_retention and retention_status is not None:
+        if run_retention and retention_status is not None and phase != "REPORT":
             native_module = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
             if native_module is not None:
                 retention_status.update(native_module.original_inventory_cache_usage())
@@ -3010,24 +3056,39 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
             catalog = original_capture_catalog(params["capture_dir"])
             if catalog is None:
                 catalog = enable_original_capture_catalog(params["capture_dir"])
+            enter("CAPTURE_CATALOG")
             catalog.build(checkpoint=warm_checkpoint, recent_since=_originalhost_wall_clock_utc()
                           -timedelta(hours=MIN_LOCAL_CAPTURE_RETENTION_HOURS))
         except Exception as error:
-            if status is not None:
+            if run_economics and status is not None:
                 status.update(status="UNAVAILABLE", failure_class=type(error).__name__)
             # The catalog and economics are independent readers. Only an
             # actual resource gate should defer another bulk job immediately.
             if defer_remaining_bulk(error):
                 return
+    prefix = "tools/r7_strategy/"
+    loaded = {}
+
+    def component(name):
+        if name not in loaded:
+            path = prefix + name
+            namespace = {"__name__": "_v3_paper_economics", "__file__": path}
+            exec(compile(sources[path], path, "exec", dont_inherit=True), namespace)
+            namespace["components"] = component
+            loaded[name] = namespace
+        return loaded[name]
+
+
     if run_retention:
         try:
             native_module = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
             if native_module is None:
                 raise RuntimeError("Native position inventory unavailable")
+            enter("ARCHIVE_WARMUP")
             archive_dir, _ = _paper_original_inventory_archive(sources, state)
             disk_paths.append(archive_dir)
             if any(archive_dir.glob("R7-Originalbestand-*.json")):
-                native_module.prepare_original_inventory_archive(archive_dir, checkpoint=warm_checkpoint)
+                native_module.prepare_original_inventory_archive(archive_dir, checkpoint=retention_checkpoint)
                 if retention_status is not None:
                     retention_status.update(native_module.original_inventory_cache_usage())
         except Exception as error:
@@ -3035,20 +3096,40 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
                 return
             if retention_status is not None:
                 retention_status.update(status="UNAVAILABLE", failure_class=type(error).__name__)
-    if run_economics:
-        prefix = "tools/r7_strategy/"
-        loaded = {}
-
-        def component(name):
-            if name not in loaded:
-                path = prefix + name
-                namespace = {"__name__": "_v3_paper_economics", "__file__": path}
-                exec(compile(sources[path], path, "exec", dont_inherit=True), namespace)
-                namespace["components"] = component
-                loaded[name] = namespace
-            return loaded[name]
-
+    if run_retention:
         try:
+            native_module = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
+            if native_module is None:
+                raise RuntimeError("Native position inventory unavailable")
+            enter("RETENTION")
+            if _PAPER_ORIGINAL_INVENTORY_API is None and prefix+"R7-Paper-Nachbetrachtung.py" in sources:
+                _PAPER_ORIGINAL_INVENTORY_API = component("R7-Paper-Nachbetrachtung.py")
+            result = _paper_original_inventory_maintenance(
+                sources=sources, params=params, state=state, native=native_module,
+                series_id=spec["series_id"], checkpoint=retention_checkpoint)
+            if retention_status is not None:
+                retention_status.update(native_module.original_inventory_cache_usage())
+                deferred = result.get("retirement_deferred", False)
+                pressure_unresolved = (retention_priority
+                    and result.get("active_journal_files", 0) >= MAX_JOURNAL_FILES * 0.7)
+                retention_status.update(status="CHECKPOINT_VERIFIED_RETIREMENT_DEFERRED" if deferred else "COMPLETE", last_success_at_utc=
+                    _originalhost_wall_clock_utc().isoformat(),
+                    last_retired_files=result.get("retired_files", 0),
+                    next_due_monotonic=time.monotonic() + (30 if deferred and retention_priority else 300 if deferred or pressure_unresolved else 3600), failure_class=None, failure_site=None)
+        except Exception as error:
+            if defer_remaining_bulk(error):
+                return
+            if retention_status is not None:
+                retention_status.update(status="UNAVAILABLE",
+                    next_due_monotonic=time.monotonic() + 3600,
+                    failure_class=type(error).__name__, failure_site=_writer_exception_identity(error)[1])
+    if run_economics:
+        try:
+            if status is not None:
+                status.update(status="RUNNING",failure_class=None,failure_site=None)
+            enter("REPORT")
+            if retention_requested():
+                raise _BackgroundRetentionRequested("urgent original inventory work requested")
             output = _paper_economics_mistral(sources)
             if output not in disk_paths:
                 disk_paths.append(output)
@@ -3081,31 +3162,7 @@ def _paper_economics_aftercare(*, sources, spec, params, state=None, runtime_ide
                 return
         else:
             if status is not None:
-                status.update(status="COMPLETE", last_success_at_utc=_originalhost_wall_clock_utc().isoformat(), failure_class=None, failure_site=None)
-    if run_retention:
-        try:
-            native_module = sys.modules.get("paper_evaluator.v3_paper_position_protection_v1")
-            if native_module is None:
-                raise RuntimeError("Native position inventory unavailable")
-            result = _paper_original_inventory_maintenance(
-                sources=sources, params=params, state=state, native=native_module,
-                series_id=spec["series_id"], checkpoint=retention_checkpoint)
-            if retention_status is not None:
-                retention_status.update(native_module.original_inventory_cache_usage())
-                deferred = result.get("retirement_deferred", False)
-                pressure_unresolved = (retention_priority
-                    and result.get("active_journal_files", 0) >= MAX_JOURNAL_FILES * 0.7)
-                retention_status.update(status="CHECKPOINT_VERIFIED_RETIREMENT_DEFERRED" if deferred else "COMPLETE", last_success_at_utc=
-                    _originalhost_wall_clock_utc().isoformat(),
-                    last_retired_files=result.get("retired_files", 0),
-                    next_due_monotonic=time.monotonic() + (30 if deferred and retention_priority else 300 if deferred or pressure_unresolved else 3600), failure_class=None, failure_site=None)
-        except Exception as error:
-            if defer_remaining_bulk(error):
-                return
-            if retention_status is not None:
-                retention_status.update(status="UNAVAILABLE",
-                    next_due_monotonic=time.monotonic() + 3600,
-                    failure_class=type(error).__name__, failure_site=_writer_exception_identity(error)[1])
+                status.update(status="COMPLETE", phase="COMPLETE", last_success_at_utc=_originalhost_wall_clock_utc().isoformat(), failure_class=None, failure_site=None)
 
 
 def _publish_optional_position_report(state, sweep, replace_json):
@@ -3242,9 +3299,13 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     attempted = set()
     next_retry = None
     economics_worker = None
+    worker_retention_priority = False
+    worker_runs_economics = False
+    worker_runs_retention = False
+    retention_requested = False
     journal_pressure = False
     next_pressure_check = 0.0
-    economics_due = time.monotonic() + 6*3600
+    economics_due = time.monotonic()  # a new signed release needs its first report
     economics_last_closed = None
     original_retention_status = {"status":"NOT_YET_RUN", "next_due_monotonic":0.0}
     economics_status = {"status":"NOT_YET_RUN"}
@@ -3644,21 +3705,46 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             closed_cases=None, source_probe=None, hint_window=None,
                             retention_priority=False):
         nonlocal economics_worker, economics_due, economics_last_closed, last_h10_probe_window
+        nonlocal worker_retention_priority, worker_runs_economics, worker_runs_retention, retention_requested
         sources = globals().get("_PAPER_ECONOMICS_SOURCES", {})
-        if (not unbounded or not sources or stop_requested()
-                or not (run_retention or run_economics or probe)
-                or (economics_worker is not None and economics_worker.is_alive())):
+        if not unbounded or not sources or stop_requested():
             return
         now_monotonic = time.monotonic()
+        if economics_worker is not None:
+            if economics_worker.is_alive():
+                if retention_priority and not worker_retention_priority:
+                    retention_requested = True
+                    original_retention_status["next_due_monotonic"] = now_monotonic
+                return
+            economics_worker = None
+            if worker_runs_retention and original_retention_status.get("status") == "RUNNING":
+                original_retention_status.update(status="UNAVAILABLE",failure_class="BACKGROUND_WORKER_EXITED",
+                                                 next_due_monotonic=now_monotonic+300)
+            if worker_runs_economics:
+                if economics_status.get("status") == "RUNNING":
+                    economics_status.update(status="UNAVAILABLE",failure_class="BACKGROUND_WORKER_EXITED")
+                if economics_status.get("status") == "DEFERRED" or economics_status.get("failure_class") in {
+                        "_BackgroundResourceDeferred", "MemoryError", "BACKGROUND_WORKER_EXITED"}:
+                    economics_due = min(economics_due, now_monotonic + 300)
+        if retention_requested:
+            run_retention, run_economics, probe, retention_priority = True, False, False, True
+        if not (run_retention or run_economics or probe):
+            return
+        worker_retention_priority, worker_runs_economics, worker_runs_retention = retention_priority, run_economics, run_retention
+        retention_requested = False
         if run_economics:
             economics_due = now_monotonic + 6*3600
             economics_last_closed = closed_cases
         if run_retention:
-            original_retention_status["next_due_monotonic"] = now_monotonic + 3600
+            original_retention_status.update(status="RUNNING",phase="PREPARATION",
+                last_attempt_at_utc=_originalhost_wall_clock_utc().isoformat(),last_progress_at_utc=None,
+                next_due_monotonic=now_monotonic+3600,failure_class=None,failure_site=None)
         try:
             from threading import Thread
             if run_economics:
-                economics_status.update(status="RUNNING",last_attempt_at_utc=_originalhost_wall_clock_utc().isoformat(),failure_class=None)
+                economics_status.update(status="RUNNING",phase="PREPARATION",
+                    last_attempt_at_utc=_originalhost_wall_clock_utc().isoformat(),
+                    last_progress_at_utc=None,failure_class=None,failure_site=None)
             identity = ({"repo_sha":spec["repo_sha"],"series_id":spec["series_id"],
                          "strategy_sha256":spec["strategy_sha256"],
                          "sampled_at_utc":economics_status["last_attempt_at_utc"],
@@ -3672,11 +3758,17 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         "retention_status":original_retention_status,
                         "core_busy":lambda: not bulk_allowed and not journal_pressure,
                         "retention_priority":retention_priority,
+                        "retention_requested":lambda: journal_pressure or retention_requested,
                         **({"source_probe":source_probe} if source_probe else {})},
                 name="v3-paper-economics",daemon=True)
             economics_worker.start()
         except Exception as error:
-            economics_status.update(status="UNAVAILABLE",failure_class=type(error).__name__)
+            if run_economics:
+                economics_status.update(status="UNAVAILABLE",failure_class=type(error).__name__)
+                economics_due = now_monotonic + 300
+            if run_retention:
+                original_retention_status.update(status="UNAVAILABLE",failure_class=type(error).__name__,
+                                                 next_due_monotonic=now_monotonic + 300)
             economics_worker = None
 
     def pressure_maintenance():
