@@ -2268,6 +2268,43 @@ class R7BackgroundResourceTests(unittest.TestCase):
                     check()
             self.assertEqual(progress.call_count,3)
 
+    def test_cold_archive_warmup_is_not_throttled_by_busy_core_but_retirement_is(self):
+        from types import SimpleNamespace
+        from paper_evaluator import v3_paper_position_protection_v1 as native
+        real_checkpoint = launcher._background_checkpoint
+        sleeps = {"warmup": [], "retirement": []}
+        phase = [None]
+        def make_checkpoint(**kwargs):
+            return real_checkpoint(memory_available=lambda: True, **kwargs)
+        def warm(directory, *, checkpoint):
+            phase[0] = "warmup"
+            for _ in range(65):
+                checkpoint()
+        def maintain(*, checkpoint, **kwargs):
+            phase[0] = "retirement"
+            for _ in range(65):
+                checkpoint()
+            return {}
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp)
+            (archive / "R7-Originalbestand-fixture.json").touch()
+            retention = {"status": "RUNNING"}
+            with patch.object(launcher, "_background_windows_priority"), \
+                 patch.object(launcher, "_background_checkpoint", side_effect=make_checkpoint), \
+                 patch.object(launcher, "_paper_original_inventory_archive", return_value=(archive, None)), \
+                 patch.object(native, "prepare_original_inventory_archive", side_effect=warm), \
+                 patch.object(native, "original_inventory_cache_usage", return_value={}), \
+                 patch.object(launcher, "_paper_original_inventory_maintenance", side_effect=maintain), \
+                 patch("shutil.disk_usage", return_value=SimpleNamespace(free=2**31)), \
+                 patch.object(launcher.time, "sleep", side_effect=lambda delay: sleeps[phase[0]].append(delay)):
+                launcher._paper_economics_aftercare(sources={}, spec={"series_id":"PAPER-V3-20261124T140152Z"},
+                    params={}, run_retention=True, run_economics=False, retention_status=retention,
+                    core_busy=lambda: True)
+        self.assertEqual(sleeps["warmup"], [0.001] * 3)
+        self.assertEqual(sleeps["retirement"], [0.001, 0.25, 0.25] * 3)
+        self.assertEqual(retention["status"], "COMPLETE")
+        self.assertIsNotNone(retention["last_progress_at_utc"])
+
     def test_optional_checkpoint_defers_stale_scanner_and_resumes(self):
         readiness = [False, True]
         with patch.object(launcher.time, "sleep"):
