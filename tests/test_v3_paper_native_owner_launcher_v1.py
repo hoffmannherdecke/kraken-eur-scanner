@@ -2305,6 +2305,26 @@ class R7BackgroundResourceTests(unittest.TestCase):
         self.assertEqual(retention["status"], "COMPLETE")
         self.assertIsNotNone(retention["last_progress_at_utc"])
 
+    def test_transient_archive_and_report_io_have_bounded_retry_not_integrity_bypass(self):
+        for error, delay, retryable in ((OSError("temporary storage unavailable"), 300, True),
+                                        (ValueError("archive digest mismatch"), 3600, False)):
+            with self.subTest(error=type(error).__name__), tempfile.TemporaryDirectory() as tmp:
+                status, retention = {"status": "RUNNING"}, {"status": "RUNNING"}
+                with patch.object(launcher, "_background_windows_priority"), \
+                     patch.object(launcher, "_paper_original_inventory_archive", return_value=(Path(tmp), None)), \
+                     patch.object(launcher, "_paper_original_inventory_maintenance", side_effect=error), \
+                     patch.object(launcher, "_paper_economics_mistral", side_effect=error):
+                    started = launcher.time.monotonic()
+                    launcher._paper_economics_aftercare(sources={}, spec={"series_id":"PAPER-V3-20261124T140152Z"},
+                        params={}, run_retention=True, run_economics=True,
+                        status=status, retention_status=retention)
+                    self.assertGreaterEqual(retention["next_due_monotonic"], started + delay)
+                    self.assertLessEqual(retention["next_due_monotonic"], launcher.time.monotonic() + delay)
+                self.assertEqual(retention["status"], "UNAVAILABLE")
+                self.assertEqual(status["status"], "UNAVAILABLE")
+                self.assertEqual(status["retryable_io"], retryable)
+                self.assertEqual(retention["failure_class"], type(error).__name__)
+
     def test_optional_checkpoint_defers_stale_scanner_and_resumes(self):
         readiness = [False, True]
         with patch.object(launcher.time, "sleep"):
