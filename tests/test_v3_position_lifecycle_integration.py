@@ -30,6 +30,38 @@ class LedgerLifecycle(unittest.TestCase):
         self.when = journal.clock("2026-11-29T12:25:54Z")
         self.quotes, self.calls = {}, []
 
+    def test_archive_ack_basis_keeps_exact_supersets_and_incomparable_originals(self):
+        from unittest.mock import patch
+        def ack(ids, series=SERIES):
+            raw = json.dumps({"series_id": series, "revision": REV, "acked": ids}).encode()
+            return "ack.json:" + hashlib.sha256(raw).hexdigest(), raw
+        a, b, c = "a"*64, "b"*64, "c"*64
+        small, covering, other = ack([a]), ack([a, b]), ack([c])
+        history = (small, covering, small, other)
+        bound = sum(len(raw) + 128 for _, raw in (covering, other))
+        with patch.object(pos, "_ORIGINAL_INVENTORY_CACHE", None), \
+             patch.object(pos, "MAX_ARCHIVE_POSITION_CACHE_BYTES", bound), \
+             patch.object(pos, "_read_verified_archived_originals", return_value=iter(history)):
+            snapshot = pos.prepare_original_inventory_archive(self.a)
+            self.assertEqual(set(snapshot), {covering, other})
+            self.assertEqual(pos.original_inventory_cache_usage()["archive_position_cache_bytes"], bound)
+            self.assertEqual(pos._ack_ids(self.ack, SERIES, snapshot), {a, b, c})
+            self.assertEqual(pos._ack_ids(self.ack, SERIES, history), {a, b, c})
+        # A foreign checkpoint with identical IDs is never silently subsumed.
+        foreign = ack([a], "PAPER-V3-20261125T140152Z")
+        with patch.object(pos, "_ORIGINAL_INVENTORY_CACHE", None), \
+             patch.object(pos, "_read_verified_archived_originals", return_value=iter((covering, foreign))):
+            snapshot = pos.prepare_original_inventory_archive(self.a)
+            with self.assertRaisesRegex(ValueError, "foreign or ambiguous original ACK"):
+                pos._ack_ids(self.ack, SERIES, snapshot)
+        # Invalid duplicates are rejected before any compact snapshot appears,
+        # even when an already checked original covers their apparent IDs.
+        with patch.object(pos, "_ORIGINAL_INVENTORY_CACHE", None), \
+             patch.object(pos, "_read_verified_archived_originals", return_value=iter((covering, ack([a, a])))):
+            with self.assertRaisesRegex(ValueError, "foreign or ambiguous original ACK"):
+                pos.prepare_original_inventory_archive(self.a)
+            self.assertIsNone(pos._ORIGINAL_INVENTORY_CACHE)
+
     def test_exact_byte_fold_cache_observes_mutation_ack_and_caller_isolation(self):
         from unittest.mock import patch
         import os
