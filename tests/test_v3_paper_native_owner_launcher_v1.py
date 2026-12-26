@@ -115,7 +115,7 @@ class OptionalRetentionDispatchTests(unittest.TestCase):
                 params={"capture_dir":Path("unused")}, state=Path("unused-state"),
                 run_retention=True, run_economics=True, status=status,
                 retention_status=retention)
-        self.assertEqual(trace, ["catalog", "warm", "report", "archive"])
+        self.assertEqual(trace, ["catalog", "warm", "archive", "report"])
         self.assertEqual(status["status"], "UNAVAILABLE")
         self.assertEqual(retention["status"], "UNAVAILABLE")
 
@@ -168,14 +168,41 @@ class OptionalRetentionDispatchTests(unittest.TestCase):
                                       params={"capture_dir":Path("unused")}, run_retention=True,
                                       status=status, retention_status=retention)
                         launcher._paper_economics_aftercare(**kwargs)
-                        expected = ["catalog", "warm", "report", "archive"]
+                        expected = ["catalog", "warm", "archive", "report"]
                         self.assertEqual(trace, expected[:expected.index(failing)+1])
-                        self.assertEqual(retention["failure_class"], type(error).__name__)
+                        if failing == "report":
+                            self.assertEqual(retention["status"], "COMPLETE")
+                            self.assertEqual(status["failure_class"], type(error).__name__)
+                        else:
+                            self.assertEqual(retention["failure_class"], type(error).__name__)
                         self.assertGreater(retention["next_due_monotonic"], launcher.time.monotonic())
                         old_length = len(trace)
                         launcher._paper_economics_aftercare(**kwargs)
                         self.assertEqual(trace[old_length:], expected)
                         self.assertEqual(retention["status"], "COMPLETE")
+
+    def test_urgent_retention_preempts_optional_report_without_restarting_core(self):
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as capture
+        from unittest.mock import Mock
+        status={"status":"RUNNING"}; retention={}; urgent=[False]; trace=[]
+        def maintain(**kwargs):
+            trace.append("retention")
+            urgent[0]=True
+            return {"retired_files":2}
+        report=Mock(side_effect=AssertionError("optional report may not run under urgent pressure"))
+        with patch.object(capture,"original_capture_catalog",return_value=Mock()), \
+             patch.object(launcher,"_background_windows_priority"), \
+             patch.object(launcher,"_paper_original_inventory_archive",return_value=(Path("unused"),None)), \
+             patch.object(launcher,"_paper_original_inventory_maintenance",side_effect=maintain), \
+             patch.object(launcher,"_paper_economics_mistral",report):
+            launcher._paper_economics_aftercare(sources={},spec={"series_id":"PAPER-V3-20261124T140152Z"},
+                params={"capture_dir":Path("unused")},status=status,retention_status=retention,
+                run_retention=True,retention_requested=lambda:urgent[0])
+        self.assertEqual(trace,["retention"])
+        report.assert_not_called()
+        self.assertEqual(status["status"],"DEFERRED")
+        self.assertEqual(retention["status"],"COMPLETE")
+        self.assertEqual(retention["last_retired_files"],2)
 
     def test_retention_only_worker_does_not_run_full_economic_aftercare(self):
         retention_status = {}
@@ -2223,6 +2250,23 @@ class R7BackgroundResourceTests(unittest.TestCase):
             launcher._background_checkpoint(memory_available=lambda: True,
                 core_busy=lambda: next(demand))()
             self.assertEqual([c.args[0] for c in pause.call_args_list], [0.02, 0.25, 0.25])
+
+    def test_continuously_busy_core_does_not_starve_background_or_block_retention(self):
+        from unittest.mock import Mock
+        requested = Mock(return_value=False)
+        progress = Mock()
+        with patch.object(launcher.time,"sleep") as pause:
+            check = launcher._background_checkpoint(memory_available=lambda:True,core_busy=lambda:True,
+                retention_requested=requested,progress=progress)
+            for _ in range(64):
+                check()
+            self.assertEqual(progress.call_count,3)
+            self.assertEqual(pause.call_count,9)  # two short yields per bounded batch
+            requested.return_value=True
+            with self.assertRaises(launcher._BackgroundRetentionRequested):
+                for _ in range(32):
+                    check()
+            self.assertEqual(progress.call_count,3)
 
     def test_optional_checkpoint_defers_stale_scanner_and_resumes(self):
         readiness = [False, True]

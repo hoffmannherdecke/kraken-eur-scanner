@@ -658,25 +658,111 @@ class LedgerLifecycle(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pos.reuse_or_capture(pair=B[1],altname="NIGHTEUR",outdir=self.c,capture=fresh,clock_now=now.isoformat)
 
-    def test_owner_expired_buy_followup_is_censored_without_public_io(self):
+    def test_owner_expired_buy_followup_is_explicit_local_gap_without_public_io(self):
         from unittest.mock import patch, Mock
         from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as cap
         from paper_evaluator import v3_paper_minipc_selective_tick_v1 as tick
         self.fill(A); self.ack_all()
-        self.when = journal.clock(A[3])+timedelta(hours=8)
+        self.when = journal.clock(A[3])+timedelta(hours=74)
         candidate=pos.candidate_capture(self.c,SERIES,A[0],A[1],A[2])
         with patch.dict(cap._capture_catalogs, clear=True):
             catalog=cap.enable_original_capture_catalog(self.c)
-            catalog.recent_since=self.when-timedelta(hours=2)
+            # An unfinished catalog is retryable, NOT proof of lost history.
             capture=Mock(side_effect=AssertionError("optional public request"))
-            result=tick.tick_once(candidate=candidate,series_id=SERIES,journal=self.j,capture_dir=self.c,
+            args=dict(candidate=candidate,series_id=SERIES,journal=self.j,capture_dir=self.c,
                 clock_now=self.clock,capture=capture,_released_tick_capability=tick._RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK)
-            self.assertIn("6h",result["horizons"]);capture.assert_not_called()
+            with self.assertRaises(cap.CaptureReadBudgetExceeded):
+                tick.tick_once(**args)
+            catalog.build(recent_since=self.when-timedelta(hours=12))
+            result=tick.tick_once(**args)
+            self.assertEqual(set(result["horizons"]),{"6h","24h","72h"})
+            capture.assert_not_called()
         rows=tick.candidate_receipts(self.j,SERIES,A[0])
-        final=next(row for row in rows if row["phase"]=="FOLLOWUP_6H" and row["result"]=="CENSORED")
-        self.assertEqual(final["event_key"],"FINAL6H")
-        self.assertIsNone(final["data"]["position_net_pnl_eur"])
+        finals=[r for r in rows if r["result"]=="CENSORED"]
+        self.assertEqual(len(finals),3)
+        self.assertTrue(all(r["data"]["censor_reason"]=="CENSORED_LOCAL_CATALOG_OUTSIDE_COVERAGE"
+                            and r["data"]["position_net_pnl_eur"] is None for r in finals))
         self.assertIn(A[0],pos.position_inventory(self.j,SERIES,self.ack)["positions"])
+
+    def test_adaptive_actual_buy_matures_after_optional_cutoff_and_preserves_receipts(self):
+        from unittest.mock import patch, Mock
+        from paper_evaluator import v3_paper_minipc_closed_1m_capture_v1 as cap
+        from paper_evaluator import v3_paper_minipc_selective_tick_v1 as tick
+        from paper_evaluator import v3_paper_minipc_followup_v1 as followup
+        self.fill(A,allocation={"scout_eur":43.86}); self.ack_all()
+        start=journal.clock(A[3]).replace(second=0,microsecond=0)+timedelta(minutes=1)
+        for offset in range(10,361,10):
+            self.when=start+timedelta(minutes=offset)
+            self.witnessed_fixture(A,[A[4]*1.02]*10)
+        self.when=start+timedelta(hours=8)
+        candidate=pos.candidate_capture(self.c,SERIES,A[0],A[1],A[2])
+        immutable={p.name:p.read_bytes() for p in self.j.glob("*.json")}
+        with patch.dict(cap._capture_catalogs, clear=True):
+            catalog=cap.enable_original_capture_catalog(self.c)
+            catalog.build(recent_since=self.when-timedelta(hours=12))
+            capture=Mock(return_value={"status":"CLOSED_KRAKEN_1M_SNAPSHOT_SAVED","count":1})
+            args=dict(candidate=candidate,series_id=SERIES,journal=self.j,capture_dir=self.c,
+                clock_now=self.clock,capture=capture,_released_tick_capability=tick._RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK)
+            result=tick.tick_once(**args)
+            self.assertEqual(result["horizons"]["6h"],"IMMUTABLE_NEW_RECEIPT")
+            # Future horizons may capture once; matured history itself uses existing bytes.
+            capture.assert_called_once()
+            rows=tick.candidate_receipts(self.j,SERIES,A[0])
+            final=next(r for r in rows if r["phase"]=="FOLLOWUP_6H" and r["result"]=="MATURE_COMPLETE")
+            self.assertEqual(final["data"]["estimate_scout_eur"],43.86)
+            self.assertEqual(final["data"]["estimate_stage2_eur"],0.)
+            self.assertEqual(final["data"]["economic_estimate_kind"],"ADAPTIVE_SCOUT_ONLY_NOT_ACTUAL_POSITION_PNL")
+            self.assertEqual(immutable,{name:(self.j/name).read_bytes() for name in immutable})
+            # A missing future path is incomplete, not zero profit, and can still be journaled.
+            gap_time=(start+timedelta(hours=25,minutes=1)).isoformat()
+            gap=followup._record_horizon_from_rows(journal=self.j,series_id=SERIES,candidate_id=A[0],
+                captured_1m=self.assembled_fixture(A[1],gap_time),horizon_hours=24,rows=rows)
+            self.assertEqual(gap["status"],"IMMUTABLE_NEW_RECEIPT")
+            self.assertIsNone(gap["net_estimate_eur"])
+            # Existing offline report reconstructs the same result from the
+            # verified archive price index; it cannot modify any receipt.
+            import runpy
+            hook=runpy.run_path(str(Path(__file__).resolve().parents[1]/"tools/r7_strategy/R7-Paper-Nachbetrachtung.py"))
+            adapter=hook["components"]("R7-Paper-Beobachtung.py")
+            index={}
+            for path in self.c.glob("*.json"):
+                snap=cap._snapshot_bytes(path)
+                if snap.get("kind")!="KRAKEN_CLOSED_1M_PATH_SNAPSHOT_V1":
+                    continue
+                for bar in snap["closed_bars"]:
+                    index[journal.clock(bar["start_at_utc"])]=(journal.clock(snap["captured_at_utc"]),bar)
+            checkpoint={p.name:p.read_bytes() for p in self.j.glob("*.json")}
+            estimated=hook["actual_fill_horizon_estimates"](adapter,
+                [(pos.event_id(r),r) for r in rows],set(p.stem for p in self.j.glob("*.json")),
+                {A[1]:index},{},journal.clock(gap_time))
+            self.assertEqual(estimated["6"]["status"],"MATURE_ESTIMATED_PAPER_NET_NOT_VERIFIED_FILL")
+            self.assertEqual(estimated["6"]["net_pnl_eur"],final["data"]["position_net_pnl_eur"])
+            self.assertIsNone(estimated["24"]["net_pnl_eur"])
+            self.assertNotIn("72",estimated)
+            self.assertEqual(checkpoint,{p.name:p.read_bytes() for p in self.j.glob("*.json")})
+            final_data=final["data"].copy(); final_data["not_a_telemetry_field"]=True
+            with self.assertRaisesRegex(ValueError,"non-secret telemetry"):
+                journal.make_receipt(series_id=SERIES,revision=REV,candidate_id=A[0],pair=A[1],
+                    event_time_utc=A[2],known_at_utc=self.clock(),phase="FOLLOWUP_6H",result="MATURE_COMPLETE",
+                    data=final_data,event_key="FINAL6H")
+
+    def test_cached_archive_verification_binds_member_checksums_not_only_names(self):
+        import runpy
+        hook=runpy.run_path(str(Path(__file__).resolve().parents[1]/"tools/r7_strategy/R7-Paper-Nachbetrachtung.py"))
+        archive=self.c.parent/"archive"; archive.mkdir()
+        self.fill(A); self.ack_all()
+        manifest=hook["archive_original_inventory"](self.j,self.ack,self.c,archive)
+        self.assertTrue(list(hook["verified_original_inventory"](manifest)))
+        wrong=json.loads(manifest.read_bytes())
+        part=next(part for part in wrong["parts"] if part["files"])
+        name=next(iter(part["files"]))
+        part["files"][name]="0"*64
+        raw=json.dumps(wrong,sort_keys=True).encode()
+        contradictory=archive/("R7-Originalbestand-"+hashlib.sha256(raw).hexdigest()+".json")
+        contradictory.write_bytes(raw)
+        with self.assertRaisesRegex(ValueError,"partition inventory mismatch"):
+            list(hook["verified_original_inventory"](contradictory))
+        self.assertTrue(list(hook["verified_original_inventory"](manifest)))
 
     def test_owner_optional_archive_retirement_preserves_original_and_ack(self):
         import contextlib, os, runpy

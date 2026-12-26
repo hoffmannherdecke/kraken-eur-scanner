@@ -67,6 +67,7 @@ DATA_FIELDS=frozenset({
     "mfe_pct","mae_pct","close_return_pct","first_stop_hit_at_utc",
     "stop_before_profit_ordering","path_contiguous_1m_verified",
     "followup_source","censor_reason","predecessor_series_id",
+    "economic_estimate_kind","estimate_scout_eur","estimate_stage2_eur",
     "original_strategy_epoch_id","strategy_fingerprint_sha256",
     "market_regime_known_at","pair_six_hour_episode",
     "candidate_origin","positive_source_name","positive_source_event_id",
@@ -140,6 +141,14 @@ def make_receipt(*,series_id:str,revision:str,candidate_id:str,pair:str,
     if not isinstance(data,dict) or not set(data).issubset(DATA_FIELDS):
         raise ValueError("only canonical non-secret telemetry fields allowed")
     _validate_tree(data)
+    estimate_fields = {"economic_estimate_kind","estimate_scout_eur","estimate_stage2_eur"}
+    if estimate_fields & data.keys():
+        if (phase not in OUTCOME_PHASES or result not in {"MATURE_COMPLETE","CENSORED"}
+                or not estimate_fields <= data.keys()
+                or data["economic_estimate_kind"] != "ADAPTIVE_SCOUT_ONLY_NOT_ACTUAL_POSITION_PNL"
+                or type(data["estimate_scout_eur"]) not in (int,float) or data["estimate_scout_eur"] <= 0
+                or type(data["estimate_stage2_eur"]) not in (int,float) or data["estimate_stage2_eur"] != 0):
+            raise ValueError("invalid adaptive scout-only followup estimate")
     if "exit_policy_migration" in data and (phase not in {"PAPER_STOP_UPDATE","PAPER_PARTIAL_EXIT","PAPER_EXIT"} or not isinstance(data["exit_policy_migration"],dict) or not HEX.fullmatch(str(data.get("exit_policy_sha256")))):
         raise ValueError("migration must be attached to a strategic protection receipt")
     if phase=="PAPER_STAGE2":

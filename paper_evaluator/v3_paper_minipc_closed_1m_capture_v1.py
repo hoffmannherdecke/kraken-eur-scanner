@@ -26,6 +26,10 @@ class CaptureReadBudgetExceeded(RuntimeError):
     """Optional evidence scan exhausted its time budget; no partial proof."""
 
 
+class CaptureOutsideRetainedCoverage(CaptureReadBudgetExceeded):
+    """The live catalog cannot certify the requested historical start."""
+
+
 class CaptureAssemblyPending(CaptureReadBudgetExceeded):
     """A verified native read prefix can be continued after a time slice."""
 
@@ -187,7 +191,7 @@ class OriginalCaptureCatalog:
             if self.by_pair is None or self.writing:
                 raise CaptureReadBudgetExceeded("complete capture inventory pending")
             if self.recent_since is not None and since < self.recent_since:
-                raise CaptureReadBudgetExceeded("optional historical inventory outside retained coverage")
+                raise CaptureOutsideRetainedCoverage("optional historical inventory outside retained coverage")
             groups = self.by_pair.values() if pair is None else (self.by_pair.get(pair, ()),)
             selected = []
             for entries in groups:
@@ -223,7 +227,7 @@ class OriginalCaptureCatalog:
             if self.by_pair is None or self.writing:
                 raise CaptureReadBudgetExceeded("complete capture inventory pending")
             if self.recent_since is not None and since < self.recent_since:
-                raise CaptureReadBudgetExceeded("optional historical inventory outside retained coverage")
+                raise CaptureOutsideRetainedCoverage("optional historical inventory outside retained coverage")
             entries = self.by_pair.get(pair, ())
             lo = bisect_left(entries, (since, ""))
             hi = bisect_right(entries, (until, "z"))
@@ -498,6 +502,10 @@ def assemble(*,snapshots:Path,pair:str,entry_at_utc:str,
                     state["verify_cursor"]=row
                     state["verify_index"]+=1
         check_budget()
+    except CaptureOutsideRetainedCoverage:
+        if work_key is not None:
+            _assembly_work.pop(work_key,None)
+        raise
     except CaptureReadBudgetExceeded as exc:
         if state is not None and state["index"]:
             raise CaptureAssemblyPending("verified capture prefix ready to resume") from exc

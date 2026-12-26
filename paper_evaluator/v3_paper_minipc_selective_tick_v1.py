@@ -22,7 +22,7 @@ from paper_evaluator.v3_paper_minipc_one_candidate_v1 import (
 )
 from paper_evaluator.successor_coin_entry_evidence_v1 import fetch_public_entry_evidence, NativeScannerPreflight, native_closed_1m_original
 from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import (
-    capture_public_1m,assemble,early_path_coverage,PublicOHLCDeferred,CaptureReadBudgetExceeded,CaptureAssemblyPending,
+    capture_public_1m,assemble,early_path_coverage,PublicOHLCDeferred,CaptureReadBudgetExceeded,CaptureAssemblyPending,CaptureOutsideRetainedCoverage,
     original_capture_catalog,
 )
 from paper_evaluator.v3_paper_minipc_followup_v1 import record_horizon, _record_horizon_from_rows
@@ -234,7 +234,7 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
     due_hours = [hrs for hrs in (6,24,72)
                  if f"FOLLOWUP_{hrs}H" not in finals and moment >= horizon_base+timedelta(hours=hrs)]
     # Owner-authorized optional research reduction, only on the native
-    # recent catalog. Close expired horizons explicitly; never invent prices,
+    # recent catalog. Only non-buy research may be reduced; never invent prices,
     # a fill, or a complete path. Preserve the existing FINAL/NOBUY event keys.
     catalog = original_capture_catalog(capture_dir)
     if (_released_tick_capability is _RELEASED_TICK_AFTER_LIVE_CLOUD_LOCK
@@ -254,14 +254,14 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
                             and any(r["phase"] == "MODEL_RESPONSE" and r["result"] == "PASS"
                                     and r["data"].get("raw_setup_lane") == "EXTENDED" for r in rows))
         omitted = {}
-        for hrs in due_hours:
+        for hrs in (() if buys else due_hours):
             if (moment >= horizon_base + timedelta(hours=hrs, minutes=60)
                     or source_time < catalog.recent_since):
                 phase = f"FOLLOWUP_{hrs}H"
                 receipt = make_receipt(series_id=series_id, revision=REVISION,
                     candidate_id=cid, pair=pair, event_time_utc=origin["event_time_utc"],
                     known_at_utc=moment.isoformat(), phase=phase, result="CENSORED",
-                    event_key=f"{'FINAL' if buys else 'NOBUY'}{hrs}H", data={
+                    event_key=f"NOBUY{hrs}H", data={
                         "followup_source":"OWNER_OPTIONAL_RESEARCH_REDUCED",
                         "path_contiguous_1m_verified":False,
                         "position_net_pnl_eur":None, "position_net_return_pct":None,
@@ -409,10 +409,42 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
     # Live WAIT/reentry already has its original capture and early coverage.
     horizon_end = horizon_base + timedelta(hours=max(due_hours, default=72))
     assembly_deadline=time.monotonic()+10.0
-    capture_path=assemble(snapshots=capture_dir,pair=pair,
-        entry_at_utc=origin["event_time_utc"],observed_at_utc=clock_now(),
-        max_live_capture_lag_minutes=15,deadline=assembly_deadline,
-        last_bar_before_utc=horizon_end.isoformat(),quarantine_conflicts=True)
+    try:
+        capture_path=assemble(snapshots=capture_dir,pair=pair,
+            entry_at_utc=horizon_base.isoformat() if buys else origin["event_time_utc"],
+            observed_at_utc=clock_now(),max_live_capture_lag_minutes=15,
+            deadline=assembly_deadline,last_bar_before_utc=horizon_end.isoformat(),
+            quarantine_conflicts=True)
+    except CaptureOutsideRetainedCoverage:
+        if not buys or not due_hours:
+            raise
+        # The bounded live catalog cannot prove an older interval. Do not retry
+        # an impossible live read forever, nor label an actual fill optional.
+        # Original archived prices remain available to the existing offline
+        # economics report; it never replaces immutable journal outcomes.
+        results["historical_assembly"]="ACTUAL_FILL_OUTSIDE_LOCAL_CATALOG"
+        results["horizons"]={}
+        for hrs in due_hours:
+            if moment < horizon_base+timedelta(hours=hrs,minutes=60):
+                results["horizons"][f"{hrs}h"]="FOLLOWUP_DATA_GAP_PENDING_BOUNDED_RECOVERY"
+                continue
+            receipt=make_receipt(series_id=series_id,revision=REVISION,
+                candidate_id=cid,pair=pair,event_time_utc=origin["event_time_utc"],
+                known_at_utc=moment.isoformat(),phase=f"FOLLOWUP_{hrs}H",result="CENSORED",
+                event_key=f"FINAL{hrs}H",data={
+                    "followup_source":"LOCAL_CAPTURE_CATALOG",
+                    "path_contiguous_1m_verified":False,
+                    "position_net_pnl_eur":None,"position_net_return_pct":None,
+                    "censor_reason":"CENSORED_LOCAL_CATALOG_OUTSIDE_COVERAGE"})
+            results["horizons"][f"{hrs}h"]=store_receipt_explicitly(journal,receipt)[0]
+        if history_first and not capture_expired and any(
+                f"FOLLOWUP_{hrs}H" not in finals and hrs not in due_hours for hrs in (6,24,72)):
+            try:
+                capture_current()
+            except Exception as exc:
+                results["source_capture"]="FOLLOWUP_FUTURE_CAPTURE_DEFERRED"
+                results["source_capture_failure_class"]=type(exc).__name__
+        return results
     # Existing original MODEL_RESPONSE is authoritative for setup lane.
     # Neither caller-created candidate.setup_lane nor keyword reason codes
     # are acceptable evidence that the original model decided EXTENDED.

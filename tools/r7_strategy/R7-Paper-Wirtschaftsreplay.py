@@ -161,7 +161,7 @@ def candle_evidence(native, index, start, at, size):
     return [row for _,row in tail]
 
 
-def replay(native, api, fill, index, frames, profile, *, early_floor=False, historical_921=False):
+def replay(native, api, fill, index, frames, profile, *, early_floor=False, historical_921=False, checkpoint=lambda:None):
     state = api["position"](fill, native)
     entry_at = state["last_transition_at"]
     prior = entry_at
@@ -186,6 +186,7 @@ def replay(native, api, fill, index, frames, profile, *, early_floor=False, hist
     latest=None
     adaptive="_historical_921_control" in inspect.signature(native.strategic_protection).parameters
     for at, row in frames:
+        checkpoint()
         while cursor<len(witnessed) and witnessed[cursor][0]<=at:
             captured,minute,bar=witnessed[cursor]
             if minute+MINUTE>captured:
@@ -280,7 +281,7 @@ def replay(native, api, fill, index, frames, profile, *, early_floor=False, hist
 
 
 def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon, *, candle_conflicts=None,
-                 previous_cases=(),adaptive_compare=False, baseline_native=None, candidate_blob=None):
+                 previous_cases=(),adaptive_compare=False, baseline_native=None, candidate_blob=None, checkpoint=lambda:None):
     if adaptive_compare and (baseline_native is None or not candidate_blob):
         raise ValueError("Exact separate PR921 position module and candidate blob required for comparison")
     reference=baseline_native if adaptive_compare else native
@@ -288,6 +289,7 @@ def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon, *
     previous = {case["case_id"]: case for case in previous_cases}
     trial_digest = api["fingerprint"](trial)
     for cid, records in sorted(grouped.items()):
+        checkpoint()
         entries = [(eid,row) for eid,row in records if row["phase"] == "PAPER_FILL" and row["result"] == "PAPER_FILLED"]
         if not entries:
             continue
@@ -325,7 +327,7 @@ def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon, *
             continue
         arms = {}
         # The digest binds both decision quotes and causal candle evidence.
-        indexes = all_bars[fill["pair"]]
+        indexes = all_bars.get(fill["pair"], {})
         path_binding = api["fingerprint"]({"fill":fill,"quotes":[row for _,row in frames],
             "candles":[[minute.isoformat(),captured.isoformat(),row]
                        for minute,(captured,row) in sorted(indexes.items())
@@ -342,7 +344,7 @@ def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon, *
             case.update({k:v for k,v in old.items() if k not in ("case_id","quote_quality","replay_input_sha256")})
             continue
         for name in ARMS:
-            outcome,error = replay(reference,api,fill,indexes,frames,trial["exit_policies"].get(name))
+            outcome,error = replay(reference,api,fill,indexes,frames,trial["exit_policies"].get(name),checkpoint=checkpoint)
             if error:
                 case["exclusion"] = error
                 break
@@ -358,7 +360,7 @@ def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon, *
             for name in SENSITIVITIES:
                 base = name.split("_")[0]
                 outcome, error = replay(reference,api,fill,indexes,frames,
-                                        trial["exit_policies"][base],early_floor=True)
+                                        trial["exit_policies"][base],early_floor=True,checkpoint=checkpoint)
                 if error:
                     sensitivity = {"status": "INCOMPLETE", "reason": error}
                     break
@@ -368,7 +370,7 @@ def observations(native, api, grouped, all_bars, acked, tapes, trial, horizon, *
             if adaptive_compare:
                 paired={}
                 for name,model in (("PR921",reference),("ADAPTIVE",native)):
-                    outcome,error=replay(model,api,fill,indexes,frames,trial["exit_policies"]["P2"])
+                    outcome,error=replay(model,api,fill,indexes,frames,trial["exit_policies"]["P2"],checkpoint=checkpoint)
                     if error or (coverage_error and outcome["exit_reason"]=="HORIZON_MARK"):
                         paired={"status":"INCOMPLETE","reason":error or coverage_error}
                         break
