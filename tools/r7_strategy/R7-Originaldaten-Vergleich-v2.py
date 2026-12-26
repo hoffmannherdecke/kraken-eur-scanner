@@ -73,11 +73,15 @@ def read_evidence(path, trial, *, isolate_candle_conflicts=False, checkpoint=lam
         if ack["series_id"] != manifest["runtime"]["series_id"]:
             raise ValueError("ACK series mismatch")
         count = collections.Counter()
-        for member in archive.infolist():
-            checkpoint()
+        for n, member in enumerate(archive.infolist()):
             parts = member.filename.replace(chr(92), "/").split("/")
             if len(parts) != 2 or not parts[1].endswith(".json"):
+                # Quotes are verified in the dedicated quote reader. This
+                # metadata-only skip must not trigger per-quote I/O pacing.
+                if n % 128 == 0:
+                    checkpoint()
                 continue
+            checkpoint()
             group, name = parts
             raw = archive.read(member)
             row = json.loads(raw)
