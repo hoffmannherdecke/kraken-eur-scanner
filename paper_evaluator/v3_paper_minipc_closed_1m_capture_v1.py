@@ -141,10 +141,15 @@ class OriginalCaptureCatalog:
         records = {}
         try:
             with os.scandir(self.root) as entries:
-                for entry in entries:
-                    checkpoint()
+                for n, entry in enumerate(entries):
                     if not entry.name.endswith(".json"):
+                        # Immutable quote filenames are not candle inputs.
+                        # Yield even on large quote-only directories, but do
+                        # not pace them like verified snapshot disk reads.
+                        if n % 128 == 0:
+                            checkpoint()
                         continue
+                    checkpoint()
                     # File-clock selection is only a navigation hint. The
                     # exact original time, bytes and SHA of every chosen file
                     # are still verified; older optional history is not claimed.
