@@ -89,13 +89,14 @@ class BackupTest(unittest.TestCase):
         stale = self.local / 'minipc-backup-v2-zip-abcdefgh.partial'
         fresh = self.mirror / 'minipc-backup-v2-mirror-abcdefgh.partial'
         legacy = self.local / 'backup-oldpartial.partial'
+        receipt = self.local / 'minipc-backup-v2-receipt-abcdefgh.partial'
         hold = self.local / 'verified-local-hold-minipc-state-20261101-030000.zip'
-        for path in (stale,fresh,legacy,hold): path.write_bytes(b'test')
-        for path in (stale,legacy,hold): os.utime(path, (time.time()-200000,)*2)
+        for path in (stale,fresh,legacy,hold,receipt): path.write_bytes(b'test')
+        for path in (stale,legacy,hold,receipt): os.utime(path, (time.time()-200000,)*2)
         (self.state / 'state.json').write_bytes(b'{}')
         b.create(self.state,self.local,self.mirror,0,7,fixture_same_volume=True)
         self.assertFalse(stale.exists())
-        self.assertTrue(all(x.exists() for x in (fresh,legacy,hold)))
+        self.assertTrue(all(x.exists() for x in (fresh,legacy,hold,receipt)))
 
     def test_failed_mirror_preserves_verified_local_and_no_freshness(self):
         (self.state / 'state.json').write_bytes(b'{}')
@@ -135,6 +136,13 @@ class BackupTest(unittest.TestCase):
         a,c=self.pair('minipc-state-20261101-030000.zip')
         for x in (a,c): b.verified_receipt_path(x).write_bytes(b'[]')
         self.assertIsNone(b.read_verified_pair(a,self.mirror))
+
+    def test_invalid_cli_target_does_not_create_lock_in_state(self):
+        import sys
+        with patch.object(sys, 'argv', ['backup','--state',str(self.state),
+                            '--backup',str(self.state),'--mirror',str(self.mirror), '--reserve-bytes','0']):
+            with self.assertRaises(SystemExit): b.main()
+        self.assertFalse(list(self.state.iterdir()))
 
     def test_exclusive_operator_lock(self):
         with b.exclusive_backup(self.local):
