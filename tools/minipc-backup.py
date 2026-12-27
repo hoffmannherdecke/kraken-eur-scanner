@@ -99,8 +99,9 @@ def windows_source_api():
 
 
 def open_source(path):
-    # Windows readers allow atomic live replacement/retirement; stable_snapshot
-    # still requires exact source identity before and after the read.
+    # Windows permits shared read/write/delete access, but MoveFileEx may
+    # still refuse replacing an open destination. Keep the handle short-lived.
+    # stable_snapshot requires the exact source identity on each read.
     if os.name != 'nt':
         return path.open('rb')
     import msvcrt
@@ -139,27 +140,35 @@ def stable_snapshot(path, temp_dir, reserve):
             h = hashlib.sha256()
             copied = 0
             last_report = time.monotonic()
-            with open_source(path) as source:
-                opened = os.fstat(source.fileno())
-                if (not stat.S_ISREG(opened.st_mode) or getattr(opened, 'st_file_attributes', 0) & REPARSE
-                        or signature(opened) != signature(before)):
-                    raise OSError('SOURCE_CHANGED_BEFORE_READ')
-                while True:
-                    block = source.read(CHUNK)
-                    if not block:
-                        break
-                    copied += len(block)
-                    if copied > before.st_size:
-                        raise OSError('SOURCE_GREW_DURING_READ')
-                    h.update(block)
-                    spool.write(block)
-                    if time.monotonic() - last_report >= 10:
-                        say('BACKUP_FILE_PROGRESS', copied, 'of', before.st_size)
-                        last_report = time.monotonic()
-                after_fd = os.fstat(source.fileno())
-            after_path = regular(path)
-            if (copied != before.st_size or signature(after_fd) != signature(before)
-                    or signature(after_path) != signature(before)):
+            # Read at most one MiB per open handle (plus one EOF sentinel
+            # byte on the final read). Release BEFORE hashing/spooling, logging
+            # and ZIP compression: an active Windows replacement must not wait
+            # behind slow backup disk writes or long multi-MiB reads. Every
+            # reopen must prove the same exact file/size/mtime and full length.
+            while True:
+                remaining = before.st_size - copied
+                expected = min(CHUNK, remaining)
+                requested = remaining + 1 if remaining <= CHUNK else CHUNK
+                with open_source(path) as source:
+                    opened = os.fstat(source.fileno())
+                    if (not stat.S_ISREG(opened.st_mode) or getattr(opened, 'st_file_attributes', 0) & REPARSE
+                            or signature(opened) != signature(before)):
+                        raise OSError('SOURCE_CHANGED_BEFORE_READ')
+                    if copied:
+                        source.seek(copied)
+                    block = source.read(requested)
+                    after_fd = os.fstat(source.fileno())
+                if len(block) != expected or signature(after_fd) != signature(before):
+                    raise OSError('SOURCE_CHANGED_DURING_READ')
+                copied += len(block)
+                h.update(block)
+                spool.write(block)
+                if time.monotonic() - last_report >= 10:
+                    say('BACKUP_FILE_PROGRESS', copied, 'of', before.st_size)
+                    last_report = time.monotonic()
+                if copied == before.st_size:
+                    break
+            if signature(regular(path)) != signature(before):
                 raise OSError('SOURCE_CHANGED_DURING_READ')
             spool.seek(0)
             return spool, copied, h.hexdigest(), before.st_mtime
@@ -542,7 +551,7 @@ def verified_restore_source(backup, mirror=None):
             if (verify(path) == evidence['file_count'] and
                     sha_file(path) == evidence['sha256'] and
                     read_verified_copy(path, role) == proof):
-                return path
+                return path.resolve(strict=True)
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, zipfile.BadZipFile):
             continue
     raise RuntimeError('BACKUP_NO_VERIFIED_RESTORE_SOURCE')
