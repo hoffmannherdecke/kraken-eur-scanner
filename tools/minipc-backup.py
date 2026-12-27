@@ -298,7 +298,7 @@ def clean_stale_scratch(backup, mirror, now):
     # unknown artifacts, verified local holds, finished ZIPs or receipts.
     for folder in (backup, mirror):
         for path in folder.glob(SCRATCH_PREFIX + '*.partial'):
-            if not re.fullmatch(r'minipc-backup-v2-(?:zip|manifest|mirror|receipt)-[a-z0-9_]{8}\.partial', path.name):
+            if not re.fullmatch(r'minipc-backup-v2-(?:zip|manifest|mirror)-[a-z0-9_]{8}\.partial', path.name):
                 continue
             try:
                 info = regular(path)
@@ -355,12 +355,17 @@ def copy_and_hash(source, dest):
     return h.hexdigest()
 
 
-def create(state, backup, mirror, reserve, retention_days=None, *, fixture_same_volume=False):
+def validate_targets(state, backup, mirror, *, fixture_same_volume=False):
     state, backup, mirror = (p.resolve(strict=True) for p in (state, backup, mirror))
     if backup == mirror or state in backup.parents or state in mirror.parents or state == backup or state == mirror:
         raise RuntimeError('BACKUP_TARGET_SCOPE_HOLD')
     if os.name == 'nt' and not fixture_same_volume and backup.drive.casefold() == mirror.drive.casefold():
         raise RuntimeError('BACKUP_TARGET_SAME_DRIVE_HOLD')
+    return state, backup, mirror
+
+
+def create(state, backup, mirror, reserve, retention_days=None, *, fixture_same_volume=False):
+    state, backup, mirror = validate_targets(state, backup, mirror, fixture_same_volume=fixture_same_volume)
     now = dt.datetime.now().astimezone()
     # Age-based retention does not depend on a new full ZIP fitting first. The
     # existing proof and two-newer-pair rule remains mandatory before deletion.
@@ -579,8 +584,11 @@ def main():
         except Exception:
             say('BACKUP_PRIORITY_UNCHANGED')
     try:
-        with exclusive_backup(args.backup):
-            create(args.state, args.backup, args.mirror, args.reserve_bytes, args.retention_days)
+        # Validate before even creating the operator lock; invalid CLI targets
+        # must not leave a file in live State or a non-admitted volume.
+        state, backup, mirror = validate_targets(args.state, args.backup, args.mirror)
+        with exclusive_backup(backup):
+            create(state, backup, mirror, args.reserve_bytes, args.retention_days)
     except (Exception, KeyboardInterrupt) as exc:
         say('BACKUP_HOLD', type(exc).__name__, str(exc))
         raise SystemExit(1)
