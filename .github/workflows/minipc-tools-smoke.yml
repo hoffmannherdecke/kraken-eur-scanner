@@ -685,7 +685,7 @@ jobs:
               }
             } finally { Pop-Location }
             $proof = Get-Content -LiteralPath (Join-Path $state 'binding-result.json') -Raw | ConvertFrom-Json
-            $expected = @('--state',$state,'--backup',$backup,'--mirror','D:\V3-Shadow-Archive-Automatic\State-Backups','--retention-days','7')
+            $expected = @('--state',$state,'--backup',$backup,'--mirror','D:\V3-Shadow-Archive-Automatic\State-Backups')
             if ($proof.executable -ine $expectedPython -or ($proof.argv | ConvertTo-Json -Compress) -cne ($expected | ConvertTo-Json -Compress)) {
               throw 'BACKUP_DEFAULT_TASK_BINDING_MISMATCH'
             }
@@ -693,6 +693,46 @@ jobs:
           } finally {
             Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
           }
+
+      - name: Smoke existing backup schedule update without a backup start
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP ("backup-schedule-" + [guid]::NewGuid().ToString('N'))
+          $tools = Join-Path $root 'Repos\kraken-eur-scanner\tools'
+          New-Item -ItemType Directory -Force -Path $tools | Out-Null
+          $backupScript = Join-Path $tools 'minipc-backup.ps1'
+          Set-Content -LiteralPath $backupScript 'throw "BACKUP_NOT_ALLOWED_TO_START"'
+          $next = (Get-Date).Date.AddDays(1).AddHours(3)
+          $last = $next.AddDays(-2)
+          $binding = '-NoProfile -File "' + $backupScript + '"'
+          $fixtureTask = [pscustomobject]@{
+            TaskName='CryptoMiniPC-Backup'; TaskPath='\'; State='Ready'; Principal=[pscustomobject]@{UserId='S-1-5-18'}
+            Actions=@([pscustomobject]@{Execute="$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe";Arguments=$binding})
+            Settings=(New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10))
+            Triggers=@(New-ScheduledTaskTrigger -Daily -At $next)
+          }
+          $fixtureInfo = [pscustomobject]@{LastRunTime=$last;NextRunTime=$next}
+          $calls = [pscustomobject]@{Updates=0}
+          function Get-ScheduledTask { param($TaskName,$TaskPath,$ErrorAction) if ($TaskName -cne 'CryptoMiniPC-Backup') { throw 'WRONG_TASK' }; $fixtureTask }
+          function Get-ScheduledTaskInfo { param($TaskName,$TaskPath) if ($TaskName -cne 'CryptoMiniPC-Backup') { throw 'WRONG_TASK' }; $fixtureInfo }
+          function Set-ScheduledTask {
+            param($TaskName,$TaskPath,$Trigger,$Settings)
+            if ($TaskName -cne 'CryptoMiniPC-Backup' -or $TaskPath -cne '\') { throw 'WRONG_TASK' }
+            $calls.Updates++
+            $fixtureTask.Triggers=@($Trigger); $fixtureTask.Settings=$Settings
+            $fixtureInfo.NextRunTime=[datetime]$Trigger.StartBoundary
+            $fixtureTask
+          }
+          function Register-ScheduledTask { throw 'BACKUP_SCHEDULE_ONLY_REGISTER_FORBIDDEN' }
+          function Start-ScheduledTask { throw 'BACKUP_SCHEDULE_ONLY_START_FORBIDDEN' }
+          try {
+            $result = & .\tools\install-minipc-baseline-tasks.ps1 -TradingRoot $root -BackupScheduleOnly | ConvertFrom-Json
+            if ($result.Status -cne 'BACKUP_SCHEDULE_UPDATED_NO_START' -or $calls.Updates -ne 1 -or $fixtureTask.Triggers[0].DaysInterval -ne 3 -or
+                $fixtureTask.Settings.ExecutionTimeLimit -ne 'PT4H' -or $fixtureTask.Settings.StartWhenAvailable -or
+                $fixtureInfo.LastRunTime -ne $last -or $fixtureInfo.NextRunTime -ne $next) { throw 'BACKUP_SCHEDULE_REGRESSION' }
+            Write-Host 'BACKUP_3DAY_SCHEDULE_NO_CATCHUP_PASS'
+          } finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
 
       - name: Smoke backup and restore
         shell: powershell
@@ -726,12 +766,12 @@ jobs:
             function Get-ScheduledTask { param($TaskName,$ErrorAction) return @{TaskName=$TaskName} }
             & $projection
             if ($checks.backup_freshness.ok -ne $true) { throw 'BACKUP_VERIFIED_FRESHNESS_EXPECTED' }
-            $now=(Get-Date).AddHours(47)
+            $now=(Get-Date).AddHours(75)
             & $projection
             if ($checks.backup_freshness.ok -ne $true) { throw 'BACKUP_FRESHNESS_PRE_THRESHOLD' }
-            $now=(Get-Date).AddHours(49)
+            $now=(Get-Date).AddHours(77)
             & $projection
-            if ($checks.backup_freshness.ok -ne $false) { throw 'BACKUP_STALE_48H_NOT_REJECTED' }
+            if ($checks.backup_freshness.ok -ne $false) { throw 'BACKUP_STALE_76H_NOT_REJECTED' }
             $now=Get-Date
             [IO.File]::SetLastWriteTimeUtc($zips[0].FullName,$zips[0].LastWriteTimeUtc.AddSeconds(1))
             & $projection

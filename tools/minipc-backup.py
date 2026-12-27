@@ -1,4 +1,4 @@
-"""Existing Mini-PC daily backup: verified State ZIP, local + Mistral.
+"""Existing Mini-PC three-day backup: verified State ZIP, local + Mistral.
 No database, Writer, network share, or scheduled-task changes.
 """
 import argparse
@@ -20,7 +20,7 @@ import zipfile
 
 CHUNK = 1024 * 1024
 RESERVE_DEFAULT = 25_000_000_000
-RETENTION_DEFAULT = 7
+KEEP_VERIFIED_PAIRS = 3
 SCRATCH_PREFIX = "minipc-backup-v2-"
 SCRATCH_MAX_AGE = 48 * 3600
 REPARSE = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
@@ -285,35 +285,65 @@ def verified_pairs(backup, mirror):
     return sorted(pairs, key=lambda p: p[0], reverse=True)
 
 
-def prune_verified_pairs(backup, mirror, retention_days, now):
-    if retention_days < 2:
-        raise RuntimeError('BACKUP_RETENTION_MINIMUM_HOLD')
+def prune_verified_pairs(backup, mirror, newly_verified):
+    # Rotation is count-based, NEVER driven by age or a failed attempt. A
+    # fourth successful generation replaces the oldest of three verified pairs.
     pairs = verified_pairs(backup, mirror)
-    # Always preserve two newer verified dual copies, independent of age. Older
-    # unverified legacy artifacts and single-copy recovery files never get removed.
-    cutoff = now - dt.timedelta(days=retention_days)
-    for stamp, archive, other, a, b in pairs[2:]:
-        if stamp >= cutoff or read_verified_pair(archive, mirror) is None:
+    keep = pairs[:KEEP_VERIFIED_PAIRS]
+    if not any(item[1] == newly_verified for item in keep):
+        raise RuntimeError('BACKUP_NEW_PAIR_NOT_IN_KEEP_SET')
+    for _, archive, other, a, b in pairs[KEEP_VERIFIED_PAIRS:]:
+        if any(read_verified_pair(item[1], mirror) is None for item in keep):
+            raise RuntimeError('BACKUP_RETENTION_KEEP_SET_CHANGED')
+        if read_verified_pair(archive, mirror) is None:
             continue
-        # First remove the Mistral copy; if deletion errors, preserve the local copy.
+        # First remove Mistral copy; on failure preserve the remaining local copy.
         other.unlink()
         archive.unlink()
         b.unlink(); a.unlink()
         say('BACKUP_VERIFIED_RETENTION_REMOVED', archive.name)
 
 
+def incomplete_zip_scratch(path, info):
+    # Python's own ZIP writer emits an EOCD record in the final <= 65557 bytes.
+    # Do NOT discard complete-looking archives, unreadable files or unknown formats.
+    limit = min(info.st_size, 65557)
+    with path.open('rb') as handle:
+        if signature(os.fstat(handle.fileno())) != signature(info):
+            return False
+        handle.seek(-limit, os.SEEK_END)
+        tail = handle.read(limit)
+        if len(tail) != limit or signature(os.fstat(handle.fileno())) != signature(info):
+            return False
+    return b'PK\x05\x06' not in tail
+
+
 def clean_stale_scratch(backup, mirror, now):
-    # Only the new operator's explicitly expendable staging files; never old
-    # unknown artifacts, verified local holds, finished ZIPs or receipts.
+    # Only after a new successful dual backup and under the existing operator lock.
+    # Legacy and current exact operator scratch names are recognized; uncertain
+    # nonempty ZIPs, receipts, and verified single-copy holds stay untouched.
     for folder in (backup, mirror):
-        for path in folder.glob(SCRATCH_PREFIX + '*.partial'):
-            if not re.fullmatch(r'minipc-backup-v2-(?:zip|manifest|mirror)-[a-z0-9_]{8}\.partial', path.name):
+        for path in folder.iterdir():
+            name = path.name
+            manifest = re.fullmatch(r'(?:backup-manifest-|minipc-backup-v2-manifest-)[a-z0-9_]{8}\.partial', name)
+            staged_zip = re.fullmatch(r'(?:backup-|minipc-backup-v2-(?:zip|mirror)-)[a-z0-9_]{8}\.partial', name)
+            named_zip = re.fullmatch(r'minipc-state-\d{8}-\d{6}\.zip', name)
+            if not (manifest or staged_zip or named_zip):
                 continue
             try:
                 info = regular(path)
-                if now.timestamp() - info.st_mtime >= SCRATCH_MAX_AGE:
-                    path.unlink()
-                    say('BACKUP_STALE_SCRATCH_REMOVED', path.name, info.st_size)
+                if now.timestamp() - info.st_mtime < SCRATCH_MAX_AGE:
+                    continue
+                if named_zip:
+                    proof = verified_receipt_path(path)
+                    if info.st_size != 0 or proof.exists() or proof.is_symlink():
+                        continue
+                if staged_zip and not incomplete_zip_scratch(path, info):
+                    continue
+                if signature(regular(path)) != signature(info):
+                    continue
+                path.unlink()
+                say('BACKUP_STALE_SCRATCH_REMOVED', name, info.st_size)
             except (OSError, RuntimeError) as exc:
                 say('BACKUP_STALE_SCRATCH_DEFERRED', type(exc).__name__)
 
@@ -373,18 +403,11 @@ def validate_targets(state, backup, mirror, *, fixture_same_volume=False):
     return state, backup, mirror
 
 
-def create(state, backup, mirror, reserve, retention_days=None, *, fixture_same_volume=False):
+def create(state, backup, mirror, reserve, *, fixture_same_volume=False):
     state, backup, mirror = validate_targets(state, backup, mirror, fixture_same_volume=fixture_same_volume)
     now = dt.datetime.now().astimezone()
-    # Age-based retention does not depend on a new full ZIP fitting first. The
-    # existing proof and two-newer-pair rule remains mandatory before deletion.
-    if retention_days is not None:
-        try:
-            prune_verified_pairs(backup, mirror, retention_days, now)
-        except OSError as exc:
-            say('BACKUP_RETENTION_DEFERRED', type(exc).__name__)
-    if len(verified_pairs(backup, mirror)) >= 2:
-        clean_stale_scratch(backup, mirror, now)
+    # Never retire an existing recovery point or orphan before a fresh dual
+    # copy is published. If capacity is insufficient, fail without deletion.
     free_guard(backup, reserve)
     free_guard(mirror, reserve)
     say('BACKUP_START', state, 'free_bytes', shutil.disk_usage(backup).free, shutil.disk_usage(mirror).free)
@@ -500,14 +523,15 @@ def create(state, backup, mirror, reserve, retention_days=None, *, fixture_same_
         # Publish local freshness evidence last, after both physical ZIPs and Mistral receipt.
         publish_receipt(mirror_final, receipt)
         publish_receipt(local_final, receipt)
+        if read_verified_pair(local_final, mirror) is None:
+            raise RuntimeError('BACKUP_PUBLISHED_DUAL_PROOF_INVALID')
         say('BACKUP_MISTRAL_COPY_PASS', mirror_final, digest)
         say('BACKUP_VERIFIED_DUAL_PASS', local_final, 'files', count, 'bytes', local_final.stat().st_size, 'sha256', digest)
-        if retention_days is not None:
-            try:
-                prune_verified_pairs(backup, mirror, retention_days, now)
-            except OSError as exc:
-                # A deferred retention cleanup cannot invalidate the proven new backup.
-                say('BACKUP_RETENTION_DEFERRED', type(exc).__name__)
+        try:
+            prune_verified_pairs(backup, mirror, local_final)
+        except (OSError, RuntimeError) as exc:
+            # Cleanup failures must not invalidate a proven new backup.
+            say('BACKUP_RETENTION_DEFERRED', type(exc).__name__)
         try:
             clean_stale_scratch(backup, mirror, now)
             manifest_path.unlink(missing_ok=True)
@@ -525,7 +549,7 @@ def create(state, backup, mirror, reserve, retention_days=None, *, fixture_same_
                     say('BACKUP_SCRATCH_CLEANUP_DEFERRED', type(exc).__name__)
         if partial.exists():
             if local_verified:
-                # Preserve a good single copy under a name not counted as a normal daily backup.
+                # Preserve a good single copy under a name not counted as a normal scheduled backup.
                 hold = backup / ('verified-local-hold-' + name)
                 if partial != hold and not hold.exists():
                     partial.rename(hold)
@@ -564,10 +588,9 @@ def main():
     p.add_argument('--backup', required=True, type=pathlib.Path)
     p.add_argument('--mirror', type=pathlib.Path)
     p.add_argument('--reserve-bytes', type=int, default=RESERVE_DEFAULT)
-    p.add_argument('--retention-days', type=int, default=RETENTION_DEFAULT)
     args = p.parse_args()
-    if args.reserve_bytes < 0 or args.retention_days < 2:
-        raise SystemExit('BACKUP_RESERVE_OR_RETENTION_INVALID')
+    if args.reserve_bytes < 0:
+        raise SystemExit('BACKUP_RESERVE_INVALID')
     if args.verify_latest_for_restore:
         if args.state is not None:
             p.error('restore verification cannot be combined with backup creation')
@@ -597,7 +620,7 @@ def main():
         # must not leave a file in live State or a non-admitted volume.
         state, backup, mirror = validate_targets(args.state, args.backup, args.mirror)
         with exclusive_backup(backup):
-            create(state, backup, mirror, args.reserve_bytes, args.retention_days)
+            create(state, backup, mirror, args.reserve_bytes)
     except (Exception, KeyboardInterrupt) as exc:
         say('BACKUP_HOLD', type(exc).__name__, str(exc))
         raise SystemExit(1)

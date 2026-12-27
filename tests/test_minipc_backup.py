@@ -34,7 +34,7 @@ class BackupTest(unittest.TestCase):
         (self.state / '.v3-existing-owner-cycle.lock').write_bytes(b'\0')
         (self.state / 'required.lock').write_bytes(b'important')
         (self.state / 'accounting.json').write_bytes(b'{"ok":true}')
-        a,c = b.create(self.state,self.local,self.mirror,0,14,fixture_same_volume=True)
+        a,c = b.create(self.state,self.local,self.mirror,0,fixture_same_volume=True)
         self.assertEqual(b.verify(a),2)
         self.assertEqual(b.sha_file(a),b.sha_file(c))
         self.assertIsNotNone(b.read_verified_pair(a,self.mirror))
@@ -57,17 +57,28 @@ class BackupTest(unittest.TestCase):
     def test_bad_dual_receipt_does_not_prune(self):
         a,c = self.pair('minipc-state-20261101-030000.zip')
         c.write_bytes(b'')
-        self.pair('minipc-state-20261218-030000.zip');self.pair('minipc-state-20261219-030000.zip')
-        b.prune_verified_pairs(self.local,self.mirror,14,dt.datetime(2026,12,20).astimezone())
+        for i in range(1,4): self.pair(f'minipc-state-2026120{i}-030000.zip')
+        (self.state/'state.json').write_bytes(b'{}')
+        b.create(self.state,self.local,self.mirror,0,fixture_same_volume=True)
         self.assertTrue(a.exists())
-    def test_prune_only_old_verified_pairs_keep_two_and_unverified_legacy(self):
-        old = self.pair('minipc-state-20261101-030000.zip')
-        middle = self.pair('minipc-state-20261102-030000.zip')
-        newest = self.pair('minipc-state-20261103-030000.zip')
+        self.assertEqual(len(b.verified_pairs(self.local,self.mirror)),3)
+
+    def test_three_generations_fourth_success_rotates_only_oldest(self):
+        pairs = [self.pair(f'minipc-state-2026110{i}-030000.zip') for i in range(1,4)]
         legacy = self.local / 'minipc-state-20261001-030000.zip';legacy.write_bytes(b'legacy')
-        b.prune_verified_pairs(self.local,self.mirror,14,dt.datetime(2026,12,20).astimezone())
-        for p in old: self.assertFalse(p.exists())
-        for p in (*middle,*newest,legacy): self.assertTrue(p.exists())
+        (self.state/'state.json').write_bytes(b'{}')
+        new = b.create(self.state,self.local,self.mirror,0,fixture_same_volume=True)
+        self.assertTrue(all(not p.exists() for p in pairs[0]))
+        self.assertTrue(all(p.exists() for p in (*pairs[1],*pairs[2],*new,legacy)))
+        self.assertEqual(len(b.verified_pairs(self.local,self.mirror)),3)
+        self.assertTrue(all(not b.verified_receipt_path(p).exists() for p in pairs[0]))
+
+    def test_three_generation_retention_waits_for_new_verified_pair(self):
+        pairs = [self.pair(f'minipc-state-2026110{i}-030000.zip') for i in range(1,4)]
+        bad = self.local/'minipc-state-20261104-030000.zip';bad.write_bytes(b'unverified')
+        with self.assertRaisesRegex(RuntimeError,'NEW_PAIR_NOT_IN_KEEP_SET'):
+            b.prune_verified_pairs(self.local,self.mirror,bad)
+        self.assertTrue(all(p.exists() for pair in pairs for p in pair))
     def test_archive_verify_fault_never_publishes(self):
         (self.state / 'state.json').write_bytes(b'{}')
         with patch.object(b,'verify',side_effect=RuntimeError('test verify fault')):
@@ -75,29 +86,43 @@ class BackupTest(unittest.TestCase):
                 b.create(self.state,self.local,self.mirror,0,fixture_same_volume=True)
         self.assertFalse(list(self.local.iterdir()));self.assertFalse(list(self.mirror.iterdir()))
 
-    def test_retention_before_new_backup_keeps_two_and_unknowns(self):
+    def test_failed_attempt_does_not_expire_old_generations_or_orphans(self):
         pairs = [self.pair(f'minipc-state-2026110{i}-030000.zip') for i in range(1,4)]
-        unknown = self.local / 'backup-unknown.partial'; unknown.write_bytes(b'unknown')
+        orphan = self.local / 'backup-abcdefgh.partial'; orphan.write_bytes(b'incomplete')
+        os.utime(orphan,(time.time()-200000,)*2)
         (self.state / 'state.json').write_bytes(b'{}')
         with patch.object(b,'free_guard',side_effect=RuntimeError('test reserve')):
             with self.assertRaisesRegex(RuntimeError,'test reserve'):
-                b.create(self.state,self.local,self.mirror,0,7,fixture_same_volume=True)
-        self.assertFalse(pairs[0][0].exists())
-        self.assertTrue(all(x.exists() for pair in pairs[1:] for x in pair))
-        self.assertTrue(unknown.exists())
+                b.create(self.state,self.local,self.mirror,0,fixture_same_volume=True)
+        self.assertTrue(all(x.exists() for pair in pairs for x in pair))
+        self.assertTrue(orphan.exists())
+        with patch.object(b,'copy_and_hash',side_effect=OSError('mirror failed')):
+            with self.assertRaisesRegex(OSError,'mirror failed'):
+                b.create(self.state,self.local,self.mirror,0,fixture_same_volume=True)
+        self.assertTrue(all(x.exists() for pair in pairs for x in pair))
+        self.assertTrue(orphan.exists())
 
-    def test_only_owned_stale_scratch_cleaned_after_verified_backup(self):
+    def test_cleanup_exact_legacy_and_current_incomplete_scratch_only_after_success(self):
         stale = self.local / 'minipc-backup-v2-zip-abcdefgh.partial'
         fresh = self.mirror / 'minipc-backup-v2-mirror-abcdefgh.partial'
-        legacy = self.local / 'backup-oldpartial.partial'
+        legacy = self.local / 'backup-keejp1hf.partial'
+        manifest = self.local / 'backup-manifest-niao8_69.partial'
+        unknown = self.local / 'backup-oldpartial.partial'
         receipt = self.local / 'minipc-backup-v2-receipt-abcdefgh.partial'
         hold = self.local / 'verified-local-hold-minipc-state-20261101-030000.zip'
-        for path in (stale,fresh,legacy,hold,receipt): path.write_bytes(b'test')
-        for path in (stale,legacy,hold,receipt): os.utime(path, (time.time()-200000,)*2)
+        complete = self.local / 'backup-complete.partial'
+        zero = self.local / 'minipc-state-20261102-030000.zip'
+        zero_proof = self.local / 'minipc-state-20261103-030000.zip'
+        nonempty = self.local / 'minipc-state-20261104-030000.zip'
+        for path in (stale,fresh,legacy,manifest,unknown,hold,receipt,nonempty): path.write_bytes(b'test')
+        with zipfile.ZipFile(complete,'w') as archive: archive.writestr('saved','keep')
+        zero.touch();zero_proof.touch();b.verified_receipt_path(zero_proof).write_bytes(b'old evidence')
+        for path in (stale,legacy,manifest,unknown,hold,receipt,complete,zero,zero_proof,nonempty):
+            os.utime(path, (time.time()-200000,)*2)
         (self.state / 'state.json').write_bytes(b'{}')
-        b.create(self.state,self.local,self.mirror,0,7,fixture_same_volume=True)
-        self.assertFalse(stale.exists())
-        self.assertTrue(all(x.exists() for x in (fresh,legacy,hold,receipt)))
+        b.create(self.state,self.local,self.mirror,0,fixture_same_volume=True)
+        self.assertTrue(all(not x.exists() for x in (stale,legacy,manifest,zero)))
+        self.assertTrue(all(x.exists() for x in (fresh,unknown,hold,receipt,complete,zero_proof,nonempty)))
 
     def test_failed_mirror_preserves_verified_local_and_no_freshness(self):
         (self.state / 'state.json').write_bytes(b'{}')

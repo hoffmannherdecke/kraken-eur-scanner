@@ -191,7 +191,8 @@ foreach ($zip in (Get-ChildItem $backupDir -File -Filter "minipc-state-*.zip" -E
 if ($latestBackup) {
   $backupAge = $now.ToUniversalTime() - $verifiedAt
   $backupAgeDays = [math]::Round($backupAge.TotalDays,2)
-  Add-Check "backup_freshness" ($backupAge.TotalHours -lt 48) ("latest=" + $latestBackup.Name + " age_days=" + $backupAgeDays + " verified_dual=True") "WARNING"
+  # Three-day schedule plus the four-hour execution budget.
+  Add-Check "backup_freshness" ($backupAge.TotalHours -lt 76) ("latest=" + $latestBackup.Name + " age_days=" + $backupAgeDays + " verified_dual=True") "WARNING"
 } elseif (Get-ScheduledTask -TaskName 'CryptoMiniPC-Backup' -ErrorAction SilentlyContinue) {
   Add-Check "backup_freshness" $false "no verified dual backup receipt" "WARNING"
 } else {

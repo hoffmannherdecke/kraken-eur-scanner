@@ -1,6 +1,5 @@
 param(
   [string]$TradingRoot = '',
-  [ValidateRange(2,36500)][int]$RetentionDays = 7,
   [string]$PythonExe = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -29,6 +28,6 @@ $archiveRoot = 'D:\V3-Shadow-Archive-Automatic'
 if (-not (Test-Path -LiteralPath $archiveRoot -PathType Container)) { throw 'BACKUP_MISTRAL_ARCHIVE_ROOT_HOLD' }
 $mirror = Join-Path $archiveRoot 'State-Backups'
 New-Item -ItemType Directory -Force -Path $mirror | Out-Null
-& $PythonExe -u $helper --state $state --backup $backup --mirror $mirror --retention-days $RetentionDays
+& $PythonExe -u $helper --state $state --backup $backup --mirror $mirror
 if ($LASTEXITCODE -ne 0) { exit 1 }
 exit 0
