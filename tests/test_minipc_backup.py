@@ -2,6 +2,8 @@ import datetime as dt
 import hashlib
 import importlib.util
 import json
+import os
+import time
 from pathlib import Path
 import tempfile
 import unittest
@@ -71,5 +73,95 @@ class BackupTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'test verify fault'):
                 b.create(self.state,self.local,self.mirror,0,fixture_same_volume=True)
         self.assertFalse(list(self.local.iterdir()));self.assertFalse(list(self.mirror.iterdir()))
+
+    def test_retention_before_new_backup_keeps_two_and_unknowns(self):
+        pairs = [self.pair(f'minipc-state-2026110{i}-030000.zip') for i in range(1,4)]
+        unknown = self.local / 'backup-unknown.partial'; unknown.write_bytes(b'unknown')
+        (self.state / 'state.json').write_bytes(b'{}')
+        with patch.object(b,'free_guard',side_effect=RuntimeError('test reserve')):
+            with self.assertRaisesRegex(RuntimeError,'test reserve'):
+                b.create(self.state,self.local,self.mirror,0,7,fixture_same_volume=True)
+        self.assertFalse(pairs[0][0].exists())
+        self.assertTrue(all(x.exists() for pair in pairs[1:] for x in pair))
+        self.assertTrue(unknown.exists())
+
+    def test_only_owned_stale_scratch_cleaned_after_verified_backup(self):
+        stale = self.local / 'minipc-backup-v2-zip-abcdefgh.partial'
+        fresh = self.mirror / 'minipc-backup-v2-mirror-abcdefgh.partial'
+        legacy = self.local / 'backup-oldpartial.partial'
+        hold = self.local / 'verified-local-hold-minipc-state-20261101-030000.zip'
+        for path in (stale,fresh,legacy,hold): path.write_bytes(b'test')
+        for path in (stale,legacy,hold): os.utime(path, (time.time()-200000,)*2)
+        (self.state / 'state.json').write_bytes(b'{}')
+        b.create(self.state,self.local,self.mirror,0,7,fixture_same_volume=True)
+        self.assertFalse(stale.exists())
+        self.assertTrue(all(x.exists() for x in (fresh,legacy,hold)))
+
+    def test_failed_mirror_preserves_verified_local_and_no_freshness(self):
+        (self.state / 'state.json').write_bytes(b'{}')
+        with patch.object(b,'copy_and_hash',side_effect=OSError('mirror failed')):
+            with self.assertRaisesRegex(OSError,'mirror failed'):
+                b.create(self.state,self.local,self.mirror,0,fixture_same_volume=True)
+        holds=list(self.local.glob('verified-local-hold-*.zip'))
+        self.assertEqual(len(holds),1)
+        self.assertEqual(b.verify(holds[0]),1)
+        self.assertFalse(b.verified_pairs(self.local,self.mirror))
+        self.assertFalse(list(self.mirror.iterdir()))
+
+    def test_mirror_readback_detects_corruption(self):
+        (self.state / 'state.json').write_bytes(b'{}')
+        with patch.object(b,'sha_file',return_value='0'*64):
+            with self.assertRaisesRegex(RuntimeError,'MISTRAL_HASH_MISMATCH'):
+                b.create(self.state,self.local,self.mirror,0,fixture_same_volume=True)
+        self.assertFalse(b.verified_pairs(self.local,self.mirror))
+        self.assertEqual(len(list(self.local.glob('verified-local-hold-*.zip'))),1)
+
+    def test_restore_selector_rejects_unverified_and_corrupt_newer(self):
+        (self.state / 'state.json').write_bytes(b'{}')
+        good,_ = b.create(self.state,self.local,self.mirror,0,fixture_same_volume=True)
+        self.pair('minipc-state-20990101-030000.zip',b'not a zip')
+        (self.local/'minipc-state-20990102-030000.zip').write_bytes(b'unknown')
+        self.assertEqual(b.verified_restore_source(self.local,self.mirror),good)
+
+    def test_restore_survives_either_copy_loss(self):
+        (self.state / 'state.json').write_bytes(b'{}')
+        local,mirror = b.create(self.state,self.local,self.mirror,0,fixture_same_volume=True)
+        self.assertEqual(b.verified_restore_source(self.local),local)
+        local.unlink()
+        self.assertFalse(b.verified_pairs(self.local,self.mirror))
+        self.assertEqual(b.verified_restore_source(self.local,self.mirror),mirror)
+
+    def test_invalid_receipt_not_an_archive_proof(self):
+        a,c=self.pair('minipc-state-20261101-030000.zip')
+        for x in (a,c): b.verified_receipt_path(x).write_bytes(b'[]')
+        self.assertIsNone(b.read_verified_pair(a,self.mirror))
+
+    def test_exclusive_operator_lock(self):
+        with b.exclusive_backup(self.local):
+            with self.assertRaisesRegex(RuntimeError,'ALREADY_RUNNING'):
+                with b.exclusive_backup(self.local): self.fail('second operator admitted')
+        with b.exclusive_backup(self.local): pass
+
+    @unittest.skipUnless(os.name == 'nt', 'native Windows share-delete contract')
+    def test_live_atomic_replacement_is_not_blocked_by_source_read(self):
+        source=self.state/'state.json'; replacement=self.state/'new.json'
+        source.write_bytes(b'old'); replacement.write_bytes(b'new')
+        with b.open_source(source) as handle:
+            os.replace(replacement,source)
+            self.assertEqual(handle.read(),b'old')
+        self.assertEqual(source.read_bytes(),b'new')
+
+    def test_source_change_after_snapshot_is_not_silently_admitted(self):
+        source=self.state/'state.json'; source.write_bytes(b'old')
+        original=b.open_source
+        def changed(path):
+            handle=original(path)
+            # Compatible with Windows source-share-delete; final signature must differ.
+            replacement=self.state/'replacement'; replacement.write_bytes(b'new contents')
+            os.replace(replacement, source)
+            return handle
+        with patch.object(b,'open_source',side_effect=changed):
+            with self.assertRaisesRegex(RuntimeError,'SOURCE_NOT_STABLE'):
+                b.stable_snapshot(source,self.local,0)
 
 if __name__ == '__main__': unittest.main()
