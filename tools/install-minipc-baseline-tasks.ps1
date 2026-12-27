@@ -40,8 +40,8 @@ $cleanupSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleIns
 Register-ScheduledTask -TaskName "CryptoMiniPC-LogCleanup" -Action $cleanupAction -Trigger $cleanupTrigger -Settings $cleanupSettings -User "SYSTEM" -RunLevel Highest -Force | Out-Null
 
 $backupAction = New-ScheduledTaskAction -Execute $ps -Argument $backupArgs
-$backupTrigger = New-ScheduledTaskTrigger -Daily -At "04:00"
-$backupSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+$backupTrigger = New-ScheduledTaskTrigger -Daily -At "03:00"
+$backupSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 6)
 Register-ScheduledTask -TaskName "CryptoMiniPC-Backup" -Action $backupAction -Trigger $backupTrigger -Settings $backupSettings -User "SYSTEM" -RunLevel Highest -Force | Out-Null
 
 # Seed one backup and prove that it can be expanded without touching live State.
@@ -58,7 +58,7 @@ Write-Host ""
 Write-Host "Installiert:"
 Write-Host "  CryptoMiniPC-Health      -> jede Minute + bei Systemstart"
 Write-Host "  CryptoMiniPC-LogCleanup  -> täglich 04:20"
-Write-Host "  CryptoMiniPC-Backup      -> täglich 04:00"
+Write-Host "  CryptoMiniPC-Backup      -> täglich 03:00"
 Write-Host "Health state: $(Join-Path $TradingRoot 'State\minipc-health.json')"
 Write-Host "Health log:   $(Join-Path $TradingRoot 'Logs\minipc-watchdog.log')"
 Write-Host "Immediate health exit code: $exit"
