@@ -1,4 +1,5 @@
 import datetime as dt
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
@@ -130,7 +131,7 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(b.verified_restore_source(self.local),local)
         local.unlink()
         self.assertFalse(b.verified_pairs(self.local,self.mirror))
-        self.assertEqual(b.verified_restore_source(self.local,self.mirror),mirror)
+        self.assertEqual(b.verified_restore_source(self.local,self.mirror),mirror.resolve())
 
     def test_invalid_receipt_not_an_archive_proof(self):
         a,c=self.pair('minipc-state-20261101-030000.zip')
@@ -151,23 +152,43 @@ class BackupTest(unittest.TestCase):
         with b.exclusive_backup(self.local): pass
 
     @unittest.skipUnless(os.name == 'nt', 'native Windows share-delete contract')
-    def test_live_atomic_replacement_is_not_blocked_by_source_read(self):
-        source=self.state/'state.json'; replacement=self.state/'new.json'
-        source.write_bytes(b'old'); replacement.write_bytes(b'new')
-        with b.open_source(source) as handle:
-            os.replace(replacement,source)
-            self.assertEqual(handle.read(),b'old')
-        self.assertEqual(source.read_bytes(),b'new')
+    def test_native_shared_delete_access(self):
+        # Windows MoveFileEx may still refuse replacing an open destination.
+        # Prove the actual share contract, not an unsupported rename guarantee.
+        path=self.state/'state.json'; path.write_bytes(b'old')
+        create_file,close_handle,ctypes=b.windows_source_api()
+        with b.open_source(path) as source:
+            other=create_file(str(path),0x00010000,7,None,3,0,None)
+            self.assertNotEqual(other,ctypes.c_void_p(-1).value)
+            close_handle(other)
+            self.assertEqual(source.read(),b'old')
+
+    def test_multichunk_snapshot_releases_each_handle_and_verifies_content(self):
+        source=self.state/'large.bin'; data=b'a'*(9*b.CHUNK)+b'last'; source.write_bytes(data)
+        original=b.open_source; opens=[]; active=[]
+        @contextmanager
+        def counted(path):
+            self.assertFalse(active)
+            with original(path) as handle:
+                active.append(handle); opens.append(path)
+                try: yield handle
+                finally: active.pop()
+        with patch.object(b,'open_source',side_effect=counted):
+            spool,size,digest,_=b.stable_snapshot(source,self.local,0)
+        try:
+            self.assertEqual(size,len(data)); self.assertEqual(spool.read(),data)
+            self.assertEqual(digest,hashlib.sha256(data).hexdigest()); self.assertEqual(len(opens),10)
+        finally: spool.close()
 
     def test_source_change_after_snapshot_is_not_silently_admitted(self):
         source=self.state/'state.json'; source.write_bytes(b'old')
         original=b.open_source
+        @contextmanager
         def changed(path):
-            handle=original(path)
-            # Compatible with Windows source-share-delete; final signature must differ.
-            replacement=self.state/'replacement'; replacement.write_bytes(b'new contents')
+            with original(path) as handle:
+                yield handle
+            replacement=self.state/'replacement'; replacement.write_bytes(os.urandom(23))
             os.replace(replacement, source)
-            return handle
         with patch.object(b,'open_source',side_effect=changed):
             with self.assertRaisesRegex(RuntimeError,'SOURCE_NOT_STABLE'):
                 b.stable_snapshot(source,self.local,0)
