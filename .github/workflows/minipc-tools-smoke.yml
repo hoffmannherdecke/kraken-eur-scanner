@@ -685,7 +685,7 @@ jobs:
               }
             } finally { Pop-Location }
             $proof = Get-Content -LiteralPath (Join-Path $state 'binding-result.json') -Raw | ConvertFrom-Json
-            $expected = @('--state',$state,'--backup',$backup,'--mirror','D:\V3-Shadow-Archive-Automatic\State-Backups','--retention-days','14')
+            $expected = @('--state',$state,'--backup',$backup,'--mirror','D:\V3-Shadow-Archive-Automatic\State-Backups','--retention-days','7')
             if ($proof.executable -ine $expectedPython -or ($proof.argv | ConvertTo-Json -Compress) -cne ($expected | ConvertTo-Json -Compress)) {
               throw 'BACKUP_DEFAULT_TASK_BINDING_MISMATCH'
             }
@@ -709,7 +709,7 @@ jobs:
             Set-Content (Join-Path $root 'State\example.json') '{"ok":true}'
             python tools/minipc-backup.py --state (Join-Path $root 'State') --backup (Join-Path $root 'Backup') --mirror $mirror --reserve-bytes 0
             if ($LASTEXITCODE -ne 0) { throw 'BACKUP_VERIFICATION_FAILED' }
-            .\tools\minipc-restore-smoke.ps1 -TradingRoot $root
+            .\tools\minipc-restore-smoke.ps1 -TradingRoot $root -PythonExe (Get-Command python).Source
             $zips = @(Get-ChildItem (Join-Path $root 'Backup') -Filter 'minipc-state-*.zip')
             if ($zips.Count -ne 1) { throw "expected one backup zip, got $($zips.Count)" }
             if ((Get-FileHash $zips[0].FullName).Hash -cne (Get-FileHash (Join-Path $mirror $zips[0].Name)).Hash) { throw 'BACKUP_DUAL_HASH_MISMATCH' }
@@ -726,9 +726,18 @@ jobs:
             function Get-ScheduledTask { param($TaskName,$ErrorAction) return @{TaskName=$TaskName} }
             & $projection
             if ($checks.backup_freshness.ok -ne $true) { throw 'BACKUP_VERIFIED_FRESHNESS_EXPECTED' }
+            $now=(Get-Date).AddHours(47)
+            & $projection
+            if ($checks.backup_freshness.ok -ne $true) { throw 'BACKUP_FRESHNESS_PRE_THRESHOLD' }
+            $now=(Get-Date).AddHours(49)
+            & $projection
+            if ($checks.backup_freshness.ok -ne $false) { throw 'BACKUP_STALE_48H_NOT_REJECTED' }
+            $now=Get-Date
             [IO.File]::SetLastWriteTimeUtc($zips[0].FullName,$zips[0].LastWriteTimeUtc.AddSeconds(1))
             & $projection
             if ($checks.backup_freshness.ok -ne $false) { throw 'BACKUP_CHANGED_ARCHIVE_NOT_REJECTED' }
+            $restoreSource = python tools/minipc-backup.py --backup (Join-Path $root 'Backup') --mirror $mirror --verify-latest-for-restore
+            if ($LASTEXITCODE -ne 0 -or $restoreSource -ine (Join-Path $mirror $zips[0].Name)) { throw 'BACKUP_MIRROR_RECOVERY_FAILED' }
             python -m unittest tests.test_minipc_backup tests.test_minipc_v3_receipt_archive -v
             if ($LASTEXITCODE -ne 0) { throw 'BACKUP_ARCHIVE_TARGETED_TESTS_FAILED' }
             Write-Host 'BACKUP_RESTORE_SMOKE_OK'
