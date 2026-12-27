@@ -1,6 +1,6 @@
 param(
   [string]$TradingRoot = '',
-  [ValidateRange(2,36500)][int]$RetentionDays = 14,
+  [ValidateRange(2,36500)][int]$RetentionDays = 7,
   [string]$PythonExe = ''
 )
 $ErrorActionPreference = 'Stop'
