@@ -3626,45 +3626,57 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         return site, detail
 
     source_interest={}
-    source_last_read={}
+    source_open_pairs=frozenset()
 
     def current_economic_context(pair):
         universe=asset_pairs_cache.get("universe") or ()
         source_interest[pair]=time.monotonic()
-        # At most the current candidate/position working set, no separate store.
-        if len(source_interest)>128:
+        if len(source_interest)>256:
             source_interest.pop(min(source_interest,key=source_interest.get),None)
         return economic_pair_context(source=state/"v2r4-ws-shadow-events",pair=pair,
             clock=_originalhost_wall_clock_utc,read_json=_bounded_release_json,
             cache=scanner_progress.setdefault("market_context_cache",{}),universe_size=len(universe))
 
-    def refresh_requested_source_pair(worker_cache):
-        from paper_evaluator.v3_paper_public_source_refresh_v1 import refresh_pair_research
+    def refresh_requested_source_pairs(worker_cache):
+        from paper_evaluator.v3_paper_public_source_refresh_v1 import (
+            refresh_derivative_batch, refresh_onchain_batch, source_pair_batch)
         now=time.monotonic()
-        candidates=[p for p,at in source_interest.copy().items() if now-at<=1800]
-        if not candidates:
-            return
-        pair=min(candidates,key=lambda p:source_last_read.get(p,0.))
-        source_last_read[pair]=now
-        if len(source_last_read)>128:
-            source_last_read.pop(min(source_last_read,key=source_last_read.get),None)
+        held=source_open_pairs
+        candidates={p for p,at in source_interest.copy().items() if now-at<=1800}
         shared=scanner_progress.setdefault("market_context_cache",{})
-        updates=refresh_pair_research(pair,worker_cache)
-        # Existing H10 owner read, pair-specific, no dependence on economics
-        # replay being idle or a rising subthreshold scanner candidate.
-        if now-worker_cache.get("h10_attempt_"+pair,-1e9)>=1800:
-            worker_cache["h10_attempt_"+pair]=now
+        # Already observed scanner candidates are queued before P4. All
+        # current Kraken EUR pairs share the same derivatives snapshot.
+        candidates.update(shared.get("early_pending",{}).copy())
+        universe={row["symbol"] for row in asset_pairs_cache.get("universe",())
+                  if isinstance(row,dict) and isinstance(row.get("symbol"),str)}
+        universe.update(shared.get("quotes",{}).copy())
+        pairs=held|candidates|universe
+        if not pairs:
+            return
+        def publish_updates(updates):
+            rows=dict(shared.get("pair_research",{}))
+            for pair,values in updates.items():
+                rows[pair]={**rows.get(pair,{}),**values}
+            shared["pair_research"]={p:r for p,r in rows.items() if p in pairs}
+
+        # One public derivatives request covers every currently relevant pair.
+        publish_updates(refresh_derivative_batch(pairs,worker_cache))
+        # Daily source: one bounded multi-asset request per worker pass.
+        publish_updates(refresh_onchain_batch(held,candidates,worker_cache,universe=universe))
+        # The existing authenticated endpoint only supports one exact pair.
+        # Prioritize held positions, reserve candidate capacity, no duplicate
+        # service or new authority. Failed/missing observations are not signals.
+        attempts=worker_cache.setdefault("h10_attempts",{})
+        for pair in source_pair_batch(held,candidates,attempts,now):
+            attempts[pair]=time.monotonic()
             try:
                 from paper_evaluator.v3_paper_h10_context_read_v1 import fetch_h10
                 row=fetch_h10(pair=pair,token=token).get("sources",{}).get("smart_money_h10")
                 if isinstance(row,dict):
-                    updates["smart_money_h10"]=row
-                    shared["h10_hint"]=row
+                    publish_updates({pair:{"smart_money_h10":row}})
             except Exception:
                 pass
-        rows=dict(shared.get("pair_research",{}))
-        rows[pair]={**rows.get(pair,{}),**updates}
-        shared["pair_research"]={p:r for p,r in rows.items() if p in source_interest.copy()}
+        worker_cache["h10_attempts"]={p:at for p,at in attempts.items() if p in pairs}
 
 
     def run_phase(phase, candidate=None, preflight=None, readback=authorize, *, position_sweep=False,
@@ -3930,7 +3942,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 from paper_evaluator.v3_paper_public_source_refresh_v1 import run_refresh
                 public_source_stop = Event()
                 context_path = state.parent / "Research" / "V3Paper" / "context" / "latest-verified-sources.json"
-                Thread(target=run_refresh,args=(context_path,public_source_stop,_background_windows_priority,refresh_requested_source_pair),
+                Thread(target=run_refresh,args=(context_path,public_source_stop,_background_windows_priority,refresh_requested_source_pairs),
                        name="v3-paper-public-sources",daemon=True).start()
             except Exception:
                 pass  # Optional public source collection never holds trading.
@@ -3968,6 +3980,13 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     if unbounded:
                         pressure_maintenance()
                     inventory = position_inventory(params["journal"], series_id, params["ack_file"])
+                    # Reuse the authoritative journal fold even if optional
+                    # position analysis is deferred or no scanner signals arrive.
+                    if unbounded:
+                        source_open_pairs=frozenset(p["fill"]["pair"] for p in inventory["positions"].values()
+                            if isinstance(p,dict) and isinstance(p.get("fill"),dict)
+                            and isinstance(p["fill"].get("pair"),str)
+                            and type(p.get("qty")) in (int,float) and p["qty"]>0)
                     seen = inventory["seen"]
                     protection_ok = True
                     intake_ok = True
