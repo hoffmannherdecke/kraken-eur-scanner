@@ -187,7 +187,7 @@ def local_market_context(*, path, candidate, clock, cache, universe_size):
         return {}
 
 
-def existing_source_hints(*,source,clock,read_json,cache):
+def existing_source_hints(*,source,clock,read_json,cache,pair=None):
     """Existing isolated research context; no collection, no new file, no veto."""
     path=source.parent.parent / "Research" / "V3Paper" / "context" / "latest-verified-sources.json"
     try:
@@ -207,7 +207,10 @@ def existing_source_hints(*,source,clock,read_json,cache):
     rows=dict(cache.get("source_hint_rows",{}))
     # The existing authenticated H10 reader may supply one fresh RAM snapshot
     # via the already-existing optional worker. It never writes a new store.
-    if isinstance(cache.get("h10_hint"),dict):
+    scoped=cache.get("pair_research",{}).get(pair,{}) if pair else {}
+    if isinstance(scoped.get("smart_money_h10"),dict):
+        rows["smart_money_h10"]=scoped["smart_money_h10"]
+    elif isinstance(cache.get("h10_hint"),dict):
         rows["smart_money_h10"]=cache["h10_hint"]
     now=clock(); hints=[]
     calendar=rows.get("macro_h5")
@@ -222,8 +225,15 @@ def existing_source_hints(*,source,clock,read_json,cache):
             event=max(recent,key=lambda item:utc(item["event_time_utc"]))
             rows["macro_h5"]={**calendar,**{k:event.get(k) for k in ("event_id","event_type","event_time_utc","source_url")},"events":None}
         else: rows.pop("macro_h5",None)
-    for name in ("macro_h5","news_sentiment","polymarket_h11","smart_money_h10"):
+    entries=[(name,rows.get(name)) for name in ("macro_h5","news_sentiment","polymarket_h11","smart_money_h10")]
+    # Preserve both exact scoped owner signals and the distinct macro stream.
+    for name in ("news_sentiment","polymarket_h11"):
         row=rows.get(name)
+        if isinstance(row,dict) and isinstance(row.get("public_refresh"),dict):
+            market=row["public_refresh"].get("latest_market_event")
+            if isinstance(market,dict) and market.get("source_id")!=row.get("source_id"):
+                entries.append((name,market))
+    for name,row in entries:
         if not isinstance(row,dict) or row.get("source_verified") is not True:
             continue
         try:
@@ -515,7 +525,7 @@ def economic_pair_context(*,source,pair,clock,read_json,cache,universe_size):
     if reaction:
         context["source_assisted_entry"]=reaction
     # Reuse the native verified-source file and cache; no new endpoint.
-    hints=existing_source_hints(source=source,clock=clock,read_json=read_json,cache=cache)
+    hints=existing_source_hints(source=source,clock=clock,read_json=read_json,cache=cache,pair=pair)
     context["source_event_hints"]=[{**h,"pairs":[pair] if h["scope"]!="market" else []}
         for h in hints if h["scope"]=="market" or pair in h["pairs"]]
     # The existing bridge validates scope, source clock and payload for all
@@ -524,6 +534,7 @@ def economic_pair_context(*,source,pair,clock,read_json,cache,universe_size):
     raw={**cache.get("source_hint_rows",{}),**context}
     if isinstance(cache.get("h10_hint"),dict):
         raw["smart_money_h10"]=cache["h10_hint"]
+    raw.update(cache.get("pair_research",{}).get(pair,{}))
     context["research_context"]=fuse_existing_sources(raw,decision_at_utc=clock().isoformat(),pair=pair)
     from paper_evaluator.successor_coin_entry_evidence_v1 import native_closed_15m_horizons
     observed_horizons=native_closed_15m_horizons(pair,clock())
