@@ -24,7 +24,7 @@ STREAMS={
  "global_market_crosscheck":(3600,("btc_state","eth_state","market_breadth","cross_market_dispersion","candidate_relative_strength")),
  "derivatives_h2":(3600,("pair","funding_rate_pct","open_interest_delta_pct","basis_pct","funding_venue","basis_venue")),
  "macro_h5":(21600,("event_id","event_type","event_time_utc","official_publication_at_utc","official_confirmation")),
- "onchain_h8":(21600,("pair","chain","netflow_direction","active_addresses_change_pct","observed_interval_minutes")),
+ "onchain_h8":(129600,("pair","chain","netflow_direction","active_addresses_change_pct","observed_interval_minutes")),
 }
 # A different coin must never inherit optional coin-specific context.
 PAIR_STREAMS={"news_sentiment","smart_money_h10","polymarket_h11","derivatives_h2","onchain_h8"}
