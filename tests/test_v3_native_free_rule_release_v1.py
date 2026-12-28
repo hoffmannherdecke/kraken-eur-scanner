@@ -22,6 +22,44 @@ from paper_evaluator.v3_experimental_paper_journal_v1 import make_receipt, store
 
 
 class FreeRuleNativeTests(unittest.TestCase):
+    def test_existing_pair_research_sources_reach_pit_economic_scoring(self):
+        from paper_evaluator.v3_paper_public_source_refresh_v1 import refresh_pair_research
+        from paper_evaluator.v3_paper_context_bridge_v1 import fuse_existing_sources
+        from paper_evaluator.rule_based_paper_decision_v1 import economic_research_context
+        moment=[datetime(2026,12,28,12,tzinfo=timezone.utc)]
+        quantity=[100.]
+        calls=[]
+        def query(url):
+            calls.append(url)
+            ms=int(moment[0].timestamp()*1000)
+            if "premiumIndex" in url:
+                return dict(symbol="BTCUSDT",time=ms,markPrice="101",indexPrice="100",lastFundingRate=".001")
+            if "openInterest" in url:
+                return dict(symbol="BTCUSDT",time=ms,openInterest=str(quantity[0]))
+            if "coinmetrics" in url:
+                return {"data":[dict(asset="btc",time="2026-12-27T00:00:00Z",
+                    AssetEODCompletionTime=str(int(datetime(2026,12,28,3,tzinfo=timezone.utc).timestamp())),
+                    FlowInExUSD="1000",FlowOutExUSD="500")]}
+            self.fail("unexpected provider")
+        cache={}
+        rows=refresh_pair_research("BTC/EUR",cache,clock=lambda:moment[0],query=query)
+        self.assertIn("onchain_h8",rows)
+        self.assertNotIn("derivatives_h2",rows)
+        moment[0]+=timedelta(minutes=3)
+        quantity[0]=110.
+        rows.update(refresh_pair_research("BTC/EUR",cache,clock=lambda:moment[0],query=query))
+        self.assertEqual(len([u for u in calls if "coinmetrics" in u]),1)
+        self.assertAlmostEqual(rows["derivatives_h2"]["open_interest_delta_pct"],10.)
+        context={"research_context":fuse_existing_sources(rows,decision_at_utc=moment[0].isoformat(),pair="BTC/EUR")}
+        score,contributions=economic_research_context(context,moment[0],0.,1.5)
+        self.assertLess(score,0.)
+        self.assertLess(contributions["derivatives_h2"],0.)
+        self.assertLess(contributions["onchain_h8"],0.)
+        wrong={"research_context":fuse_existing_sources(rows,decision_at_utc=moment[0].isoformat(),pair="ETH/EUR")}
+        self.assertEqual(economic_research_context(wrong,moment[0],0.,1.5),(0.,{}))
+        self.assertEqual(refresh_pair_research("UNKNOWN/EUR",cache,clock=lambda:moment[0],query=query),{})
+
+
     def test_no_release_capability_blocks_staged_free_paper(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
@@ -110,7 +148,7 @@ class FreeRuleNativeTests(unittest.TestCase):
                 # synthetic scenario; the narrow-range rejection is tested
                 # separately through actual rule entry.
                 e["frames"]["15"]["economic_horizons"]["240"].update(
-                    return_pct=4.0,efficiency=.8,range_pct=6.5)
+                    return_pct=4.0,efficiency=.8,range_pct=8.5,resistance_eur=10.85)
                 candidate=dict(c,kind="CANONICAL_CANDIDATE_HANDOFF_V1",entry_origin="SCANNER",
                                action="REVIEW_ONLY_NOT_ORDER",altname="XBTEUR")
                 preflight=NativeScannerPreflight({
