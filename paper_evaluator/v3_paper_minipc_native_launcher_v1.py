@@ -3625,11 +3625,59 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                       automatic_replay=False, reconciliation_pending=True)
         return site, detail
 
+    source_interest={}
+    source_open_pairs=frozenset()
+
     def current_economic_context(pair):
         universe=asset_pairs_cache.get("universe") or ()
+        source_interest[pair]=time.monotonic()
+        if len(source_interest)>256:
+            source_interest.pop(min(source_interest,key=source_interest.get),None)
         return economic_pair_context(source=state/"v2r4-ws-shadow-events",pair=pair,
             clock=_originalhost_wall_clock_utc,read_json=_bounded_release_json,
             cache=scanner_progress.setdefault("market_context_cache",{}),universe_size=len(universe))
+
+    def refresh_requested_source_pairs(worker_cache):
+        from paper_evaluator.v3_paper_public_source_refresh_v1 import (
+            refresh_derivative_batch, refresh_onchain_batch, source_pair_batch)
+        now=time.monotonic()
+        held=source_open_pairs
+        candidates={p for p,at in source_interest.copy().items() if now-at<=1800}
+        shared=scanner_progress.setdefault("market_context_cache",{})
+        # Already observed scanner candidates are queued before P4. All
+        # current Kraken EUR pairs share the same derivatives snapshot.
+        candidates.update(shared.get("early_pending",{}).copy())
+        universe={row["symbol"] for row in asset_pairs_cache.get("universe",())
+                  if isinstance(row,dict) and isinstance(row.get("symbol"),str)}
+        universe.update(shared.get("quotes",{}).copy())
+        pairs=held|candidates|universe
+        if not pairs:
+            return
+        def publish_updates(updates):
+            rows=dict(shared.get("pair_research",{}))
+            for pair,values in updates.items():
+                rows[pair]={**rows.get(pair,{}),**values}
+            shared["pair_research"]={p:r for p,r in rows.items() if p in pairs}
+
+        # One public derivatives request covers every currently relevant pair.
+        publish_updates(refresh_derivative_batch(pairs,worker_cache))
+        # Daily source: one bounded multi-asset request per worker pass.
+        publish_updates(refresh_onchain_batch(held,candidates,worker_cache,universe=universe))
+        # The existing authenticated endpoint only supports one exact pair.
+        # Prioritize held positions, reserve candidate capacity, no duplicate
+        # service or new authority. Failed/missing observations are not signals.
+        attempts=worker_cache.setdefault("h10_attempts",{})
+        for pair in source_pair_batch(held,candidates,attempts,now):
+            attempts[pair]=time.monotonic()
+            try:
+                from paper_evaluator.v3_paper_h10_context_read_v1 import fetch_h10
+                row=fetch_h10(pair=pair,token=token).get("sources",{}).get("smart_money_h10")
+                if isinstance(row,dict):
+                    publish_updates({pair:{"smart_money_h10":row}})
+            except Exception:
+                pass
+        worker_cache["h10_attempts"]={p:at for p,at in attempts.items() if p in pairs}
+
 
     def run_phase(phase, candidate=None, preflight=None, readback=authorize, *, position_sweep=False,
                   wait_review_permitted=False, protection_recheck_only=False):
@@ -3894,7 +3942,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 from paper_evaluator.v3_paper_public_source_refresh_v1 import run_refresh
                 public_source_stop = Event()
                 context_path = state.parent / "Research" / "V3Paper" / "context" / "latest-verified-sources.json"
-                Thread(target=run_refresh,args=(context_path,public_source_stop,_background_windows_priority),
+                Thread(target=run_refresh,args=(context_path,public_source_stop,_background_windows_priority,refresh_requested_source_pairs),
                        name="v3-paper-public-sources",daemon=True).start()
             except Exception:
                 pass  # Optional public source collection never holds trading.
@@ -3932,6 +3980,15 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     if unbounded:
                         pressure_maintenance()
                     inventory = position_inventory(params["journal"], series_id, params["ack_file"])
+                    # Reuse the authoritative journal fold even if optional
+                    # position analysis is deferred or no scanner signals arrive.
+                    if unbounded:
+                        source_positions=inventory.get("positions")
+                        source_open_pairs=frozenset(p["fill"]["pair"] for p in
+                            (source_positions.values() if isinstance(source_positions,dict) else ())
+                            if isinstance(p,dict) and isinstance(p.get("fill"),dict)
+                            and isinstance(p["fill"].get("pair"),str)
+                            and type(p.get("qty")) in (int,float) and p["qty"]>0)
                     seen = inventory["seen"]
                     protection_ok = True
                     intake_ok = True
@@ -4485,22 +4542,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     closed_cases = frozenset(inventory.get("closed", ()))
                     run_economics = (unbounded and bool(sources) and not journal_pressure and bulk_allowed and not scanner_queue_pending
                         and now_monotonic >= economics_due and (closed_cases != economics_last_closed or economics_status["status"] != "COMPLETE"))
-                    # Same existing worker, at most one optional pair-specific
-                    # H10 read per upstream 30-minute capture window, only if a
-                    # real rising subthreshold candidate and idle capacity exist.
-                    hint_cache=scanner_progress.get("market_context_cache",{})
-                    hint_pair=hint_cache.get("h10_probe_pair")
-                    hint_now=_originalhost_wall_clock_utc()
-                    hint_window=int(hint_now.timestamp())//1800
-                    hint_at=hint_cache.get("observed")
-                    probe=(unbounded and not journal_pressure and bulk_allowed and not scanner_queue_pending
-                           and bool(hint_pair) and isinstance(hint_at,datetime)
-                           and 0<=(hint_now-hint_at).total_seconds()<=15
-                           and hint_window!=last_h10_probe_window)
-                    dispatch_background(run_retention, run_economics, probe,
+                    dispatch_background(run_retention, run_economics, False,
                                         closed_cases=closed_cases if run_economics else None,
-                                        source_probe={"pair":hint_pair,"token":token,"cache":hint_cache} if probe else None,
-                                        hint_window=hint_window, retention_priority=journal_pressure)
+                                        retention_priority=journal_pressure)
                     # Classify freshness once after the last possible work/ACK,
                     # including cycles without a pending follow-up. Admission checks
                     # above never authorize work with expired quotes.

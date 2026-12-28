@@ -46,7 +46,7 @@ def fixture(*,volume=1.5,c1=100.0,c5=99.9,c15=99.4,atr=2.0):
 
 
 def source_fixture(name="news_sentiment",scope="market"):
-    args=fixture(volume=1.0,c1=99.8,c5=100.1,c15=99.4,atr=1.5)
+    args=fixture(volume=1.0,c1=99.8,c5=100.1,c15=99.4,atr=2.0)
     frames=args[2]["candidate_entry_evidence"]["frames"]
     frames["1"].update(closed_short_returns_pct={"1":0.25,"2":0.5,"5":0.6},
                        volume_ratio_prior_5=1.4,volume_ratio_status="VALID",closed_volume_base=10.0)
@@ -94,6 +94,10 @@ class FreeRuleTests(unittest.TestCase):
         self.assertLessEqual(strong["scout_eur"],50.)
         self.assertLessEqual(strong["stop_risk_eur"],strong["reference_risk_eur"])
         self.assertEqual(size(.5,minimum=.6)["scout_eur"],0.)
+        context["economic_history"]["pair_open_stop_risk_eur"]=5.
+        correlated=size(.5)
+        self.assertGreater(correlated["scout_eur"],0.)
+        self.assertLess(correlated["scout_eur"],strong["scout_eur"])
         context["economic_history"]["trade_ack_complete"]=False
         self.assertEqual(size(.5)["scout_eur"],0.)
 
@@ -171,9 +175,12 @@ class FreeRuleTests(unittest.TestCase):
                            closed_volume_base=10.0)
         frames["5"]["closed_low_eur"]=98.7
         d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        self.assertNotEqual(d["decision"],"BUY_SCOUT")
+        frames["15"]["atr14_eur"]=2.0
+        d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
         self.assertEqual(d["decision"],"BUY_SCOUT")
         self.assertEqual(d["reason_codes"],["RULE_V3_SHORT_MOMENTUM_RESEARCH_PASS"])
-        self.assertEqual(d["stop_eur"],98.7)
+        self.assertEqual(d["stop_eur"],97.0)
         self.assertNotEqual(assess(*args,decision_at_utc=iso(0))["decision"],"BUY_SCOUT")
         for field,value in (("closed_volume_base",0.01),("volume_ratio_status","MISSING_ZERO_BASELINE")):
             bad=copy.deepcopy(args)
@@ -321,6 +328,9 @@ class FreeRuleTests(unittest.TestCase):
         args=fixture(volume=2.5,atr=2.1)
         row={"return_pct":5.,"efficiency":.9,"range_pct":8.4,"support_eur":95.,"resistance_eur":104.}
         args[2]["candidate_entry_evidence"]["frames"]["15"]["economic_horizons"]={"60":row,"1440":row,"4320":row}
+        d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        self.assertNotEqual(d["decision"],"BUY_SCOUT")
+        row["resistance_eur"]=109.
         d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
         self.assertEqual(d["decision"],"BUY_SCOUT")
         entry=d["economic_evidence"]
