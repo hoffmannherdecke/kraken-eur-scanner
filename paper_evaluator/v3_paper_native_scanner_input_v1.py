@@ -226,6 +226,13 @@ def existing_source_hints(*,source,clock,read_json,cache,pair=None):
             rows["macro_h5"]={**calendar,**{k:event.get(k) for k in ("event_id","event_type","event_time_utc","source_url")},"events":None}
         else: rows.pop("macro_h5",None)
     entries=[(name,rows.get(name)) for name in ("macro_h5","news_sentiment","polymarket_h11","smart_money_h10")]
+    if pair is None:
+        # Scanner discovery must see every verified pair-specific H10 row,
+        # not just the previously most recently fetched coin.
+        entries.extend(("smart_money_h10", r["smart_money_h10"])
+                       for r in cache.get("pair_research",{}).values()
+                       if isinstance(r.get("smart_money_h10"),dict))
+
     # Preserve both exact scoped owner signals and the distinct macro stream.
     for name in ("news_sentiment","polymarket_h11"):
         row=rows.get(name)
@@ -233,6 +240,10 @@ def existing_source_hints(*,source,clock,read_json,cache,pair=None):
             market=row["public_refresh"].get("latest_market_event")
             if isinstance(market,dict) and market.get("source_id")!=row.get("source_id"):
                 entries.append((name,market))
+            scoped_events=row["public_refresh"].get("latest_coin_events",{})
+            if isinstance(scoped_events,dict):
+                entries.extend((name,event) for key,event in scoped_events.items()
+                               if pair is None or key==pair or {key,pair}=={"BTC/EUR","XBT/EUR"})
     for name,row in entries:
         if not isinstance(row,dict) or row.get("source_verified") is not True:
             continue
@@ -248,6 +259,8 @@ def existing_source_hints(*,source,clock,read_json,cache,pair=None):
             pairs=[]
             if scope=="coin":
                 pairs=[row.get("pair")]
+                if row.get("source_owner") in ("OFFICIAL_PUBLIC_SEC_RSS","EXISTING_H11_POLYMARKET_TARGETED_CAPTURE") and row.get("pair") in ("BTC/EUR","XBT/EUR"):
+                    pairs=[pair] if pair in ("BTC/EUR","XBT/EUR") else ["BTC/EUR","XBT/EUR"]
             elif scope=="sector" and row.get("scope_verified") is True:
                 pairs=row.get("affected_pairs",[])
             elif scope!="market" or (name!="macro_h5" and row.get("scope_verified") is not True):
@@ -317,7 +330,7 @@ def existing_source_hints(*,source,clock,read_json,cache,pair=None):
                               **({"economic_direction":direction,"impact_mechanism":mechanism} if direction else {})))
         except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
             continue
-    return hints
+    return list({h["hint_id"]:h for h in hints}.values())
 
 
 def early_market_events(*, source, clock, read_json, cache, universe_size):
