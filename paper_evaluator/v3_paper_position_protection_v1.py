@@ -1241,9 +1241,15 @@ def economic_inventory_context(inv, pair, now):
                     days[at.date().isoformat()].append(100*row["realized_net_pnl_eur"]/row["buy_cost_eur"])
             except (TypeError,ValueError,KeyError,OverflowError):
                 continue
+    # Same-coin positions belong to one correlated exposure. The existing
+    # authenticated fold supplies each remaining cost/quantity and live stop.
+    group=[p for p in inv.get("positions",{}).values() if p["fill"]["pair"]==pair]
+    group_risk=math.fsum(max(0.,p["cost"]-p["qty"]*p["stop"]*(1-SLIPPAGE)*(1-FEE))
+                         for p in group)
     return {"economic_history":{"pair":pair,
         "day_returns_pct":[math.fsum(days[k])/len(days[k]) for k in sorted(days)[-30:]],
-        "open_cost_eur":exposure}}
+        "open_cost_eur":exposure,"pair_open_stop_risk_eur":group_risk,
+        "pair_open_positions":len(group)}}
 
 
 def scout_budget_status(journal, series_id, ack_file, budget, *, pair=None, now=None, economic_context=None):
@@ -1355,7 +1361,7 @@ def _stage2_state(p: dict, when) -> str:
     return "EXPIRED" if when >= p["expires_at"] else "PENDING"
 
 
-def adaptive_stage2_notional(p, quote, moment, stage2_policy, *, spendable, evidence=None):
+def adaptive_stage2_notional(p, quote, moment, stage2_policy, *, spendable, evidence=None, correlated_risk_eur=0.):
     """One bounded winning-position addition, not averaging down.
     
     Remaining plausible scenario must exceed current round-trip friction.
@@ -1393,6 +1399,7 @@ def adaptive_stage2_notional(p, quote, moment, stage2_policy, *, spendable, evid
         if unit<=0:
             return 0.
         cap=min(STAGE2_EUR,spendable/(1+FEE),max(0.,limit-current_loss)/unit,ref/unit)
+        cap/=1+max(0.,_number(correlated_risk_eur,zero=True))/ref
         amount=math.floor(100*cap)/100
         return amount if amount>=max(.01,allocation["costmin"],allocation["ordermin"]*px) else 0.
     except (ValueError,KeyError,TypeError,OverflowError,ZeroDivisionError,AttributeError):
@@ -2174,6 +2181,11 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             state["stop_eur"] = receipt["data"]["validated_stop_eur"]
             if p["stage2"] is None: state["stage2_status"] = "CANCELLED_AFTER_PROTECTION"
 
+    def correlated_risk(p):
+        return math.fsum(max(0.,other["cost"]-other["qty"]*other["stop"]*(1-SLIPPAGE)*(1-FEE))
+                         for other in inv["positions"].values()
+                         if other is not p and other["fill"]["pair"]==p["fill"]["pair"])
+
     def fresh(q, at):
         return 0 <= (clock(at) - q["observed_at"]).total_seconds() <= max_quote_age_seconds
 
@@ -2310,13 +2322,16 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                         if trace is not None:
                             trace.update(strategy_at_utc=decision_at,economic_context=ctx)
                     if stage_ready:
-                        from paper_evaluator.rule_based_paper_decision_v1 import qualitative_thesis,economic_market_context as market_score
+                        from paper_evaluator.rule_based_paper_decision_v1 import qualitative_thesis,economic_market_context as market_score,economic_research_context
                         tm=clock(decision_at)
                         thesis=qualitative_thesis(ctx,p["fill"]["pair"],tm,{},
                             market=market_score(ctx,p["fill"]["pair"],tm))
+                        research,contributions=economic_research_context(ctx,tm,0.,
+                            2*FEE*100+2*SLIPPAGE*100+q["spread_pct"])
                         state["market_phase_evidence"]={"qualitative_thesis":thesis,
-                            "combined_score":thesis["source_impulse"],"regime":"WARMUP"}
-                        amount=adaptive_stage2_notional(p,q,tm,stage,spendable=spendable,evidence=state["market_phase_evidence"])
+                            "research_contributions":contributions,
+                            "combined_score":thesis["source_impulse"]+research,"regime":"WARMUP"}
+                        amount=adaptive_stage2_notional(p,q,tm,stage,spendable=spendable,evidence=state["market_phase_evidence"],correlated_risk_eur=correlated_risk(p))
                         growth=(amount>0 and new_receipts==0 and not inv["pending_trade_event_ids"]
                                 and stage2_economics(p,q,tm,stage,notional_eur=amount) is not None)
                         if trace is not None:
@@ -2477,7 +2492,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                 raise ValueError("quote stale before optional Stage2")
             if trace is not None:
                 trace["stage2_at_utc"]=decision_at
-            notional=adaptive_stage2_notional(p,q,clock(decision_at),requested,spendable=spendable,evidence=phase_evidence)
+            notional=adaptive_stage2_notional(p,q,clock(decision_at),requested,spendable=spendable,evidence=phase_evidence,correlated_risk_eur=correlated_risk(p))
             if notional<=0 or spendable<notional*(1+FEE):
                 state["stage2_status"]="PENDING_ECONOMIC_OR_CAPITAL_SIZE_NOT_EXECUTABLE"
                 continue
