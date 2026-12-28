@@ -90,9 +90,9 @@ class IndependentPublicRefreshTest(unittest.TestCase):
         return self.now
     def rss(self, family, when=None):
         d=format_datetime(when or self.now)
-        domain={"FED":"www.federalreserve.gov","BLS_CPI":"www.bls.gov","BLS_JOBS":"www.bls.gov","BEA":"www.bea.gov"}[family]
+        domain={"FED":"www.federalreserve.gov","BLS_CPI":"www.bls.gov","BLS_JOBS":"www.bls.gov","BEA":"www.bea.gov","SEC":"www.sec.gov"}[family]
         title={"FED":"Federal Reserve issues FOMC statement","BLS_CPI":"Consumer Price Index",
-               "BLS_JOBS":"Employment Situation","BEA":"Personal Income and Outlays"}[family]
+               "BLS_JOBS":"Employment Situation","BEA":"Personal Income and Outlays","SEC":"SEC Approves Solana ETF"}[family]
         return f"<rss><channel><item><title>{title}</title><link>https://{domain}/release</link><pubDate>{d}</pubDate></item></channel></rss>".encode()
     def fetch(self,url,headers):
         self.calls.append((url,headers))
@@ -119,7 +119,7 @@ class IndependentPublicRefreshTest(unittest.TestCase):
             first=json.loads(p.read_text())
             self.assertTrue(first["news_sentiment"]["source_verified"])
             self.assertNotIn("source_verified",first["polymarket_h11"])
-            self.assertEqual(len(self.calls),5)
+            self.assertEqual(len(self.calls),7)
             self.now+=timedelta(minutes=3);self.mid=.38
             refresh.refresh_once(p,cache,clock=self.clock,fetch=lambda url,headers:(None,{}),query=self.query,bls_fetch=self.bls_fetch)
             self.now+=timedelta(minutes=3);self.mid=.44
@@ -134,8 +134,26 @@ class IndependentPublicRefreshTest(unittest.TestCase):
             from paper_evaluator.v3_paper_native_scanner_input_v1 import existing_source_hints
             hints=existing_source_hints(source=Path(tmp)/"State"/"v2r4-ws-shadow-events",
                 clock=self.clock,read_json=lambda path:json.loads(path.read_text()),cache={})
-            self.assertEqual({h["scope"] for h in hints},{"market"})
-            self.assertEqual(len(hints),2)
+            self.assertEqual({h["scope"] for h in hints},{"market","coin"})
+            self.assertEqual(len(hints),3)
+    def test_coin_specific_polymarket_event_is_not_a_polarity_guess(self):
+        coin={**self.market,"id":"456","question":"Will a Solana ETF be approved?",
+              "clobTokenIds":'["3","4"]'}
+        bad={**coin,"id":"789","question":"Will Solana reach $200?"}
+        multiple={**coin,"id":"790","question":"Will a Solana or Ethereum ETF be approved?"}
+        events=[{"active":True,"closed":False,"markets":[coin,bad,multiple]}]
+        markets=refresh.coin_event_markets(events)
+        self.assertEqual([(m["market_id"],m["pair"]) for m in markets],[("456","SOL/EUR")])
+        p=markets[0]
+        old={**p,"midpoint":.3,"known_at_utc":self.now.isoformat()}
+        self.now+=timedelta(minutes=3)
+        new={**p,"midpoint":.48,"known_at_utc":self.now.isoformat()}
+        hint=refresh.probability_hint(old,new,self.now,scope="coin",pairs=("SOL/EUR",))
+        self.assertEqual(hint["pair"],"SOL/EUR")
+        self.assertNotIn("direct_positive_outcome_for_pair",hint)
+        self.assertEqual(refresh.fresh_scoped_events({"BAD/EUR":{"pair":"BAD/EUR","source_verified":True,
+            "observed_at_utc":"invalid"}},[hint],self.now),{"SOL/EUR":hint})
+
     def test_source_failures_do_not_create_or_refresh_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/"latest-verified-sources.json"
