@@ -12,6 +12,7 @@ import math
 import os
 import re
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -23,6 +24,7 @@ from pathlib import Path
 FEEDS = (
     ("FED", "https://www.federalreserve.gov/feeds/press_monetary.xml"),
     ("BEA", "https://apps.bea.gov/rss/rss.xml"),
+    ("SEC", "https://www.sec.gov/news/pressreleases.rss"),
 )
 # Public API v1 (25 queries/day, no registration). Official schedule fallback:
 # https://www.bls.gov/schedule/news_release/cpi.htm
@@ -37,6 +39,9 @@ BLS_2027 = {"BLS_CPI": (13,11,10,13,12,10,14,11,14,14,10,10),
 GAMMA = "https://gamma-api.polymarket.com/events"
 CLOB = "https://clob.polymarket.com/book"
 POLL_SECONDS = 180
+PAIR_POLL_SECONDS = 10
+DERIVATIVE_POLL_SECONDS = 60
+H8_BATCH_SIZE = 12
 MAX_BYTES = 2_000_000
 UA = "kraken-eur-scanner-v3-public-context/1.0"
 
@@ -60,9 +65,9 @@ def host(url):
 def get_bytes(url, headers=None, *, data=None):
     """Fixed HTTPS endpoints only, short timeout, bounded response, no auth."""
     original = host(url)
-    if original not in {"www.federalreserve.gov", "api.bls.gov", "apps.bea.gov",
+    if original not in {"www.federalreserve.gov", "api.bls.gov", "apps.bea.gov", "www.sec.gov",
                         "gamma-api.polymarket.com", "clob.polymarket.com",
-                        "fapi.binance.com", "community-api.coinmetrics.io"}:
+                        "futures.kraken.com", "community-api.coinmetrics.io"}:
         raise ValueError("unexpected public source")
     if (original == "api.bls.gov" or data is not None) and (url != BLS_API or data is None):
         raise ValueError("unexpected BLS request")
@@ -212,6 +217,33 @@ def refresh_bls(previous, state, now, clock, query):
         state["status"] = type(error).__name__
     return state, None
 
+# Names, not ambiguous ticker substrings, establish the narrow asset scope.
+_COIN_NAMES={"bitcoin":"BTC/EUR","ethereum":"ETH/EUR","solana":"SOL/EUR",
+             "xrp":"XRP/EUR","dogecoin":"DOGE/EUR","litecoin":"LTC/EUR",
+             "cardano":"ADA/EUR","avalanche":"AVAX/EUR","chainlink":"LINK/EUR"}
+
+def named_coin(text):
+    found={pair for name,pair in _COIN_NAMES.items()
+           if re.search(r"\b"+re.escape(name)+r"\b",text,re.I)}
+    return next(iter(found)) if len(found)==1 else None
+
+
+def fresh_scoped_events(previous, updates, now):
+    rows={}
+    for p,r in previous.items() if isinstance(previous,dict) else ():
+        try:
+            if (isinstance(r,dict) and r.get("pair")==p and r.get("source_verified") is True
+                    and 0<=(now-stamp(r["observed_at_utc"])).total_seconds()<=1800):
+                rows[p]=r
+        except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+            continue
+    for r in updates:
+        p=r.get("pair")
+        if p and (p not in rows or r["observed_at_utc"]>rows[p]["observed_at_utc"]):
+            rows[p]=r
+    return dict(sorted(rows.items(),key=lambda x:x[1]["observed_at_utc"],reverse=True)[:8])
+
+
 def official_event(raw, family, now):
     if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
         raise ValueError("unexpected XML declarations")
@@ -228,7 +260,8 @@ def official_event(raw, family, now):
             if not 0 <= (now-pub).total_seconds() <= 1800:
                 continue
             allowed = {"FED": {"www.federalreserve.gov"},
-                       "BEA": {"www.bea.gov", "bea.gov", "apps.bea.gov"}}[family]
+                       "BEA": {"www.bea.gov", "bea.gov", "apps.bea.gov"},
+                       "SEC":{"www.sec.gov"}}[family]
             if host(url) not in allowed or not title:
                 continue
             # BEA includes regional/industry releases; only national GDP or PCE.
@@ -236,12 +269,21 @@ def official_event(raw, family, now):
                 continue
             if family == "FED" and not re.search(r"FOMC|federal funds|monetary policy|interest rate|discount rate", title, re.I):
                 continue
+            pair=None
+            if family=="SEC":
+                if not re.search(r"crypto|digital assets?|bitcoin|ethereum|solana|xrp|dogecoin|litecoin|cardano|chainlink",title,re.I):
+                    continue
+                pair=named_coin(title)
             ident = hashlib.sha256(f"{family}|{url}|{pub.isoformat()}".encode()).hexdigest()[:32]
             row = {"source_verified": True, "source_owner": "OFFICIAL_PUBLIC_MACRO_RSS",
                    "source_id": ident, "event_id": ident, "event_scope": "market",
                    "scope_verified": True, "official_confirmation": True,
                    "official_primary_url": url, "news_category": family, "headline_digest": title[:180],
                    "observed_at_utc": pub.isoformat(), "known_at_utc": now.isoformat()}
+            if family=="SEC":
+                row["source_owner"]="OFFICIAL_PUBLIC_SEC_RSS"
+                if pair:
+                    row.update(event_scope="coin",pair=pair,affected_pairs=[pair])
             if best is None or pub > stamp(best["observed_at_utc"]):
                 best = row
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
@@ -287,6 +329,28 @@ def economic_markets(events):
             if row:
                 selected[row["market_id"]] = row
     # Stable liquidity-first ordering, maximum three actual economic markets.
+    return sorted(selected.values(),key=lambda x:(-x["market_liquidity_usd"],x["market_id"]))[:3]
+
+
+def coin_event_markets(events):
+    # Only explicit named-coin regulatory/ETF events: no price-target wagers,
+    # no assumed positive direction, no arbitrary popular market association.
+    selected={}
+    for event in events if isinstance(events,list) else []:
+        if not isinstance(event,dict) or event.get("closed") is not False or event.get("active") is not True:
+            continue
+        for market in event.get("markets",[]) or []:
+            if not isinstance(market,dict):
+                continue
+            question=str(market.get("question",""))
+            pair=named_coin(question)
+            if not pair or not re.search(r"\b(?:ETF|exchange.traded fund)\b",question,re.I) or not re.search(r"approv|launch|reject|denied",question,re.I):
+                continue
+            row=binary_market(market)
+            if row:
+                row["pair"]=pair
+                if pair not in selected or row["market_liquidity_usd"]>selected[pair]["market_liquidity_usd"]:
+                    selected[pair]=row
     return sorted(selected.values(),key=lambda x:(-x["market_liquidity_usd"],x["market_id"]))[:3]
 
 
@@ -400,7 +464,9 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
         except Exception as error:
             statuses[family]=type(error).__name__
     old=previous.get("news_sentiment",{})
-    newest=max(news,key=lambda row:row["observed_at_utc"],default=None)
+    newest=max((r for r in news if r.get("event_scope")=="market"),key=lambda row:row["observed_at_utc"],default=None)
+    news_scoped=fresh_scoped_events(prior_refresh.get("latest_coin_events",{}),
+        [r for r in news if r.get("event_scope")=="coin"],clock())
     previous_market=prior_refresh.get("latest_market_event")
     if newest and (not isinstance(previous_market,dict) or newest["observed_at_utc"]>previous_market.get("observed_at_utc","")):
         previous_market=newest
@@ -411,11 +477,11 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
         old=newest
     news_row=dict(old) if isinstance(old,dict) else {}
     news_row["public_refresh"]={"checked_at_utc":clock().isoformat(),"providers":statuses,"bls":bls,
-                               "latest_market_event":previous_market}
+                               "latest_market_event":previous_market,"latest_coin_events":news_scoped}
     # Targeted discovery: two narrow tags, no global market crawl.
     events=[]
     poly_status={}
-    for tag in ("fed","economy"):
+    for tag in ("fed","economy","crypto"):
         try:
             url=GAMMA+"?"+urllib.parse.urlencode({"tag_slug":tag,"active":"true","closed":"false",
                     "limit":20,"order":"liquidity","ascending":"false","liquidity_min":10000})
@@ -434,7 +500,7 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
     samples={}
     next_baselines={}
     signals=[]
-    for market in economic_markets(events):
+    for market in economic_markets(events)+coin_event_markets(events):
         mid=market["market_id"]
         try:
             url=CLOB+"?"+urllib.parse.urlencode({"token_id":market["yes_token_id"]})
@@ -449,7 +515,8 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
                     or not 0<=(clock()-stamp(base["known_at_utc"])).total_seconds()<=900):
                 base=prior
             next_baselines[mid]=base if isinstance(base,dict) else sample
-            candidates=[probability_hint(p,sample,clock()) for p in (prior,base)
+            pair=market.get("pair")
+            candidates=[probability_hint(p,sample,clock(),scope="coin" if pair else "market",pairs=(pair,) if pair else ()) for p in (prior,base)
                         if isinstance(p,dict) and p.get("book_at_utc")!=sample["book_at_utc"]]
             hints=[h for h in candidates if h]
             if hints:
@@ -459,109 +526,202 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
         except Exception as error:
             poly_status[mid]=type(error).__name__
     market_signal=prior_refresh.get("latest_market_event") if isinstance(prior_refresh,dict) else None
-    if signals:
-        market_signal=max(signals,key=lambda row:abs(row["observed_probability_delta"]))
+    macro_signals=[r for r in signals if r.get("event_scope")=="market"]
+    coin_signals=[r for r in signals if r.get("event_scope")=="coin"]
+    if macro_signals:
+        market_signal=max(macro_signals,key=lambda row:abs(row["observed_probability_delta"]))
         if poly_row.get("event_scope") not in ("coin","sector"):
             poly_row=market_signal.copy()
     poly_row["public_refresh"]={"checked_at_utc":clock().isoformat(),"providers":poly_status,"samples":samples,"baselines":next_baselines,
-                               "latest_market_event":market_signal}
+                               "latest_market_event":market_signal,
+                               "latest_coin_events":fresh_scoped_events(
+                                   prior_refresh.get("latest_coin_events",{}) if isinstance(prior_refresh,dict) else {},coin_signals,clock())}
     write_context(path,{"news_sentiment":news_row,"polymarket_h11":poly_row})
 
 
-# Exact supported asset identities from the existing H2/H8 public capture
-# scopes. Never infer that an arbitrary equal ticker on two venues is a coin.
-_RESEARCH_ASSETS={"XBT/EUR":"BTC","BTC/EUR":"BTC","ETH/EUR":"ETH","SOL/EUR":"SOL","XRP/EUR":"XRP","ADA/EUR":"ADA"}
+# Explicit canonical Coin Metrics identities. Exchange listings alone do not
+# prove cross-provider ticker identity. Unsupported assets remain unknown.
+_H8_ASSETS = {a+"/EUR": a.lower() for a in (
+    "BTC","ETH","SOL","XRP","ADA","DOGE","LTC","BCH","DOT","AVAX","LINK",
+    "ATOM","XLM","TRX","ETC","XMR","ZEC","DASH","NEAR","ALGO","FIL","XTZ",
+    "EOS","AAVE","UNI","MKR","COMP","SNX","CRV","SUSHI","GRT","BAT","ZRX",
+    "MANA","SAND","APE","OP","ARB","SUI","APT","STRK","INJ","BNB","HBAR",
+    "ICP","KSM","VET","FLOW","EGLD","RUNE","IMX","LDO","ENS","DYDX","CHZ",
+    "STX","KAVA","LRC","YFI","1INCH","FET","WIF","BONK","PEPE","SHIB",
+)}
+_H8_ASSETS.update({"XBT/EUR":"btc","XDG/EUR":"doge"})
+_KRAKEN_TICKERS = "https://futures.kraken.com/derivatives/api/v3/tickers?contractType=flexible_futures"
 
 
-def refresh_pair_research(pair, cache, *, clock=utcnow, query=get_json):
-    """Reuse the existing public H2/H8 providers, bounded to one selected pair.
-
-    No account API or order. The first OI observation is only a baseline.
-    Daily on-chain values use the completed observation, not retrieval time.
-    Optional failures leave existing valid observations to expire normally.
+def source_pair_batch(open_pairs, candidate_pairs, attempted, now, *, limit=2,
+                      open_interval=300, candidate_interval=900):
+    """First due slot belongs to an open position; reserve one for candidates.
+    Oldest attempted first prevents a busy coin starving any other due coin.
     """
-    base=_RESEARCH_ASSETS.get(pair)
-    if base is None:
+    opened=set(open_pairs)
+    held=sorted((p for p in opened if now-attempted.get(p,-1e12)>=open_interval),
+                key=lambda p:(attempted.get(p,-1e12),p))
+    candidates=sorted((p for p in set(candidate_pairs)-opened
+                       if now-attempted.get(p,-1e12)>=candidate_interval),
+                      key=lambda p:(attempted.get(p,-1e12),p))
+    if limit<=0:
+        return []
+    head=held[:max(1,limit-1)] if candidates else held[:limit]
+    return (head+candidates+held[len(head):])[:limit]
+
+
+def _base(pair):
+    if not isinstance(pair,str) or not re.fullmatch(r"[A-Z0-9]{1,14}/EUR",pair):
+        return None
+    return {"BTC":"XBT","XDG":"DOGE"}.get(pair[:-4],pair[:-4])
+
+
+def refresh_derivative_batch(pairs, cache, *, clock=utcnow, query=get_json):
+    """One same-venue snapshot for every matched live EUR pair. Two actual
+    observations of the identical linear USD perpetual are required for OI.
+    """
+    now=clock()
+    if cache.get("derivative_attempt") is not None and (now-cache["derivative_attempt"]).total_seconds()<DERIVATIVE_POLL_SECONDS:
         return {}
-    rows={}
-    previous=cache.setdefault("pair_research_previous",{})
-    symbol=base+"USDT"
+    cache["derivative_attempt"]=now
+    out={}
     try:
-        prefix="https://fapi.binance.com/fapi/v1/"
-        premium=query(prefix+"premiumIndex?symbol="+symbol)
-        oi=query(prefix+"openInterest?symbol="+symbol)
+        payload=query(_KRAKEN_TICKERS)
         known=clock()
-        if premium["symbol"]!=symbol or oi["symbol"]!=symbol:
-            raise ValueError("unscoped H2 response")
-        observed=min(datetime.fromtimestamp(int(x["time"])/1000,timezone.utc) for x in (premium,oi))
-        latest=max(datetime.fromtimestamp(int(x["time"])/1000,timezone.utc) for x in (premium,oi))
-        if not observed<=latest<=known or (known-observed).total_seconds()>120:
-            raise ValueError("invalid H2 clocks")
-        mark,index,funding,quantity=(float(v) for v in (premium["markPrice"],premium["indexPrice"],premium["lastFundingRate"],oi["openInterest"]))
-        if not all(math.isfinite(v) for v in (mark,index,funding,quantity)) or min(mark,index,quantity)<=0:
-            raise ValueError("invalid H2 values")
-        old=previous.get(pair)
-        previous[pair]=(observed,quantity)
-        if old and 0<(observed-old[0]).total_seconds()<=3600:
-            rows["derivatives_h2"]={"pair":pair,"source_verified":True,
-                "source_owner":"EXISTING_H2_BINANCE_PUBLIC_DERIVATIVES",
-                "source_id":hashlib.sha256(f"{symbol}|{observed}|{quantity}|{mark}|{index}|{funding}".encode()).hexdigest(),
-                "observed_at_utc":observed.isoformat(),"known_at_utc":known.isoformat(),
-                "funding_venue":"BINANCE_USDT_PERPETUAL","basis_venue":"BINANCE_PERPETUAL_MARK_INDEX",
-                "funding_rate_pct":100*funding,"basis_pct":100*(mark/index-1),
-                "open_interest_delta_pct":100*(quantity/old[1]-1)}
+        observed=stamp(payload["serverTime"])
+        if payload["result"]!="success" or not 0<=(known-observed).total_seconds()<=120:
+            return {}
+        tickers={}
+        for row in payload["tickers"]:
+            try:
+                base,quote=row["pair"].upper().split(":")
+                base={"BTC":"XBT","XDG":"DOGE"}.get(base,base)
+                symbol=row["symbol"].upper()
+                # Exact same venue pair and vanilla, non-multiplier linear
+                # perpetual; reject ambiguity and suspended contracts.
+                expected={"PF_"+base+"USD"}
+                if base=="XBT":expected.add("PF_BTCUSD")
+                if (quote!="USD" or row["tag"]!="perpetual" or symbol not in expected
+                        or row.get("suspended") is not False):
+                    continue
+                if base in tickers:
+                    tickers[base]=None
+                else:
+                    tickers[base]=row
+            except (ValueError,TypeError,KeyError,AttributeError):
+                continue
+        previous=cache.setdefault("derivative_previous",{})
+        for pair in set(pairs):
+            row=tickers.get(_base(pair))
+            if not row:
+                continue
+            try:
+                symbol=row["symbol"].upper()
+                mark,index,quantity=(float(row[k]) for k in ("markPrice","indexPrice","openInterest"))
+                if not all(math.isfinite(v) and v>0 for v in (mark,index,quantity)):
+                    continue
+                old=previous.get(pair)
+                previous[pair]=(symbol,observed,quantity)
+                if old and old[0]==symbol and 0<(observed-old[1]).total_seconds()<=3600:
+                    out[pair]={"derivatives_h2":{"pair":pair,"source_verified":True,
+                        "source_owner":"EXISTING_H2_KRAKEN_PUBLIC_DERIVATIVES",
+                        "source_id":hashlib.sha256(f"{symbol}|{observed}|{quantity}|{mark}|{index}".encode()).hexdigest(),
+                        "observed_at_utc":observed.isoformat(),"known_at_utc":known.isoformat(),
+                        "basis_venue":"KRAKEN_LINEAR_PERPETUAL_MARK_INDEX",
+                        "basis_pct":100*(mark/index-1),"open_interest_delta_pct":100*(quantity/old[2]-1)}}
+                    # Kraken supplies an absolute rate; do not present it as
+                    # the original relative funding percentage. A current-index
+                    # approximation is explicitly identified and used only if finite.
+                    try:
+                        funding=float(row["fundingRate"])
+                        if math.isfinite(funding):
+                            out[pair]["derivatives_h2"].update(funding_rate_pct=100*funding/index,
+                                funding_venue="KRAKEN_LINEAR_HOURLY_CURRENT_INDEX_APPROX")
+                    except (ValueError,TypeError,KeyError,OverflowError):
+                        pass
+            except (ValueError,TypeError,KeyError,OverflowError,AttributeError):
+                continue
+        cache["derivative_previous"]={p:v for p,v in previous.items() if p in set(pairs)}
     except (ValueError,TypeError,KeyError,OSError,OverflowError,AttributeError):
         pass
-    # H8 is daily, so no repeated request each trading cycle. Retry failed
-    # requests at the same bounded interval rather than hammering the source.
-    attempts=cache.setdefault("h8_attempts",{})
+    return out
+
+
+def refresh_onchain_batch(open_pairs, candidate_pairs, cache, *, universe=(), clock=utcnow, query=get_json):
+    """One bounded multi-asset daily request. Missing coverage remains missing."""
     now=clock()
-    if pair not in attempts or (now-attempts[pair]).total_seconds()>=21600:
-        attempts[pair]=now
-        try:
-            q=urllib.parse.urlencode({"assets":base.lower(),"metrics":"FlowInExUSD,FlowOutExUSD,AdrActCnt,AssetEODCompletionTime",
-                "frequency":"1d","limit_per_asset":"3","paging_from":"end","sort":"time",
-                "ignore_unsupported_errors":"true","ignore_forbidden_errors":"true"})
-            response=query("https://community-api.coinmetrics.io/v4/timeseries/asset-metrics?"+q)
-            known=clock()
-            candidates=[]
-            for row in response["data"]:
-                if row["asset"].upper()!=base:continue
+    opened=set(open_pairs)
+    attempts=cache.setdefault("h8_attempts",{})
+    pairs=source_pair_batch(opened & _H8_ASSETS.keys(),set(candidate_pairs)&_H8_ASSETS.keys(),
+        attempts,now.timestamp(),limit=H8_BATCH_SIZE,open_interval=21600,candidate_interval=21600)
+    if len(pairs)<H8_BATCH_SIZE:
+        background=set(universe)-opened-set(candidate_pairs)
+        pairs+=source_pair_batch((),background&_H8_ASSETS.keys(),attempts,now.timestamp(),
+            limit=H8_BATCH_SIZE-len(pairs),candidate_interval=21600)
+    if not pairs:
+        return {}
+    for pair in pairs:
+        attempts[pair]=now.timestamp()
+    assets={_H8_ASSETS[p] for p in pairs}
+    out={}
+    try:
+        q=urllib.parse.urlencode({"assets":",".join(sorted(assets)),"metrics":"FlowInExUSD,FlowOutExUSD,AssetEODCompletionTime",
+            "frequency":"1d","limit_per_asset":"3","paging_from":"end","sort":"time",
+            "ignore_unsupported_errors":"true","ignore_forbidden_errors":"true"})
+        response=query("https://community-api.coinmetrics.io/v4/timeseries/asset-metrics?"+q)
+        known=clock()
+        latest={}
+        for row in response["data"]:
+            try:
+                asset=row["asset"]
+                if asset not in assets:continue
                 end=stamp(row["time"])+timedelta(days=1)
                 completion=datetime.fromtimestamp(float(row["AssetEODCompletionTime"]),timezone.utc)
-                if end<=completion<=known and (known-end).total_seconds()<=129600:
-                    candidates.append((end,row))
-            if candidates:
-                end,row=max(candidates,key=lambda v:v[0])
                 incoming,outgoing=(float(row[k]) for k in ("FlowInExUSD","FlowOutExUSD"))
-                if not all(math.isfinite(v) and v>=0 for v in (incoming,outgoing)):
-                    raise ValueError("invalid H8 flows")
-                direction=("EXCHANGE_NET_INFLOW" if incoming>outgoing else
-                           "EXCHANGE_NET_OUTFLOW" if outgoing>incoming else "NEUTRAL")
-                rows["onchain_h8"]={"pair":pair,"source_verified":True,
-                    "source_owner":"EXISTING_H8_COINMETRICS_COMMUNITY","source_id":hashlib.sha256(json.dumps(row,sort_keys=True).encode()).hexdigest(),
-                    "observed_at_utc":end.isoformat(),"known_at_utc":known.isoformat(),
-                    "chain":base,"netflow_direction":direction,"observed_interval_minutes":1440}
-        except (ValueError,TypeError,KeyError,OSError,OverflowError,AttributeError):
-            pass
-    return rows
+                if (not end<=completion<=known or (known-end).total_seconds()>129600
+                        or not all(math.isfinite(v) and v>=0 for v in (incoming,outgoing))):
+                    continue
+                if asset not in latest or end>latest[asset][0]:
+                    latest[asset]=(end,row,incoming,outgoing)
+            except (ValueError,TypeError,KeyError,OverflowError,AttributeError):
+                continue
+        for pair in pairs:
+            asset=_H8_ASSETS[pair]
+            if asset not in latest:continue
+            end,row,incoming,outgoing=latest[asset]
+            direction="EXCHANGE_NET_INFLOW" if incoming>outgoing else "EXCHANGE_NET_OUTFLOW" if outgoing>incoming else "NEUTRAL"
+            out[pair]={"onchain_h8":{"pair":pair,"source_verified":True,
+                "source_owner":"EXISTING_H8_COINMETRICS_COMMUNITY","source_id":hashlib.sha256(json.dumps(row,sort_keys=True).encode()).hexdigest(),
+                "observed_at_utc":end.isoformat(),"known_at_utc":known.isoformat(),
+                "chain":asset.upper(),"netflow_direction":direction,"observed_interval_minutes":1440}}
+    except (ValueError,TypeError,KeyError,OSError,OverflowError,AttributeError):
+        # Provider outage: retry after 15 min, not on every fast tick.
+        for pair in pairs:
+            attempts[pair]=now.timestamp()-21600+900
+    return out
 
 
 def run_refresh(path, stop, priority=lambda:None, pair_refresh=None):
-    """Daemonic, low-priority, independent of scanner/position/ACK cadence."""
+    """Same low-priority worker; separate due clocks for macro and pairs."""
     try:
         priority()
     except Exception:
         pass
     cache={}
+    next_macro=0.
     while not stop.is_set():
-        try:
-            refresh_once(path,cache)
-        except Exception:
-            pass  # Existing time checks expire old hints. No trading failure.
+        started=time.monotonic()
         if pair_refresh is not None and not stop.is_set():
             try:
                 pair_refresh(cache)
             except Exception:
-                pass  # the same optional lifetime worker; no writer dependency
-        stop.wait(POLL_SECONDS)
+                pass
+        now=time.monotonic()
+        if now>=next_macro and not stop.is_set():
+            next_macro=now+POLL_SECONDS
+            try:
+                refresh_once(path,cache)
+            except Exception:
+                pass  # Existing time checks expire old hints. No trading failure.
+        stop.wait(max(0.,PAIR_POLL_SECONDS-(time.monotonic()-started))
+                  if pair_refresh is not None else POLL_SECONDS)
