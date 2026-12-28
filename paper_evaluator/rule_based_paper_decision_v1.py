@@ -192,7 +192,7 @@ def economic_context_witness(context, pair):
             "market_breadth":fields(row.get("market_breadth"),"positive_pct fresh_pairs universe_pairs")}
     if "economic_history" in context:
         output["economic_history"]=fields(context["economic_history"],
-            "pair day_returns_pct open_cost_eur budget_eur portfolio_stop_risk_pct spendable_cash_eur portfolio_open_cost_eur trade_ack_complete")
+            "pair day_returns_pct open_cost_eur pair_open_stop_risk_eur pair_open_positions budget_eur portfolio_stop_risk_pct spendable_cash_eur portfolio_open_cost_eur trade_ack_complete")
     if "research_context" in context:
         sources=context["research_context"].get("sources",{})
         output["research_context"]={"sources":{name:{
@@ -318,11 +318,11 @@ def economic_research_context(context,now,trend,friction):
                 # risk condition; mirrored negative crowding is not a BUY.
                 funding,basis,oi=(_number(v[k]) for k in ("funding_rate_pct","basis_pct","open_interest_delta_pct"))
                 weighted[name]=-.15*math.tanh(max(0.,funding+basis)/max(.01,friction))*math.tanh(max(0.,oi)/max(.01,friction))*(1-age/3600)
-            elif name=="onchain_h8" and age<=21600:
+            elif name=="onchain_h8" and age<=129600:
                 # Only explicitly exchange-attributed flows; generic network
                 # transfers have no assumed economic direction.
                 direction={"EXCHANGE_NET_INFLOW":-1,"EXCHANGE_NET_OUTFLOW":1}.get(v.get("netflow_direction"),0)
-                weighted[name]=.10*direction*(1-age/21600)
+                weighted[name]=.10*direction*(1-age/129600)
         except (KeyError,ValueError,TypeError,OverflowError,AttributeError):
             continue
     return max(-.25,min(.25,math.fsum(weighted.values()))),weighted
@@ -351,6 +351,20 @@ def _entry_economics(context,evidence,candidate,now,ask,atr,costs):
             except (KeyError,ValueError,TypeError): pass
     gross=(min(max(ranges),old_gross+max(0.,trend)*max(0.,max(ranges)-old_gross))
            if ranges else old_gross)
+    # The travelled range may mostly be behind the current ask. Bound the
+    # scenario by remaining upside to witnessed overhead structure, without
+    # inventing a resistance ceiling in genuine price discovery.
+    overhead=[]
+    for key in ("60","120","240","360","1440","4320"):
+        try:
+            resistance=_number(horizons[key]["resistance_eur"])
+            if key in components and resistance>ask:
+                overhead.append(100*(resistance/ask-1))
+        except (KeyError,ValueError,TypeError,OverflowError):
+            continue
+    ceiling=max(overhead) if overhead else None
+    if ceiling is not None:
+        gross=min(gross,ceiling)
     # Genuine fast independent closed-candle response may compensate for
     # broader weakness. Dampen noisy unaligned minutes, cap this contribution.
     short=evidence["frames"]["1"].get("closed_short_returns_pct") or {}
@@ -380,6 +394,7 @@ def _entry_economics(context,evidence,candidate,now,ask,atr,costs):
                         "portfolio_stop_risk":round(portfolio,6),"rapid_reversal_support":round(rapid,6),
                         "horizons":components,"research_contributions":research_contributions,
                         "gross_scenario_pct":round(gross,6),
+                        "remaining_resistance_ceiling_pct":round(ceiling,6) if ceiling is not None else None,
                         "atr_ceiling_pct":round(old_gross,6),
                         "scenario_is_not_forecast":True}
 
@@ -611,7 +626,11 @@ def adaptive_scout_allocation(*, context, pair, ask, stop, net_rr, evidence, met
         risk_load=max(0.,_number(row.get("portfolio_stop_risk_pct",0.)))/100
         concentration=max(0.,min(1.,_number(row.get("open_cost_eur",0.))/budget))
         cap=min(50.,cash/(1+fee),reference/risk)
-        capacity=cap*(1-concentration)/(1+risk_load)
+        # Existing positions of the same coin share downside; a protected
+        # winning position has less remaining loss risk than an unprotected
+        # one. Scale marginal risk smoothly, never impose a duplicate ban.
+        group_risk=max(0.,_number(row.get("pair_open_stop_risk_eur",0.)))
+        capacity=cap*(1-concentration)/(1+risk_load+group_risk/reference)
         amount=math.floor(100*capacity*conviction)/100
         # A market minimum can be executable within the independently
         # bounded capacity even if the conviction-scaled amount is smaller.
@@ -631,6 +650,7 @@ def adaptive_scout_allocation(*, context, pair, ask, stop, net_rr, evidence, met
             amount=0.
         return {"kind":"R7_ADAPTIVE_SCOUT_ALLOCATION_V1","scout_eur":amount,
                 "reference_risk_eur":reference,"stop_risk_eur":amount*risk,
+                "pair_open_stop_risk_eur":group_risk,
                 "max_scout_eur":50.,"cash_before_eur":cash,"minimum_order_eur":min_cost,
                 "ordermin":min_qty,"costmin":costmin,
                 "conviction":conviction,"reason":"RISK_AND_OPPORTUNITY_SIZED" if amount else "NO_RISK_SIZED_MINIMUM"}
@@ -803,17 +823,10 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
                 pass
         experimental_buy = False
         if not base_buy and v3_paper_entry_profile and early_momentum and (early or minute_supported):
-            trial_low, trial_risk = low, risk_pct
-            try:
-                short_low = _number(f5["closed_low_eur"])
-                short_risk = (ask-short_low)/ask*100
-                if low < short_low < bid and 0.5 <= short_risk <= risk_pct:
-                    trial_low, trial_risk = short_low, short_risk
-            except (KeyError, TypeError, ValueError):
-                pass
-            if (trial_low < bid and net_pct >= 1.5
-                    and net_pct/trial_risk >= 1.25):
-                low, risk_pct, net_rr = trial_low, trial_risk, net_pct/trial_risk
+            # Use the already selected actual structural invalidation level.
+            # Do not shorten it merely to improve the payout ratio.
+            if low < bid and net_pct >= 1.5 and net_pct/(risk_pct+costs_pct) >= 1.25:
+                net_rr = net_pct/(risk_pct+costs_pct)
                 experimental_buy = True
         # A qualified source/observed reaction can compensate for the rigid
         # 2m momentum threshold, not for uneconomic pricing or poor liquidity.
@@ -828,18 +841,12 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
                     liquid = (f1.get("volume_ratio_status") == "VALID"
                               and _number(f1["closed_volume_base"])*c1 >= _number(spec["entry"]["scout_notional_eur"])
                               and (volume >= 0.7 or minute_volume >= 2.0))
-                    trial_low, trial_risk = low, risk_pct
-                    short_low = f5.get("closed_low_eur")
-                    if type(short_low) in (float,int) and math.isfinite(short_low):
-                        short_risk = (ask-short_low)/ask*100
-                        if low < short_low < bid and 0.5 <= short_risk <= risk_pct:
-                            trial_low, trial_risk = short_low, short_risk
                     context_buy = (r1 > 0 and r2 > 0 and r5 >= 0 and c1 >= c15
                         and ask >= c1*0.995 and not weak_recovery and liquid
-                        and spread <= V3_PAPER_EARLY_MAX_SPREAD_PCT and trial_low < bid
-                        and net_pct >= 1.5 and net_pct/(trial_risk+costs_pct) >= 1.25)
+                        and spread <= V3_PAPER_EARLY_MAX_SPREAD_PCT and low < bid
+                        and net_pct >= 1.5 and net_pct/(risk_pct+costs_pct) >= 1.25)
                     if context_buy:
-                        low, risk_pct, net_rr = trial_low, trial_risk, net_pct/(trial_risk+costs_pct)
+                        net_rr = net_pct/(risk_pct+costs_pct)
                 except (KeyError, TypeError, ValueError, OverflowError):
                     pass
         if v3_paper_entry_profile:
