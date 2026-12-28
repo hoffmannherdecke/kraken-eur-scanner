@@ -3983,7 +3983,9 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # Reuse the authoritative journal fold even if optional
                     # position analysis is deferred or no scanner signals arrive.
                     if unbounded:
-                        source_open_pairs=frozenset(p["fill"]["pair"] for p in inventory["positions"].values()
+                        source_positions=inventory.get("positions")
+                        source_open_pairs=frozenset(p["fill"]["pair"] for p in
+                            (source_positions.values() if isinstance(source_positions,dict) else ())
                             if isinstance(p,dict) and isinstance(p.get("fill"),dict)
                             and isinstance(p["fill"].get("pair"),str)
                             and type(p.get("qty")) in (int,float) and p["qty"]>0)
