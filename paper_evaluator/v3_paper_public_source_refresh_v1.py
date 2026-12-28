@@ -61,7 +61,8 @@ def get_bytes(url, headers=None, *, data=None):
     """Fixed HTTPS endpoints only, short timeout, bounded response, no auth."""
     original = host(url)
     if original not in {"www.federalreserve.gov", "api.bls.gov", "apps.bea.gov",
-                        "gamma-api.polymarket.com", "clob.polymarket.com"}:
+                        "gamma-api.polymarket.com", "clob.polymarket.com",
+                        "fapi.binance.com", "community-api.coinmetrics.io"}:
         raise ValueError("unexpected public source")
     if (original == "api.bls.gov" or data is not None) and (url != BLS_API or data is None):
         raise ValueError("unexpected BLS request")
@@ -400,10 +401,17 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
             statuses[family]=type(error).__name__
     old=previous.get("news_sentiment",{})
     newest=max(news,key=lambda row:row["observed_at_utc"],default=None)
-    if newest and (not isinstance(old,dict) or newest["observed_at_utc"]>old.get("observed_at_utc","")):
+    previous_market=prior_refresh.get("latest_market_event")
+    if newest and (not isinstance(previous_market,dict) or newest["observed_at_utc"]>previous_market.get("observed_at_utc","")):
+        previous_market=newest
+    # Public macro news and a verified coin-news owner are different scopes.
+    # A macro refresh must not erase a coin-specific announcement.
+    if newest and (not isinstance(old,dict) or (old.get("event_scope") not in ("coin","sector")
+            and newest["observed_at_utc"]>old.get("observed_at_utc",""))):
         old=newest
     news_row=dict(old) if isinstance(old,dict) else {}
-    news_row["public_refresh"]={"checked_at_utc":clock().isoformat(),"providers":statuses,"bls":bls}
+    news_row["public_refresh"]={"checked_at_utc":clock().isoformat(),"providers":statuses,"bls":bls,
+                               "latest_market_event":previous_market}
     # Targeted discovery: two narrow tags, no global market crawl.
     events=[]
     poly_status={}
@@ -450,13 +458,96 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
             poly_status[mid]="OK"
         except Exception as error:
             poly_status[mid]=type(error).__name__
+    market_signal=prior_refresh.get("latest_market_event") if isinstance(prior_refresh,dict) else None
     if signals:
-        poly_row=max(signals,key=lambda row:abs(row["observed_probability_delta"]))
-    poly_row["public_refresh"]={"checked_at_utc":clock().isoformat(),"providers":poly_status,"samples":samples,"baselines":next_baselines}
+        market_signal=max(signals,key=lambda row:abs(row["observed_probability_delta"]))
+        if poly_row.get("event_scope") not in ("coin","sector"):
+            poly_row=market_signal.copy()
+    poly_row["public_refresh"]={"checked_at_utc":clock().isoformat(),"providers":poly_status,"samples":samples,"baselines":next_baselines,
+                               "latest_market_event":market_signal}
     write_context(path,{"news_sentiment":news_row,"polymarket_h11":poly_row})
 
 
-def run_refresh(path, stop, priority=lambda:None):
+# Exact supported asset identities from the existing H2/H8 public capture
+# scopes. Never infer that an arbitrary equal ticker on two venues is a coin.
+_RESEARCH_ASSETS={"XBT/EUR":"BTC","BTC/EUR":"BTC","ETH/EUR":"ETH","SOL/EUR":"SOL","XRP/EUR":"XRP","ADA/EUR":"ADA"}
+
+
+def refresh_pair_research(pair, cache, *, clock=utcnow, query=get_json):
+    """Reuse the existing public H2/H8 providers, bounded to one selected pair.
+
+    No account API or order. The first OI observation is only a baseline.
+    Daily on-chain values use the completed observation, not retrieval time.
+    Optional failures leave existing valid observations to expire normally.
+    """
+    base=_RESEARCH_ASSETS.get(pair)
+    if base is None:
+        return {}
+    rows={}
+    previous=cache.setdefault("pair_research_previous",{})
+    symbol=base+"USDT"
+    try:
+        prefix="https://fapi.binance.com/fapi/v1/"
+        premium=query(prefix+"premiumIndex?symbol="+symbol)
+        oi=query(prefix+"openInterest?symbol="+symbol)
+        known=clock()
+        if premium["symbol"]!=symbol or oi["symbol"]!=symbol:
+            raise ValueError("unscoped H2 response")
+        observed=min(datetime.fromtimestamp(int(x["time"])/1000,timezone.utc) for x in (premium,oi))
+        latest=max(datetime.fromtimestamp(int(x["time"])/1000,timezone.utc) for x in (premium,oi))
+        if not observed<=latest<=known or (known-observed).total_seconds()>120:
+            raise ValueError("invalid H2 clocks")
+        mark,index,funding,quantity=(float(v) for v in (premium["markPrice"],premium["indexPrice"],premium["lastFundingRate"],oi["openInterest"]))
+        if not all(math.isfinite(v) for v in (mark,index,funding,quantity)) or min(mark,index,quantity)<=0:
+            raise ValueError("invalid H2 values")
+        old=previous.get(pair)
+        previous[pair]=(observed,quantity)
+        if old and 0<(observed-old[0]).total_seconds()<=3600:
+            rows["derivatives_h2"]={"pair":pair,"source_verified":True,
+                "source_owner":"EXISTING_H2_BINANCE_PUBLIC_DERIVATIVES",
+                "source_id":hashlib.sha256(f"{symbol}|{observed}|{quantity}|{mark}|{index}|{funding}".encode()).hexdigest(),
+                "observed_at_utc":observed.isoformat(),"known_at_utc":known.isoformat(),
+                "funding_venue":"BINANCE_USDT_PERPETUAL","basis_venue":"BINANCE_PERPETUAL_MARK_INDEX",
+                "funding_rate_pct":100*funding,"basis_pct":100*(mark/index-1),
+                "open_interest_delta_pct":100*(quantity/old[1]-1)}
+    except (ValueError,TypeError,KeyError,OSError,OverflowError,AttributeError):
+        pass
+    # H8 is daily, so no repeated request each trading cycle. Retry failed
+    # requests at the same bounded interval rather than hammering the source.
+    attempts=cache.setdefault("h8_attempts",{})
+    now=clock()
+    if pair not in attempts or (now-attempts[pair]).total_seconds()>=21600:
+        attempts[pair]=now
+        try:
+            q=urllib.parse.urlencode({"assets":base.lower(),"metrics":"FlowInExUSD,FlowOutExUSD,AdrActCnt,AssetEODCompletionTime",
+                "frequency":"1d","limit_per_asset":"3","paging_from":"end","sort":"time",
+                "ignore_unsupported_errors":"true","ignore_forbidden_errors":"true"})
+            response=query("https://community-api.coinmetrics.io/v4/timeseries/asset-metrics?"+q)
+            known=clock()
+            candidates=[]
+            for row in response["data"]:
+                if row["asset"].upper()!=base:continue
+                end=stamp(row["time"])+timedelta(days=1)
+                completion=datetime.fromtimestamp(float(row["AssetEODCompletionTime"]),timezone.utc)
+                if end<=completion<=known and (known-end).total_seconds()<=129600:
+                    candidates.append((end,row))
+            if candidates:
+                end,row=max(candidates,key=lambda v:v[0])
+                incoming,outgoing=(float(row[k]) for k in ("FlowInExUSD","FlowOutExUSD"))
+                if not all(math.isfinite(v) and v>=0 for v in (incoming,outgoing)):
+                    raise ValueError("invalid H8 flows")
+                direction=("EXCHANGE_NET_INFLOW" if incoming>outgoing else
+                           "EXCHANGE_NET_OUTFLOW" if outgoing>incoming else "NEUTRAL")
+                rows["onchain_h8"]={"pair":pair,"source_verified":True,
+                    "source_owner":"EXISTING_H8_COINMETRICS_COMMUNITY","source_id":hashlib.sha256(json.dumps(row,sort_keys=True).encode()).hexdigest(),
+                    "observed_at_utc":end.isoformat(),"known_at_utc":known.isoformat(),
+                    "chain":base,"netflow_direction":direction,"observed_interval_minutes":1440}
+        except (ValueError,TypeError,KeyError,OSError,OverflowError,AttributeError):
+            pass
+    return rows
+
+
+def run_refresh(path, stop, priority=lambda:None, pair_refresh=None):
     """Daemonic, low-priority, independent of scanner/position/ACK cadence."""
     try:
         priority()
@@ -468,4 +559,9 @@ def run_refresh(path, stop, priority=lambda:None):
             refresh_once(path,cache)
         except Exception:
             pass  # Existing time checks expire old hints. No trading failure.
+        if pair_refresh is not None and not stop.is_set():
+            try:
+                pair_refresh(cache)
+            except Exception:
+                pass  # the same optional lifetime worker; no writer dependency
         stop.wait(POLL_SECONDS)
