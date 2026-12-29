@@ -304,6 +304,38 @@ class FreeRuleTests(unittest.TestCase):
         bad[0]["v2r4_fresh_recheck_context"]["trigger_receipt"]["observed_at_utc"]=iso(-500)
         self.assertEqual(assess(*bad,decision_at_utc=iso(0))["decision"],"REJECT")
 
+    def test_economic_pullback_wait_preserves_cost_and_structure(self):
+        args=fixture(volume=2.5,atr=1.1)
+        frame=args[2]["candidate_entry_evidence"]["frames"]["15"]
+        frame["economic_horizons"]={str(k):{"return_pct":4.,
+            "efficiency":.85,"range_pct":8.4,"support_eur":95.,
+            "resistance_eur":109.} for k in (15,30,60,240)}
+        d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        self.assertEqual(d["decision"],"WAIT")
+        self.assertIn("RULE_ECONOMIC_PULLBACK_REVIEW",d["reason_codes"])
+        ev=d["economic_evidence"]
+        cap=ev["economic_pullback_max_ask_eur"]
+        target=ev["economic_pullback_target_eur"]
+        cost=1.36+(100.-99.9)/99.95*100
+        risk=max((cap-97.)/cap*100,1.1/cap*100)
+        net=(target-cap)/cap*100-cost
+        self.assertLess(cap,100.)
+        self.assertGreaterEqual(risk,.5)
+        self.assertLessEqual(risk,5.)
+        self.assertGreaterEqual(net+1e-8,ev["economic_pullback_required_net_pct"])
+        self.assertGreaterEqual(net/(risk+cost)+1e-8,ev["economic_pullback_required_rr"])
+        self.assertEqual(d["ttl_minutes"],30)
+        self.assertEqual({w["metric"] for w in d["watch_conditions"]},
+                         {"ask_eur","bid_eur","closed_1m_close_eur","spread_pct"})
+        again=copy.deepcopy(args)
+        again[0]["entry_origin"]="WAIT_RECHECK"
+        d=assess(*again,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        self.assertNotIn("RULE_ECONOMIC_PULLBACK_REVIEW",d["reason_codes"])
+        for row in frame["economic_horizons"].values():
+            row.update(return_pct=-4.,efficiency=-.85)
+        d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        self.assertNotIn("RULE_ECONOMIC_PULLBACK_REVIEW",d["reason_codes"])
+
     def test_multihorizon_changes_actual_entry_and_does_not_inflate_atr(self):
         def view(direction):
             args=fixture(volume=2.5,atr=2.1)

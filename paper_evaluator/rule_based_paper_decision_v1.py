@@ -1012,6 +1012,40 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
                 "watch_conditions": [],
                 **({"economic_evidence":economic_evidence} if v3_paper_entry_profile else {}),
             }
+        # A promising multi-hour thesis must not be rechecked only on an
+        # even higher breakout when the present price already lacks all-in
+        # reward/risk. Retain one bounded, economically actionable pullback
+        # watch. No wider stop, target inflation or new BUY authorization.
+        if (v3_paper_entry_profile and candidate.get("entry_origin")!="WAIT_RECHECK"
+                and economic_evidence.get("trend",0.)>0 and net_pct>0
+                and any(score>0 for key,score in economic_evidence.get("horizons",{}).items() if int(key)>=60)
+                and any(economic_evidence.get("horizons",{}).get(key,0.)>0 for key in ("15","30","60"))
+                and thesis.get("direct_direction")!="NEGATIVE" and not weak_recovery
+                and not economically_supported):
+            # Solve exactly the existing cost/risk inequalities against the
+            # current scenario target, original stop and ATR noise floor.
+            # The target is a fixed observation-time scenario, not a forecast.
+            target=ask*(1+hypothetical_gross_pct/100)
+            required_net=1.5+max(0.,-economic_score)*costs_pct
+            cap=min(
+                low/.95, # unchanged maximum initial structural risk
+                100*target/(100+costs_pct+required_net),
+                100*(target+required_rr*low)/((1+required_rr)*(100+costs_pct)),
+                100*(target-required_rr*atr)/(100+costs_pct*(1+required_rr)))
+            cap=math.floor(cap*1e10)/1e10
+            # Must admit a price within the *existing* 0.5–5% risk band.
+            # Recheck on a fresh closed minute and still-valid actual bid.
+            if low/.995<=cap<ask:
+                return {**_decision("WAIT","CONTINUITY","RULE_ECONOMIC_PULLBACK_REVIEW",
+                    "Intact longer trend; review only if the existing all-in economic edge can improve at a lower entry.",
+                    ttl=30,watch=[
+                        {"metric":"ask_eur","op":"<=","value":cap},
+                        {"metric":"bid_eur","op":">","value":round(low,10)},
+                        {"metric":"closed_1m_close_eur","op":">=","value":round(low,10)},
+                        {"metric":"spread_pct","op":"<=","value":spread}]),
+                    "economic_evidence":{**economic_evidence,"economic_pullback_target_eur":target,
+                        "economic_pullback_max_ask_eur":cap,"economic_pullback_required_rr":required_rr,
+                        "economic_pullback_required_net_pct":required_net}}
         # WAIT remains machine-executable; never infer a signal from prose.
         near_momentum = (v3_paper_entry_profile and candidate.get("entry_origin") != "WAIT_RECHECK"
                          and early_momentum and (early or minute_supported) and net_pct > 0)
