@@ -3651,6 +3651,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                   if isinstance(row,dict) and isinstance(row.get("symbol"),str)}
         universe.update(shared.get("quotes",{}).copy())
         pairs=held|candidates|universe
+        worker_cache["priority_pairs"]=held|candidates
         if not pairs:
             return
         def publish_updates(updates):
@@ -3663,19 +3664,34 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         publish_updates(refresh_derivative_batch(pairs,worker_cache))
         # Daily source: one bounded multi-asset request per worker pass.
         publish_updates(refresh_onchain_batch(held,candidates,worker_cache,universe=universe))
+        shared["pair_provider_status"]={name:worker_cache[key] for name,key in
+            (("derivatives_h2","derivative_status"),("onchain_h8","onchain_status")) if key in worker_cache}
         # The existing authenticated endpoint only supports one exact pair.
         # Prioritize held positions, reserve candidate capacity, no duplicate
         # service or new authority. Failed/missing observations are not signals.
         attempts=worker_cache.setdefault("h10_attempts",{})
+        statuses=dict(shared.get("h10_read_status",{}))
         for pair in source_pair_batch(held,candidates,attempts,now):
             attempts[pair]=time.monotonic()
             try:
                 from paper_evaluator.v3_paper_h10_context_read_v1 import fetch_h10
-                row=fetch_h10(pair=pair,token=token).get("sources",{}).get("smart_money_h10")
+                result=fetch_h10(pair=pair,token=token)
+                row=result.get("sources",{}).get("smart_money_h10")
                 if isinstance(row,dict):
                     publish_updates({pair:{"smart_money_h10":row}})
+                    outcome="VERIFIED_SOURCE_RETURNED"
+                else:
+                    outcome="ACK_NO_QUALIFIED_SOURCE"
+                    # Remove a superseded optional snapshot on an actual
+                    # negative ACK rather than silently reusing it.
+                    rows=dict(shared.get("pair_research",{}))
+                    if pair in rows:
+                        rows[pair]={k:v for k,v in rows[pair].items() if k!="smart_money_h10"}
+                        shared["pair_research"]=rows
             except Exception:
-                pass
+                outcome="OPTIONAL_SOURCE_READ_FAILED"
+            statuses[pair]={"checked_at_utc":_originalhost_wall_clock_utc().isoformat(),"status":outcome}
+        shared["h10_read_status"]={p:v for p,v in statuses.items() if p in pairs}
         worker_cache["h10_attempts"]={p:at for p,at in attempts.items() if p in pairs}
 
 

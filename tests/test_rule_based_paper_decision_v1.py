@@ -60,6 +60,73 @@ def source_fixture(name="news_sentiment",scope="market"):
 
 
 class FreeRuleTests(unittest.TestCase):
+    def test_recent_first_acknowledged_loss_decays_without_double_counting(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import economic_history_penalty
+        from paper_evaluator.v3_paper_position_protection_v1 import economic_inventory_context
+        inv={"accounting":{"loss":{"pair":"AEVO/EUR","position_status":"CLOSED",
+            "trade_cloud_acked":True,"last_transition_at_utc":iso(-3600),
+            "buy_cost_eur":20,"realized_net_pnl_eur":-1.14}}}
+        ctx=economic_inventory_context(inv,"AEVO/EUR",iso(0))
+        self.assertAlmostEqual(ctx["economic_history"]["recent_episode_ages_hours"][0],1.)
+        initial=economic_history_penalty(ctx,"AEVO/EUR")
+        self.assertGreater(initial,0.)
+        ctx["economic_history"]["recent_episode_ages_hours"]=[12.]
+        self.assertLess(economic_history_penalty(ctx,"AEVO/EUR"),initial)
+        ctx["economic_history"]["recent_episode_ages_hours"]=[24.]
+        self.assertEqual(economic_history_penalty(ctx,"AEVO/EUR"),0.)
+        self.assertEqual(economic_history_penalty(ctx,"OTHER/EUR"),0.)
+        inv["accounting"]["loss"]["trade_cloud_acked"]=False
+        self.assertEqual(economic_history_penalty(economic_inventory_context(inv,"AEVO/EUR",iso(0)),"AEVO/EUR"),0.)
+
+    def test_adverse_followup_can_temper_current_positive_entry(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import economic_followup_feedback
+        ctx={"economic_history":{"pair":"BTC/EUR","followup_episode_returns":{"REJECT":[[-3.,-1.]]*6}}}
+        self.assertLess(economic_followup_feedback(ctx,"BTC/EUR",.8,1.56)[0],0.)
+        self.assertEqual(economic_followup_feedback(ctx,"BTC/EUR",.8,1.56,position=True)[0],0.)
+        ctx["economic_history"]["followup_episode_returns"]["REJECT"]=[[5.,-.2]]*6
+        self.assertEqual(economic_followup_feedback(ctx,"BTC/EUR",-.8,1.56)[0],0.)
+
+    def test_intermediate_barriers_need_observed_continuation(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import _entry_economics
+        candidate,quote,ctx,_,_=fixture()
+        evidence=ctx["candidate_entry_evidence"]
+        f=evidence["frames"]
+        f["15"]["economic_horizons"]={
+            "30":{"return_pct":1.,"efficiency":.8,"range_pct":2.,"support_eur":97.,"resistance_eur":103.},
+            "60":{"return_pct":-.5,"efficiency":.1,"range_pct":7.,"support_eur":95.,"resistance_eur":107.},
+            "240":{"return_pct":-4.,"efficiency":.5,"range_pct":15.,"support_eur":92.,"resistance_eur":112.}}
+        weak,_,audit=_entry_economics({},evidence,candidate,NOW,100.,2.5,1.56)
+        self.assertGreaterEqual(weak,3.)
+        self.assertLess(weak,5.)
+        # Genuine closed-bar break and volume plus intact broad trend can
+        # justify farther opportunity without any stop or cost relaxation.
+        for key in ("60","240"):
+            f["15"]["economic_horizons"][key].update(return_pct=7.,efficiency=.95,range_pct=8.)
+        f["5"].update(closed_close_eur=100.,prior_5_closed_high_eur=98.,volume_ratio_prior_5=4.)
+        strong,_,audit=_entry_economics({},evidence,candidate,NOW,100.,2.5,1.56)
+        self.assertGreater(strong,weak)
+        self.assertLessEqual(strong,10.)
+
+    def test_optional_followup_sampling_is_bounded_and_preserves_final(self):
+        from paper_evaluator.v3_paper_position_protection_v1 import preserve_economic_6h_sample
+        data={"rule_based_primary":True,"total_cost_pct":1.56,"market_phase_evidence":{
+            "combined_score":.5,"gross_scenario_pct":6.,
+            "comparison_input":{"status":"CAPTURED","entry_evidence":{"status":"COMPLETE"}}}}
+        def row(i):
+            return {"phase":"P4_VALIDATION","result":"REJECT","candidate_id":"case-"+str(i),
+                    "event_time_utc":iso(-6*3600-1800),"data":data}
+        chosen=[row(i) for i in range(400) if preserve_economic_6h_sample([row(i)],NOW)]
+        self.assertTrue(10<len(chosen)<40)
+        self.assertTrue(preserve_economic_6h_sample([chosen[0]],NOW-timedelta(hours=4)))
+        self.assertFalse(preserve_economic_6h_sample([chosen[0],{"phase":"FOLLOWUP_6H","result":"CENSORED"}],NOW))
+        self.assertFalse(preserve_economic_6h_sample([chosen[0]],NOW+timedelta(hours=6)))
+
+    def test_refresh_status_without_verified_event_is_not_invalid_signal(self):
+        from paper_evaluator.v3_paper_context_bridge_v1 import fuse_existing_sources
+        result=fuse_existing_sources({"polymarket_h11":{"public_refresh":{"providers":{"crypto":"OK"}}}},
+            decision_at_utc=iso(0),pair="BTC/EUR")
+        self.assertEqual(result["sources"]["polymarket_h11"]["state"],"NOT_AVAILABLE")
+
     def test_direct_economic_impulse_before_technical_momentum(self):
         args=fixture(volume=.8,c1=99.5,c5=100.1,c15=99.7,atr=2.5)
         args[2]["candidate_entry_evidence"]["frames"]["1"].update(

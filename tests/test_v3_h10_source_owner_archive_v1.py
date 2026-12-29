@@ -51,6 +51,19 @@ class ArchiveSourceOwnerTests(unittest.TestCase):
                 b[:1],_fills(),archive.utc("2026-10-12T13:30:00Z"),
                 archive.utc("2026-10-12T14:00:00Z"))
 
+    def test_new_cadence_can_cover_last_window_without_prior_batch(self):
+        rows=_fills()
+        for row in rows:
+            row["first_seen_at"]="2026-10-12T14:08:08Z"
+            row["first_seen_batch_id"]="b"
+        b=[_batch("b","2026-10-12T14:08:00Z")]
+        got=archive.first_complete_known_at(b,rows,archive.utc("2026-10-12T13:30:00Z"),archive.utc("2026-10-12T14:00:00Z"))
+        self.assertEqual(archive.iso(got),"2026-10-12T14:08:08.000000Z")
+        with patch.object(archive,"get_rows",side_effect=[rows,[]]):
+            summary=archive.archive_selected_recent_windows(base="https://example.invalid",headers={},cohort=COHORT,observed_now=archive.utc("2026-10-12T14:08:10Z"))
+        self.assertEqual(summary["coverage_incomplete"],1)
+        self.assertEqual(summary["stored"],0)
+
     def test_explicit_pagination_not_silent_truncation(self):
         responses=[ [{"event_id":str(i)} for i in range(500)],
                     [{"event_id":"last"}] ]

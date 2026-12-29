@@ -25,6 +25,10 @@ FEEDS = (
     ("FED", "https://www.federalreserve.gov/feeds/press_monetary.xml"),
     ("BEA", "https://apps.bea.gov/rss/rss.xml"),
     ("SEC", "https://www.sec.gov/news/pressreleases.rss"),
+    ("ECB", "https://www.ecb.europa.eu/rss/press.html"),
+    ("ECB_STATS", "https://www.ecb.europa.eu/rss/statpress.html"),
+    ("KRAKEN_NEWS", "https://blog.kraken.com/feed/"),
+    ("COINDESK", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
 )
 # Public API v1 (25 queries/day, no registration). Official schedule fallback:
 # https://www.bls.gov/schedule/news_release/cpi.htm
@@ -38,6 +42,8 @@ BLS_2027 = {"BLS_CPI": (13,11,10,13,12,10,14,11,14,14,10,10),
             "BLS_JOBS": (8,5,5,2,7,4,2,6,3,8,5,3)}
 GAMMA = "https://gamma-api.polymarket.com/events"
 CLOB = "https://clob.polymarket.com/book"
+CLOB_BATCH = CLOB + "s"
+POLY_BOOK_LIMIT = 16
 POLL_SECONDS = 180
 PAIR_POLL_SECONDS = 10
 DERIVATIVE_POLL_SECONDS = 60
@@ -67,9 +73,11 @@ def get_bytes(url, headers=None, *, data=None):
     original = host(url)
     if original not in {"www.federalreserve.gov", "api.bls.gov", "apps.bea.gov", "www.sec.gov",
                         "gamma-api.polymarket.com", "clob.polymarket.com",
-                        "futures.kraken.com", "community-api.coinmetrics.io"}:
+                        "futures.kraken.com", "community-api.coinmetrics.io",
+                        "www.ecb.europa.eu", "blog.kraken.com", "www.coindesk.com"}:
         raise ValueError("unexpected public source")
-    if (original == "api.bls.gov" or data is not None) and (url != BLS_API or data is None):
+    if (original == "api.bls.gov" or data is not None) and not (
+            data is not None and url in (BLS_API,CLOB_BATCH)):
         raise ValueError("unexpected BLS request")
     req = urllib.request.Request(url, data=data, headers={"User-Agent": UA, **(headers or {})})
     try:
@@ -90,6 +98,15 @@ def get_json(url):
     raw, _ = get_bytes(url)
     return json.loads(raw)
 
+
+
+def get_books(tokens):
+    """Existing public CLOB read-only batch endpoint; never an order endpoint."""
+    if not 0<len(tokens)<=POLY_BOOK_LIMIT or any(not t.isascii() or not t.isdecimal() for t in tokens):
+        raise ValueError("invalid bounded book request")
+    raw,_=get_bytes(CLOB_BATCH,{"Content-Type":"application/json"},
+                    data=json.dumps([{"token_id":t} for t in tokens]).encode())
+    return json.loads(raw)
 
 
 def bls_query():
@@ -223,7 +240,13 @@ _COIN_NAMES={"bitcoin":"BTC/EUR","ethereum":"ETH/EUR","solana":"SOL/EUR",
              "cardano":"ADA/EUR","avalanche":"AVAX/EUR","chainlink":"LINK/EUR",
              "polkadot":"DOT/EUR","stellar lumens":"XLM/EUR","hedera":"HBAR/EUR",
              "bitcoin cash":"BCH/EUR","zcash":"ZEC/EUR","monero":"XMR/EUR",
-             "uniswap":"UNI/EUR","filecoin":"FIL/EUR"}
+             "uniswap":"UNI/EUR","filecoin":"FIL/EUR","arbitrum":"ARB/EUR",
+             "near protocol":"NEAR/EUR",
+             "aptos":"APT/EUR","sui network":"SUI/EUR","injective":"INJ/EUR",
+             "aave":"AAVE/EUR","makerdao":"MKR/EUR","shiba inu":"SHIB/EUR",
+             "tron":"TRX/EUR","algorand":"ALGO/EUR","tezos":"XTZ/EUR",
+             "internet computer":"ICP/EUR","hyperliquid":"HYPE/EUR",
+             "aevo":"AEVO/EUR","ondo finance":"ONDO/EUR","starknet":"STRK/EUR"}
 
 def named_coin(text):
     found=set()
@@ -246,9 +269,12 @@ def fresh_scoped_events(previous, updates, now):
             continue
     for r in updates:
         p=r.get("pair")
-        if p and (p not in rows or r["observed_at_utc"]>rows[p]["observed_at_utc"]):
+        # A newer unconfirmed press headline cannot erase an independent,
+        # still-fresh primary confirmation for the same coin.
+        if p and (p not in rows or (r.get("official_confirmation") is True,r["observed_at_utc"])>
+                  (rows[p].get("official_confirmation") is True,rows[p]["observed_at_utc"])):
             rows[p]=r
-    return dict(sorted(rows.items(),key=lambda x:x[1]["observed_at_utc"],reverse=True)[:8])
+    return dict(sorted(rows.items(),key=lambda x:x[1]["observed_at_utc"],reverse=True)[:16])
 
 
 def regulatory_outcome(text, *, question=False):
@@ -273,14 +299,22 @@ def regulatory_outcome(text, *, question=False):
 def official_event(raw, family, now, *, all_scoped=False):
     if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
         raise ValueError("unexpected XML declarations")
-    items = ET.fromstring(raw).findall("./channel/item")
+    root=ET.fromstring(raw)
+    # Official RSS 1.0 uses namespaced items and Dublin Core dates.
+    items=[x for x in root.iter() if x.tag.rsplit("}",1)[-1]=="item"]
+    def field(item,name):
+        return next((x.text for x in item if x.tag.rsplit("}",1)[-1]==name),None)
     best = None
     scoped={}
     for item in items:
         try:
-            title = " ".join((item.findtext("title") or "").split())
-            url = (item.findtext("link") or "").strip()
-            pub = parsedate_to_datetime(item.findtext("pubDate"))
+            title = " ".join((field(item,"title") or "").split())
+            url = (field(item,"link") or "").strip()
+            date=field(item,"pubDate") or field(item,"date")
+            try:
+                pub=parsedate_to_datetime(date)
+            except (ValueError,TypeError):
+                pub=stamp(date)
             if pub.tzinfo is None:
                 continue
             pub = pub.astimezone(timezone.utc)
@@ -288,7 +322,9 @@ def official_event(raw, family, now, *, all_scoped=False):
                 continue
             allowed = {"FED": {"www.federalreserve.gov"},
                        "BEA": {"www.bea.gov", "bea.gov", "apps.bea.gov"},
-                       "SEC":{"www.sec.gov"}}[family]
+                       "SEC":{"www.sec.gov"},
+                       "ECB":{"www.ecb.europa.eu"},"ECB_STATS":{"www.ecb.europa.eu"},
+                       "KRAKEN_NEWS":{"blog.kraken.com"},"COINDESK":{"www.coindesk.com"}}[family]
             if host(url) not in allowed or not title:
                 continue
             # BEA includes regional/industry releases; only national GDP or PCE.
@@ -296,7 +332,21 @@ def official_event(raw, family, now, *, all_scoped=False):
                 continue
             if family == "FED" and not re.search(r"FOMC|federal funds|monetary policy|interest rate|discount rate", title, re.I):
                 continue
+            if family in ("ECB","ECB_STATS") and not re.search(
+                    r"monetary policy|interest rates?|inflation|consumer prices|economic growth|gross domestic product|financial stability",title,re.I):
+                continue
             pair=None
+            if family in ("KRAKEN_NEWS","COINDESK"):
+                # Publisher provenance is not primary confirmation. Keep only
+                # explicit event headlines; no price forecasts, price recaps,
+                # advertising, or unscoped unrelated reporting.
+                pair=named_coin(title)
+                if not pair and not re.search(r"\b(?:crypto(?:currency)?|digital assets?|stablecoins?)\b",title,re.I):
+                    continue
+                if not re.search(r"\b(?:approval|approves?|rejects?|denies|regulat\w*|hack\w*|exploit\w*|upgrade\w*|delist\w*|listing|launch\w*|outage|suspend\w*|lawsuit|settlement|sanction\w*|rate cut|rate hike)\b",title,re.I):
+                    continue
+                if re.search(r"\b(?:price prediction|price target|could|might|opinion|sponsored)\b",title,re.I):
+                    continue
             if family=="SEC":
                 if not named_coin(title) and not re.search(r"crypto|digital assets?",title,re.I):
                     continue
@@ -307,6 +357,10 @@ def official_event(raw, family, now, *, all_scoped=False):
                    "scope_verified": True, "official_confirmation": True,
                    "official_primary_url": url, "news_category": family, "headline_digest": title[:180],
                    "observed_at_utc": pub.isoformat(), "known_at_utc": now.isoformat()}
+            if family in ("KRAKEN_NEWS","COINDESK"):
+                row.update(source_owner="PUBLIC_PUBLISHER_EVENT_RSS",official_confirmation=False)
+                if pair:
+                    row.update(event_scope="coin",pair=pair,affected_pairs=[pair])
             if family=="SEC":
                 row["source_owner"]="OFFICIAL_PUBLIC_SEC_RSS"
                 if pair:
@@ -347,7 +401,7 @@ def binary_market(m):
         return None
 
 
-def economic_markets(events):
+def economic_markets(events, *, limit=8):
     """Explicit, narrow macro-event families, not unrelated popular markets."""
     selected = {}
     for event in events if isinstance(events,list) else []:
@@ -357,16 +411,16 @@ def economic_markets(events):
             if not isinstance(m,dict):
                 continue
             q = str(m.get("question",""))
-            if not re.search(r"\b(?:fed(?:eral reserve)?\b.*(?:rate|cut|hike)|fomc|(?:u\.?s\.?|us)\s+(?:inflation|cpi|gdp|unemployment|payroll)|(?:inflation|cpi|gdp|unemployment|payroll).*\b(?:u\.?s\.?|us)\b)",q,re.I):
+            if not re.search(r"\b(?:fed(?:eral reserve)?\b.*(?:rate|cut|hike)|fomc|(?:u\.?s\.?|us)\s+(?:inflation|cpi|gdp|unemployment|payroll)|(?:inflation|cpi|gdp|unemployment|payroll).*\b(?:u\.?s\.?|us)\b|ecb\b.*(?:rate|cut|hike)|euro\s*(?:area|zone).*?(?:inflation|gdp|rates?)|(?:us|u\.s\.)\s+(?:recession|tariffs?|government shutdown|debt ceiling))",q,re.I):
                 continue
             row = binary_market(m)
             if row:
                 selected[row["market_id"]] = row
-    # Stable liquidity-first ordering, maximum three actual economic markets.
-    return sorted(selected.values(),key=lambda x:(-x["market_liquidity_usd"],x["market_id"]))[:3]
+    # Stable liquidity-first bounded macro selection.
+    return sorted(selected.values(),key=lambda x:(-x["market_liquidity_usd"],x["market_id"]))[:limit]
 
 
-def coin_event_markets(events):
+def coin_event_markets(events, *, limit=8, priority=()):
     # Only explicit named-coin regulatory/ETF events: no price-target wagers,
     # no assumed positive direction, no arbitrary popular market association.
     selected={}
@@ -378,7 +432,9 @@ def coin_event_markets(events):
                 continue
             question=str(market.get("question",""))
             pair=named_coin(question)
-            if not pair or not re.search(r"\b(?:ETFs?|exchange.traded funds?)\b",question,re.I) or not re.search(r"approv|launch|reject|denied",question,re.I):
+            if not pair or not re.search(r"\b(?:ETFs?|exchange.traded funds?|regulation|ban|upgrade|mainnet|hard fork|listing|delisting)\b",question,re.I):
+                continue
+            if not re.search(r"\b(?:will|approve\w*|launch\w*|reject\w*|denied)\b",question,re.I):
                 continue
             row=binary_market(market)
             if row:
@@ -386,7 +442,7 @@ def coin_event_markets(events):
                 row["yes_economic_direction"]=regulatory_outcome(question,question=True)
                 if pair not in selected or row["market_liquidity_usd"]>selected[pair]["market_liquidity_usd"]:
                     selected[pair]=row
-    return sorted(selected.values(),key=lambda x:(-x["market_liquidity_usd"],x["market_id"]))[:3]
+    return sorted(selected.values(),key=lambda x:(x["pair"] not in priority,-x["market_liquidity_usd"],x["market_id"]))[:limit]
 
 
 def book_sample(m, book, now):
@@ -470,7 +526,7 @@ def write_context(path, updates):
     path.parent.mkdir(parents=True,exist_ok=True)
     rows=read_context(path)
     rows.update(updates)
-    raw=json.dumps(rows,sort_keys=True,allow_nan=False).encode()
+    raw=json.dumps(rows,sort_keys=True,allow_nan=False,separators=(",",":")).encode()
     if len(raw)>50000:
         raise ValueError("existing source cache too large")
     fd,tmp=tempfile.mkstemp(prefix=path.name+".",suffix=".tmp",dir=path.parent)
@@ -482,7 +538,7 @@ def write_context(path, updates):
         Path(tmp).unlink(missing_ok=True)
 
 
-def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, bls_fetch=bls_query):
+def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, bls_fetch=bls_query, books_fetch=get_books):
     """Each provider is isolated. Older observations cannot become fresh again."""
     previous=read_context(path)
     statuses={}
@@ -510,7 +566,12 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
         except Exception as error:
             statuses[family]=type(error).__name__
     old=previous.get("news_sentiment",{})
-    newest=max((r for r in news if r.get("event_scope")=="market"),key=lambda row:row["observed_at_utc"],default=None)
+    macro_families={"FED","BEA","ECB","ECB_STATS","BLS_CPI","BLS_JOBS"}
+    newest_macro=max((r for r in news if r.get("news_category") in macro_families),key=lambda row:row["observed_at_utc"],default=None)
+    newest=max((r for r in news if r.get("event_scope")=="market" and r.get("news_category") not in macro_families),key=lambda row:row["observed_at_utc"],default=None)
+    latest_macro=prior_refresh.get("latest_macro_event")
+    if newest_macro and (not isinstance(latest_macro,dict) or newest_macro["observed_at_utc"]>latest_macro.get("observed_at_utc","")):
+        latest_macro=newest_macro
     news_scoped=fresh_scoped_events(prior_refresh.get("latest_coin_events",{}),
         [r for r in news if r.get("event_scope")=="coin"],clock())
     previous_market=prior_refresh.get("latest_market_event")
@@ -518,26 +579,34 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
         previous_market=newest
     # Public macro news and a verified coin-news owner are different scopes.
     # A macro refresh must not erase a coin-specific announcement.
-    if newest and (not isinstance(old,dict) or (old.get("event_scope") not in ("coin","sector")
-            and newest["observed_at_utc"]>old.get("observed_at_utc",""))):
-        old=newest
+    top=newest or newest_macro
+    if top and (not isinstance(old,dict) or (old.get("event_scope") not in ("coin","sector")
+            and top["observed_at_utc"]>old.get("observed_at_utc",""))):
+        old=top
     news_row=dict(old) if isinstance(old,dict) else {}
     news_row["public_refresh"]={"checked_at_utc":clock().isoformat(),"providers":statuses,"bls":bls,
-                               "latest_market_event":previous_market,"latest_coin_events":news_scoped}
+                               "latest_market_event":previous_market,"latest_macro_event":latest_macro,"latest_coin_events":news_scoped}
     # Targeted discovery: two narrow tags, no global market crawl.
     events=[]
     poly_status={}
-    for tag in ("fed","economy","crypto"):
+    for tag in ("fed","economy","crypto","finance"):
+        # Keep a rolling catalog rather than repeatedly seeing only the top
+        # liquidity page. Previously witnessed markets retain their baseline.
+        offset=cache.setdefault("poly_offsets",{}).get(tag,0)
         try:
             url=GAMMA+"?"+urllib.parse.urlencode({"tag_slug":tag,"active":"true","closed":"false",
-                    "limit":20,"order":"liquidity","ascending":"false","liquidity_min":10000})
+                    "limit":20,"offset":offset,"related_tags":"true","order":"liquidity","ascending":"false","liquidity_min":10000})
             result=query(url)
             if not isinstance(result,list):
                 raise ValueError("unexpected Gamma response")
-            events.extend(result)
-            poly_status[tag]="OK"
+            catalog=cache.setdefault("poly_catalog",{})
+            catalog[(tag,offset)]=result
+            cache["poly_offsets"][tag]=(offset+20 if len(result)==20 and offset<40 else 0)
+            poly_status[tag]="OK" if result else "EMPTY_RESULT"
         except Exception as error:
             poly_status[tag]=type(error).__name__
+            cache.get("poly_catalog",{}).pop((tag,offset),None)
+    events=[event for page in cache.get("poly_catalog",{}).values() for event in page]
     old_poly=previous.get("polymarket_h11",{})
     poly_row=dict(old_poly) if isinstance(old_poly,dict) else {}
     prior_refresh=poly_row.get("public_refresh",{})
@@ -546,11 +615,33 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
     samples={}
     next_baselines={}
     signals=[]
-    for market in economic_markets(events)+coin_event_markets(events):
+    macro=economic_markets(events,limit=120)
+    coins=coin_event_markets(events,limit=120,priority=cache.get("priority_pairs",()))
+    def rotating(rows, key, fixed):
+        head=rows[:fixed]; tail=rows[fixed:]
+        count=cache.get(key,0)
+        cache[key]=count+1
+        n=8-fixed
+        if len(tail)<=n:return head+tail
+        start=(count//2*n)%len(tail)
+        return head+(tail+tail)[start:start+n]
+    selected=rotating(macro,"poly_macro_turn",2)+rotating(coins,"poly_coin_turn",2)
+    selected=list({m["market_id"]:m for m in selected}.values())[:POLY_BOOK_LIMIT]
+    books={}
+    if selected:
+        try:
+            result=books_fetch([m["yes_token_id"] for m in selected])
+            if not isinstance(result,list):
+                raise ValueError("unexpected batch book response")
+            for book in result:
+                token=str(book["asset_id"])
+                books[token]=book if token not in books else None
+        except Exception as error:
+            poly_status["books"]=type(error).__name__
+    for market in selected:
         mid=market["market_id"]
         try:
-            url=CLOB+"?"+urllib.parse.urlencode({"token_id":market["yes_token_id"]})
-            sample=book_sample(market,query(url),clock())
+            sample=book_sample(market,books.get(market["yes_token_id"]),clock())
             if not sample:
                 poly_status[mid]="BOOK_UNQUALIFIED"
                 continue
@@ -578,7 +669,7 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
         market_signal=max(macro_signals,key=lambda row:abs(row["observed_probability_delta"]))
         if poly_row.get("event_scope") not in ("coin","sector"):
             poly_row=market_signal.copy()
-    poly_row["public_refresh"]={"checked_at_utc":clock().isoformat(),"providers":poly_status,"samples":samples,"baselines":next_baselines,
+    poly_row["public_refresh"]={"checked_at_utc":clock().isoformat(),"providers":poly_status,"selected_markets":len(selected),"samples":samples,"baselines":next_baselines,
                                "latest_market_event":market_signal,
                                "latest_coin_events":fresh_scoped_events(
                                    prior_refresh.get("latest_coin_events",{}) if isinstance(prior_refresh,dict) else {},coin_signals,clock())}
@@ -630,6 +721,7 @@ def refresh_derivative_batch(pairs, cache, *, clock=utcnow, query=get_json):
     if cache.get("derivative_attempt") is not None and (now-cache["derivative_attempt"]).total_seconds()<DERIVATIVE_POLL_SECONDS:
         return {}
     cache["derivative_attempt"]=now
+    cache["derivative_status"]={"requested":len(set(pairs)),"eligible":0,"qualified":0,"checked_at_utc":now.isoformat()}
     out={}
     try:
         payload=query(_KRAKEN_TICKERS)
@@ -690,6 +782,8 @@ def refresh_derivative_batch(pairs, cache, *, clock=utcnow, query=get_json):
         cache["derivative_previous"]={p:v for p,v in previous.items() if p in set(pairs)}
     except (ValueError,TypeError,KeyError,OSError,OverflowError,AttributeError):
         pass
+    cache["derivative_status"]={"requested":len(set(pairs)),"eligible":len(tickers) if "tickers" in locals() else 0,
+                                "qualified":len(out),"checked_at_utc":now.isoformat()}
     return out
 
 
@@ -706,12 +800,19 @@ def refresh_onchain_batch(open_pairs, candidate_pairs, cache, *, universe=(), cl
             limit=H8_BATCH_SIZE-len(pairs),candidate_interval=21600)
     if not pairs:
         return {}
+    activity_retry=cache.setdefault("h8_activity_retry",set())
+    # One request per pass: a failed/missing combined response is retried
+    # with only the free activity/completion fields, not another same-pass
+    # HTTP call. Do not mix assets with different retry needs.
+    activity_only=pairs[0] in activity_retry
+    pairs=[p for p in pairs if (p in activity_retry)==activity_only]
     for pair in pairs:
         attempts[pair]=now.timestamp()
     assets={_H8_ASSETS[p] for p in pairs}
     out={}
     try:
-        q=urllib.parse.urlencode({"assets":",".join(sorted(assets)),"metrics":"FlowInExUSD,FlowOutExUSD,AdrActCnt,AssetEODCompletionTime",
+        q=urllib.parse.urlencode({"assets":",".join(sorted(assets)),"metrics":("AdrActCnt,AssetEODCompletionTime" if activity_only else
+                       "FlowInExUSD,FlowOutExUSD,AdrActCnt,AssetEODCompletionTime"),
             "frequency":"1d","limit_per_asset":"3","paging_from":"end","sort":"time",
             "ignore_unsupported_errors":"true","ignore_forbidden_errors":"true"})
         response=query("https://community-api.coinmetrics.io/v4/timeseries/asset-metrics?"+q)
@@ -761,6 +862,17 @@ def refresh_onchain_batch(open_pairs, candidate_pairs, cache, *, universe=(), cl
         # Provider outage: retry after 15 min, not on every fast tick.
         for pair in pairs:
             attempts[pair]=now.timestamp()-21600+900
+    cache["onchain_status"]={"requested":len(pairs),"qualified":len(out),"checked_at_utc":now.isoformat(),
+                             "activity_only_retry":activity_only}
+    missing=set(pairs)-out.keys()
+    if activity_only:
+        activity_retry.difference_update(pairs)
+    else:
+        activity_retry.update(missing)
+    # A missing partial asset response is not a six-hour successful refresh.
+    # Bounded hourly retry for unresolved assets; transport failure retains 15m retry.
+    for pair in set(pairs)-out.keys():
+        attempts[pair]=min(attempts[pair],now.timestamp()-21600+3600)
     return out
 
 

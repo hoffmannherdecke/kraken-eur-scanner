@@ -10,7 +10,7 @@ name: V3 H10 smart money shadow capture
       - 'tools/v3-h10-activity-capture.py'
       - '.github/workflows/v3-h10-smart-money-shadow-capture.yml'
   schedule:
-    - cron: '17,47 * * * *'
+    - cron: '8,38 * * * *'
 
 permissions:
   contents: read

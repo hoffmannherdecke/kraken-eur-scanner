@@ -237,6 +237,9 @@ def existing_source_hints(*,source,clock,read_json,cache,pair=None):
     for name in ("news_sentiment","polymarket_h11"):
         row=rows.get(name)
         if isinstance(row,dict) and isinstance(row.get("public_refresh"),dict):
+            macro=row["public_refresh"].get("latest_macro_event")
+            if name=="news_sentiment" and isinstance(macro,dict):
+                entries.append((name,macro))
             market=row["public_refresh"].get("latest_market_event")
             if isinstance(market,dict) and market.get("source_id")!=row.get("source_id"):
                 entries.append((name,market))
@@ -259,7 +262,7 @@ def existing_source_hints(*,source,clock,read_json,cache,pair=None):
             pairs=[]
             if scope=="coin":
                 pairs=[row.get("pair")]
-                if row.get("source_owner") in ("OFFICIAL_PUBLIC_SEC_RSS","EXISTING_H11_POLYMARKET_TARGETED_CAPTURE") and row.get("pair") in ("BTC/EUR","XBT/EUR"):
+                if row.get("source_owner") in ("OFFICIAL_PUBLIC_SEC_RSS","PUBLIC_PUBLISHER_EVENT_RSS","EXISTING_H11_POLYMARKET_TARGETED_CAPTURE") and row.get("pair") in ("BTC/EUR","XBT/EUR"):
                     pairs=[pair] if pair in ("BTC/EUR","XBT/EUR") else ["BTC/EUR","XBT/EUR"]
             elif scope=="sector" and row.get("scope_verified") is True:
                 pairs=row.get("affected_pairs",[])
@@ -285,13 +288,22 @@ def existing_source_hints(*,source,clock,read_json,cache,pair=None):
             elif name=="news_sentiment":
                 from urllib.parse import urlparse
                 url=urlparse(row.get("official_primary_url", ""))
-                if (row.get("official_confirmation") is not True or url.scheme!="https"
-                        or not (url.hostname or "").endswith(".gov") or url.username or url.password):
+                official=(row.get("official_confirmation") is True
+                          and ((url.hostname or "").endswith(".gov") or url.hostname=="www.ecb.europa.eu"))
+                publisher=(owner=="PUBLIC_PUBLISHER_EVENT_RSS" and row.get("official_confirmation") is False
+                           and url.hostname in ("blog.kraken.com","www.coindesk.com"))
+                if url.scheme!="https" or url.username or url.password or not (official or publisher):
                     continue
                 event_at=observed
+                # A primary macro release is a macro source, not a second
+                # independent news vote. Publisher headlines only corroborate
+                # observed causal market reaction, never direct polarity.
+                if official and scope=="market" and row.get("news_category") in (
+                        "FED","BEA","ECB","ECB_STATS","BLS_CPI","BLS_JOBS"):
+                    name="macro_h5"
                 # A verified primary coin-specific interpretation, not a
                 # sentiment label applied to generic macro news.
-                if (scope=="coin" and row.get("coin_relevance_verified") is True
+                if (official and scope=="coin" and row.get("coin_relevance_verified") is True
                         and isinstance(row.get("impact_mechanism"),str) and row["impact_mechanism"]
                         and row.get("sentiment") in ("POSITIVE","NEGATIVE")
                         and (row.get("direct_pair_beneficiary") is True or row["sentiment"]=="NEGATIVE")):
@@ -549,6 +561,33 @@ def economic_pair_context(*,source,pair,clock,read_json,cache,universe_size):
         raw["smart_money_h10"]=cache["h10_hint"]
     raw.update(cache.get("pair_research",{}).get(pair,{}))
     context["research_context"]=fuse_existing_sources(raw,decision_at_utc=clock().isoformat(),pair=pair)
+    # Existing public refresh diagnostics, not trading evidence. Retain
+    # compact outcome counts rather than headlines, URLs or provider payloads.
+    acquisition={}
+    for name in ("news_sentiment","polymarket_h11"):
+        row=raw.get(name,{})
+        refresh=row.get("public_refresh",{}) if isinstance(row,dict) else {}
+        providers=refresh.get("providers",{}) if isinstance(refresh,dict) else {}
+        try:
+            checked=utc(refresh["checked_at_utc"])
+            if checked>clock():
+                continue
+        except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+            continue
+        if isinstance(providers,dict):
+            statuses=list(providers.values())
+            acquisition[name]={"checked_at_utc":checked.isoformat(),
+                "ok":sum(value in ("OK","NOT_MODIFIED") for value in statuses),
+                "other":sum(value not in ("OK","NOT_MODIFIED") for value in statuses)}
+    for name in ("derivatives_h2","onchain_h8"):
+        status=cache.get("pair_provider_status",{}).get(name)
+        if isinstance(status,dict):
+            acquisition[name]=status
+    h10_status=cache.get("h10_read_status",{}).get(pair)
+    if isinstance(h10_status,dict):
+        acquisition["smart_money_h10"]=h10_status
+    if acquisition:
+        context["source_acquisition_status"]=acquisition
     from paper_evaluator.successor_coin_entry_evidence_v1 import native_closed_15m_horizons
     observed_horizons=native_closed_15m_horizons(pair,clock())
     if observed_horizons is not None:

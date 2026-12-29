@@ -46,7 +46,7 @@ from paper_evaluator.v3_paper_cloud_receipt_sync_v1 import (
 
 from paper_evaluator.v3_paper_position_protection_v1 import (
     run_position_sweep, reuse_or_capture, preserve_candidate_capture, _LOCKED_SWEEP_CAPABILITY,
-    RecentCaptureCapacityExceeded,
+    RecentCaptureCapacityExceeded, preserve_economic_6h_sample,
 )
 
 
@@ -254,7 +254,10 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
                             and any(r["phase"] == "MODEL_RESPONSE" and r["result"] == "PASS"
                                     and r["data"].get("raw_setup_lane") == "EXTENDED" for r in rows))
         omitted = {}
+        sample_6h = preserve_economic_6h_sample(rows,moment)
         for hrs in (() if buys else due_hours):
+            if hrs == 6 and sample_6h and source_time >= catalog.recent_since:
+                continue  # bounded existing historical assembly, not a new lane
             if (moment >= horizon_base + timedelta(hours=hrs, minutes=60)
                     or source_time < catalog.recent_since):
                 phase = f"FOLLOWUP_{hrs}H"
@@ -275,7 +278,7 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
             # expired. Return the durable final receipts before any bulk read.
             return results
         if (not buys and not due_hours and not watch_pending and not extended_pending
-                and moment-source_time > timedelta(hours=1)):
+                and not sample_6h and moment-source_time > timedelta(hours=1)):
             results["historical_assembly"] = "OPTIONAL_NO_BUY_NOT_DUE"
             return results
     # A new public request cannot repair an expired prospective interval.

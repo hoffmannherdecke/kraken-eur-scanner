@@ -454,7 +454,7 @@ def p4_comparison_witness(eligibility, candidate, evidence, ticker, metadata, *,
                     "kind candidate_id pair observed_at_utc paper_only matched expired real_money_actions_enabled next_action")}
         coin=fields(evidence,"kind pair status observed_at_utc known_at_utc")
         frame_fields=("status interval_min last_closed_bar_end_utc closed_close_eur closed_high_eur "
-            "closed_low_eur closed_volume_base volume_ratio_prior_5 volume_ratio_prior_4 volume_ratio_status "
+            "closed_low_eur closed_volume_base prior_5_closed_high_eur volume_ratio_prior_5 volume_ratio_prior_4 volume_ratio_status "
             "atr14_eur recent_8bar_low_eur closed_short_returns_pct economic_horizons")
         coin["frames"]={k:fields(v,frame_fields) for k,v in evidence["frames"].items()}
         if "initial_pit_closed_15m_ohlc" in evidence:

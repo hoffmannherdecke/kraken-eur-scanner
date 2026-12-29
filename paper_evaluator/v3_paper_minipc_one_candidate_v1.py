@@ -485,6 +485,16 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
     existing_context = {**native_context, **(existing_context or {}), **{k:v for k,v in renewed.items() if k!="economic_history"}}
     context=fuse_existing_sources(existing_context,decision_at_utc=requested_at,
                                   pair=candidate["pair"])
+    # The native economic cache already qualifies scoped source snapshots.
+    # Record the same availability consumed by P4 instead of re-fusing a
+    # dictionary that contains the bridge result only under research_context.
+    # This changes the audit projection, not source authority or decisions.
+    qualified=economic_context.get("research_context",{})
+    if isinstance(qualified,dict) and isinstance(qualified.get("sources"),dict):
+        context["sources"].update({name:row for name,row in qualified["sources"].items()
+            if name in context["sources"] and isinstance(row,dict)
+            and name in ("macro_h5","news_sentiment","smart_money_h10","polymarket_h11",
+                         "derivatives_h2","onchain_h8","market_phase_radar")})
     decision_candidate=candidate
     if reentry:
         # The OLD scanner candidate is an identity for the P1 research
@@ -540,7 +550,9 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
                   "closed_short_returns_pct":(coin.get("frames",{}).get("1") or {}).get("closed_short_returns_pct"),
                   **({"local_market_crosscheck":context["sources"]["global_market_crosscheck"]}
                      if _native_preflight is not None else {}),
-                  **({"source_assisted_entry":source_assisted_entry} if source_assisted_entry else {})},
+                  **({"source_assisted_entry":source_assisted_entry} if source_assisted_entry else {}),
+                  **({"source_acquisition_status":economic_context["source_acquisition_status"]}
+                     if isinstance(economic_context.get("source_acquisition_status"),dict) else {})},
              "smart_money_evidence":context["sources"]["smart_money_h10"],
              "polymarket_evidence":context["sources"]["polymarket_h11"],
              "news_sentiment_evidence":context["sources"]["news_sentiment"],

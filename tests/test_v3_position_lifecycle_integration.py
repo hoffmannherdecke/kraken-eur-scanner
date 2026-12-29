@@ -1435,7 +1435,7 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertEqual(proof["REJECT"]["episode_count"],3)
         self.assertEqual(economic_followup_feedback(ctx,A[1],0.,1.5)[0],0.)
         self.assertEqual(economic_followup_feedback(ctx,B[1],.8,1.5)[0],0.)
-        self.assertEqual(economic_followup_feedback(ctx,A[1],.8,10.)[0],0.)
+        self.assertLess(economic_followup_feedback(ctx,A[1],.8,10.)[0],0.)
         self.assertEqual(economic_followup_feedback(ctx,A[1],.8,1.5,position=True)[0],0.)
 
     def test_confirmed_learning_can_change_borderline_entry_without_overriding_cost(self):

@@ -509,6 +509,41 @@ def _horizon_base(stamp):
     return minute if minute == stamp else minute + timedelta(minutes=1)
 
 
+def preserve_economic_6h_sample(rows, now):
+    """Bounded, deterministic no-buy followup selection, no new IO.
+    
+    Sample original, complete P4 observations prospectively by immutable
+    identity; prioritize economic near-misses without losing a control sample.
+    Never change immutable finalized outcomes or delay any actual trade.
+    """
+    try:
+        p4=next(r for r in rows if r["phase"]=="P4_VALIDATION")
+        if (p4["result"] not in ("REJECT","WAIT") or
+                p4["data"].get("rule_based_primary") is not True or
+                any(r["phase"]=="FOLLOWUP_6H" and r["result"] in ("MATURE_COMPLETE","CENSORED") for r in rows)):
+            return False
+        origin=_horizon_base(clock(p4["event_time_utc"]))
+        if not origin<=now<origin+timedelta(hours=7):
+            return False
+        data=p4["data"]
+        eco=data.get("market_phase_evidence",{})
+        witness=eco.get("comparison_input") or {}
+        if witness.get("status")!="CAPTURED" or witness.get("entry_evidence",{}).get("status")!="COMPLETE":
+            return False
+        score=float(eco.get("combined_score",0) or 0)
+        gross=float(eco.get("gross_scenario_pct",0) or 0)
+        costs=float(data.get("total_cost_pct",0) or 0)
+        relevant=math.isfinite(score) and math.isfinite(gross) and math.isfinite(costs) and score>0 and gross>costs>0
+        # Keep a sparse prospective sample throughout the six-hour window
+        # so the existing capture can witness minutes contemporaneously.
+        # At ordinary candidate rates this preserves the existing optional
+        # one-followup cycle budget; no quota may displace trading work.
+        digest=hashlib.sha256(p4["candidate_id"].encode()).digest()[0]
+        return digest < (16 if relevant else 4)
+    except (StopIteration,ValueError,TypeError,KeyError,AttributeError,OverflowError):
+        return False
+
+
 def _expired_pre_model_research(rows, now):
     """Prove an expired optional scanner original without any trade or live watch.
 
@@ -591,6 +626,8 @@ def _expired_pre_model_research(rows, now):
                     "series_id", "revision", "candidate_id", "pair", "event_time_utc",
                     "known_at_utc", "phase", "event_key", "result", "data")}) for r in rows):
             return None
+        if decision is not None and preserve_economic_6h_sample(rows,now):
+            return None  # existing native tick can collect the six-hour original
         reason = ("CENSORED_OPTIONAL_RESEARCH_BUDGET" if decision is not None
                   else "CENSORED_EXPIRED_PRE_MODEL_SOURCE_UNKNOWN" if source and source["result"] == "UNKNOWN"
                   else "CENSORED_EXPIRED_PRE_MODEL_REVIEW_SKIPPED" if review and review["result"] == "SKIP"
@@ -659,6 +696,7 @@ def active_followup_candidates(inventory, series_id, model_reservations, now):
                                       and r["data"].get("raw_setup_lane") == "EXTENDED" for r in rows)
                                else 3600)
                 if (now-origin_at > timedelta(seconds=live_window)
+                        and not preserve_economic_6h_sample(rows,now)
                         and not any(f"FOLLOWUP_{hrs}H" not in finals and now >= base+timedelta(hours=hrs)
                                     for hrs in (6, 24, 72))):
                     dormant_optional.add(cid)
@@ -1288,6 +1326,7 @@ def economic_inventory_context(inv, pair, now):
         return {}
     days=defaultdict(list)
     episodes=defaultdict(list)
+    episode_latest={}
     exposure=0.0
     for row in inv["accounting"].values():
         if row.get("pair")!=pair:
@@ -1301,7 +1340,9 @@ def economic_inventory_context(inv, pair, now):
                     result=100*row["realized_net_pnl_eur"]/row["buy_cost_eur"]
                     days[at.date().isoformat()].append(result)
                     if 0<=(as_of-at).total_seconds()<=86400:
-                        episodes[int(at.timestamp())//21600].append(result)
+                        bucket=int(at.timestamp())//21600
+                        episodes[bucket].append(result)
+                        episode_latest[bucket]=max(at,episode_latest.get(bucket,at))
             except (TypeError,ValueError,KeyError,OverflowError):
                 continue
     # Same-coin positions belong to one correlated exposure. The existing
@@ -1312,6 +1353,7 @@ def economic_inventory_context(inv, pair, now):
     return {"economic_history":{"pair":pair,
         "day_returns_pct":[math.fsum(days[k])/len(days[k]) for k in sorted(days)[-30:]],
         "recent_episode_returns_pct":[math.fsum(episodes[k])/len(episodes[k]) for k in sorted(episodes)[-4:]],
+        "recent_episode_ages_hours":[(as_of-episode_latest[k]).total_seconds()/3600 for k in sorted(episodes)[-4:]],
         "followup_episode_returns":economic_followup_history(inv,pair,now),
         "open_cost_eur":exposure,"pair_open_stop_risk_eur":group_risk,
         "pair_open_positions":len(group)}}

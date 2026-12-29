@@ -208,6 +208,7 @@ def _frame(rows: list[Any], interval: int, as_of: datetime) -> dict[str, Any]:
         "closed_high_eur": round(last["high"], 10),
         "closed_low_eur": round(last["low"], 10),
         "closed_volume_base": round(last["volume"], 10),
+        "prior_5_closed_high_eur": round(max(r["high"] for r in candles[-6:-1]), 10),
         "volume_ratio_prior_5": round(last["volume"] / avg_prior, 5) if avg_prior > 0 else None,
         "volume_ratio_prior_4": round(last["volume"] / avg_prior_four, 5) if avg_prior_four>0 else None,
         "volume_ratio_status": "VALID" if avg_prior > 0 else "MISSING_ZERO_BASELINE",
