@@ -8,7 +8,7 @@
   "capture_paths": {
     "cloud_bootstrap": {
       "status": "ACTIVE_AFTER_GREEN_SMOKE",
-      "cadence": "17,47 * * * *",
+      "cadence": "8,38 * * * *",
       "expected_interval_minutes": 30,
       "scheduler_precision_note": "GitHub-hosted schedule jitter is allowed; fill timestamps come from Hyperliquid source. Position-state observation time is coarse and must not be treated as 60s local timing evidence."
     },

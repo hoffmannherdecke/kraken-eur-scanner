@@ -78,7 +78,7 @@ def archive_selected_recent_windows(*, base: str, headers: dict,
     """Two completed windows for bounded retry; never fetch the past 08 October samples."""
     now=observed_now.astimezone(dt.timezone.utc)
     closed=now.replace(minute=(now.minute//30)*30,second=0,microsecond=0)
-    tally={"candidate_windows":0,"stored":0,"idempotent":0,"insufficient_wallets":0}
+    tally={"candidate_windows":0,"stored":0,"idempotent":0,"insufficient_wallets":0,"coverage_incomplete":0}
     for ordinal in (2,1):  # one retry window plus the newly closed 30m window
         start=closed-dt.timedelta(minutes=30*ordinal)
         if start<SOURCE_CUTOFF:
@@ -109,7 +109,15 @@ def archive_selected_recent_windows(*, base: str, headers: dict,
         for coin,role in sorted(eligible):
             items=eligible[(coin,role)]
             insist(len(items)<=128,"EVENT_CAP_NO_SILENT_TRUNCATION")
-            asof=first_complete_known_at(batches,items,start,end)
+            try:
+                asof=first_complete_known_at(batches,items,start,end)
+            except OriginalEvidenceBlocked as exc:
+                if str(exc)!="NO_COMPLETE_ORIGINAL_WINDOW_COVERAGE":
+                    raise
+                # A delayed/missing older capture must not suppress a newer
+                # independently complete window. Never archive partial proof.
+                tally["coverage_incomplete"]+=1
+                continue
             insist(asof<=now,"SOURCE_FUTURE_ASOF")
             prior=[b for b in batches if utc(b["created_at"])<=asof]
             proof=build_selected_window_receipt(

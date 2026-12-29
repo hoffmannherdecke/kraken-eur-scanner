@@ -121,6 +121,83 @@ class FreeRuleNativeTests(unittest.TestCase):
                 thesis=qualitative_thesis({"source_event_hints":hints},"BTC/EUR",NOW,{})
                 self.assertEqual(thesis["direct_direction"],expected)
 
+    def test_broader_public_sources_batched_and_no_unconfirmed_direction(self):
+        from paper_evaluator import v3_paper_public_source_refresh_v1 as refresh
+        from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
+        from email.utils import format_datetime
+        now=[datetime(2026,12,29,12,tzinfo=timezone.utc)]
+        def xml(title,link):
+            return f"<rss><channel><item><title>{title}</title><link>{link}</link><pubDate>{format_datetime(now[0]-timedelta(minutes=1))}</pubDate></item></channel></rss>".encode()
+        def fetch(url,headers):
+            if "coindesk" in url:
+                return xml("Chainlink network upgrade announced","https://www.coindesk.com/tech/article"),{}
+            if "/rss/press.html" in url:
+                return xml("ECB monetary policy decision","https://www.ecb.europa.eu/press/pr/date/article.html"),{}
+            return b"<rss><channel/></rss>",{}
+        markets=[]
+        for i,name in enumerate(("Bitcoin","Ethereum","Solana","Chainlink","Avalanche","Cardano","Polkadot","Zcash","Aave","Filecoin"),1):
+            markets.append({"id":str(i),"question":f"Will the SEC approve a {name} ETF?",
+                "active":True,"closed":False,"outcomes":["Yes","No"],"clobTokenIds":[str(i),str(i+100)],
+                "liquidityNum":20000+i})
+        markets.append({**markets[0],"id":"99","question":"Will Bitcoin reach a price target?","clobTokenIds":["99","199"]})
+        calls=[]
+        def query(url):
+            return [{"active":True,"closed":False,"markets":markets}]
+        def books(tokens):
+            calls.append(tuple(tokens))
+            mid=.40 if len(calls)==1 else .55
+            return [{"asset_id":t,"timestamp":str(int(now[0].timestamp()*1000)),
+                     "bids":[{"price":str(mid-.01)}],"asks":[{"price":str(mid+.01)}]} for t in tokens]
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"State"/"events"
+            path=Path(tmp)/"Research"/"V3Paper"/"context"/"latest-verified-sources.json"
+            cache={"priority_pairs":{"BTC/EUR"}}
+            for _ in range(2):
+                refresh.refresh_once(path,cache,clock=lambda:now[0],fetch=fetch,query=query,books_fetch=books,
+                                     bls_fetch=lambda:{"status":"UNAVAILABLE"})
+                now[0]+=timedelta(minutes=3)
+            self.assertEqual(len(calls),2)
+            self.assertGreater(len(calls[0]),3)
+            self.assertIn("1",calls[0])
+            self.assertNotIn("99",calls[0])
+            hints=scanner.existing_source_hints(source=source,clock=lambda:now[0],
+                 read_json=lambda p:json.loads(p.read_text()),cache={},pair="LINK/EUR")
+            self.assertIn("macro_h5",{h["name"] for h in hints})
+            publisher=next(h for h in hints if h["source_owner"]=="PUBLIC_PUBLISHER_EVENT_RSS")
+            self.assertNotIn("economic_direction",publisher)
+            self.assertEqual(publisher["pairs"],["LINK/EUR"])
+            from paper_evaluator.rule_based_paper_decision_v1 import economic_source_score
+            reaction=now[0].isoformat()
+            context={"source_assisted_entry":{"pair":"LINK/EUR","reaction_at_utc":reaction,
+                "short_returns_pct":{"ret1m":.5},"market_up_windows":["ret1m"],"market_down_windows":[],
+                "hints":[publisher]}}
+            frame={"last_closed_bar_end_utc":reaction}
+            score,positive,negative=economic_source_score(context,"LINK/EUR",now[0],frame)
+            self.assertGreater(score,0.)
+            self.assertEqual(positive,["news_sentiment"])
+            context["source_assisted_entry"]["short_returns_pct"]={"ret1m":0.}
+            self.assertEqual(economic_source_score(context,"LINK/EUR",now[0],frame),(0.,[],[]))
+            btc=scanner.existing_source_hints(source=source,clock=lambda:now[0],
+                 read_json=lambda p:json.loads(p.read_text()),cache={},pair="BTC/EUR")
+            self.assertTrue(any(h["name"]=="polymarket_h11" and h.get("economic_direction")=="POSITIVE" for h in btc))
+            self.assertFalse(any(h["source_owner"]=="PUBLIC_PUBLISHER_EVENT_RSS" for h in btc))
+
+    def test_partial_onchain_provider_retries_missing_asset_without_fake_data(self):
+        from paper_evaluator.v3_paper_public_source_refresh_v1 import refresh_onchain_batch
+        now=[datetime(2026,12,29,12,tzinfo=timezone.utc)]
+        cache={}; calls=[]
+        def query(url):
+            calls.append(url)
+            return {"data":[]}
+        self.assertEqual(refresh_onchain_batch({"BTC/EUR"},set(),cache,clock=lambda:now[0],query=query),{})
+        now[0]+=timedelta(minutes=59)
+        self.assertEqual(refresh_onchain_batch({"BTC/EUR"},set(),cache,clock=lambda:now[0],query=query),{})
+        self.assertEqual(len(calls),1)
+        now[0]+=timedelta(minutes=1)
+        refresh_onchain_batch({"BTC/EUR"},set(),cache,clock=lambda:now[0],query=query)
+        self.assertEqual(len(calls),2)
+        self.assertEqual(cache["onchain_status"]["qualified"],0)
+
     def test_source_queue_open_positions_priority_and_candidate_fairness(self):
         from paper_evaluator.v3_paper_public_source_refresh_v1 import source_pair_batch
         opened={"ZEC/EUR","SOL/EUR"}
