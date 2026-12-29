@@ -193,7 +193,7 @@ def economic_context_witness(context, pair):
             "market_breadth":fields(row.get("market_breadth"),"positive_pct fresh_pairs universe_pairs")}
     if "economic_history" in context:
         output["economic_history"]=fields(context["economic_history"],
-            "pair day_returns_pct recent_episode_returns_pct followup_episode_returns open_cost_eur pair_open_stop_risk_eur pair_open_positions budget_eur portfolio_stop_risk_pct spendable_cash_eur portfolio_open_cost_eur trade_ack_complete")
+            "pair day_returns_pct recent_episode_returns_pct recent_episode_ages_hours followup_episode_returns open_cost_eur pair_open_stop_risk_eur pair_open_positions budget_eur portfolio_stop_risk_pct spendable_cash_eur portfolio_open_cost_eur trade_ack_complete")
     if "research_context" in context:
         sources=context["research_context"].get("sources",{})
         output["research_context"]={"sources":{name:{
@@ -292,7 +292,16 @@ def economic_history_penalty(context, pair):
         cluster=0.
         if len(recent)>=2:
             cluster=.5*max(0.,min(1.,-math.fsum(recent)/len(recent)/3))*sum(x<0 for x in recent)/len(recent)
-        return max(persistent,cluster)
+        # A first acknowledged loss is a small, time-decaying warning, not
+        # independent proof of a persistent bad coin. Use the same episode
+        # cohort, never add it again to the persistent/cluster penalty.
+        acute=0.
+        ages=row.get("recent_episode_ages_hours",[])
+        if recent and isinstance(ages,list) and len(ages)==len(recent):
+            age=_number(ages[-1])
+            if 0<=age<=24:
+                acute=.35*min(1.,max(0.,-recent[-1]/3))*(1-age/24)
+        return max(persistent,cluster,acute)
     except (KeyError,ValueError,TypeError,OverflowError,ZeroDivisionError):
         return 0.0
 
@@ -333,7 +342,11 @@ def economic_followup_feedback(context,pair,trend,friction,*,position=False):
             # Position retention uses actual post-exit observations only.
             # Neither can override a contrary present price trend.
             active=(name=="POST_EXIT") if position else name!="POST_EXIT"
-            contribution=signal*min(1.,abs(trend)) if active and signal*trend>0 else 0.
+            # Repeated adverse outcomes must also temper an apparently
+            # positive entry trend. Positive historical observations still
+            # require independent present confirmation; never invent a BUY.
+            corroborated = signal*trend>0 or (not position and signal<0)
+            contribution=signal*min(1.,abs(trend)) if active and corroborated else 0.
             if active: signals.append(contribution)
             if n:
                 evidence[name]={"episode_count":n,"mean_cost_risk_adjusted_observation_pct":round(mean,6),
@@ -426,10 +439,36 @@ def _entry_economics(context,evidence,candidate,now,ask,atr,costs):
     # range beyond the volatility ceiling.
     longer=[value for minutes,value in overhead if minutes>=60]
     ceiling=max(longer or [value for _,value in overhead],default=None)
+    barrier_support = None
     if components:
         short_strength=max(0.,components.get("15",0.),components.get("30",0.),components.get("60",0.))
         extension=old_gross*max(0.,min(1.,trend+short_strength*(1-abs(trend))))
-        gross=min(old_gross,ceiling) if ceiling is not None else extension
+        if ceiling is None:
+            gross=extension
+        else:
+            nearest=min(value for _,value in overhead)
+            # Credit beyond the nearest still-unbroken barrier depends on
+            # actual longer trend quality and observed closed-bar breakout
+            # with volume. This is a conservative scenario, not probability.
+            longer_strength=max(0.,trend)
+            breakout=0.
+            for key in ("5","15"):
+                try:
+                    row=evidence["frames"][key]
+                    close,prior,volume=(_number(row[k]) for k in
+                        ("closed_close_eur","prior_5_closed_high_eur","volume_ratio_prior_5"))
+                    if prior>0 and close>prior and volume>1:
+                        breakout=max(breakout,math.tanh(volume-1)*math.tanh(100*(close/prior-1)/max(costs,.01)))
+                except (KeyError,ValueError,TypeError,OverflowError):
+                    continue
+            barrier_support=max(0.,min(1.,longer_strength+(1-longer_strength)*short_strength*breakout))
+            # Each distinct intervening barrier consumes continuation support;
+            # overlapping nested horizons at the same price are one barrier.
+            bands=sorted({round(value,6) for _,value in overhead if value<=ceiling})
+            gross=bands[0]
+            for i,(lower,upper) in enumerate(zip(bands,bands[1:]),1):
+                gross+=(upper-lower)*barrier_support**i
+            gross=min(old_gross,gross)
     else:
         # Legacy exact decision inputs without extended bars retain the
         # existing local-volatility scenario, clearly marked as unverified.
@@ -467,6 +506,7 @@ def _entry_economics(context,evidence,candidate,now,ask,atr,costs):
                         "remaining_resistance_ceiling_pct":round(ceiling,6) if ceiling is not None else None,
                         "nearest_observed_resistance_pct":round(min(value for _,value in overhead),6) if overhead else None,
                         "atr_ceiling_pct":round(old_gross,6),
+                        "barrier_continuation_support":round(barrier_support,6) if barrier_support is not None else None,
                         "scenario_is_not_forecast":True,
                         "opportunity_basis":"WITNESSED_OVERHEAD" if ceiling is not None else "DIRECTIONAL_EXTENSION" if components else "LOCAL_ATR_ONLY"}
 
@@ -1046,21 +1086,38 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
                     "economic_evidence":{**economic_evidence,"economic_pullback_target_eur":target,
                         "economic_pullback_max_ask_eur":cap,"economic_pullback_required_rr":required_rr,
                         "economic_pullback_required_net_pct":required_net}}
+        # A distant observed target is conditional, not a basis for a
+        # BUY. Retain the existing single fresh review for a potentially
+        # economic breakout rather than converting every uncertain
+        # opportunity into a terminal rejection. No fresh P4 may reuse this
+        # conditional ceiling as its executable net edge.
+        review_net,review_rr=net_pct,net_rr
+        barrier_trigger=None
+        if v3_paper_entry_profile and candidate.get("entry_origin")!="WAIT_RECHECK":
+            limit=economic_evidence.get("remaining_resistance_ceiling_pct")
+            nearest=economic_evidence.get("nearest_observed_resistance_pct")
+            if limit is not None and nearest is not None and nearest<limit:
+                conditional=min(economic_evidence["atr_ceiling_pct"],limit)-costs_pct
+                if conditional>net_pct:
+                    review_net=conditional
+                    review_rr=conditional/(economic_risk_pct+costs_pct)
+                    if net_pct<1.5 or net_rr<1.25:
+                        barrier_trigger=ask*(1+nearest/100)
         # WAIT remains machine-executable; never infer a signal from prose.
         near_momentum = (v3_paper_entry_profile and candidate.get("entry_origin") != "WAIT_RECHECK"
-                         and early_momentum and (early or minute_supported) and net_pct > 0)
+                         and early_momentum and (early or minute_supported) and review_net > 0)
         if (v3_paper_entry_profile and short and c1 >= c15 and volume >= 0.7
-                and net_pct >= 1.5 and net_rr >= 1.25) or near_momentum:
+                and review_net >= 1.5 and review_rr >= 1.25) or near_momentum:
             # One-minute watch is only a REVIEW trigger. Fresh P4 rechecks
             # every economic and risk condition including current spread.
             return {**_decision(
                 "WAIT", "CONTINUITY", "RULE_EARLY_CONFIRMATION_PENDING",
                 "Review again on a new closed minute with a stronger price.",
-                watch=[{"metric": "closed_1m_close_eur", "op": ">=", "value": round(c1*1.002, 10)},
+                watch=[{"metric": "closed_1m_close_eur", "op": ">=", "value": round(max(c1*1.002,barrier_trigger or 0), 10)},
                        {"metric": "spread_pct", "op": "<=", "value": V3_PAPER_EARLY_MAX_SPREAD_PCT}],
                 ttl=30),"economic_evidence":economic_evidence}
-        if c5 >= c15 and volume >= 0.7 and net_pct >= 1.5 and net_rr >= 1.25:
-            threshold = round(max(c5, high5)*1.002, 10)
+        if c5 >= c15 and volume >= 0.7 and review_net >= 1.5 and review_rr >= 1.25:
+            threshold = round(max(max(c5, high5)*1.002,barrier_trigger or 0), 10)
             missing = ["Closed 5m close above recent high", f"Closed 5m volume ratio at least {buy_volume_floor}"]
             watch = [{"metric": "closed_5m_close_eur", "op": ">=", "value": threshold},
                      {"metric": "closed_5m_volume_ratio_5", "op": ">=", "value": buy_volume_floor}]

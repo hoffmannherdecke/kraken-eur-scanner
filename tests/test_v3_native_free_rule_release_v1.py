@@ -228,6 +228,11 @@ class FreeRuleNativeTests(unittest.TestCase):
                 # separately through actual rule entry.
                 e["frames"]["15"]["economic_horizons"]["240"].update(
                     return_pct=4.0,efficiency=.8,range_pct=8.5,resistance_eur=10.85)
+                # Synthetic integration case: no closer unresolved overhead.
+                # The dedicated barrier regression covers the opposite case.
+                for h in e["frames"]["15"]["economic_horizons"].values():
+                    h["resistance_eur"]=10.85
+                    h["range_pct"]=max(h["range_pct"],100*(10.85/h["support_eur"]-1))
                 candidate=dict(c,kind="CANONICAL_CANDIDATE_HANDOFF_V1",entry_origin="SCANNER",
                                action="REVIEW_ONLY_NOT_ORDER",altname="XBTEUR")
                 preflight=NativeScannerPreflight({
@@ -241,6 +246,11 @@ class FreeRuleNativeTests(unittest.TestCase):
                     metadata_observed_at=dt(0),optional_context={
                         "global_market_crosscheck":{"observed_at_utc":dt(4),"known_at_utc":dt(4),
                             "source_verified":True,"pair":candidate["pair"]},
+                        "research_context":{"sources":{"derivatives_h2":{"state":"AVAILABLE_PIT_CONTEXT_ONLY",
+                            "hard_veto":False,"source_owner":"FIXTURE","source_id":"fixture",
+                            "known_at_utc":dt(4),"observed_at_utc":dt(4),"values":{}}}},
+                        "source_acquisition_status":{"smart_money_h10":{
+                            "checked_at_utc":dt(4),"status":"ACK_NO_QUALIFIED_SOURCE"}},
                         "source_assisted_entry":{"pair":candidate["pair"],"reaction_at_utc":dt(4),
                             "short_returns_pct":{"ret1m":.4},"market_up_windows":["ret1m"],
                             "hints":[{"name":"macro_h5","scope":"market","pairs":[],
@@ -290,6 +300,9 @@ class FreeRuleNativeTests(unittest.TestCase):
                     review=next(x for x in rows if x["phase"]=="FULL_REVIEW_ELIGIBILITY"
                                 and x["event_key"]==p4["event_key"])
                     self.assertIn("source_assisted_entry",review["data"]["market_phase_evidence"])
+                    self.assertEqual(review["data"]["optional_context_states"]["derivatives_h2"],"AVAILABLE_PIT_CONTEXT_ONLY")
+                    self.assertEqual(review["data"]["market_phase_evidence"]["source_acquisition_status"]["smart_money_h10"]["status"],
+                                     "ACK_NO_QUALIFIED_SOURCE")
 
     def test_existing_websocket_context_is_pair_specific_and_nonblocking(self):
         from paper_evaluator.v3_paper_native_scanner_input_v1 import local_market_context

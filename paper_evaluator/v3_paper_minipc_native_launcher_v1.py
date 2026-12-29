@@ -3667,6 +3667,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
         # Prioritize held positions, reserve candidate capacity, no duplicate
         # service or new authority. Failed/missing observations are not signals.
         attempts=worker_cache.setdefault("h10_attempts",{})
+        statuses=dict(shared.get("h10_read_status",{}))
         for pair in source_pair_batch(held,candidates,attempts,now):
             attempts[pair]=time.monotonic()
             try:
@@ -3674,8 +3675,13 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                 row=fetch_h10(pair=pair,token=token).get("sources",{}).get("smart_money_h10")
                 if isinstance(row,dict):
                     publish_updates({pair:{"smart_money_h10":row}})
+                    outcome="VERIFIED_SOURCE_RETURNED"
+                else:
+                    outcome="ACK_NO_QUALIFIED_SOURCE"
             except Exception:
-                pass
+                outcome="OPTIONAL_SOURCE_READ_FAILED"
+            statuses[pair]={"checked_at_utc":_originalhost_wall_clock_utc().isoformat(),"status":outcome}
+        shared["h10_read_status"]={p:v for p,v in statuses.items() if p in pairs}
         worker_cache["h10_attempts"]={p:at for p,at in attempts.items() if p in pairs}
 
 

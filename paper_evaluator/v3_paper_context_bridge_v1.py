@@ -48,7 +48,7 @@ def fuse_existing_sources(snapshots:dict[str,Any],*,decision_at_utc:str,
     for name,(max_age,allowed) in STREAMS.items():
         row=snapshots.get(name)
         out={"state":"NOT_AVAILABLE","hard_veto":False}
-        if isinstance(row,dict):
+        if isinstance(row,dict) and not (set(row)=={"public_refresh"}):
             try:
                 # Evidence must be from a SEPARATE actual source owner, not
                 # manually fabricated market predictions or post-event prices.

@@ -549,6 +549,29 @@ def economic_pair_context(*,source,pair,clock,read_json,cache,universe_size):
         raw["smart_money_h10"]=cache["h10_hint"]
     raw.update(cache.get("pair_research",{}).get(pair,{}))
     context["research_context"]=fuse_existing_sources(raw,decision_at_utc=clock().isoformat(),pair=pair)
+    # Existing public refresh diagnostics, not trading evidence. Retain
+    # compact outcome counts rather than headlines, URLs or provider payloads.
+    acquisition={}
+    for name in ("news_sentiment","polymarket_h11"):
+        row=raw.get(name,{})
+        refresh=row.get("public_refresh",{}) if isinstance(row,dict) else {}
+        providers=refresh.get("providers",{}) if isinstance(refresh,dict) else {}
+        try:
+            checked=utc(refresh["checked_at_utc"])
+            if checked>clock():
+                continue
+        except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+            continue
+        if isinstance(providers,dict):
+            statuses=list(providers.values())
+            acquisition[name]={"checked_at_utc":checked.isoformat(),
+                "ok":sum(value in ("OK","NOT_MODIFIED") for value in statuses),
+                "other":sum(value not in ("OK","NOT_MODIFIED") for value in statuses)}
+    h10_status=cache.get("h10_read_status",{}).get(pair)
+    if isinstance(h10_status,dict):
+        acquisition["smart_money_h10"]=h10_status
+    if acquisition:
+        context["source_acquisition_status"]=acquisition
     from paper_evaluator.successor_coin_entry_evidence_v1 import native_closed_15m_horizons
     observed_horizons=native_closed_15m_horizons(pair,clock())
     if observed_horizons is not None:
