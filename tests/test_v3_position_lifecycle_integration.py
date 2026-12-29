@@ -1402,6 +1402,93 @@ class LedgerLifecycle(unittest.TestCase):
         closed=self.sweep(exit_policies=policy)
         self.assertEqual(closed["open_positions_after"],0)
 
+    def test_mature_learning_uses_only_acked_pit_same_pair_and_one_horizon(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import economic_followup_feedback
+        now=journal.clock("2026-11-29T12:00:00Z")
+        by={}; acked=set()
+        for i in range(5):
+            at=now-timedelta(days=i+4)
+            cid=f"learning-{i}"
+            pair=A[1] if i!=4 else B[1]
+            def receipt(phase,result,key,data,known):
+                return {"series_id":SERIES,"candidate_id":cid,"pair":pair,"phase":phase,
+                        "event_key":key,"result":result,"data":data,"event_time_utc":at.isoformat(),
+                        "known_at_utc":known.isoformat()}
+            d=receipt("P4_VALIDATION","REJECT","FIRST",{},at)
+            def follow(hours,close,known):
+                return receipt(f"FOLLOWUP_{hours}H","MATURE_COMPLETE",f"NOBUY{hours}H",
+                   {"followup_source":"KRAKEN_CLOSED_1M_PATH_CAPTURE_V1",
+                    "source_status":"NO_BUY_OPPORTUNITY_LABEL_NOT_EXECUTABLE_TRADED_PNL",
+                    "path_contiguous_1m_verified":True,"close_return_pct":close,"mae_pct":-.5},known)
+            a=follow(6,-99,at+timedelta(hours=6))
+            b=follow(24,8,at+timedelta(hours=24))
+            c=follow(72,99,now+timedelta(hours=1)) # future-known ignored
+            by[cid]=[d,a,b,c]
+            acked.update(pos.event_id(r) for r in (d,a,c))
+            if i!=3: acked.add(pos.event_id(b))
+            else: acked.discard(pos.event_id(a)) # no verified horizon
+        history=pos.economic_followup_history({"by":by,"acked":acked},A[1],now.isoformat())
+        self.assertEqual(history["REJECT"],[[8.,-.5]]*3)
+        ctx={"economic_history":{"pair":A[1],"followup_episode_returns":history}}
+        score,proof=economic_followup_feedback(ctx,A[1],.8,1.5)
+        self.assertGreater(score,0.)
+        self.assertEqual(proof["REJECT"]["episode_count"],3)
+        self.assertEqual(economic_followup_feedback(ctx,A[1],0.,1.5)[0],0.)
+        self.assertEqual(economic_followup_feedback(ctx,B[1],.8,1.5)[0],0.)
+        self.assertEqual(economic_followup_feedback(ctx,A[1],.8,10.)[0],0.)
+        self.assertEqual(economic_followup_feedback(ctx,A[1],.8,1.5,position=True)[0],0.)
+
+    def test_confirmed_learning_can_change_borderline_entry_without_overriding_cost(self):
+        import copy
+        from tests.test_rule_based_paper_decision_v1 import fixture, iso
+        from paper_evaluator.rule_based_paper_decision_v1 import assess
+        args=fixture(volume=2.5,atr=2.05)
+        args[2]["candidate_entry_evidence"]["frames"]["15"]["economic_horizons"]={
+            "60":{"return_pct":2.,"efficiency":.9,"range_pct":8.4,"support_eur":95.,"resistance_eur":109.}}
+        args[2]["economic_history"]={"pair":"BTC/EUR","open_cost_eur":48.,"budget_eur":100.}
+        def decision(x): return assess(*x,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        self.assertEqual(decision(args)["decision"],"WAIT")
+        learned=copy.deepcopy(args)
+        learned[2]["economic_history"]["followup_episode_returns"]={"REJECT":[[8.,-.5]]*12}
+        result=decision(learned)
+        self.assertEqual(result["decision"],"BUY_SCOUT")
+        self.assertGreater(result["economic_evidence"]["followup_learning"]["REJECT"]["contribution"],0.)
+        limited=copy.deepcopy(learned)
+        limited[2]["candidate_entry_evidence"]["frames"]["15"]["economic_horizons"]["60"]["resistance_eur"]=101.
+        self.assertNotEqual(decision(limited)["decision"],"BUY_SCOUT")
+
+    def test_post_exit_learning_requires_actual_contiguous_post_exit_path(self):
+        from paper_evaluator.v3_paper_minipc_followup_v1 import post_actual_exit_observation
+        start=journal.clock("2026-11-25T10:00:00Z")
+        fill={"candidate_id":A[0],"pair":A[1],"known_at_utc":start.isoformat()}
+        at=start+timedelta(hours=5,minutes=58,seconds=12)
+        exit={"candidate_id":A[0],"pair":A[1],"phase":"PAPER_EXIT","result":"CLOSED",
+              "known_at_utc":at.isoformat(),"data":{"paper_exit_bid_eur":100.}}
+        bars=[{"start_at_utc":(start+timedelta(minutes=359)).isoformat(),
+               "open":103.,"high":105.,"low":102.,"close":104.}]
+        observed=(start+timedelta(hours=6)).isoformat()
+        result=post_actual_exit_observation(fill,[exit],bars,6,observed)
+        self.assertEqual(result["close_return_pct"],4.)
+        self.assertIsNone(post_actual_exit_observation(fill,[exit],[],6,observed))
+        self.assertIsNone(post_actual_exit_observation(fill,[exit],bars,6,at.isoformat()))
+
+    def test_warmup_reviews_sources_even_without_profit_floor_or_stage2(self):
+        self.fill(A); self.ack_all()
+        self.when=journal.clock(A[3])+timedelta(minutes=2)
+        self.quotes["ALGOEUR"]={"bid":A[4]*1.0001,"ask":A[4]*1.0002}
+        calls=[]
+        def context(pair):
+            calls.append(pair)
+            now=self.clock()
+            return {"source_event_hints":[{"name":"news_sentiment","scope":"coin","pairs":[pair],
+                 "observed_at_utc":now,"known_at_utc":now,"event_at_utc":now,
+                 "source_owner":"OFFICIAL_PUBLIC_SEC_RSS","source_id":"verified-test",
+                 "hint_id":"test-positive","economic_direction":"POSITIVE","impact_mechanism":"ETF_APPROVAL"}]}
+        held=self.sweep(exit_policies={A[0]:self.exit_policy(A)},economic_market_context=context)
+        self.assertEqual(calls,[A[1]])
+        self.assertEqual(held["new_receipts"],0)
+        self.assertEqual(held["positions"][0]["market_phase_evidence"]["qualitative_thesis"]["direct_direction"],"POSITIVE")
+
     def test_warmup_uses_current_broader_support_before_cost_floor(self):
         self.fill(A); self.ack_all()
         self.when=journal.clock(A[3])+timedelta(minutes=2)

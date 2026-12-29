@@ -193,13 +193,14 @@ def economic_context_witness(context, pair):
             "market_breadth":fields(row.get("market_breadth"),"positive_pct fresh_pairs universe_pairs")}
     if "economic_history" in context:
         output["economic_history"]=fields(context["economic_history"],
-            "pair day_returns_pct recent_episode_returns_pct open_cost_eur pair_open_stop_risk_eur pair_open_positions budget_eur portfolio_stop_risk_pct spendable_cash_eur portfolio_open_cost_eur trade_ack_complete")
+            "pair day_returns_pct recent_episode_returns_pct followup_episode_returns open_cost_eur pair_open_stop_risk_eur pair_open_positions budget_eur portfolio_stop_risk_pct spendable_cash_eur portfolio_open_cost_eur trade_ack_complete")
     if "research_context" in context:
         sources=context["research_context"].get("sources",{})
         output["research_context"]={"sources":{name:{
             **fields(sources[name],"state source_owner source_id observed_at_utc known_at_utc"),
             "values":fields(sources[name].get("values"),names)}
             for name,names in (
+                ("macro_h5",""),("news_sentiment",""),("smart_money_h10",""),("polymarket_h11",""),
                 ("market_phase_radar","confidence regime"),
                 ("derivatives_h2","funding_venue basis_venue funding_rate_pct basis_pct open_interest_delta_pct"),
                 ("onchain_h8","netflow_direction active_addresses_change_pct")) if name in sources}}
@@ -294,6 +295,52 @@ def economic_history_penalty(context, pair):
         return max(persistent,cluster)
     except (KeyError,ValueError,TypeError,OverflowError,ZeroDivisionError):
         return 0.0
+
+
+def economic_followup_feedback(context,pair,trend,friction,*,position=False):
+    """Small corroborating, cost-aware learning signal, not estimated profit.
+    Require three independent episode observations and an independent present
+    trend. A positive missed-opportunity history alone never permits a buy.
+    """
+    hist=context.get("economic_history",{})
+    batches=hist.get("followup_episode_returns",{}) if hist.get("pair")==pair else {}
+    evidence={}
+    signals=[]
+    for name in ("REJECT","WAIT","BUY_SCOUT","POST_EXIT"):
+        try:
+            rows=batches.get(name,[])
+            if not isinstance(rows,list): continue
+            returns=[]
+            for row in rows[-30:]:
+                close,mae=(_number(v) for v in row)
+                if name=="BUY_SCOUT":
+                    # Already a cost-inclusive synthetic estimate. Never mix
+                    # it with acknowledged actual trading cash returns.
+                    returns.append(close)
+                elif mae<=0:
+                    # Descriptive close versus friction and adverse excursion;
+                    # MFE is deliberately not treated as an attainable gain.
+                    returns.append(close-friction-max(0.,-mae))
+            n=len(returns)
+            mean=math.fsum(returns)/n if n else 0.
+            signal=0.
+            if n>=3:
+                sem=math.sqrt(math.fsum((x-mean)**2 for x in returns)/(n-1)/n)
+                lower,upper=mean-2*sem,mean+2*sem
+                direction=max(0.,lower)+min(0.,upper)
+                signal=.125*math.tanh(direction/max(friction,.01))*n/(n+5)
+            # Entry learns from rejected, waiting and synthetic BUY outcomes.
+            # Position retention uses actual post-exit observations only.
+            # Neither can override a contrary present price trend.
+            active=(name=="POST_EXIT") if position else name!="POST_EXIT"
+            contribution=signal*min(1.,abs(trend)) if active and signal*trend>0 else 0.
+            if active: signals.append(contribution)
+            if n:
+                evidence[name]={"episode_count":n,"mean_cost_risk_adjusted_observation_pct":round(mean,6),
+                                "contribution":round(contribution,6)}
+        except (ValueError,TypeError,KeyError,OverflowError,ZeroDivisionError):
+            continue
+    return max(-.125,min(.125,math.fsum(signals))),evidence
 
 
 def economic_research_context(context,now,trend,friction):
@@ -403,7 +450,8 @@ def _entry_economics(context,evidence,candidate,now,ask,atr,costs):
     except (KeyError,ValueError,TypeError,OverflowError):
         pass
     research,research_contributions=economic_research_context(context,now,trend,costs)
-    score=trend + .5*market - .5*history - concentration - portfolio + (rapid if components or market else 0)+research
+    feedback,learning=economic_followup_feedback(context,candidate["pair"],trend,costs)
+    score=trend + .5*market - .5*history - concentration - portfolio + (rapid if components or market else 0)+research+feedback
     frame=evidence["frames"]["15"]
     interval_clock=evidence.get("original_interval_observations",{}).get("15",evidence)
     snapshot={"pair":candidate["pair"],"observed_at_utc":interval_clock["observed_at_utc"],
@@ -414,7 +462,7 @@ def _entry_economics(context,evidence,candidate,now,ask,atr,costs):
                         **({"entry_horizon_snapshot":{**snapshot,"horizons":checked}} if checked else {}),
                         "history_penalty":round(history,6),"concentration":round(concentration,6),
                         "portfolio_stop_risk":round(portfolio,6),"rapid_reversal_support":round(rapid,6),
-                        "horizons":components,"research_contributions":research_contributions,
+                        "horizons":components,"research_contributions":research_contributions,"followup_learning":learning,
                         "gross_scenario_pct":round(gross,6),
                         "remaining_resistance_ceiling_pct":round(ceiling,6) if ceiling is not None else None,
                         "nearest_observed_resistance_pct":round(min(value for _,value in overhead),6) if overhead else None,
