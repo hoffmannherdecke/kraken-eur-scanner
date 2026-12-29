@@ -70,6 +70,57 @@ class FreeRuleNativeTests(unittest.TestCase):
             wrong={"research_context":fuse_existing_sources(values,decision_at_utc=moment[0].isoformat(),pair="UNKNOWN/EUR")}
             self.assertEqual(economic_research_context(wrong,moment[0],0.,1.5),(0.,{}))
 
+    def test_free_onchain_activity_does_not_require_paid_exchange_flows(self):
+        from paper_evaluator.v3_paper_public_source_refresh_v1 import refresh_onchain_batch
+        from paper_evaluator.v3_paper_context_bridge_v1 import fuse_existing_sources
+        from paper_evaluator.rule_based_paper_decision_v1 import economic_research_context
+        moment=datetime(2026,12,28,12,tzinfo=timezone.utc)
+        def query(url):
+            self.assertIn("AdrActCnt",url)
+            return {"data":[dict(asset="zec",time=f"2026-12-{day}T00:00:00Z",
+                    AssetEODCompletionTime=str(int(datetime(2026,12,day+1,3,tzinfo=timezone.utc).timestamp())),
+                    AdrActCnt=str(count)) for day,count in ((26,100),(27,150))]}
+        rows=refresh_onchain_batch({"ZEC/EUR"},set(),{},clock=lambda:moment,query=query)
+        value=rows["ZEC/EUR"]["onchain_h8"]
+        self.assertNotIn("netflow_direction",value)
+        self.assertEqual(value["active_addresses_change_pct"],50.)
+        ctx={"research_context":fuse_existing_sources(rows["ZEC/EUR"],decision_at_utc=moment.isoformat(),pair="ZEC/EUR")}
+        self.assertGreater(economic_research_context(ctx,moment,.8,1.5)[0],0.)
+        self.assertEqual(economic_research_context(ctx,moment,0.,1.5)[0],0.)
+        self.assertLess(economic_research_context(ctx,moment,-.8,1.5)[0],0.)
+
+    def test_official_news_and_polymarket_direction_reach_native_decision(self):
+        from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
+        from paper_evaluator.v3_paper_public_source_refresh_v1 import official_event, probability_hint, regulatory_outcome
+        from paper_evaluator.rule_based_paper_decision_v1 import qualitative_thesis
+        from email.utils import format_datetime
+        from tests.test_rule_based_paper_decision_v1 import NOW
+        from pathlib import Path
+        import tempfile,json
+        stamp=format_datetime(NOW-timedelta(minutes=2))
+        raw=f"<rss><channel><item><title>SEC Approves Spot Bitcoin ETFs</title><link>https://www.sec.gov/news/positive</link><pubDate>{stamp}</pubDate></item><item><title>SEC Rejects Solana ETF</title><link>https://www.sec.gov/news/negative</link><pubDate>{stamp}</pubDate></item></channel></rss>".encode()
+        news=official_event(raw,"SEC",NOW,all_scoped=True)
+        self.assertEqual({row["pair"]:row["sentiment"] for row in news},{"BTC/EUR":"POSITIVE","SOL/EUR":"NEGATIVE"})
+        self.assertIsNone(regulatory_outcome("Will the SEC not approve a Bitcoin ETF?",question=True))
+        for question,expected in (("Will SEC approve a Bitcoin ETF?", "POSITIVE"),("Will SEC reject a Bitcoin ETF?","NEGATIVE")):
+            direction=regulatory_outcome(question,question=True)
+            self.assertEqual(direction,expected)
+            new={"market_id":"123","yes_token_id":"1","no_token_id":"2","midpoint":.6,
+                 "market_liquidity_usd":20000.,"known_at_utc":NOW.isoformat(),
+                 "yes_economic_direction":direction,"question":question}
+            old={**new,"known_at_utc":(NOW-timedelta(minutes=3)).isoformat(),"midpoint":.4}
+            poly=probability_hint(old,new,NOW,scope="coin",pairs=["BTC/EUR"])
+            with tempfile.TemporaryDirectory() as tmp:
+                source=Path(tmp)/"State"/"events"
+                path=Path(tmp)/"Research"/"V3Paper"/"context"/"latest-verified-sources.json"
+                path.parent.mkdir(parents=True)
+                path.write_text(json.dumps({"polymarket_h11":poly}))
+                hints=scanner.existing_source_hints(source=source,clock=lambda:NOW,
+                     read_json=lambda p:json.loads(p.read_text()),cache={},pair="BTC/EUR")
+                self.assertEqual(hints[0]["economic_direction"],expected)
+                thesis=qualitative_thesis({"source_event_hints":hints},"BTC/EUR",NOW,{})
+                self.assertEqual(thesis["direct_direction"],expected)
+
     def test_source_queue_open_positions_priority_and_candidate_fairness(self):
         from paper_evaluator.v3_paper_public_source_refresh_v1 import source_pair_batch
         opened={"ZEC/EUR","SOL/EUR"}

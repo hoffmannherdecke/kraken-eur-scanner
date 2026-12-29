@@ -1228,6 +1228,7 @@ def economic_inventory_context(inv, pair, now):
     if inv.get("conflicts") or inv.get("acked_without_local") or not inv.get("original_history_available",True):
         return {}
     days=defaultdict(list)
+    episodes=defaultdict(list)
     exposure=0.0
     for row in inv["accounting"].values():
         if row.get("pair")!=pair:
@@ -1238,7 +1239,10 @@ def economic_inventory_context(inv, pair, now):
             try:
                 at=clock(row["last_transition_at_utc"])
                 if at<=as_of and row["buy_cost_eur"]>0:
-                    days[at.date().isoformat()].append(100*row["realized_net_pnl_eur"]/row["buy_cost_eur"])
+                    result=100*row["realized_net_pnl_eur"]/row["buy_cost_eur"]
+                    days[at.date().isoformat()].append(result)
+                    if 0<=(as_of-at).total_seconds()<=86400:
+                        episodes[int(at.timestamp())//21600].append(result)
             except (TypeError,ValueError,KeyError,OverflowError):
                 continue
     # Same-coin positions belong to one correlated exposure. The existing
@@ -1248,6 +1252,7 @@ def economic_inventory_context(inv, pair, now):
                          for p in group)
     return {"economic_history":{"pair":pair,
         "day_returns_pct":[math.fsum(days[k])/len(days[k]) for k in sorted(days)[-30:]],
+        "recent_episode_returns_pct":[math.fsum(episodes[k])/len(episodes[k]) for k in sorted(episodes)[-4:]],
         "open_cost_eur":exposure,"pair_open_stop_risk_eur":group_risk,
         "pair_open_positions":len(group)}}
 
@@ -1386,8 +1391,13 @@ def adaptive_stage2_notional(p, quote, moment, stage2_policy, *, spendable, evid
         # Price has already traversed part of the scout opportunity. An
         # updated witnessed resistance can imply remaining room, never a
         # fictitious target from the current quote alone.
-        remaining=max(0.,entry_evidence.get("gross_scenario_pct",0)-100*(px/entry-1),
-                      observed.get("remaining_observed_opportunity_pct",0.))
+        remaining=max(0.,entry_evidence.get("gross_scenario_pct",0)-100*(px/entry-1))
+        if entry_evidence.get("stop_basis")=="ORIGINAL_CLOSED_15M_STRUCTURE" and observed.get("economic_horizons"):
+            # A fresh witnessed opportunity supersedes the stale entry
+            # scenario, including when fresh evidence reduces remaining room.
+            remaining=max(0.,observed.get("remaining_observed_opportunity_pct",0.))
+        else:
+            remaining=max(remaining,observed.get("remaining_observed_opportunity_pct",0.))
         friction=2*FEE*100+2*SLIPPAGE*100+quote["spread_pct"]
         if remaining<=friction:
             return 0.
@@ -1398,6 +1408,12 @@ def adaptive_stage2_notional(p, quote, moment, stage2_policy, *, spendable, evid
         ref=_number(allocation["reference_risk_eur"])
         if unit<=0:
             return 0.
+        if entry_evidence.get("stop_basis")=="ORIGINAL_CLOSED_15M_STRUCTURE":
+            # Never add merely because a price trigger crossed. The second
+            # tranche must have the same all-in economic edge as the scout.
+            # Adverse context/price action can reduce or prevent the addition.
+            if (remaining-friction)/(max(0.,100*(1-p["stop"]/px))+friction)<1.25:
+                return 0.
         cap=min(STAGE2_EUR,spendable/(1+FEE),max(0.,limit-current_loss)/unit,ref/unit)
         cap/=1+max(0.,_number(correlated_risk_eur,zero=True))/ref
         amount=math.floor(100*cap)/100
@@ -1686,6 +1702,13 @@ def strategic_protection(p, q, now, policy, assembled, *, economic_context=None,
     # corroborate exit. Never use an ambiguous source as a hard stop.
     remaining=max((100*(v["resistance_eur"]/mid-1) for v in long.values()
                    if v["resistance_eur"]>mid),default=0.)
+    if entry_evidence.get("stop_basis")=="ORIGINAL_CLOSED_15M_STRUCTURE" and components:
+        initial_atr=_number(entry_evidence["atr15_eur"])
+        scenario_ceiling=400*initial_atr/mid
+        if remaining:
+            remaining=min(remaining,scenario_ceiling)
+        else:
+            remaining=scenario_ceiling*max(0.,trend)
     evidence.update(qualitative_thesis=thesis,remaining_observed_opportunity_pct=remaining,economic_horizons=components,horizon_source=origins,
                     entry_support_anchors=anchors,trend_score=round(trend,6),
                     market_score=round(market,6),source_score=round(source_vote,6),

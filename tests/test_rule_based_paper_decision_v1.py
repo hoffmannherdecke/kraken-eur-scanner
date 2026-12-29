@@ -81,6 +81,42 @@ class FreeRuleTests(unittest.TestCase):
             self.assertNotEqual(decide(),"BUY_SCOUT")
             hint[field]=old
 
+    def test_original_structure_not_shortened_even_with_positive_news(self):
+        for structural,short in ((93.48,99.10),(91.22,99.27),(84.96,97.20)):
+            args=fixture(volume=2.5,atr=2.2)
+            frames=args[2]["candidate_entry_evidence"]["frames"]
+            frames["15"]["recent_8bar_low_eur"]=structural
+            frames["5"]["closed_low_eur"]=short
+            frames["1"].update(closed_short_returns_pct={"1":.5,"2":.9,"5":1.4},
+                volume_ratio_prior_5=3.,volume_ratio_status="VALID",closed_volume_base=10.)
+            args[2]["source_event_hints"]=[dict(name="news_sentiment",scope="coin",pairs=["BTC/EUR"],
+                source_owner="OFFICIAL_PUBLIC_SEC_RSS",source_id="fixture",hint_id="fixture",
+                economic_direction="POSITIVE",impact_mechanism="OFFICIAL_COIN_ETF_REGULATORY_OUTCOME",
+                observed_at_utc=iso(-10),known_at_utc=iso(-9),event_at_utc=iso(-10))]
+            d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+            self.assertEqual(d["decision"],"WAIT")
+            self.assertEqual(d["reason_codes"],["RULE_STRUCTURAL_PULLBACK_REQUIRED"])
+            self.assertIsNone(d["stop_eur"])
+            self.assertEqual(d["economic_evidence"]["structural_stop_eur"],structural)
+            self.assertEqual(d["watch_conditions"][0]["metric"],"ask_eur")
+
+    def test_direct_qualified_news_poly_h10_can_each_change_entry_not_stop(self):
+        for name,owner,mechanism in (
+                ("news_sentiment","OFFICIAL_PUBLIC_SEC_RSS","OFFICIAL_COIN_ETF_REGULATORY_OUTCOME"),
+                ("polymarket_h11","EXISTING_H11_POLYMARKET_TARGETED_CAPTURE","COIN_ETF_REGULATORY_EVENT_PROBABILITY"),
+                ("smart_money_h10","EXISTING_H10_HYPERLIQUID_PROSPECTIVE_CAPTURE","INDEPENDENT_WALLET_NET_POSITIONING")):
+            args=fixture(volume=.8,c1=99.5,c5=100.1,c15=99.7,atr=2.5)
+            args[2]["candidate_entry_evidence"]["frames"]["1"].update(volume_ratio_status="VALID",
+                closed_volume_base=10.,closed_short_returns_pct={"1":0.,"2":0.,"5":0.})
+            args[2]["source_event_hints"]=[dict(name=name,scope="coin",pairs=["BTC/EUR"],
+                source_owner=owner,source_id="fixture",hint_id="fixture",economic_direction="POSITIVE",
+                impact_mechanism=mechanism,observed_at_utc=iso(-5),known_at_utc=iso(-4),event_at_utc=iso(-5))]
+            d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+            self.assertEqual(d["decision"],"BUY_SCOUT")
+            self.assertEqual(d["stop_eur"],97.)
+            args[2]["source_event_hints"][0]["economic_direction"]="NEGATIVE"
+            self.assertNotEqual(assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"BUY_SCOUT")
+
     def test_allocation_responds_to_economic_conviction_and_real_minimum(self):
         from paper_evaluator.rule_based_paper_decision_v1 import adaptive_scout_allocation
         context={"economic_history":{"pair":"BTC/EUR","trade_ack_complete":True,
@@ -139,7 +175,7 @@ class FreeRuleTests(unittest.TestCase):
     def test_v3_entry_profile_is_scoped_and_watch_matches_buy_gates(self):
         for volume, spread, expected in ((2.0, 0.2, "BUY_SCOUT"), (1.5, 0.1, "WAIT"),
                                          (2.5, 0.25, "WAIT"), (2.5, 0.36, "REJECT")):
-            args=list(fixture(volume=volume))
+            args=list(fixture(volume=volume,atr=2.2))
             args[1]["spread_pct"]=spread
             args[1]["bid"]=100*(200-spread)/(200+spread)
             with self.subTest(volume=volume, spread=spread):
@@ -152,7 +188,7 @@ class FreeRuleTests(unittest.TestCase):
                     self.assertEqual(assess(*args,decision_at_utc=iso(0))["decision"],"BUY_SCOUT")
 
     def test_early_momentum_alternative_only_v3_with_cost_and_risk(self):
-        args=fixture(volume=1.3, c1=99.8, c5=100.1, c15=99.4)
+        args=fixture(volume=1.3, c1=99.8, c5=100.1, c15=99.4,atr=2.2)
         args[1].update(spread_pct=0.32,bid=100*(200-0.32)/(200+0.32))
         f1=args[2]["candidate_entry_evidence"]["frames"]["1"]
         f1["closed_short_returns_pct"]={"1":0.55,"2":0.9,"5":1.4}
@@ -273,7 +309,7 @@ class FreeRuleTests(unittest.TestCase):
             args=fixture(volume=2.5,atr=2.1)
             frame=args[2]["candidate_entry_evidence"]["frames"]["15"]
             frame["economic_horizons"]={str(k):{"return_pct":direction*5,
-                "efficiency":direction*.9,"range_pct":8.4} for k in (30,60,240,1440)}
+                "efficiency":direction*.9,"range_pct":8.4,"support_eur":95.,"resistance_eur":109.} for k in (30,60,240,1440)}
             return args
         positive=view(1)
         negative=view(-1)
@@ -284,15 +320,15 @@ class FreeRuleTests(unittest.TestCase):
         self.assertGreater(a["economic_evidence"]["combined_score"],b["economic_evidence"]["combined_score"])
         narrow=view(1)
         for row in narrow[2]["candidate_entry_evidence"]["frames"]["15"]["economic_horizons"].values():
-            row.update(range_pct=1.,return_pct=.2)
+            row.update(range_pct=1.,return_pct=.2,resistance_eur=101.)
         d=assess(*narrow,decision_at_utc=iso(0),v3_paper_entry_profile=True)
         self.assertNotEqual(d["decision"],"BUY_SCOUT")
-        self.assertEqual(d["economic_evidence"]["gross_scenario_pct"],1.)
+        self.assertAlmostEqual(d["economic_evidence"]["gross_scenario_pct"],1.)
 
     def test_benchmark_and_repeated_acknowledged_loss_can_change_borderline_entry(self):
         args=fixture(volume=2.5,atr=2.1)
         frame=args[2]["candidate_entry_evidence"]["frames"]["15"]
-        frame["economic_horizons"]={"60":{"return_pct":0.,"efficiency":0.,"range_pct":8.4}}
+        frame["economic_horizons"]={"60":{"return_pct":0.,"efficiency":0.,"range_pct":8.4,"support_eur":95.,"resistance_eur":108.4}}
         base=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
         self.assertEqual(base["decision"],"BUY_SCOUT")
         args[2]["global_market_crosscheck"]={"pair":"BTC/EUR","source_verified":True,

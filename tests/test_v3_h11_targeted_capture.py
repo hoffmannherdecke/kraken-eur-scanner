@@ -136,7 +136,7 @@ class IndependentPublicRefreshTest(unittest.TestCase):
                 clock=self.clock,read_json=lambda path:json.loads(path.read_text()),cache={})
             self.assertEqual({h["scope"] for h in hints},{"market","coin"})
             self.assertEqual(len(hints),3)
-    def test_coin_specific_polymarket_event_is_not_a_polarity_guess(self):
+    def test_coin_specific_polymarket_event_has_explicit_yes_outcome_not_a_price_forecast(self):
         coin={**self.market,"id":"456","question":"Will a Solana ETF be approved?",
               "clobTokenIds":'["3","4"]'}
         bad={**coin,"id":"789","question":"Will Solana reach $200?"}
@@ -150,7 +150,10 @@ class IndependentPublicRefreshTest(unittest.TestCase):
         new={**p,"midpoint":.48,"known_at_utc":self.now.isoformat()}
         hint=refresh.probability_hint(old,new,self.now,scope="coin",pairs=("SOL/EUR",))
         self.assertEqual(hint["pair"],"SOL/EUR")
-        self.assertNotIn("direct_positive_outcome_for_pair",hint)
+        self.assertIs(hint["direct_positive_outcome_for_pair"],True)
+        ambiguous={**new,"question":"Will Solana ETF approval be delayed?"}
+        unqualified=refresh.probability_hint(old,ambiguous,self.now,scope="coin",pairs=("SOL/EUR",))
+        self.assertNotIn("direct_positive_outcome_for_pair",unqualified)
         self.assertEqual(refresh.fresh_scoped_events({"BAD/EUR":{"pair":"BAD/EUR","source_verified":True,
             "observed_at_utc":"invalid"}},[hint],self.now),{"SOL/EUR":hint})
 

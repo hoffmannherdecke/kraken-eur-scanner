@@ -220,11 +220,18 @@ def refresh_bls(previous, state, now, clock, query):
 # Names, not ambiguous ticker substrings, establish the narrow asset scope.
 _COIN_NAMES={"bitcoin":"BTC/EUR","ethereum":"ETH/EUR","solana":"SOL/EUR",
              "xrp":"XRP/EUR","dogecoin":"DOGE/EUR","litecoin":"LTC/EUR",
-             "cardano":"ADA/EUR","avalanche":"AVAX/EUR","chainlink":"LINK/EUR"}
+             "cardano":"ADA/EUR","avalanche":"AVAX/EUR","chainlink":"LINK/EUR",
+             "polkadot":"DOT/EUR","stellar lumens":"XLM/EUR","hedera":"HBAR/EUR",
+             "bitcoin cash":"BCH/EUR","zcash":"ZEC/EUR","monero":"XMR/EUR",
+             "uniswap":"UNI/EUR","filecoin":"FIL/EUR"}
 
 def named_coin(text):
-    found={pair for name,pair in _COIN_NAMES.items()
-           if re.search(r"\b"+re.escape(name)+r"\b",text,re.I)}
+    found=set()
+    for name,pair in sorted(_COIN_NAMES.items(),key=lambda item:-len(item[0])):
+        pattern=r"\b"+re.escape(name)+r"\b"
+        if re.search(pattern,text,re.I):
+            found.add(pair)
+            text=re.sub(pattern," ",text,flags=re.I)
     return next(iter(found)) if len(found)==1 else None
 
 
@@ -244,11 +251,31 @@ def fresh_scoped_events(previous, updates, now):
     return dict(sorted(rows.items(),key=lambda x:x[1]["observed_at_utc"],reverse=True)[:8])
 
 
-def official_event(raw, family, now):
+def regulatory_outcome(text, *, question=False):
+    """Narrow explicit ETF approval/denial association; no generic sentiment."""
+    if not re.search(r"\b(?:ETFs?|exchange.traded funds?)\b",text,re.I):
+        return None
+    if re.search(r"\b(?:not|no|whether|proposed|proposal|delay|deadline|could|may|might|appeal|withdraw)\b",text,re.I):
+        return None
+    if question:
+        # Only a single unambiguous Yes outcome; an increasing rejection
+        # probability must NEVER be treated as positive approval.
+        if not re.match(r"^\s*will\b",text,re.I):
+            return None
+        pos=bool(re.search(r"\b(?:approve|approved|launch|launched)\b",text,re.I))
+        neg=bool(re.search(r"\b(?:reject|rejected|deny|denied)\b",text,re.I))
+    else:
+        pos=bool(re.search(r"\b(?:approves|approved|grants approval|approval of)\b",text,re.I))
+        neg=bool(re.search(r"\b(?:rejects|rejected|denies|denied|disapproves|disapproved)\b",text,re.I))
+    return ("POSITIVE" if pos else "NEGATIVE") if pos!=neg else None
+
+
+def official_event(raw, family, now, *, all_scoped=False):
     if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
         raise ValueError("unexpected XML declarations")
     items = ET.fromstring(raw).findall("./channel/item")
     best = None
+    scoped={}
     for item in items:
         try:
             title = " ".join((item.findtext("title") or "").split())
@@ -271,7 +298,7 @@ def official_event(raw, family, now):
                 continue
             pair=None
             if family=="SEC":
-                if not re.search(r"crypto|digital assets?|bitcoin|ethereum|solana|xrp|dogecoin|litecoin|cardano|chainlink",title,re.I):
+                if not named_coin(title) and not re.search(r"crypto|digital assets?",title,re.I):
                     continue
                 pair=named_coin(title)
             ident = hashlib.sha256(f"{family}|{url}|{pub.isoformat()}".encode()).hexdigest()[:32]
@@ -284,11 +311,18 @@ def official_event(raw, family, now):
                 row["source_owner"]="OFFICIAL_PUBLIC_SEC_RSS"
                 if pair:
                     row.update(event_scope="coin",pair=pair,affected_pairs=[pair])
-            if best is None or pub > stamp(best["observed_at_utc"]):
+                    outcome=regulatory_outcome(title)
+                    if outcome:
+                        row.update(sentiment=outcome,coin_relevance_verified=True,
+                            direct_pair_beneficiary=outcome=="POSITIVE",
+                            impact_mechanism="OFFICIAL_COIN_ETF_REGULATORY_OUTCOME")
+            if pair and (pair not in scoped or pub>stamp(scoped[pair]["observed_at_utc"])):
+                scoped[pair]=row
+            if (not all_scoped or not pair) and (best is None or pub > stamp(best["observed_at_utc"])):
                 best = row
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             continue
-    return best
+    return ([best] if best else [])+list(scoped.values()) if all_scoped else best
 
 
 def binary_market(m):
@@ -344,11 +378,12 @@ def coin_event_markets(events):
                 continue
             question=str(market.get("question",""))
             pair=named_coin(question)
-            if not pair or not re.search(r"\b(?:ETF|exchange.traded fund)\b",question,re.I) or not re.search(r"approv|launch|reject|denied",question,re.I):
+            if not pair or not re.search(r"\b(?:ETFs?|exchange.traded funds?)\b",question,re.I) or not re.search(r"approv|launch|reject|denied",question,re.I):
                 continue
             row=binary_market(market)
             if row:
                 row["pair"]=pair
+                row["yes_economic_direction"]=regulatory_outcome(question,question=True)
                 if pair not in selected or row["market_liquidity_usd"]>selected[pair]["market_liquidity_usd"]:
                     selected[pair]=row
     return sorted(selected.values(),key=lambda x:(-x["market_liquidity_usd"],x["market_id"]))[:3]
@@ -389,8 +424,20 @@ def probability_hint(old, new, now, *, scope="market", pairs=()):
             return None
         if not (0<=v0<=1 and 0<=v1<=1 and abs(v1-v0)>=.10 and liquidity>=10000):
             return None
-        return {"source_verified":True,"source_owner":"EXISTING_H11_POLYMARKET_TARGETED_CAPTURE",
+        direction=new.get("yes_economic_direction")
+        if (scope=="coin" and direction in ("POSITIVE","NEGATIVE")
+                and old.get("yes_economic_direction")==direction
+                and old.get("question")==new.get("question")
+                and named_coin(new.get("question",""))==pairs[0]
+                and regulatory_outcome(new.get("question",""),question=True)==direction):
+            association={"direct_positive_outcome_for_pair":direction=="POSITIVE",
+                         "direct_negative_outcome_for_pair":direction=="NEGATIVE",
+                         "coin_relevance_verified":True,"impact_mechanism":"COIN_ETF_REGULATORY_EVENT_PROBABILITY"}
+        else:
+            association={}
+        return {**association,"source_verified":True,"source_owner":"EXISTING_H11_POLYMARKET_TARGETED_CAPTURE",
                 "source_id":str(new["market_id"]),"market_id":str(new["market_id"]),
+                "event_id":hashlib.sha256(f'{new["market_id"]}|{t1.isoformat()}'.encode()).hexdigest()[:32],
                 "question":new.get("question"),"event_scope":scope,"scope_verified":True,
                 "affected_pairs":list(pairs),"pair":pairs[0] if scope=="coin" else None,
                 "observed_at_utc":t1.isoformat(),"known_at_utc":now.isoformat(),
@@ -455,11 +502,10 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
             headers=cache.get(url,{})
             raw, response_headers=fetch(url,headers)
             if raw is not None:
-                row=official_event(raw,family,clock())
+                rows=official_event(raw,family,clock(),all_scoped=True)
                 cache[url]={k:v for k,v in (("If-None-Match",response_headers.get("ETag")),
                                              ("If-Modified-Since",response_headers.get("Last-Modified"))) if v}
-                if row:
-                    news.append(row)
+                news.extend(rows)
             statuses[family]="OK" if raw is not None else "NOT_MODIFIED"
         except Exception as error:
             statuses[family]=type(error).__name__
@@ -665,35 +711,52 @@ def refresh_onchain_batch(open_pairs, candidate_pairs, cache, *, universe=(), cl
     assets={_H8_ASSETS[p] for p in pairs}
     out={}
     try:
-        q=urllib.parse.urlencode({"assets":",".join(sorted(assets)),"metrics":"FlowInExUSD,FlowOutExUSD,AssetEODCompletionTime",
+        q=urllib.parse.urlencode({"assets":",".join(sorted(assets)),"metrics":"FlowInExUSD,FlowOutExUSD,AdrActCnt,AssetEODCompletionTime",
             "frequency":"1d","limit_per_asset":"3","paging_from":"end","sort":"time",
             "ignore_unsupported_errors":"true","ignore_forbidden_errors":"true"})
         response=query("https://community-api.coinmetrics.io/v4/timeseries/asset-metrics?"+q)
         known=clock()
-        latest={}
+        daily={}
         for row in response["data"]:
             try:
                 asset=row["asset"]
                 if asset not in assets:continue
                 end=stamp(row["time"])+timedelta(days=1)
                 completion=datetime.fromtimestamp(float(row["AssetEODCompletionTime"]),timezone.utc)
-                incoming,outgoing=(float(row[k]) for k in ("FlowInExUSD","FlowOutExUSD"))
-                if (not end<=completion<=known or (known-end).total_seconds()>129600
-                        or not all(math.isfinite(v) and v>=0 for v in (incoming,outgoing))):
+                if not end<=completion<=known or (known-end).total_seconds()>3*86400:
                     continue
-                if asset not in latest or end>latest[asset][0]:
-                    latest[asset]=(end,row,incoming,outgoing)
+                def supported(key):
+                    try:
+                        value=float(row[key])
+                        return value if math.isfinite(value) and value>=0 else None
+                    except (ValueError,TypeError,KeyError,OverflowError):
+                        return None
+                daily.setdefault(asset,{})[end]=(row,supported("FlowInExUSD"),
+                    supported("FlowOutExUSD"),supported("AdrActCnt"))
             except (ValueError,TypeError,KeyError,OverflowError,AttributeError):
                 continue
         for pair in pairs:
             asset=_H8_ASSETS[pair]
-            if asset not in latest:continue
-            end,row,incoming,outgoing=latest[asset]
-            direction="EXCHANGE_NET_INFLOW" if incoming>outgoing else "EXCHANGE_NET_OUTFLOW" if outgoing>incoming else "NEUTRAL"
+            rows=daily.get(asset,{})
+            if not rows:continue
+            end=max(rows)
+            if (known-end).total_seconds()>129600:continue
+            row,incoming,outgoing,active=rows[end]
+            values={}
+            if incoming is not None and outgoing is not None:
+                values["netflow_direction"]="EXCHANGE_NET_INFLOW" if incoming>outgoing else "EXCHANGE_NET_OUTFLOW" if outgoing>incoming else "NEUTRAL"
+            prior=rows.get(end-timedelta(days=1))
+            if active is not None and prior and prior[3] is not None and prior[3]>0:
+                values["active_addresses_change_pct"]=100*(active/prior[3]-1)
+            if not values:
+                # A missing free metric is not a neutral flow observation.
+                continue
             out[pair]={"onchain_h8":{"pair":pair,"source_verified":True,
-                "source_owner":"EXISTING_H8_COINMETRICS_COMMUNITY","source_id":hashlib.sha256(json.dumps(row,sort_keys=True).encode()).hexdigest(),
+                "source_owner":"EXISTING_H8_COINMETRICS_COMMUNITY",
+                "source_id":hashlib.sha256(json.dumps([row,prior[0] if prior else None],sort_keys=True).encode()).hexdigest(),
                 "observed_at_utc":end.isoformat(),"known_at_utc":known.isoformat(),
-                "chain":asset.upper(),"netflow_direction":direction,"observed_interval_minutes":1440}}
+                "chain":asset.upper(),"observed_interval_minutes":1440,**values}}
+
     except (ValueError,TypeError,KeyError,OSError,OverflowError,AttributeError):
         # Provider outage: retry after 15 min, not on every fast tick.
         for pair in pairs:
