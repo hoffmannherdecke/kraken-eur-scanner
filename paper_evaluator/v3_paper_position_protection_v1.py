@@ -1217,6 +1217,65 @@ def shared_paper_budget(original, series_id, now):
         return None
 
 
+def economic_followup_history(inv, pair, now):
+    """Bounded, ACKed, same-pair PIT research; never a cash/accounting input.
+
+    Each candidate contributes only its longest mature horizon known at the
+    decision, and correlated candidates in the same 6h episode count once.
+    No censored data, hindsight, raw high-as-profit or implicit zero returns.
+    """
+    as_of=clock(now)
+    cohorts=defaultdict(list)
+    acked=inv.get("acked",set())
+    for cid, rows in inv.get("by",{}).items():
+        if not rows or rows[0].get("pair")!=pair or cid in inv.get("conflicts",{}):
+            continue
+        try:
+            completed=[r for r in rows if r["phase"] in FINAL_HORIZONS
+                       and r["result"]=="MATURE_COMPLETE"
+                       and r["data"].get("path_contiguous_1m_verified") is True
+                       and r["data"].get("followup_source")=="KRAKEN_CLOSED_1M_PATH_CAPTURE_V1"
+                       and event_id(r) in acked and clock(r["known_at_utc"])<=as_of]
+            if not completed:
+                continue
+            row=max(completed,key=lambda r:int(r["phase"].split("_")[1][:-1]))
+            at=clock(row["event_time_utc"])
+            if not 0<=(as_of-at).total_seconds()<=30*86400:
+                continue
+            d=row["data"]
+            decisions=[r for r in rows if r["phase"]=="P4_VALIDATION"
+                       and clock(r["known_at_utc"])<=clock(row["known_at_utc"])
+                       and event_id(r) in acked]
+            bucket=int(at.timestamp())//21600
+            if row["event_key"].startswith("NOBUY") and decisions and not any(r["phase"]=="PAPER_FILL" and clock(r["known_at_utc"])<=as_of for r in rows):
+                decision=max(decisions,key=lambda r:clock(r["known_at_utc"]))["result"]
+                if decision not in ("REJECT","WAIT") or d.get("source_status")!="NO_BUY_OPPORTUNITY_LABEL_NOT_EXECUTABLE_TRADED_PNL":
+                    continue
+                close,mae=(float(d[k]) for k in ("close_return_pct","mae_pct"))
+                if math.isfinite(close) and math.isfinite(mae) and mae<=0:
+                    cohorts[(decision,bucket)].append((close,mae))
+            elif row["event_key"].startswith("FINAL"):
+                account=inv.get("accounting",{}).get(cid,{})
+                if account.get("position_status")!="CLOSED" or not account.get("trade_cloud_acked") or clock(account["last_transition_at_utc"])>as_of:
+                    continue
+                estimate=float(d["position_net_return_pct"])
+                if math.isfinite(estimate):
+                    cohorts[("BUY_SCOUT",bucket)].append((estimate,0.))
+                # Only a genuinely observed, post-exit path qualifies here,
+                # not the whole-entry MFE or synthetic stop-first estimate.
+                post=next((x["data"]["post_actual_exit"] for x in sorted(completed,key=lambda r:int(r["phase"].split("_")[1][:-1]),reverse=True) if isinstance(x["data"].get("post_actual_exit"),dict)),None)
+                if isinstance(post,dict):
+                    close,mae=float(post["close_return_pct"]),float(post["mae_pct"])
+                    if math.isfinite(close) and math.isfinite(mae) and mae<=0 and post.get("path_contiguous_1m_verified") is True and clock(post["exit_at_utc"])==clock(account["last_transition_at_utc"]):
+                        cohorts[("POST_EXIT",bucket)].append((close,mae))
+        except (KeyError,ValueError,TypeError,OverflowError,AttributeError):
+            continue
+    return {name:[[math.fsum(x[0] for x in cohorts[key])/len(cohorts[key]),
+                   math.fsum(x[1] for x in cohorts[key])/len(cohorts[key])]
+                  for key in sorted(cohorts) if key[0]==name][-30:]
+            for name in ("REJECT","WAIT","BUY_SCOUT","POST_EXIT")}
+
+
 def economic_inventory_context(inv, pair, now):
     """Reuse the already authenticated journal fold; no second disk scan.
 
@@ -1228,6 +1287,7 @@ def economic_inventory_context(inv, pair, now):
     if inv.get("conflicts") or inv.get("acked_without_local") or not inv.get("original_history_available",True):
         return {}
     days=defaultdict(list)
+    episodes=defaultdict(list)
     exposure=0.0
     for row in inv["accounting"].values():
         if row.get("pair")!=pair:
@@ -1238,7 +1298,10 @@ def economic_inventory_context(inv, pair, now):
             try:
                 at=clock(row["last_transition_at_utc"])
                 if at<=as_of and row["buy_cost_eur"]>0:
-                    days[at.date().isoformat()].append(100*row["realized_net_pnl_eur"]/row["buy_cost_eur"])
+                    result=100*row["realized_net_pnl_eur"]/row["buy_cost_eur"]
+                    days[at.date().isoformat()].append(result)
+                    if 0<=(as_of-at).total_seconds()<=86400:
+                        episodes[int(at.timestamp())//21600].append(result)
             except (TypeError,ValueError,KeyError,OverflowError):
                 continue
     # Same-coin positions belong to one correlated exposure. The existing
@@ -1248,6 +1311,8 @@ def economic_inventory_context(inv, pair, now):
                          for p in group)
     return {"economic_history":{"pair":pair,
         "day_returns_pct":[math.fsum(days[k])/len(days[k]) for k in sorted(days)[-30:]],
+        "recent_episode_returns_pct":[math.fsum(episodes[k])/len(episodes[k]) for k in sorted(episodes)[-4:]],
+        "followup_episode_returns":economic_followup_history(inv,pair,now),
         "open_cost_eur":exposure,"pair_open_stop_risk_eur":group_risk,
         "pair_open_positions":len(group)}}
 
@@ -1386,8 +1451,13 @@ def adaptive_stage2_notional(p, quote, moment, stage2_policy, *, spendable, evid
         # Price has already traversed part of the scout opportunity. An
         # updated witnessed resistance can imply remaining room, never a
         # fictitious target from the current quote alone.
-        remaining=max(0.,entry_evidence.get("gross_scenario_pct",0)-100*(px/entry-1),
-                      observed.get("remaining_observed_opportunity_pct",0.))
+        remaining=max(0.,entry_evidence.get("gross_scenario_pct",0)-100*(px/entry-1))
+        if entry_evidence.get("stop_basis")=="ORIGINAL_CLOSED_15M_STRUCTURE" and observed.get("economic_horizons"):
+            # A fresh witnessed opportunity supersedes the stale entry
+            # scenario, including when fresh evidence reduces remaining room.
+            remaining=max(0.,observed.get("remaining_observed_opportunity_pct",0.))
+        else:
+            remaining=max(remaining,observed.get("remaining_observed_opportunity_pct",0.))
         friction=2*FEE*100+2*SLIPPAGE*100+quote["spread_pct"]
         if remaining<=friction:
             return 0.
@@ -1398,6 +1468,12 @@ def adaptive_stage2_notional(p, quote, moment, stage2_policy, *, spendable, evid
         ref=_number(allocation["reference_risk_eur"])
         if unit<=0:
             return 0.
+        if entry_evidence.get("stop_basis")=="ORIGINAL_CLOSED_15M_STRUCTURE":
+            # Never add merely because a price trigger crossed. The second
+            # tranche must have the same all-in economic edge as the scout.
+            # Adverse context/price action can reduce or prevent the addition.
+            if (remaining-friction)/(max(0.,100*(1-p["stop"]/px))+friction)<1.25:
+                return 0.
         cap=min(STAGE2_EUR,spendable/(1+FEE),max(0.,limit-current_loss)/unit,ref/unit)
         cap/=1+max(0.,_number(correlated_risk_eur,zero=True))/ref
         amount=math.floor(100*cap)/100
@@ -1540,6 +1616,34 @@ def _validated_strategic_policy(p, now, policy):
     return policy, ap, mp, tr, br, band, pr, pf, minimum, multiples, digest, migration_data
 
 
+def position_source_review(p,q,now,ctx):
+    """Review all scoped available source context even before minute warmup.
+    No source can independently execute a sale or relax an active stop.
+    """
+    from paper_evaluator.rule_based_paper_decision_v1 import (
+        position_horizon_context,economic_trend,economic_market_context,
+        qualitative_thesis,economic_research_context,economic_followup_feedback,qualified_horizon_snapshot)
+    f=p["fill"]; t=clock(now); mid=(q["bid"]+q["ask"])/2
+    friction=2*FEE*100+2*SLIPPAGE*100+q["spread_pct"]
+    long,_,_=position_horizon_context({},ctx,f["pair"],t,clock(f["known_at_utc"]),
+                                    f["data"].get("market_phase_evidence",{}),mid,friction)
+    trend,_=economic_trend(long,friction_pct=friction)
+    market=economic_market_context(ctx,f["pair"],t)
+    # A recent native closed observation may establish a causal market
+    # reaction during warmup; otherwise macro/news market hints stay neutral.
+    frame={}
+    native=ctx.get("native_closed_15m_horizons")
+    if qualified_horizon_snapshot(native,f["pair"],t,decision_at=t):
+        frame["last_closed_bar_end_utc"]=native["last_closed_at_utc"]
+    thesis=qualitative_thesis(ctx,f["pair"],t,frame,trend=trend,market=market,friction=friction)
+    research,contributions=economic_research_context(ctx,t,trend,friction)
+    feedback,learning=economic_followup_feedback(ctx,f["pair"],trend,friction,position=True)
+    return {"qualitative_thesis":thesis,"research_contributions":contributions,
+            "followup_learning":learning,"combined_score":trend+.5*market+thesis["source_impulse"]+research+feedback,
+            "source_review_at_utc":now,"source_availability":{k:v.get("state") for k,v in
+                ctx.get("research_context",{}).get("sources",{}).items() if isinstance(v,dict)}}
+
+
 def strategic_net_cost_floor(p, q, now, policy, *, economic_context=None, horizons=None):
     """Signed quote-only net protection; independent of optional candle history.
 
@@ -1563,7 +1667,7 @@ def strategic_net_cost_floor(p, q, now, policy, *, economic_context=None, horizo
     if economic_context or horizons:
         from paper_evaluator.rule_based_paper_decision_v1 import (
             position_horizon_context,economic_trend,economic_market_context,
-            qualitative_thesis,economic_research_context)
+            qualitative_thesis,economic_research_context,economic_followup_feedback)
         ctx=economic_context or {}
         mid=(q["bid"]+q["ask"])/2
         friction=2*FEE*100+2*SLIPPAGE*100+q["spread_pct"]
@@ -1572,11 +1676,13 @@ def strategic_net_cost_floor(p, q, now, policy, *, economic_context=None, horizo
                                                 clock(f["known_at_utc"]),entry,mid,friction)
         trend,components=economic_trend(long,friction_pct=friction)
         market=economic_market_context(ctx,f["pair"],t)
-        thesis=qualitative_thesis(ctx,f["pair"],t,{},trend=trend,market=market,friction=friction)
+        review=position_source_review(p,q,now,ctx)
+        thesis=review["qualitative_thesis"]
         research,_=economic_research_context(ctx,t,trend,friction)
         prior=entry.get("trend")
         prior=.125*max(0.,min(1.,prior))/(1+len(components)) if type(prior) in (float,int) and math.isfinite(prior) and trend>0 else 0.
-        combined=trend+.5*market+thesis["source_impulse"]+prior+research
+        feedback,_=economic_followup_feedback(ctx,f["pair"],trend,friction,position=True)
+        combined=trend+.5*market+thesis["source_impulse"]+prior+research+feedback
         supported=[(v*math.log1p(int(k)/15),long[k]["support_eur"])
                    for k,v in components.items() if v>0 and mid>long[k]["support_eur"]]
         if not supported and trend>=0 and combined>0:
@@ -1589,7 +1695,7 @@ def strategic_net_cost_floor(p, q, now, policy, *, economic_context=None, horizo
             "previous_stop_eur":p["stop"],"validated_stop_eur":floor,"bid_eur":q["bid"],"ask_eur":q["ask"],
             "position_remaining_qty":p["qty"],"position_cost_eur":p["cost"],"protection_basis_id":p["basis_id"],
             "protection_sequence":p.get("protection_sequence",0)+1,"exit_policy_sha256":digest,
-            "market_phase_evidence":{"protection_mode":"NET_COST_FLOOR_WITHOUT_OPTIONAL_MARKET_BARS",
+            "market_phase_evidence":{**(position_source_review(p,q,now,economic_context) if economic_context else {}),"protection_mode":"NET_COST_FLOOR_WITHOUT_OPTIONAL_MARKET_BARS",
                                      "observed_net_eur":net,"initial_risk_eur":risk},
             **migration_data,"input_known_at_utc":q["received_at"].isoformat()})
 
@@ -1645,7 +1751,7 @@ def strategic_protection(p, q, now, policy, assembled, *, economic_context=None,
                     prior_support_eur=prior_support, last_close_eur=vals[-1][3])
     from paper_evaluator.rule_based_paper_decision_v1 import (
         horizon_observations,economic_trend,economic_market_context,economic_source_score,economic_research_context,
-        position_horizon_context,qualitative_thesis)
+        position_horizon_context,qualitative_thesis,economic_followup_feedback)
     # Use the same observed directional-quality scale as entry, but assess
     # prospective remaining opportunity rather than trying to recover cost.
     horizons={} if _historical_921_control else horizon_observations(available,interval=1)
@@ -1668,7 +1774,11 @@ def strategic_protection(p, q, now, policy, assembled, *, economic_context=None,
         prior=.125*max(0.,min(1.,entry_trend))/(1+len(components))
     research,research_contributions=economic_research_context(ctx,t,trend,friction)
     thesis=qualitative_thesis(ctx,f["pair"],t,source_frame,trend=trend,market=market,friction=friction)
-    combined=trend+.5*market+thesis["source_impulse"]+prior+research
+    feedback,learning=economic_followup_feedback(ctx,f["pair"],trend,friction,position=True)
+    combined=trend+.5*market+thesis["source_impulse"]+prior+research+feedback
+    evidence["followup_learning"]=learning
+    if ctx:
+        evidence["source_availability"]=position_source_review(p,q,now,ctx)["source_availability"]
     # Select the strongest still-intact longer-horizon structure, not the
     # tightest recent short low. A negative overall trend cannot defer exit.
     supported=[(v*math.log1p(int(k)/15),long[k]["support_eur"])
@@ -1686,6 +1796,13 @@ def strategic_protection(p, q, now, policy, assembled, *, economic_context=None,
     # corroborate exit. Never use an ambiguous source as a hard stop.
     remaining=max((100*(v["resistance_eur"]/mid-1) for v in long.values()
                    if v["resistance_eur"]>mid),default=0.)
+    if entry_evidence.get("stop_basis")=="ORIGINAL_CLOSED_15M_STRUCTURE" and components:
+        initial_atr=_number(entry_evidence["atr15_eur"])
+        scenario_ceiling=400*initial_atr/mid
+        if remaining:
+            remaining=min(remaining,scenario_ceiling)
+        else:
+            remaining=scenario_ceiling*max(0.,trend)
     evidence.update(qualitative_thesis=thesis,remaining_observed_opportunity_pct=remaining,economic_horizons=components,horizon_source=origins,
                     entry_support_anchors=anchors,trend_score=round(trend,6),
                     market_score=round(market,6),source_score=round(source_vote,6),
@@ -2255,6 +2372,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
     # evidence. Reuse only an already authenticated, earlier observation;
     # never refresh its timestamp or reuse it between sweeps.
     assembled_paths = {}
+    position_contexts = {}
     from paper_evaluator.successor_coin_entry_evidence_v1 import (
         retain_native_position_pairs, refresh_native_position_15m, native_closed_15m_horizons)
     retain_native_position_pairs({p["fill"]["pair"] for p in inv["positions"].values()})
@@ -2300,6 +2418,20 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
             if not fresh(q, decision_at):
                 raise ValueError("quote stale before optional partial")
             if strategy is not None:
+                pair=p["fill"]["pair"]
+                ctx={}
+                if economic_market_context is not None and monotonic()<analysis_deadline:
+                    if pair not in position_contexts:
+                        try:
+                            position_contexts[pair]=dict(economic_market_context(pair) or {})
+                        except (OSError,ValueError,TypeError,KeyError,OverflowError,AttributeError):
+                            position_contexts[pair]={}
+                        position_contexts[pair].update(economic_inventory_context(inv,pair,clock_now()))
+                    ctx=dict(position_contexts[pair])
+                    decision_at=clock_now()
+                    if not fresh(q,decision_at): raise ValueError("quote stale after cached context")
+                if ctx:
+                    state["market_phase_evidence"]=position_source_review(p,q,decision_at,ctx)
                 required = max(strategy["atr_period"], strategy["momentum_period"])+1
                 first = clock(p["fill"]["known_at_utc"])
                 first_minute = first.replace(second=0, microsecond=0)
@@ -2313,24 +2445,11 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                     stage=(stage2_policies or {}).get(cid)
                     stage_ready=(adaptive_position(p) is not None and state["stage2_status"]=="PENDING"
                                  and q["bid"]>=p["trigger"] and stage is not None)
-                    ctx={}
-                    if (floor is not None or stage_ready) and economic_market_context is not None:
-                        try: ctx=economic_market_context(p["fill"]["pair"]) or {}
-                        except (OSError,ValueError,TypeError,KeyError,OverflowError,AttributeError): pass
-                        decision_at=clock_now()
-                        if not fresh(q,decision_at): raise ValueError("quote stale in warmup")
-                        if trace is not None:
-                            trace.update(strategy_at_utc=decision_at,economic_context=ctx)
+                    if trace is not None:
+                        trace.update(strategy_at_utc=decision_at,economic_context=ctx)
                     if stage_ready:
-                        from paper_evaluator.rule_based_paper_decision_v1 import qualitative_thesis,economic_market_context as market_score,economic_research_context
                         tm=clock(decision_at)
-                        thesis=qualitative_thesis(ctx,p["fill"]["pair"],tm,{},
-                            market=market_score(ctx,p["fill"]["pair"],tm))
-                        research,contributions=economic_research_context(ctx,tm,0.,
-                            2*FEE*100+2*SLIPPAGE*100+q["spread_pct"])
-                        state["market_phase_evidence"]={"qualitative_thesis":thesis,
-                            "research_contributions":contributions,
-                            "combined_score":thesis["source_impulse"]+research,"regime":"WARMUP"}
+                        state["market_phase_evidence"]={**(state.get("market_phase_evidence") or position_source_review(p,q,decision_at,ctx)),"regime":"WARMUP"}
                         amount=adaptive_stage2_notional(p,q,tm,stage,spendable=spendable,evidence=state["market_phase_evidence"],correlated_risk_eur=correlated_risk(p))
                         growth=(amount>0 and new_receipts==0 and not inv["pending_trade_event_ids"]
                                 and stage2_economics(p,q,tm,stage,notional_eur=amount) is not None)
@@ -2342,7 +2461,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                         floor=strategic_net_cost_floor(p,q,decision_at,strategy,economic_context=ctx)
                     if floor is not None:
                         commit_trade(p,state,floor)
-                        state.update(strategy_status="TIGHTEN",market_phase_evidence=floor["data"]["market_phase_evidence"])
+                        state.update(strategy_status="TIGHTEN",market_phase_evidence={**state.get("market_phase_evidence",{}),**floor["data"]["market_phase_evidence"]})
                         continue
                     state["strategy_status"] = "STRATEGIC_WARMUP_STAGE2_REVIEW_READY" if growth else "STRATEGIC_WARMUP_PENDING"
                     optional_strategy_pending.add(cid)
@@ -2373,12 +2492,6 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                     _POSITION_HORIZON_MEMORY[horizon_key]=memo
                 decision_at=clock_now()
                 if monotonic() >= analysis_deadline or not fresh(q,decision_at): raise ValueError("optional protection window or quote age exceeded")
-                ctx={}
-                if economic_market_context is not None:
-                    try:
-                        ctx=economic_market_context(p["fill"]["pair"]) or {}
-                    except (OSError,ValueError,TypeError,KeyError,OverflowError):
-                        pass
                 # A position is not dependent on another scanner review of
                 # its pair. The existing native 15m cache is replenished only
                 # with safe slack, after ALL hard stops and short-path work.
@@ -2413,7 +2526,7 @@ def run_position_sweep(*, series_id: str, journal: Path, capture_dir: Path, ack_
                 result=strategic_protection(p,q,decision_at,strategy,path,
                     **({"economic_context":ctx} if ctx else {}))
                 state["strategy_status"]=result["status"]
-                if "evidence" in result: state["market_phase_evidence"]=result["evidence"]
+                if "evidence" in result: state["market_phase_evidence"]={**state.get("market_phase_evidence",{}),**result["evidence"]}
                 r=result.get("receipt")
                 if result["status"] not in ("HOLD","TIGHTEN","PARTIAL","EXIT"):
                     optional_strategy_pending.add(cid)

@@ -6,7 +6,8 @@ missing bars. Every mature horizon and censored missingness is a NEW immutable
 event; pending original is retained across series closures. No model/HTTP/SQL.
 """
 from __future__ import annotations
-import argparse,hashlib,json
+import argparse,hashlib,json,math
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from paper_evaluator.v3_experimental_paper_pathwise_economics_v1 import estimate_closed_1m_paper_path
@@ -36,6 +37,42 @@ def estimate_actual_fill_path(fill, observed_at_utc, closed_1m_bars, horizon_hou
         result.update(economic_estimate_kind="ADAPTIVE_SCOUT_ONLY_NOT_ACTUAL_POSITION_PNL",
                       estimate_scout_eur=allocation["scout_eur"],estimate_stage2_eur=0.)
     return result
+
+def post_actual_exit_observation(fill,rows,bars,horizon_hours,observed):
+    """No new price fetch: use only the already verified full horizon path.
+
+    The reported close and excursions are descriptive from the actual exit
+    bid, not hypothetical position P&L. Never inspect a partial exit minute.
+    """
+    try:
+        exits=[r for r in rows if r["phase"]=="PAPER_EXIT" and r["result"]=="CLOSED"]
+        if len(exits)!=1:
+            return None
+        row=exits[0]; at=clock(row["known_at_utc"]); entry=clock(fill["known_at_utc"])
+        if row["pair"]!=fill["pair"] or row["candidate_id"]!=fill["candidate_id"] or not entry<=at<=clock(observed):
+            return None
+        start=at.replace(second=0,microsecond=0)
+        if start<at: start+=timedelta(minutes=1)
+        first=entry.replace(second=0,microsecond=0)
+        if first<entry: first+=timedelta(minutes=1)
+        end=first+timedelta(hours=horizon_hours)
+        expected=int((end-start).total_seconds()//60)
+        if expected<=0 or end>clock(observed):
+            return None
+        seq=[b for b in bars if start<=clock(b["start_at_utc"])<end]
+        if len(seq)!=expected or any(clock(b["start_at_utc"])!=start+timedelta(minutes=i) for i,b in enumerate(seq)):
+            return None
+        bid=float(row["data"]["paper_exit_bid_eur"])
+        values=[tuple(float(b[k]) for k in ("open","high","low","close")) for b in seq]
+        if not math.isfinite(bid) or bid<=0 or any(not all(math.isfinite(x) for x in v) or not 0<v[2]<=min(v[0],v[3])<=max(v[0],v[3])<=v[1] for v in values):
+            return None
+        return {"exit_at_utc":row["known_at_utc"],"path_contiguous_1m_verified":True,
+                "close_return_pct":round(100*(values[-1][3]/bid-1),6),
+                "mfe_pct":round(max(0.,100*(max(v[1] for v in values)/bid-1)),6),
+                "mae_pct":round(min(0.,100*(min(v[2] for v in values)/bid-1)),6)}
+    except (ValueError,TypeError,KeyError,OverflowError):
+        return None
+
 
 def record_horizon(*,journal:Path,series_id:str,candidate_id:str,
                    captured_1m:dict[str,Any],horizon_hours:int)->dict:
@@ -95,7 +132,6 @@ def _record_horizon_from_rows(*,journal:Path,series_id:str,candidate_id:str,
     mature=status=="MATURE_ESTIMATED_PAPER_NET_NOT_VERIFIED_FILL"
     # Allow normal source recovery time before final CENSORED: a temporary
     # missing scan cannot become an irreversible data-loss verdict.
-    from datetime import timedelta
     deadline=clock(fill["known_at_utc"])+timedelta(hours=horizon_hours,minutes=60)
     if not mature and clock(now_at)<deadline:
         return {"status":"FOLLOWUP_DATA_GAP_PENDING_BOUNDED_RECOVERY",
@@ -114,6 +150,10 @@ def _record_horizon_from_rows(*,journal:Path,series_id:str,candidate_id:str,
             "STOP_FIRST_IF_AMBIGUOUS" if data.get("stop_first_when_bar_ambiguous")
             else "CONSERVATIVE_1M_PATH_NO_INTRABAR_ORDER_PROVEN"),
     }
+    if mature:
+        post=post_actual_exit_observation(fill,rows,post_fill_bars,horizon_hours,now_at)
+        if post is not None:
+            outcome_data["post_actual_exit"]=post
     if allocation:
         outcome_data.update(economic_estimate_kind="ADAPTIVE_SCOUT_ONLY_NOT_ACTUAL_POSITION_PNL",
                             estimate_scout_eur=allocation["scout_eur"],estimate_stage2_eur=0.)

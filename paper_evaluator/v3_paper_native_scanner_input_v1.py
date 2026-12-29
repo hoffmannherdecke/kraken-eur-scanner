@@ -305,10 +305,10 @@ def existing_source_hints(*,source,clock,read_json,cache,pair=None):
                 event_at=observed
                 # The current macro-odds feed has no direct coin polarity.
                 # Only a verified positive-outcome association establishes it.
-                if (scope=="coin" and row.get("direct_positive_outcome_for_pair") is True
+                if (scope=="coin" and (row.get("direct_positive_outcome_for_pair") is True) != (row.get("direct_negative_outcome_for_pair") is True)
                         and row.get("coin_relevance_verified") is True
                         and isinstance(row.get("impact_mechanism"),str) and row["impact_mechanism"]):
-                    direction="POSITIVE" if delta>0 else "NEGATIVE"; mechanism=row["impact_mechanism"][:180]
+                    direction="POSITIVE" if (delta>0)==(row.get("direct_positive_outcome_for_pair") is True) else "NEGATIVE"; mechanism=row["impact_mechanism"][:180]
             else:
                 net=row.get("approximate_net_exposure_change_quote",row.get("confirmed_net_buy_usd"))
                 count=row.get("independent_wallet_count")
@@ -460,7 +460,7 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
                           and any(v>0 and k in causal
                                   and (hint["scope"]!="market" or k in short_market_up)
                                   for k,v in returns.items()))
-                if (hint["hint_id"] not in used and pair not in active
+                if (hint["hint_id"] not in used and (direct or pair not in active)
                         and (direct or reaction and hint.get("economic_direction")!="NEGATIVE")):
                     # Direct catalyst can initiate a review before the
                     # standalone price threshold. The same canonical P4 still
@@ -489,7 +489,7 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
                 if returns:
                     active.discard(pair)
                 continue
-            if pair in active:
+            if pair in active and not any(h.get("economic_direction")=="POSITIVE" for h in source_hints):
                 continue
             active.add(pair)
             strength = max((returns[k] / threshold for seconds, threshold in EARLY_WINDOWS

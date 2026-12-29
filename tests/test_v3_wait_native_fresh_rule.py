@@ -21,7 +21,7 @@ class WaitNativeFreshRuleTests(unittest.TestCase):
         now=datetime.fromisoformat(iso(0).replace("Z","+00:00"))
         parent_at=(now-timedelta(minutes=11)).isoformat()
         parent_decision=(now-timedelta(minutes=2 if minute_watch else 10)).isoformat()
-        base,quote,context,_,_=fixture(volume=current_volume)
+        base,quote,context,_,_=fixture(volume=current_volume,atr=2.2)
         if source_context:
             base,quote,context,_,_=source_fixture()
             parent_decision=iso(-90)

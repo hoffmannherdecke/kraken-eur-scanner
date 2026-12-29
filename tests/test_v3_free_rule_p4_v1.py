@@ -11,7 +11,7 @@ from paper_evaluator.v3_full_entry_decision_candidate_v1 import (
 
 class V3FreeRuleP4Tests(unittest.TestCase):
     def test_closed_candle_continuation_p4_without_paid_model(self):
-        candidate, quote, context, _spec, _control = fixture(volume=2.0)
+        candidate, quote, context, _spec, _control = fixture(volume=2.0, atr=2.2)
         evidence = context["candidate_entry_evidence"]
         pair = candidate["pair"]
         ticker = dict(quote, pair=pair, observed_at_utc=iso(-2))
@@ -41,6 +41,17 @@ class V3FreeRuleP4Tests(unittest.TestCase):
         self.assertEqual(result["decision"], "BUY_SCOUT")
         self.assertEqual(result["status"],
                          "FULL_BUY_SCOUT_CONTRACT_VALIDATED_OFFLINE_NOT_RELEASE_EVIDENCE")
+        # The same continuation with less gross potential must still respect
+        # the all-in economics; the zero-cost assessor is not a cost-free trade.
+        weaker, _, weaker_context, _, _ = fixture(volume=2.0, atr=2.0)
+        with patch("paper_evaluator.evaluate.http_json",
+                   side_effect=AssertionError("model transport must remain unused")):
+            weaker_result = validate_free_rule_based_entry(
+                eligibility, weaker, weaker_context["candidate_entry_evidence"],
+                ticker, metadata, decision_at_utc=iso(0))
+        self.assertEqual(weaker_result["decision"], "WAIT")
+        self.assertEqual(weaker_result["model_http_requests"], 0)
+
 
     def test_missing_or_forward_known_evidence_fails_closed(self):
         candidate, quote, context, _spec, _control = fixture()
