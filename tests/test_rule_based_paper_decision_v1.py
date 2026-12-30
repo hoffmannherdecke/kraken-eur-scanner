@@ -86,6 +86,32 @@ class FreeRuleTests(unittest.TestCase):
         ctx["economic_history"]["followup_episode_returns"]["REJECT"]=[[5.,-.2]]*6
         self.assertEqual(economic_followup_feedback(ctx,"BTC/EUR",-.8,1.56)[0],0.)
 
+    def test_witnessed_continuation_is_executable_without_waiting_for_old_low(self):
+        args=fixture(volume=2.,atr=1.)
+        frames=args[2]["candidate_entry_evidence"]["frames"]
+        frames["1"]["closed_short_returns_pct"]={"1":.1,"2":.4,"5":1.2}
+        frames["5"].update(closed_low_eur=97.,prior_5_closed_high_eur=99.)
+        frames["15"].update(recent_8bar_low_eur=92.,economic_horizons={
+            "60":{"return_pct":6.,"efficiency":.8,"range_pct":8.,"support_eur":92.,"resistance_eur":98.},
+            "240":{"return_pct":8.,"efficiency":.7,"range_pct":10.,"support_eur":90.,"resistance_eur":99.}})
+        def decide(a):
+            return assess(*a,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        result=decide(args)
+        self.assertEqual(result["decision"],"BUY_SCOUT")
+        self.assertEqual(result["stop_eur"],97.)
+        self.assertEqual(result["economic_evidence"]["stop_basis"],"ORIGINAL_CLOSED_BREAKOUT_STRUCTURE")
+        self.assertEqual(result["expected_remaining_move_pct"],6.)
+        self.assertTrue(result["economic_evidence"]["witnessed_continuation"]["not_a_forecast"])
+        for variant in ("unbroken_resistance","weak_trend","expensive_quote","negative_short_response"):
+            with self.subTest(variant=variant):
+                changed=copy.deepcopy(args)
+                frame=changed[2]["candidate_entry_evidence"]["frames"]
+                if variant=="unbroken_resistance": frame["5"]["prior_5_closed_high_eur"]=101.
+                if variant=="weak_trend": frame["15"]["economic_horizons"]["60"]["return_pct"]=1.
+                if variant=="expensive_quote": changed[1]["spread_pct"]=.4
+                if variant=="negative_short_response": frame["1"]["closed_short_returns_pct"]["5"]=-1.
+                self.assertNotEqual(decide(changed)["decision"],"BUY_SCOUT")
+
     def test_intermediate_barriers_need_observed_continuation(self):
         from paper_evaluator.rule_based_paper_decision_v1 import _entry_economics
         candidate,quote,ctx,_,_=fixture()

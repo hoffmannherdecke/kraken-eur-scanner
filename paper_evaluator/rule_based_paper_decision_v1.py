@@ -409,6 +409,58 @@ def economic_research_context(context,now,trend,friction):
     return max(-.25,min(.25,math.fsum(weighted.values()))),weighted
 
 
+def witnessed_continuation(evidence, *, ask, bid, costs):
+    """Independent closed breakout and sustained trend, not future high.
+
+    A repeated impulse is only a cost-adjusted research scenario. Its
+    magnitude is bounded by the weaker observed 1h/4h move; an unresolved
+    overhead level still bounds that scenario. The breakout low defines
+    a separate short-horizon invalidation, never a stop for an open trade.
+    """
+    try:
+        f=evidence["frames"]
+        horizons=f["15"]["economic_horizons"]
+        returns=[_number(horizons[k]["return_pct"]) for k in ("60","240")]
+        efficiencies=[_number(horizons[k]["efficiency"]) for k in ("60","240")]
+        if min(returns)<=costs or efficiencies[0]<.5 or efficiencies[1]<=0:
+            return None
+        c1=_number(f["1"]["closed_close_eur"])
+        short=f["1"]["closed_short_returns_pct"]
+        if _number(short["5"])<=0 or c1< _number(f["15"]["closed_close_eur"])*.995:
+            return None
+        # The newest *confirmed* breakout is chosen on its own evidence,
+        # not because its stop makes a desired payout ratio pass.
+        candidates=[]
+        for k in ("5","15"):
+            frame=f[k]
+            close=_number(frame["closed_close_eur"])
+            low=_number(frame["closed_low_eur"])
+            prior=frame.get("prior_5_closed_high_eur")
+            if k=="15" and prior is None:
+                bars=evidence.get("initial_pit_closed_15m_ohlc",[])[-4:]
+                if (len(bars)==4 and all(bars[i]["start_utc"]-bars[i-1]["start_utc"]==900 for i in range(1,4))
+                    and bars[-1]["start_utc"]+900==int(_utc(frame["last_closed_bar_end_utc"]).timestamp())
+                    and math.isclose(_number(bars[-1]["close"]),close,rel_tol=1e-8)
+                    and math.isclose(_number(bars[-1]["low"]),low,rel_tol=1e-8)):
+                    prior=max(_number(b["high"]) for b in bars[:-1])
+            if prior is not None and 0< _number(prior)<close and c1>=_number(prior) and bid>=_number(prior) and low<bid and _number(frame["volume_ratio_prior_5"])>1:
+                candidates.append((k,low,_number(prior),close))
+                break
+        if not candidates:
+            return None
+        interval,low,prior,close=candidates[0]
+        if low<=0 or not 0.5<=(ask-low)/ask*100<=5.0:
+            return None
+        impulse=min(returns)
+        barriers=[100*(_number(v["resistance_eur"])/ask-1) for v in horizons.values()
+                  if _number(v["resistance_eur"])>ask]
+        return {"interval_min":int(interval),"invalidation_eur":low,"broken_high_eur":prior,
+                "breakout_close_eur":close,"observed_impulse_pct":impulse,
+                "scenario_pct":min([impulse]+barriers),"not_a_forecast":True}
+    except (KeyError,ValueError,TypeError,OverflowError,ZeroDivisionError):
+        return None
+
+
 def _entry_economics(context,evidence,candidate,now,ask,atr,costs):
     horizons=evidence["frames"]["15"].get("economic_horizons") or {}
     trend, components=economic_trend(horizons,friction_pct=costs)
@@ -882,6 +934,13 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
         if (abs(ask/c1-1)*100 > 3 or ask/c15 > 1.06):
             return _reject("RULE_LATE_CHASE", "Current ask has run too far beyond confirmed closed structure.")
         risk_pct = (ask-low)/ask*100
+        structural_basis="ORIGINAL_CLOSED_15M_STRUCTURE"
+        costs_pct = 2*FEE_PCT_PER_SIDE + spread + 2*SLIPPAGE_PCT_PER_SIDE
+        continuation=witnessed_continuation(evidence,ask=ask,bid=bid,costs=costs_pct) if v3_paper_entry_profile else None
+        if risk_pct>5 and continuation:
+            low=continuation["invalidation_eur"]
+            risk_pct=(ask-low)/ask*100
+            structural_basis="ORIGINAL_CLOSED_BREAKOUT_STRUCTURE"
         # Shorter witnessed structure can be used for a NEW scout only.
         # It never increases the existing 5% risk ceiling or moves a live stop.
         short = f1.get("closed_short_returns_pct") or {}
@@ -925,8 +984,11 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
                 trend=economic_evidence.get("trend",0.),market=economic_evidence.get("market",0.),friction=costs_pct)
             economic_evidence["qualitative_thesis"]=thesis
             economic_evidence.update(structural_stop_eur=low,structural_risk_pct=risk_pct,atr15_eur=atr,
-                                     stop_basis="ORIGINAL_CLOSED_15M_STRUCTURE",
+                                     stop_basis=structural_basis,
                                      structural_stop_atr=(bid-low)/atr)
+        if v3_paper_entry_profile and continuation:
+            hypothetical_gross_pct=max(hypothetical_gross_pct,continuation["scenario_pct"])
+            economic_evidence["witnessed_continuation"]=continuation
         if v3_paper_entry_profile:
             # Distinct witnessed setups, not a universal four-ATR forecast.
             horizons = economic_evidence.get("horizons", {})
@@ -1081,7 +1143,7 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
             independent_source=bool(direct or hints)
             if "economic_history" not in context and "closed_volume_base" not in f1:
                 actual_liquid=bool(standard or early)  # historical comparison only
-            direction=(standard or early_momentum or
+            direction=(standard or early_momentum or bool(continuation) or
                 (longer>0 and recent>0 and c1>=c15) or
                 (market>0 and positive_minutes>=2) or
                 (independent_source and c1>=c15 and positive_minutes>=2 and all(v>=0 for v in short.values())) or direct)
@@ -1090,8 +1152,8 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
             economic_evidence["opportunity_quality"]=quality
             if actual_liquid and type(f1.get("closed_volume_base")) in (float,int):
                 economic_evidence["closed_minute_turnover_eur"]=_number(f1["closed_volume_base"])*c1
-            executable=(actual_liquid and (volume>=.7 or minute_volume>=1. or standard or early)
-                and not weak_recovery and ask>=c1*.995 and low<bid and spread<=(MAX_SPREAD_PCT if early_momentum or direct else buy_spread_ceiling)
+            executable=(actual_liquid and (volume>=.7 or minute_volume>=1. or standard or early or bool(continuation))
+                and not weak_recovery and (ask>=c1*.995 or bool(continuation)) and low<bid and spread<=(MAX_SPREAD_PCT if early_momentum or direct or continuation else buy_spread_ceiling)
                 and (thesis.get("direct_direction")!="NEGATIVE" or economic_score>0))
             # All paths, including old strong signals, face the same economic
             # comparison. Hypotheses below the required payoff go to research.
@@ -1114,7 +1176,7 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
             return {
                 "decision": "BUY_SCOUT", "setup_lane": "CONTINUITY",
                 "summary": "Paper-only economic thesis supported by executable price, structural risk and cost coverage; opportunity is a scenario, not a forecast.",
-                "reason_codes": ["RULE_V3_COMPARATIVE_OPPORTUNITY" if flexible_buy
+                "reason_codes": ["RULE_V3_WITNESSED_CONTINUATION" if continuation and flexible_buy else "RULE_V3_COMPARATIVE_OPPORTUNITY" if flexible_buy
                                  else "RULE_V3_SOURCE_CONTEXT_RESEARCH_PASS" if context_buy
                                  else "RULE_V3_SHORT_MOMENTUM_RESEARCH_PASS" if experimental_buy
                                  else "RULE_EARLY_MOMENTUM_COST_AND_RISK_PASS" if early and not standard

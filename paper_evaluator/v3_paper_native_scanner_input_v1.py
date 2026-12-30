@@ -511,7 +511,26 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
                     and statistics.mean(relative)>0 and spread is not None and turnover is not None
                     and spread<=.3 and turnover>0 and pair not in active):
                 leaders.append((statistics.mean(relative)+statistics.mean(returns.values()),pair))
+        # Reserve one of the existing three relative-review slots for an
+        # advancing multi-hour leader, even without a 1/2/5-minute spike.
+        # The current ticker's 24h change is only discovery evidence; fresh
+        # P4 still validates candles, turnover, stop, all-in cost and sizing.
+        daily=cache.get("returns",{})
+        benchmarks=[daily[k] for k in ("BTC/EUR","ETH/EUR") if k in daily]
+        if "BTC/EUR" not in daily and "XBT/EUR" in daily:
+            benchmarks.append(daily["XBT/EUR"])
+        persistent=[]
+        for pair,(returns,anchors,received,price,spread,turnover) in moves.items():
+            own=daily.get(pair)
+            if (benchmarks and own is not None and spread is not None and turnover is not None
+                    and 0<=spread<=.35 and turnover>=40 and returns
+                    and any(v>0 for v in returns.values()) and statistics.mean(returns.values())>0
+                    and own>1.36+spread and own>max(benchmarks) and pair not in active):
+                persistent.append(((own-statistics.mean(benchmarks))/(1.36+spread),pair))
+        persistent_leader=max(persistent,default=(0.,None))[1]
         relative_leaders={pair for _,pair in sorted(leaders,reverse=True)[:3]}
+        if persistent_leader and persistent_leader not in relative_leaders:
+            relative_leaders={pair for _,pair in sorted(leaders,reverse=True)[:2]}|{persistent_leader}
         relative_active.intersection_update(relative_leaders)
         for pair, (returns, anchors, received, price, spread, turnover) in moves.items():
             reasons = [f"EARLY_{seconds//60}M" for seconds, threshold in EARLY_WINDOWS
@@ -520,14 +539,14 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
             if not reasons and source_hints:
                 reasons=["SOURCE_ASSISTED_EARLY_REVIEW"]
             if not reasons and pair in relative_leaders and pair not in relative_active:
-                reasons=["RELATIVE_LEADER_EARLY_REVIEW"]
+                reasons=["PERSISTENT_RELATIVE_LEADER_REVIEW" if pair==persistent_leader else "RELATIVE_LEADER_EARLY_REVIEW"]
             if not reasons:
                 if returns:
                     active.discard(pair)
                 continue
             if pair in active and not any(h.get("economic_direction")=="POSITIVE" for h in source_hints):
                 continue
-            if reasons==["RELATIVE_LEADER_EARLY_REVIEW"]:
+            if reasons in (["RELATIVE_LEADER_EARLY_REVIEW"],["PERSISTENT_RELATIVE_LEADER_REVIEW"]):
                 relative_active.add(pair)
             else:
                 active.add(pair)
@@ -551,6 +570,8 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
             pos=any(h.get("economic_direction")=="POSITIVE" for h in scoped)
             neg=any(h.get("economic_direction")=="NEGATIVE" for h in scoped)
             score=(persistence+weight*relative_strength-adverse)/max(friction,.01)+int(pos)-int(neg)
+            if reasons==["PERSISTENT_RELATIVE_LEADER_REVIEW"]:
+                score+=math.log1p(max(0.,(daily[pair]-statistics.mean(benchmarks))/friction))
             if not math.isfinite(score):
                 continue
             for hint in source_hints: used[hint["hint_id"]]=now
@@ -562,6 +583,7 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
                 "spread_pct":spread,"turnover24h_eur":turnover,"returns":returns,"reasons":reasons,
                 "original_price_anchors":anchors,"optional_source_hints":source_hints,"market_priority":{"score":score,
                     "relative_short_pct_points":relative_strength,"breadth_24h_positive_pct":breadth,
+                    **({"own_24h_pct":daily[pair],"benchmark_24h_pct":benchmarks} if reasons==["PERSISTENT_RELATIVE_LEADER_REVIEW"] else {}),
                     "btc_short_returns_pct":btc,"eth_short_returns_pct":eth}}
         return pending
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):

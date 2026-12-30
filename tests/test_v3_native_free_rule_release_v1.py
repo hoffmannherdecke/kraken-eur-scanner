@@ -454,6 +454,32 @@ class FreeRuleNativeTests(unittest.TestCase):
             self.assertEqual(scanner.early_market_events(source=source,clock=lambda:moment[0],
                 read_json=lambda p:json.loads(p.read_text()),cache=cache,universe_size=5),{})
 
+    def test_sustained_relative_leader_reaches_same_bounded_review(self):
+        from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); source=root/"events"; source.mkdir()
+            start=datetime(2026,12,21,12,0,tzinfo=timezone.utc); cache={}
+            now=[start]
+            def snap(sec, price):
+                now[0]=start+timedelta(seconds=sec); stamp=now[0].isoformat()
+                values={"BTC/EUR":(100.,1.,.1),"ETH/EUR":(100.,2.,.1),
+                        "LEADER/EUR":(price,8.,.30),"WIDE/EUR":(price,20.,.4)}
+                (root/"kraken-eur-ticker-latest.json").write_text(json.dumps({
+                    "kind":"MINIPC_KRAKEN_EUR_TICKER_LATEST_V1","public_data_only":True,
+                    "written_at_utc":stamp,"pair_count":len(values),"pairs":{
+                        pair:{"symbol":pair,"last_eur":p,"received_at_utc":stamp,
+                              "change24_pct":daily,"spread_pct":spread,"turnover24_est_eur":100000}
+                        for pair,(p,daily,spread) in values.items()}}))
+                return scanner.early_market_events(source=source,clock=lambda:now[0],
+                    read_json=lambda p:json.loads(p.read_text()),cache=cache,universe_size=len(values))
+            self.assertEqual(snap(0,100.),{})
+            event=snap(60,100.2)["LEADER/EUR"]
+            self.assertEqual(event["reasons"],["PERSISTENT_RELATIVE_LEADER_REVIEW"])
+            self.assertEqual(event["market_priority"]["own_24h_pct"],8.)
+            self.assertFalse(event["real_money_actions_enabled"])
+            self.assertNotIn("WIDE/EUR",cache["early_pending"])
+            self.assertEqual(snap(90,100.3)["LEADER/EUR"],event)
+
     def test_early_market_candidate_uses_existing_free_preflight(self):
         from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
         with tempfile.TemporaryDirectory() as tmp:

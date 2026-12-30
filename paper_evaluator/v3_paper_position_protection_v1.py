@@ -1529,7 +1529,7 @@ def adaptive_stage2_notional(p, quote, moment, stage2_policy, *, spendable, evid
         # updated witnessed resistance can imply remaining room, never a
         # fictitious target from the current quote alone.
         remaining=max(0.,entry_evidence.get("gross_scenario_pct",0)-100*(px/entry-1))
-        if entry_evidence.get("stop_basis")=="ORIGINAL_CLOSED_15M_STRUCTURE" and observed.get("economic_horizons"):
+        if entry_evidence.get("stop_basis") in ("ORIGINAL_CLOSED_15M_STRUCTURE","ORIGINAL_CLOSED_BREAKOUT_STRUCTURE") and observed.get("economic_horizons"):
             # A fresh witnessed opportunity supersedes the stale entry
             # scenario, including when fresh evidence reduces remaining room.
             remaining=max(0.,observed.get("remaining_observed_opportunity_pct",0.))
@@ -1545,7 +1545,7 @@ def adaptive_stage2_notional(p, quote, moment, stage2_policy, *, spendable, evid
         ref=_number(allocation["reference_risk_eur"])
         if unit<=0:
             return 0.
-        if entry_evidence.get("stop_basis")=="ORIGINAL_CLOSED_15M_STRUCTURE":
+        if entry_evidence.get("stop_basis") in ("ORIGINAL_CLOSED_15M_STRUCTURE","ORIGINAL_CLOSED_BREAKOUT_STRUCTURE"):
             # Never add merely because a price trigger crossed. The second
             # tranche must have the same all-in economic edge as the scout.
             # Adverse context/price action can reduce or prevent the addition.
@@ -1877,7 +1877,7 @@ def strategic_protection(p, q, now, policy, assembled, *, economic_context=None,
     # corroborate exit. Never use an ambiguous source as a hard stop.
     remaining=max((100*(v["resistance_eur"]/mid-1) for v in long.values()
                    if v["resistance_eur"]>mid),default=0.)
-    if entry_evidence.get("stop_basis")=="ORIGINAL_CLOSED_15M_STRUCTURE" and components:
+    if entry_evidence.get("stop_basis") in ("ORIGINAL_CLOSED_15M_STRUCTURE","ORIGINAL_CLOSED_BREAKOUT_STRUCTURE") and components:
         initial_atr=_number(entry_evidence["atr15_eur"])
         scenario_ceiling=400*initial_atr/mid
         if remaining:
