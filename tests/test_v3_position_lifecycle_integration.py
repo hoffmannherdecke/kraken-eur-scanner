@@ -67,6 +67,30 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertFalse(inv["conflicts"])
         self.assertFalse(inv["pending_event_ids"])
 
+    def test_due_followup_turn_cannot_starve_scanner_or_mature_research(self):
+        from paper_evaluator.v3_paper_minipc_native_launcher_v1 import (
+            _reserve_followup_turn, _followup_missed_after_scanner)
+        backlog = {"horizons":{"overdue":591}}
+        missed = False
+        turns = []
+        # Continuous scanner demand uses the available fresh window. Only
+        # alternate on real pressure; a failed reserved turn cannot monopolize.
+        for _ in range(8):
+            reserved = _reserve_followup_turn(missed, backlog, set())
+            turns.append("followup" if reserved else "scanner")
+            missed = _followup_missed_after_scanner(reserved, not reserved, True, False)
+        self.assertEqual(turns, ["scanner","followup"] * 4)
+        self.assertFalse(_reserve_followup_turn(True, {"horizons":{"overdue":0}}, set()))
+        self.assertFalse(_reserve_followup_turn(True, {"horizons":None}, set()))
+        self.assertTrue(_reserve_followup_turn(True, {}, {"live-wait"}))
+        self.assertFalse(_reserve_followup_turn(False, backlog, {"live-wait"}))
+        # Under normal load, completion or a still-available window keeps
+        # scanner-first multi-decision scheduling intact.
+        self.assertFalse(_followup_missed_after_scanner(False, True, False, False))
+        self.assertFalse(_followup_missed_after_scanner(False, True, True, True))
+        self.assertFalse(_followup_missed_after_scanner(False, False, True, False))
+        self.assertFalse(_followup_missed_after_scanner(True, True, True, False))
+
     def test_candidate_exception_only_reconciles_pending_originals(self):
         from paper_evaluator.v3_paper_minipc_native_launcher_v1 import _reconcile_candidate_exception_inventory
         from unittest.mock import Mock
