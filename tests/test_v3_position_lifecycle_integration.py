@@ -30,6 +30,66 @@ class LedgerLifecycle(unittest.TestCase):
         self.when = journal.clock("2026-11-29T12:25:54Z")
         self.quotes, self.calls = {}, []
 
+    def test_prospective_replay_receipt_roundtrip_never_books_a_trade(self):
+        from paper_evaluator.v3_paper_missed_opportunity_followup_v1 import research_replay
+        start = journal.clock(A[2])
+        rows = [{"phase":"P4_VALIDATION", "result":"WAIT", "data":{"market_phase_evidence":{
+            "comparison_input":{"status":"CAPTURED","decision_at_utc":start.isoformat(),
+                "entry_evidence":{"status":"COMPLETE","frames":{str(k):{"closed_close_eur":1.0} for k in (1,5,15)}},
+                "fresh_ticker":{"ask":1.0,"spread_pct":.1}},
+            "structural_stop_eur":.95,"gross_scenario_pct":7.0}}}]
+        bars = [{"start_at_utc":start.isoformat(),"open":1.0,"low":.99,"high":1.02,"close":1.01}]
+        replay = research_replay(rows, bars)
+        self.assertIsNotNone(replay)
+        base = dict(followup_source="KRAKEN_CLOSED_1M_PATH_CAPTURE_V1",
+                    path_contiguous_1m_verified=True,
+                    source_status="NO_BUY_OPPORTUNITY_LABEL_NOT_EXECUTABLE_TRADED_PNL",
+                    position_net_pnl_eur=None,position_net_return_pct=None)
+        for hrs in (6,24,72):
+            args = dict(series_id=SERIES,revision=REV,candidate_id=A[0],pair=A[1],
+                        event_time_utc=A[2],known_at_utc=(start+timedelta(hours=hrs)).isoformat(),
+                        phase=f"FOLLOWUP_{hrs}H",result="MATURE_COMPLETE",event_key=f"NOBUY{hrs}H")
+            original = journal.make_receipt(**args,data=base)
+            self.assertNotIn("r7_research_replay",original["data"])
+            row = journal.make_receipt(**args,data={**base,"r7_research_replay":replay})
+            self.assertIsNone(row["data"]["position_net_pnl_eur"])
+            self.assertEqual(journal.store_receipt_explicitly(self.j,row)[0],"IMMUTABLE_NEW_RECEIPT")
+            with self.assertRaisesRegex(ValueError,"non-secret telemetry"):
+                journal.make_receipt(**args,data={**base,"r7_research_replay":replay,"unknown_field":True})
+            with self.assertRaisesRegex(ValueError,"cannot book actual"):
+                journal.make_receipt(**args,data={**base,"r7_research_replay":replay,"position_net_pnl_eur":1.0})
+        envelopes = sync.batch(self.j,SERIES,set(),limit=30,prioritize_trade=True)
+        self.assertEqual(len(envelopes),3)
+        self.assertTrue(all(json.loads(e["canonical_json"])["data"]["r7_research_replay"] == replay for e in envelopes))
+        self.ack_all()
+        inv = pos.position_inventory(self.j,SERIES,self.ack)
+        self.assertFalse(inv["positions"])
+        self.assertFalse(inv["conflicts"])
+        self.assertFalse(inv["pending_event_ids"])
+
+    def test_candidate_exception_only_reconciles_pending_originals(self):
+        from paper_evaluator.v3_paper_minipc_native_launcher_v1 import _reconcile_candidate_exception_inventory
+        from unittest.mock import Mock
+        clean = dict(conflicts={},acked_without_local=set(),pending_event_ids=set(),
+                     pending_trade_event_ids=set(),original_history_available=True)
+        err = ValueError("fixture")
+        read = Mock(return_value=clean); ack = Mock()
+        self.assertIs(_reconcile_candidate_exception_inventory(read,ack,err), clean)
+        read.assert_called_once(); ack.assert_not_called()
+        pending = {**clean,"pending_event_ids":{"receipt"}}
+        read = Mock(side_effect=[pending,clean]); ack = Mock()
+        self.assertIs(_reconcile_candidate_exception_inventory(read,ack,err),clean)
+        self.assertEqual(read.call_count,2); ack.assert_called_once()
+        bad = {**clean,"pending_event_ids":{"trade"},"pending_trade_event_ids":{"trade"}}
+        read = Mock(side_effect=[bad,bad]); ack = Mock()
+        with self.assertRaisesRegex(ValueError,"fixture"):
+            _reconcile_candidate_exception_inventory(read,ack,err)
+        ack.assert_called_once()
+        read = Mock(return_value={**clean,"conflicts":{"candidate":"fixture"}}); ack = Mock()
+        with self.assertRaisesRegex(ValueError,"fixture"):
+            _reconcile_candidate_exception_inventory(read,ack,err)
+        ack.assert_not_called()
+
     def test_archive_ack_basis_keeps_exact_supersets_and_incomparable_originals(self):
         from unittest.mock import patch
         def ack(ids, series=SERIES):
