@@ -91,6 +91,28 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertFalse(_followup_missed_after_scanner(False, False, True, False))
         self.assertFalse(_followup_missed_after_scanner(True, True, True, False))
 
+    def test_mature_economic_research_cannot_be_outsorted_by_new_candidates(self):
+        from paper_evaluator.v3_paper_minipc_native_launcher_v1 import _select_followup_candidate
+        checked = {"z-mature":20, "fill":10}
+        eligible = {"fill", "z-mature", "a-new"}
+        # Three protected purchase/live-WAIT turns, then genuinely due
+        # economic research even if a new unexamined ID would sort first.
+        for streak in range(3):
+            cid, _, _ = _select_followup_candidate(eligible, {"fill"}, checked, None, False, streak,
+                                                    due_research={"z-mature"})
+            self.assertEqual(cid,"fill")
+        cid, _, streak = _select_followup_candidate(eligible, {"fill"}, checked, None, False, 3,
+                                                      due_research={"z-mature"})
+        self.assertEqual((cid,streak),("z-mature",0))
+        cid, turn, _ = _select_followup_candidate(eligible, set(), checked, "a-new", True, 0,
+                                                    due_research={"z-mature"})
+        self.assertEqual((cid,turn),("a-new",False))  # one saved-prefix continuation
+        cid, _, _ = _select_followup_candidate(eligible, set(), checked, "a-new", False, 0,
+                                               due_research={"z-mature"})
+        self.assertEqual(cid,"z-mature")
+        cid, _, _ = _select_followup_candidate(eligible, set(), checked, None, False, 0)
+        self.assertEqual(cid,"a-new")  # unchanged when no relevant mature research is due
+
     def test_candidate_exception_only_reconciles_pending_originals(self):
         from paper_evaluator.v3_paper_minipc_native_launcher_v1 import _reconcile_candidate_exception_inventory
         from unittest.mock import Mock
