@@ -2671,9 +2671,11 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
             candidate = {"candidate_id": "fixture-pending"}
             cycle_rows = []
             phase_calls = []
-            backlog = cycle_case in ("candidate_backlog", "candidate_fault_backlog", "open_position_backlog", "empty_fast_backlog", "slow_core_backlog", "slow_position_ack_backlog")
-            fast_backlog = cycle_case in ("open_position_backlog", "empty_fast_backlog", "slow_core_backlog", "slow_position_ack_backlog")
-            open_position = cycle_case in ("open_position_backlog", "slow_position_ack_backlog")
+            backlog = cycle_case in ("candidate_backlog", "candidate_fault_backlog", "open_position_backlog", "empty_fast_backlog", "slow_core_backlog", "slow_position_ack_backlog", "followup_pressure")
+            fast_backlog = cycle_case in ("open_position_backlog", "empty_fast_backlog", "slow_core_backlog", "slow_position_ack_backlog", "followup_pressure")
+            open_position = cycle_case in ("open_position_backlog", "slow_position_ack_backlog", "followup_pressure")
+            followup_pressure = cycle_case == "followup_pressure"
+            backlog_count = 5 if followup_pressure else 9
             pending_trade = [False]
             faults = cycle_case == "candidate_fault_backlog"
             followup_times = []
@@ -2684,8 +2686,8 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 event_dir.mkdir()
                 # Nine queued originals, initially 120 seconds old at most.
                 # The actual scanner input prioritizes the freshest canonical original.
-                for i in range(9):
-                    stamp = now - timedelta(seconds=120 - i*12)
+                for i in range(backlog_count):
+                    stamp = now - timedelta(seconds=(60 if followup_pressure else 120) - i*12)
                     pair = f"C{i}/EUR"
                     event = dict(kind="V2R4_WS_SHADOW_DISCOVERY", schema_version=1,
                         shadow_only=True, paper_only=True, real_money_actions_enabled=False,
@@ -2710,7 +2712,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                             "selected_candidates": kwargs["scanner_events"]}
                 for name, value in (
                     ("http_json", public_call), ("kraken_ticker", ticker),
-                    ("online_eur_universe", lambda _: [{"symbol":f"C{i}/EUR","altname":f"C{i}EUR"} for i in range(9)]),
+                    ("online_eur_universe", lambda _: [{"symbol":f"C{i}/EUR","altname":f"C{i}EUR"} for i in range(backlog_count)]),
                     ("fetch_public_entry_evidence", lambda *a, **k: (k["loader"]("fixture", 1), k["loader"]("fixture", 5))),
                     ("verified_spot_metadata", lambda *a, **k: {}),
                     ("plan_writer_preflight", plan)):
@@ -2725,9 +2727,14 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 trace.append(("inventory", clock[0]))
                 if recovery_failures and recovery_failures[0][0] == "inventory":
                     raise recovery_failures.pop(0)[1]
-                return dict(seen=set(seen_backlog), research_pending=({candidate["candidate_id"]} | seen_backlog) if backlog else {candidate["candidate_id"]} if cycle_case and (cycle_case != "position_quote_stale_without_candidate" or cycle_rows) else set(), positions=[],
+                result = dict(seen=set(seen_backlog), research_pending=({candidate["candidate_id"]} | seen_backlog) if backlog else {candidate["candidate_id"]} if cycle_case and (cycle_case != "position_quote_stale_without_candidate" or cycle_rows) else set(), positions=[],
                             conflicts=[], pending_trade_event_ids=["fixture-fill"] if pending_trade[0] else [],
                             acked_without_local=[])
+                if followup_pressure:
+                    result["by"] = {candidate["candidate_id"]: [
+                        {"phase":"PAPER_FILL", "result":"PAPER_FILLED",
+                         "known_at_utc":(now-timedelta(hours=7)).isoformat()}]}
+                return result
 
             def scanner_input(**kwargs):
                 if backlog:
@@ -2779,7 +2786,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                             current["checked_at_utc"] = (now+timedelta(seconds=clock[0])).isoformat()
                             scanner_path.write_text(json.dumps(current))
                         elif kwargs["phase"] == "FIRST_SCANNER_MODEL_P4":
-                            clock[0] += 1 if fast_backlog else 10
+                            clock[0] += 54 if followup_pressure else (1 if fast_backlog else 10)
                             original = kwargs["candidate"]
                             cid = original["candidate_id"]
                             self.assertNotIn(cid, seen_backlog)
@@ -2812,7 +2819,11 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                                     **({"strategy_checks_complete":not kwargs.get("protection_recheck_only",False),
                                         "strategy_optional_pending_count":0,
                                         "protection_recheck_only":kwargs.get("protection_recheck_only",False)}
-                                       if cycle_case=="slow_position_ack_backlog" else {}))
+                                       if cycle_case=="slow_position_ack_backlog" else {}),
+                                    **({"research":{"optional_horizons":{"horizons":{"overdue":1}}},
+                                        "position_checks_at_decision_complete":True,
+                                        "strategy_authority_verified":True}
+                                       if followup_pressure else {}))
                     if kwargs["phase"] == "CLOUD_RECEIPT_ACK":
                         if cycle_case in ("position_quote_stale", "position_quote_stale_after_scan", "position_priority_before_prepare", "position_priority_after_prepare", "position_priority_followup", "position_priority_during_prepare", "position_priority_ack_pending", "position_quote_stale_without_candidate"):
                             if cycle_case == "position_quote_stale" and not cycle_rows:
@@ -2865,7 +2876,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                     elif backlog:
                         if "seconds" in payload.get("cycle_timing",{}):
                             cycle_rows.append(payload)
-                            if len(admitted) == 9 and len(followups) >= 3:
+                            if len(admitted) == backlog_count and len(followups) >= 3:
                                 raise StopAfterProof()
                     elif cycle_case and payload.get("cycle_status") in (
                             "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL", "POSITION_QUOTES_STALE_RECHECK_REQUIRED",
@@ -2917,8 +2928,8 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                 if "late" in outcomes:
                     self.assertEqual(error["native"], outcomes[0].native_diagnostics)
             if backlog:
-                self.assertEqual(len(admitted), 9)
-                self.assertEqual(len(seen_backlog), 9)
+                self.assertEqual(len(admitted), backlog_count)
+                self.assertEqual(len(seen_backlog), backlog_count)
                 self.assertGreaterEqual(len(followups), 3, (followups, admitted, statuses[-30:]))
                 if faults:
                     self.assertGreaterEqual(len(cycle_rows), 30)
@@ -2927,15 +2938,24 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                     self.assertNotIn(("DEGRADED_FOLLOWUP_SOURCE", "WAITING_FOR_ORIGINAL_STATE_RECONCILIATION"), statuses)
                     repeated = [t for (cid, _), t in zip(followups, followup_times) if cid == followups[0][0]]
                     self.assertTrue(all(b-a >= 300 for a,b in zip(repeated,repeated[1:])))
+                elif followup_pressure:
+                    reserved = [r for r in cycle_rows if r["cycle_timing"].get("followup_priority_turn")]
+                    self.assertTrue(reserved)
+                    self.assertTrue(all(r["cycle_timing"]["scanner_dispatches"] == 0 for r in reserved))
+                    self.assertTrue(any(r["cycle_timing"]["followup_dispatched"] for r in reserved))
+                    self.assertTrue(any(cid == candidate["candidate_id"] and n < backlog_count for cid,n in followups))
+                    self.assertTrue(any(r["cycle_timing"]["scanner_dispatches"] > 0 for r in cycle_rows))
                 else:
                     self.assertEqual([n for _, n in followups[:3]], [9, 9, 9])
-                self.assertEqual(len({cid for cid, _ in followups[:3]}), 3)
+                    self.assertEqual(len({cid for cid, _ in followups[:3]}), 3)
+                if faults:
+                    self.assertEqual(len({cid for cid, _ in followups[:3]}), 3)
                 self.assertTrue(all("ack_cycle_completed_at_utc" in row["work_progress"] for row in cycle_rows))
                 if fresh_readbacks:
                     self.assertGreater(len(phase_calls), len(calls)*2)
-                    if fast_backlog:
+                    if fast_backlog and not followup_pressure:
                         self.assertTrue(any(row["cycle_timing"]["scanner_dispatches"] > 1 for row in cycle_rows))
-                    else:
+                    elif not followup_pressure:
                         # Slower requests must yield rather than assume the
                         # next full public timeout fits the heartbeat window.
                         self.assertTrue(all(row["cycle_timing"]["seconds"] < 100 for row in cycle_rows))
@@ -2945,7 +2965,7 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
                     scan_indices = [i for i, phase in enumerate(phase_calls) if phase == "FIRST_SCANNER_MODEL_P4"]
                     self.assertTrue(all("CLOUD_RECEIPT_ACK" in phase_calls[a+1:b]
                                         for a,b in zip(scan_indices, scan_indices[1:])))
-                    self.assertLess(admitted[0][1], 100 if cycle_case in ("slow_core_backlog","slow_position_ack_backlog") else 60)  # freshest original
+                    self.assertLess(admitted[0][1], 110 if followup_pressure else 100 if cycle_case in ("slow_core_backlog","slow_position_ack_backlog") else 60)  # freshest original
                     if cycle_case == "slow_position_ack_backlog":
                         self.assertEqual(phase_calls[:4],["FOLLOWUP_6H24H72H","CLOUD_RECEIPT_ACK",
                             "FOLLOWUP_6H24H72H","FIRST_SCANNER_MODEL_P4"])
@@ -3044,6 +3064,9 @@ class R7AftercareRestartRecoveryTests(unittest.TestCase):
 
     def test_open_positions_and_new_fill_allow_serial_acknowledged_scanner_decisions(self):
         self.exercise_loop(["ok"] * 100, expect_effect=True, cycle_case="open_position_backlog", fresh_readbacks=True)
+
+    def test_continuous_scanner_pressure_allows_due_followup_before_backlog_exhaustion(self):
+        self.exercise_loop(["ok"] * 100, expect_effect=True, cycle_case="followup_pressure", fresh_readbacks=True)
 
     def test_slow_ack_with_open_positions_rechecks_protection_before_intake(self):
         self.exercise_loop(["ok"] * 100, expect_effect=True, cycle_case="slow_position_ack_backlog", fresh_readbacks=True)
