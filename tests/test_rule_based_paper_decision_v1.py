@@ -121,6 +121,20 @@ class FreeRuleTests(unittest.TestCase):
         self.assertFalse(preserve_economic_6h_sample([chosen[0],{"phase":"FOLLOWUP_6H","result":"CENSORED"}],NOW))
         self.assertFalse(preserve_economic_6h_sample([chosen[0]],NOW+timedelta(hours=6)))
 
+    def test_qualified_research_changes_allocation_without_weakening_hard_risk(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import adaptive_scout_allocation
+        context={"economic_history":{"pair":"BTC/EUR","trade_ack_complete":True,
+                 "spendable_cash_eur":800.,"budget_eur":800.}}
+        kwargs=dict(context=context,pair="BTC/EUR",ask=100.,stop=97.,net_rr=1.5,
+                    metadata={"ordermin":.001,"costmin":.5})
+        neutral=adaptive_scout_allocation(**kwargs,evidence={})
+        positive=adaptive_scout_allocation(**kwargs,evidence={"research_contributions":{"onchain_h8":.10}})
+        negative=adaptive_scout_allocation(**kwargs,evidence={"research_contributions":{"derivatives_h2":-.15}})
+        self.assertGreater(positive["scout_eur"],neutral["scout_eur"])
+        self.assertLess(negative["scout_eur"],neutral["scout_eur"])
+        for allocation in (positive,negative,neutral):
+            self.assertLessEqual(allocation["stop_risk_eur"],allocation["reference_risk_eur"])
+
     def test_prospective_research_stop_first_and_costs(self):
         from paper_evaluator.v3_paper_missed_opportunity_followup_v1 import research_replay
         rows=[{"phase":"P4_VALIDATION","result":"REJECT","data":{"market_phase_evidence":{

@@ -850,6 +850,7 @@ def controlled_entry_comparison(native,grouped,acked,*,baseline=None,checkpoint=
     import copy
     from paper_evaluator.v3_full_entry_decision_candidate_v1 import validate_free_rule_based_entry
     counts=collections.Counter(); changes=collections.defaultdict(collections.Counter)
+    size_changes=collections.Counter()
     plans={}; cases=[]
     for cid,records in sorted(grouped.items()):
         checkpoint()
@@ -923,6 +924,10 @@ def controlled_entry_comparison(native,grouped,acked,*,baseline=None,checkpoint=
                                             source=hints,use_original_source=False)
                 source_variants[name]=without
                 changes[name][without["decision"]+"->"+current["decision"]]+=1
+                if (without["decision"]==current["decision"]=="BUY_SCOUT"
+                        and without.get("economic_evidence",{}).get("adaptive_allocation",{}).get("scout_eur")
+                        !=current.get("economic_evidence",{}).get("adaptive_allocation",{}).get("scout_eur")):
+                    size_changes[name]+=1
             for key in witness["entry_evidence"]["frames"]["15"].get("economic_horizons",{}):
                 modified=copy.deepcopy(witness)
                 del modified["entry_evidence"]["frames"]["15"]["economic_horizons"][key]
@@ -937,7 +942,7 @@ def controlled_entry_comparison(native,grouped,acked,*,baseline=None,checkpoint=
                     "source_variants":source_variants}
     return {"scope":"IDENTICAL_CAPTURED_P4_INPUTS_NO_PRODUCTION_ACTION","counts":dict(counts),
             "reference_blobs":PR921_ENTRY_BLOBS if baseline else None,
-            "decision_changes":{k:dict(v) for k,v in changes.items()},"cases":cases,
+            "decision_changes":{k:dict(v) for k,v in changes.items()},"scout_size_changes":dict(size_changes),"cases":cases,
             "economic_effect":"NOT_INFERRED_FROM_DECISION_CHANGES","profitability_proven":False},plans
 
 

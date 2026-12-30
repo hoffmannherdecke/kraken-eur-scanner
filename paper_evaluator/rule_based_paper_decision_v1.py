@@ -732,6 +732,13 @@ def adaptive_scout_allocation(*, context, pair, ask, stop, net_rr, evidence, met
         rr=max(0.,_number(net_rr))
         thesis=evidence.get("qualitative_thesis",{})
         impulse=_number(thesis.get("source_impulse",0.))
+        # Qualified derivatives/on-chain/regime observations already have
+        # age- and quality-weighted economic contributions. Apply the same
+        # bounded context to actual allocation, not only the old entry gate.
+        research=evidence.get("research_contributions",{})
+        if isinstance(research,dict):
+            impulse+=max(-.25,min(.25,math.fsum(_number(v) for v in research.values())))
+        impulse=max(-1.,min(1.,impulse))
         conviction=max(0.,min(1.,rr/(rr+1.25)*(1+max(-.5,min(.5,impulse)))))
         conviction*=1-.5*economic_history_penalty(context,pair)*(1-max(0.,min(1.,impulse)))
         # Existing aggregate stop risk and capital concentration can only
@@ -1080,7 +1087,12 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
             if empirical is not None:
                 economic_evidence["research_class_mean_net_pct"]=empirical
             economic_evidence["research_class_episode_count"]=len(learned)
-            flexible_buy=(net_pct>=.25 and net_rr>0 and direction and actual_liquid
+            research_support=max(-.25,min(.25,math.fsum(economic_evidence.get("research_contributions",{}).values())))
+            # Sources can move the exploratory entry margin, never the
+            # positive after-cost requirement or the original hard guards.
+            margin=max(.10,.25-.5*(research_support+thesis.get("source_impulse",0.)))
+            economic_evidence["flexible_net_margin_pct"]=margin
+            flexible_buy=(net_pct>=margin and net_rr>0 and direction and actual_liquid
                 and (volume>=.7 or minute_volume>=1.) and not weak_recovery
                 and ask>=c1*.995 and low<bid and spread<=MAX_SPREAD_PCT
                 and (thesis.get("direct_direction")!="NEGATIVE" or economic_score>0))
