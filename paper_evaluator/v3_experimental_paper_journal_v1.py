@@ -66,7 +66,7 @@ DATA_FIELDS=frozenset({
     "position_net_pnl_eur","position_net_return_pct",
     "mfe_pct","mae_pct","close_return_pct","first_stop_hit_at_utc",
     "stop_before_profit_ordering","path_contiguous_1m_verified",
-    "followup_source","censor_reason","predecessor_series_id",
+    "followup_source","censor_reason","predecessor_series_id","r7_research_replay",
     "economic_estimate_kind","estimate_scout_eur","estimate_stage2_eur",
     "original_strategy_epoch_id","strategy_fingerprint_sha256",
     "market_regime_known_at","pair_six_hour_episode",
@@ -141,6 +141,21 @@ def make_receipt(*,series_id:str,revision:str,candidate_id:str,pair:str,
     if not isinstance(data,dict) or not set(data).issubset(DATA_FIELDS):
         raise ValueError("only canonical non-secret telemetry fields allowed")
     _validate_tree(data)
+    if "r7_research_replay" in data:
+        replay = data["r7_research_replay"]
+        # Research is descriptive, not an actual trade or a cash entry.
+        if (phase not in OUTCOME_PHASES or result != "MATURE_COMPLETE"
+                or not isinstance(replay, dict)
+                or replay.get("kind") != "R7_RESEARCH_REPLAY_V1"
+                or replay.get("simulated_only") is not True
+                or not set(replay).issubset({"kind","simulated_only","opportunity_class",
+                    "stop_first_net_pct","target_or_stop_net_pct","entry_at_utc","entry_ask_eur",
+                    "stop_first","target_or_stop","simple_trend_baseline_eligible","scenario_gross_pct",
+                    "original_stop_eur","all_in_cost_pct","qualified_positive_sources","qualified_negative_sources"})
+                or data.get("source_status") != "NO_BUY_OPPORTUNITY_LABEL_NOT_EXECUTABLE_TRADED_PNL"
+                or data.get("position_net_pnl_eur") is not None
+                or data.get("position_net_return_pct") is not None):
+            raise ValueError("prospective research cannot book actual Paper PnL")
     estimate_fields = {"economic_estimate_kind","estimate_scout_eur","estimate_stage2_eur"}
     if estimate_fields & data.keys():
         if (phase not in OUTCOME_PHASES or result not in {"MATURE_COMPLETE","CENSORED"}
