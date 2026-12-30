@@ -52,11 +52,20 @@ def research_replay(rows, bars):
                     "exit_at_utc":(clock(b["start_at_utc"])+timedelta(minutes=1)).isoformat(),
                     "exit_bid_eur":exit_bid}
         stop_path,target_path=outcome(False),outcome(True)
+        # Prespecified simple trend baseline on the SAME original decision
+        # clock and path. No later bars enter baseline eligibility.
+        frames=w["entry_evidence"].get("frames",{})
+        try:
+            closes=[float(frames[k]["closed_close_eur"]) for k in ("1","5","15")]
+            trend_baseline=closes[0]>=closes[1]>=closes[2] and all(x>0 for x in closes)
+        except (ValueError,TypeError,KeyError):
+            trend_baseline=None
         return {"kind":"R7_RESEARCH_REPLAY_V1","simulated_only":True,
                 "opportunity_class":eco.get("r7_opportunity_class","LEGACY"),
                 "stop_first_net_pct":stop_path["net_pct"],"target_or_stop_net_pct":target_path["net_pct"],
                 "entry_at_utc":eligible[0]["start_at_utc"],"entry_ask_eur":entry,
                 "stop_first":stop_path,"target_or_stop":target_path,
+                "simple_trend_baseline_eligible":trend_baseline,
                 "scenario_gross_pct":gross,"original_stop_eur":stop,
                 "all_in_cost_pct":1.36+float(w["fresh_ticker"].get("spread_pct",0.)),
                 "qualified_positive_sources":eco.get("qualified_positive_sources",[]),

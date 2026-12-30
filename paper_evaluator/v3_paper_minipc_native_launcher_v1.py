@@ -4412,7 +4412,24 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     followup_queue["eligible_candidates"] = len(eligible_pending) if not followup_selection_failed else None
                     followup_now = _originalhost_wall_clock_utc()
                     due_purchases = due_purchase_followups(inventory, eligible_pending, followup_now)
+                    # Reserve eligible mature virtual research in the same
+                    # existing follow-up rotation. A continuous candidate
+                    # queue or live WAIT stream must not censor all learning.
+                    from paper_evaluator.v3_paper_position_protection_v1 import preserve_economic_6h_sample
+                    due_research=set()
+                    for research_id in eligible_pending-due_purchases:
+                        rrows=inventory.get("by",{}).get(research_id,())
+                        if not preserve_economic_6h_sample(rrows,followup_now):
+                            continue
+                        origin=next((r for r in rrows if r["phase"] in ("SCANNER_CAPTURE","P1_CHILD_ENROLLMENT")),None)
+                        if origin is None: continue
+                        base=utc(origin["event_time_utc"])
+                        base=base.replace(second=0,microsecond=0)+(timedelta(minutes=1) if base.second or base.microsecond else timedelta())
+                        finals={r["phase"] for r in rrows if r["result"] in ("MATURE_COMPLETE","CENSORED")}
+                        if any(f"FOLLOWUP_{h}H" not in finals and followup_now>=base+timedelta(hours=h) for h in (6,24,72)):
+                            due_research.add(research_id)
                     live_waits=set()
+                    due_live=set()
                     if unbounded and (scanner_queue_pending or not position_restricted):
                         # One existing in-memory selection pass. Keep live
                         # WAIT/P1 and purchased followups ahead of bulk history.
@@ -4441,22 +4458,22 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                                            <= MAX_ORIGINAL_TO_LATER_REVIEW_SECONDS for r in rows)):
                                 critical.add(pending_id)
                         if scanner_queue_pending:
-                            eligible_pending &= critical
+                            eligible_pending &= critical | due_research
                         if live_waits:
-                            eligible_pending &= live_waits | due_purchases
+                            eligible_pending &= live_waits | due_purchases | due_research
                             due_live = eligible_pending & live_waits & _due_live_rule_waits(
                                 inventory, checked, followup_retry, followup_now, time.monotonic())
                             if due_live:
                                 # Preserve existing fair purchased-followup rotation;
                                 # neither actual purchases nor live WAIT monopolize it.
-                                eligible_pending = due_live | (eligible_pending & due_purchases)
+                                eligible_pending = due_live | (eligible_pending & (due_purchases | due_research))
                     followup_dispatched = bool(eligible_pending and protection_ok and not optional_deferred
                                                and not stop_requested())
                     if followup_dispatched:
                         # Alternate a bounded saved-prefix continuation with normal
                         # rotation. A slow candidate cannot monopolize followup.
                         cid, followup_resume_turn, priority_followup_streak = _select_followup_candidate(
-                            eligible_pending, due_purchases, checked, followup_resume,
+                            eligible_pending, due_purchases | due_live, checked, followup_resume,
                             followup_resume_turn, priority_followup_streak)
                         checked[cid] = time.monotonic()
                         try:

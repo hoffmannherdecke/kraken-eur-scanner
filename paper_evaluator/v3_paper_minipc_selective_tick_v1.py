@@ -256,7 +256,7 @@ def tick_once(*,candidate:dict[str,Any],series_id:str,journal:Path,
         omitted = {}
         sample_6h = preserve_economic_6h_sample(rows,moment)
         for hrs in (() if buys else due_hours):
-            if hrs == 6 and sample_6h and source_time >= catalog.recent_since:
+            if sample_6h and source_time >= catalog.recent_since:
                 continue  # bounded existing historical assembly, not a new lane
             if (moment >= horizon_base + timedelta(hours=hrs, minutes=60)
                     or source_time < catalog.recent_since):

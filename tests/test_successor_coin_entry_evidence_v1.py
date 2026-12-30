@@ -254,8 +254,9 @@ class SuccessorCoinEntryEvidenceTests(unittest.TestCase):
             two = mod.verified_spot_metadata("ETHEUR", "ETH/EUR", {"ask":20}, native_reuse=True)
             self.assertEqual(one, two)
             self.assertEqual(get.call_count, 1)
+            self.assertEqual(mod.verified_spot_metadata("ETHEUR", "ETH/EUR", {"ask":60}, native_reuse=True),two)
             with self.assertRaises(ValueError):
-                mod.verified_spot_metadata("ETHEUR", "ETH/EUR", {"ask":60}, native_reuse=True)
+                mod.verified_spot_metadata("ETHEUR", "ETH/EUR", {"ask":241}, native_reuse=True)
             current[0] = datetime.fromtimestamp(BASE+61, timezone.utc)
             mod.verified_spot_metadata("ETHEUR", "ETH/EUR", {"ask":20}, native_reuse=True)
             self.assertEqual(get.call_count, 2)

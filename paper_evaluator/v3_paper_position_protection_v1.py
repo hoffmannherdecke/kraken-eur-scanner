@@ -139,25 +139,30 @@ def valid_scout_size(fill_data, p4_data=None):
         allocation=fill_data.get("market_phase_evidence",{}).get("adaptive_allocation")
         if allocation is None:
             return _same(qty*ask,SCOUT_EUR) and _same(fee,SCOUT_EUR*FEE)
+        kind=allocation.get("kind")
+        new=kind=="R7_COMPARATIVE_PAPER_ALLOCATION_V2"
         if (not isinstance(p4_data,dict)
                 or p4_data.get("p4_decision")!="BUY_SCOUT"
                 or p4_data.get("p4_status")!="FULL_BUY_SCOUT_CONTRACT_VALIDATED_OFFLINE_NOT_RELEASE_EVIDENCE"
                 or p4_data.get("market_phase_evidence",{}).get("adaptive_allocation")!=allocation
-                or allocation.get("kind")!="R7_ADAPTIVE_SCOUT_ALLOCATION_V1"):
+                or kind not in ("R7_ADAPTIVE_SCOUT_ALLOCATION_V1","R7_COMPARATIVE_PAPER_ALLOCATION_V2")):
             return False
         amount=_number(allocation["scout_eur"])
-        if not 0<amount<=SCOUT_EUR or abs(amount*100-round(amount*100))>1e-6:
+        if not (40<=amount<=240 if new else 0<amount<=SCOUT_EUR) or abs(amount*100-round(amount*100))>1e-6:
             return False
         stop=_number(fill_data["validated_stop_eur"])
         factor=(1-SLIPPAGE)*(1-FEE)
-        ref=SCOUT_EUR*(1+FEE-.98*factor)
+        ref=(min(240.,_number(allocation["budget_eur"])) if new else SCOUT_EUR)*(1+FEE-.98*factor)
+        group=_number(allocation["pair_open_stop_risk_eur"],zero=True) if new else 0.
+        if new and (qty*ask<40-1e-8 or amount+_number(allocation["pair_open_cost_eur"],zero=True)/(1+FEE)>240+1e-8):
+            return False
         actual_risk=amount*(1+FEE-stop/ask*factor)
         return (stop<ask and _same(p4_data["ask_eur"],ask)
             and _same(p4_data["validated_stop_eur"],stop)
             and _same(p4_data["validated_stage2_eur"],fill_data["validated_stage2_eur"])
             and _same(allocation["reference_risk_eur"],ref)
             and _same(allocation["stop_risk_eur"],actual_risk)
-            and 0<actual_risk<=ref+1e-8
+            and 0<actual_risk<=ref-group+1e-8
             and amount*(1+FEE)<=_number(allocation["cash_before_eur"])+1e-8
             and qty>=_number(allocation["ordermin"])
             and qty*ask+1e-8>=_number(allocation["costmin"],zero=True)
@@ -168,7 +173,7 @@ def valid_scout_size(fill_data, p4_data=None):
 
 def adaptive_position(p):
     allocation=p["fill"]["data"].get("market_phase_evidence",{}).get("adaptive_allocation")
-    return allocation if isinstance(allocation,dict) and allocation.get("kind")=="R7_ADAPTIVE_SCOUT_ALLOCATION_V1" else None
+    return allocation if isinstance(allocation,dict) and allocation.get("kind") in ("R7_ADAPTIVE_SCOUT_ALLOCATION_V1","R7_COMPARATIVE_PAPER_ALLOCATION_V2") else None
 
 def _same_position(a: dict, b: dict) -> bool:
     return all(a[k] == b[k] for k in ("series_id", "candidate_id", "revision", "pair")) and clock(a["event_time_utc"]) == clock(b["event_time_utc"])
@@ -520,10 +525,10 @@ def preserve_economic_6h_sample(rows, now):
         p4=next(r for r in rows if r["phase"]=="P4_VALIDATION")
         if (p4["result"] not in ("REJECT","WAIT") or
                 p4["data"].get("rule_based_primary") is not True or
-                any(r["phase"]=="FOLLOWUP_6H" and r["result"] in ("MATURE_COMPLETE","CENSORED") for r in rows)):
+                all(any(r["phase"]==f"FOLLOWUP_{h}H" and r["result"] in ("MATURE_COMPLETE","CENSORED") for r in rows) for h in (6,24,72))):
             return False
         origin=_horizon_base(clock(p4["event_time_utc"]))
-        if not origin<=now<origin+timedelta(hours=7):
+        if not origin<=now<origin+timedelta(hours=73):
             return False
         data=p4["data"]
         eco=data.get("market_phase_evidence",{})
@@ -537,10 +542,10 @@ def preserve_economic_6h_sample(rows, now):
         spread=witness.get("fresh_ticker",{}).get("spread_pct")
         costs=2*(FEE+SLIPPAGE)*100+float(spread) if spread is not None else float(data.get("total_cost_pct") or 0)
         relevant=math.isfinite(score) and math.isfinite(gross) and math.isfinite(costs) and score>0 and gross>costs>0
-        # Sample half the plausible opportunities and an eighth of the
-        # remaining complete controls. Pair-coalesced captures are shared.
+        # Preserve all plausible opportunities and a deterministic quarter of
+        # complete controls for all three horizons; pair captures are shared.
         digest=hashlib.sha256(p4["candidate_id"].encode()).digest()[0]
-        return digest < (128 if relevant else 32)
+        return relevant or digest < 64
     except (StopIteration,ValueError,TypeError,KeyError,AttributeError,OverflowError):
         return False
 
@@ -986,7 +991,7 @@ def position_inventory(journal: Path, series_id: str, ack_file: Path, *, checkpo
                 adaptive=adaptive_position({"fill":fill})
                 stage_notional=sq*sp
                 size_ok=(_same(stage_notional,STAGE2_EUR) and _same(sf,STAGE2_EUR*FEE)) if adaptive is None else (
-                    0<stage_notional<=STAGE2_EUR+1e-8 and sq>=adaptive["ordermin"]
+                    (40-1e-8<=stage_notional<=240-adaptive["scout_eur"]+1e-8 if adaptive["kind"]=="R7_COMPARATIVE_PAPER_ALLOCATION_V2" else 0<stage_notional<=STAGE2_EUR+1e-8) and sq>=adaptive["ordermin"]
                     and stage_notional>=adaptive["costmin"] and _same(sf,stage_notional*FEE)
                     and isinstance(s.get("market_phase_evidence",{}).get("adaptive_stage2"),dict)
                     and _same(s["market_phase_evidence"]["adaptive_stage2"].get("notional_eur",-1),stage_notional)
@@ -1404,7 +1409,7 @@ def scout_budget_status(journal, series_id, ack_file, budget, *, pair=None, now=
             loss_at_stops=math.fsum(max(0.,r["cost"]-r["qty"]*r["stop"]*(1-SLIPPAGE)*(1-FEE))
                                     for r in inv["positions"].values())
             economic_context["economic_history"]["portfolio_stop_risk_pct"]=100*loss_at_stops/budget if budget else 0.
-    return cash is not None and cash>=(.01 if isinstance(economic_context,dict) and "economic_history" in economic_context else SCOUT_EUR)*(1+FEE)
+    return cash is not None and cash>=(40. if isinstance(economic_context,dict) and "economic_history" in economic_context else SCOUT_EUR)*(1+FEE)
 
 
 def execution_policies(inv,contract,now):
@@ -1546,10 +1551,12 @@ def adaptive_stage2_notional(p, quote, moment, stage2_policy, *, spendable, evid
             # Adverse context/price action can reduce or prevent the addition.
             if (remaining-friction)/(max(0.,100*(1-p["stop"]/px))+friction)<1.25:
                 return 0.
-        cap=min(STAGE2_EUR,spendable/(1+FEE),max(0.,limit-current_loss)/unit,ref/unit)
+        new=allocation["kind"]=="R7_COMPARATIVE_PAPER_ALLOCATION_V2"
+        maximum=240-allocation["scout_eur"] if new else STAGE2_EUR
+        cap=min(maximum,spendable/(1+FEE),max(0.,limit-current_loss)/unit, max(0.,ref-current_loss-correlated_risk_eur)/unit if new else ref/unit)
         cap/=1+max(0.,_number(correlated_risk_eur,zero=True))/ref
         amount=math.floor(100*cap)/100
-        return amount if amount>=max(.01,allocation["costmin"],allocation["ordermin"]*px) else 0.
+        return amount if amount>=max(40.,allocation["costmin"],allocation["ordermin"]*px) else 0.
     except (ValueError,KeyError,TypeError,OverflowError,ZeroDivisionError,AttributeError):
         return 0.
 
@@ -1566,8 +1573,10 @@ def stage2_economics(p, quote, moment, stage2_policy, *, notional_eur):
             or stage2_policy.get("candidate_id")!=p["fill"]["candidate_id"]):
         return None
     notional=_number(notional_eur)
-    if notional>STAGE2_EUR:
-        raise ValueError("Stage2 notional above current authorized maximum")
+    allocation=adaptive_position(p)
+    maximum=240-allocation["scout_eur"] if allocation and allocation["kind"]=="R7_COMPARATIVE_PAPER_ALLOCATION_V2" else STAGE2_EUR
+    if not 40<=notional<=maximum:
+        return None
     price=quote["ask"]*(1+SLIPPAGE)
     qty=notional/price
     fee=notional*FEE
@@ -2045,6 +2054,9 @@ def _research_capture(*, inv, series_id, capture_dir, capture, clock_now, budget
     started = monotonic()
     now = clock_now()
     pairs, source_unknown = {}, 0
+    protected_pairs = {p["fill"]["pair"] for p in inv["positions"].values()}
+    traded_pairs = {r["pair"] for cid in inv["research_pending"] for r in inv["by"][cid]
+                    if r["phase"] == "PAPER_FILL" and r["result"] == "PAPER_FILLED"}
     open_ids = set(inv["positions"])
     from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import original_capture_catalog
     catalog = original_capture_catalog(capture_dir)
@@ -2071,13 +2083,15 @@ def _research_capture(*, inv, series_id, capture_dir, capture, clock_now, budget
     index = (_recent_capture_index(capture_dir, now, deadline=started+budget_seconds, monotonic=monotonic)
              if pairs else {})
     at = clock(now)
+    # Full 6/24/72h minute paths are retained with overlapping Kraken
+    # snapshots. Optional research pairs need not repeat the same 720-bar
+    # response every five minutes. Held/traded pairs retain their cadence.
+    def cadence(pair):
+        return CAPTURE_CADENCE_MINUTES * 60 if pair in protected_pairs or pair in traded_pairs else 3600
     due = [(pair, alias) for pair, alias in pairs.items() if pair not in index
            or index[pair]["altname"] != alias
-           or (at - index[pair]["captured"]).total_seconds() >= CAPTURE_CADENCE_MINUTES * 60
-           or (at - index[pair]["last_closed"]).total_seconds() >= CAPTURE_CADENCE_MINUTES * 60]
-    protected_pairs = {p["fill"]["pair"] for p in inv["positions"].values()}
-    traded_pairs = {r["pair"] for cid in inv["research_pending"] for r in inv["by"][cid]
-                    if r["phase"] == "PAPER_FILL" and r["result"] == "PAPER_FILLED"}
+           or (at - index[pair]["captured"]).total_seconds() >= cadence(pair)
+           or (at - index[pair]["last_closed"]).total_seconds() >= cadence(pair)]
     due.sort(key=lambda x: (x[0] not in protected_pairs, x[0] not in traded_pairs,
                            index[x[0]]["captured"].timestamp() if x[0] in index else 0, x[0]))
     captured, failed, attempted = 0, 0, 0

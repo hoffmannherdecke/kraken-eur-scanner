@@ -1059,7 +1059,7 @@ class LedgerLifecycle(unittest.TestCase):
         self.when=journal.clock(rec[3])+timedelta(minutes=1)
         self.quotes["ALGOEUR"]={"bid":100.5,"ask":100.6}
         policy={rec[0]:dict(trigger_basis="FRESH_BID",candidate_id=rec[0],
-                   max_effective_price_eur=101.2,max_position_loss_eur=4.)}
+                   max_effective_price_eur=101.2,max_position_loss_eur=10.)}
         result=self.sweep(exit_policies={rec[0]:self.exit_policy(rec)},stage2_policies=policy,
                           initial_budget_eur=800.)
         self.assertEqual(result["new_receipts"],1)
@@ -1067,7 +1067,9 @@ class LedgerLifecycle(unittest.TestCase):
         self.assertFalse(after["conflicts"])
         add=next(r for r in after["by"][rec[0]] if r["phase"]=="PAPER_STAGE2")
         self.assertGreater(add["data"]["paper_stage2_qty"],0.)
-        self.assertLess(add["data"]["paper_stage2_qty"]*add["data"]["paper_stage2_fill_eur"],50.)
+        notional=add["data"]["paper_stage2_qty"]*add["data"]["paper_stage2_fill_eur"]
+        self.assertGreaterEqual(notional,40.)
+        self.assertLessEqual(notional+allocation["scout_eur"],240.)
         self.assertEqual(after["positions"][rec[0]]["stop"],97.)
         self.assertEqual(self.sweep(stage2_policies=policy,initial_budget_eur=800.)["new_receipts"],0)
         self.ack_all(); self.when+=timedelta(seconds=5)
@@ -1451,7 +1453,9 @@ class LedgerLifecycle(unittest.TestCase):
         learned=copy.deepcopy(args)
         learned[2]["economic_history"]["followup_episode_returns"]={"REJECT":[[8.,-.5]]*12}
         result=decision(learned)
-        self.assertEqual(result["decision"],"BUY_SCOUT")
+        # Historical feedback improves relative rank, not an automatic BUY.
+        self.assertGreater(result["economic_evidence"]["opportunity_quality"]["scenario_rank"],
+                           decision(args)["economic_evidence"]["opportunity_quality"]["scenario_rank"])
         self.assertGreater(result["economic_evidence"]["followup_learning"]["REJECT"]["contribution"],0.)
         limited=copy.deepcopy(learned)
         limited[2]["candidate_entry_evidence"]["frames"]["15"]["economic_horizons"]["60"]["resistance_eur"]=101.

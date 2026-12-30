@@ -457,7 +457,7 @@ def book_sample(m, book, now):
         ask=min(float(x["price"]) for x in book["asks"])
         if not 0 < bid <= ask < 1 or ask-bid > .08:
             return None
-        return {**m,"midpoint":(bid+ask)/2,"known_at_utc":now.isoformat(),
+        return {**m,"midpoint":(bid+ask)/2,"yes_bid":bid,"yes_ask":ask,"known_at_utc":now.isoformat(),
                 "book_at_utc":book_at.isoformat()}
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
         return None
@@ -478,7 +478,20 @@ def probability_hint(old, new, now, *, scope="market", pairs=()):
         v0,v1,liquidity = (old["midpoint"],new["midpoint"],new["market_liquidity_usd"])
         if not all(type(v) in (float,int) and math.isfinite(v) for v in (v0,v1,liquidity)):
             return None
-        if not (0<=v0<=1 and 0<=v1<=1 and abs(v1-v0)>=.10 and liquidity>=10000):
+        if not (0<=v0<=1 and 0<=v1<=1 and liquidity>=10000):
+            return None
+        # The old 10 percentage-point threshold discarded smaller, real
+        # changes. Accept them only when two distinct verified books do not
+        # overlap; an inside-spread midpoint move is not new information.
+        book_fields={}
+        try:
+            ob,oa,nb,na=(float(old["yes_bid"]),float(old["yes_ask"]),float(new["yes_bid"]),float(new["yes_ask"]))
+            if 0<ob<=v0<=oa<1 and 0<nb<=v1<=na<1 and old["book_at_utc"]!=new["book_at_utc"]:
+                if max(nb-oa,ob-na)>=.01:
+                    book_fields={"previous_yes_bid":ob,"previous_yes_ask":oa,"yes_bid":nb,"yes_ask":na}
+        except (KeyError,ValueError,TypeError):
+            pass
+        if abs(v1-v0)<.10 and not book_fields:
             return None
         direction=new.get("yes_economic_direction")
         if (scope=="coin" and direction in ("POSITIVE","NEGATIVE")
@@ -491,7 +504,7 @@ def probability_hint(old, new, now, *, scope="market", pairs=()):
                          "coin_relevance_verified":True,"impact_mechanism":"COIN_ETF_REGULATORY_EVENT_PROBABILITY"}
         else:
             association={}
-        return {**association,"source_verified":True,"source_owner":"EXISTING_H11_POLYMARKET_TARGETED_CAPTURE",
+        return {**association,**book_fields,"source_verified":True,"source_owner":"EXISTING_H11_POLYMARKET_TARGETED_CAPTURE",
                 "source_id":str(new["market_id"]),"market_id":str(new["market_id"]),
                 "event_id":hashlib.sha256(f'{new["market_id"]}|{t1.isoformat()}'.encode()).hexdigest()[:32],
                 "question":new.get("question"),"event_scope":scope,"scope_verified":True,
@@ -553,18 +566,26 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
             news.append(bls_event)
     except Exception as error:
         statuses["BLS_API"]=type(error).__name__
-    for family,url in FEEDS:
+    # Independent free feeds can be slow. Reuse this background worker and
+    # bounded per-request timeouts, parallelize only the independent reads.
+    # Cache and verified-source publication remain serial; no extra polling.
+    from concurrent.futures import ThreadPoolExecutor
+    def read_feed(family,url,headers):
         try:
-            headers=cache.get(url,{})
-            raw, response_headers=fetch(url,headers)
-            if raw is not None:
-                rows=official_event(raw,family,clock(),all_scoped=True)
-                cache[url]={k:v for k,v in (("If-None-Match",response_headers.get("ETag")),
-                                             ("If-Modified-Since",response_headers.get("Last-Modified"))) if v}
-                news.extend(rows)
-            statuses[family]="OK" if raw is not None else "NOT_MODIFIED"
+            raw,response_headers=fetch(url,headers)
+            rows=official_event(raw,family,clock(),all_scoped=True) if raw is not None else []
+            return rows,response_headers,"OK" if raw is not None else "NOT_MODIFIED"
         except Exception as error:
-            statuses[family]=type(error).__name__
+            return [],{},type(error).__name__
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures=[(family,url,pool.submit(read_feed,family,url,cache.get(url,{}))) for family,url in FEEDS]
+        for family,url,future in futures:
+            rows,headers,status=future.result()
+            if status=="OK":
+                cache[url]={k:v for k,v in (("If-None-Match",headers.get("ETag")),
+                                             ("If-Modified-Since",headers.get("Last-Modified"))) if v}
+                news.extend(rows)
+            statuses[family]=status
     old=previous.get("news_sentiment",{})
     macro_families={"FED","BEA","ECB","ECB_STATS","BLS_CPI","BLS_JOBS"}
     newest_macro=max((r for r in news if r.get("news_category") in macro_families),key=lambda row:row["observed_at_utc"],default=None)

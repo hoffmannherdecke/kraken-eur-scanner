@@ -147,13 +147,9 @@ class WaitNativeFreshRuleTests(unittest.TestCase):
                 out,fills,_=self.exercise(**opts)
                 self.assertFalse(fills,out)
 
-    def test_verified_small_cash_funds_only_risk_sized_paper_scout(self):
+    def test_verified_small_cash_does_not_fund_subminimum_paper_scout(self):
         out,fills,data=self.exercise(cash=10)
-        self.assertEqual(len(fills),1,out)
-        d=fills[0]["data"]
-        self.assertLess(d["paper_entry_qty"]*d["paper_entry_ask_eur"]+d["paper_entry_fee_eur"],10)
-        self.assertGreater(d["paper_entry_qty"],0)
-        self.assertEqual(d["market_phase_evidence"]["adaptive_allocation"]["kind"],"R7_ADAPTIVE_SCOUT_ALLOCATION_V1")
+        self.assertFalse(fills,out)
 
     def test_spread_improves_on_same_closed_bar_without_duplicate_fill(self):
         out,fills,_=self.exercise(matched_spread=0.25)

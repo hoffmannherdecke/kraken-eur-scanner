@@ -110,6 +110,13 @@ class FreeRuleNativeTests(unittest.TestCase):
                  "yes_economic_direction":direction,"question":question}
             old={**new,"known_at_utc":(NOW-timedelta(minutes=3)).isoformat(),"midpoint":.4}
             poly=probability_hint(old,new,NOW,scope="coin",pairs=["BTC/EUR"])
+            # Smaller moves count only with independently witnessed
+            # non-overlapping order-book intervals, not midpoint noise.
+            small_old={**old,"midpoint":.45,"yes_bid":.44,"yes_ask":.46,"book_at_utc":old["known_at_utc"]}
+            small_new={**new,"midpoint":.50,"yes_bid":.49,"yes_ask":.51,"book_at_utc":new["known_at_utc"]}
+            self.assertIsNotNone(probability_hint(small_old,small_new,NOW,scope="coin",pairs=["BTC/EUR"]))
+            noisy={**small_new,"midpoint":.46,"yes_bid":.45,"yes_ask":.47}
+            self.assertIsNone(probability_hint(small_old,noisy,NOW,scope="coin",pairs=["BTC/EUR"]))
             with tempfile.TemporaryDirectory() as tmp:
                 source=Path(tmp)/"State"/"events"
                 path=Path(tmp)/"Research"/"V3Paper"/"context"/"latest-verified-sources.json"

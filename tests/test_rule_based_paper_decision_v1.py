@@ -30,7 +30,7 @@ def fixture(*,volume=1.5,c1=100.0,c5=99.9,c15=99.4,atr=2.0):
         "pair": "BTC/EUR", "status": "COMPLETE",
         "observed_at_utc": iso(-12), "known_at_utc": iso(-5),
         "frames": {
-            "1": frame(1,c1,60),
+            "1": frame(1,c1,60,volume_ratio_status="VALID",closed_volume_base=10.),
             "5": frame(5,c5,300,closed_high_eur=100.0),
             "15": frame(15,c15,900,atr14_eur=atr,recent_8bar_low_eur=97.0)
         }
@@ -116,10 +116,11 @@ class FreeRuleTests(unittest.TestCase):
             return {"phase":"P4_VALIDATION","result":"REJECT","candidate_id":"case-"+str(i),
                     "event_time_utc":iso(-6*3600-1800),"data":data}
         chosen=[row(i) for i in range(400) if preserve_economic_6h_sample([row(i)],NOW)]
-        self.assertTrue(160<len(chosen)<240)
+        self.assertEqual(len(chosen),400)
         self.assertTrue(preserve_economic_6h_sample([chosen[0]],NOW-timedelta(hours=4)))
-        self.assertFalse(preserve_economic_6h_sample([chosen[0],{"phase":"FOLLOWUP_6H","result":"CENSORED"}],NOW))
-        self.assertFalse(preserve_economic_6h_sample([chosen[0]],NOW+timedelta(hours=6)))
+        self.assertTrue(preserve_economic_6h_sample([chosen[0],{"phase":"FOLLOWUP_6H","result":"CENSORED"}],NOW))
+        self.assertFalse(preserve_economic_6h_sample([chosen[0]]+[{"phase":f"FOLLOWUP_{h}H","result":"CENSORED"} for h in (6,24,72)],NOW))
+        self.assertFalse(preserve_economic_6h_sample([chosen[0]],NOW+timedelta(hours=73)))
 
     def test_qualified_research_changes_allocation_without_weakening_hard_risk(self):
         from paper_evaluator.rule_based_paper_decision_v1 import adaptive_scout_allocation
@@ -256,12 +257,13 @@ class FreeRuleTests(unittest.TestCase):
                  metadata={"ordermin":minimum,"costmin":1.})
         weak,strong=size(-.3),size(.5)
         self.assertGreater(strong["scout_eur"],weak["scout_eur"])
-        self.assertLessEqual(strong["scout_eur"],50.)
+        self.assertLessEqual(strong["scout_eur"],240.)
+        self.assertGreaterEqual(strong["scout_eur"],40.)
         self.assertLessEqual(strong["stop_risk_eur"],strong["reference_risk_eur"])
-        self.assertEqual(size(.5,minimum=.6)["scout_eur"],0.)
+        self.assertEqual(size(.5,minimum=1.1)["scout_eur"],0.)
         context["economic_history"]["pair_open_stop_risk_eur"]=5.
         correlated=size(.5)
-        self.assertGreater(correlated["scout_eur"],0.)
+        self.assertTrue(correlated["scout_eur"]==0 or correlated["scout_eur"]>=40.)
         self.assertLess(correlated["scout_eur"],strong["scout_eur"])
         context["economic_history"]["trade_ack_complete"]=False
         self.assertEqual(size(.5)["scout_eur"],0.)
@@ -274,7 +276,7 @@ class FreeRuleTests(unittest.TestCase):
             return adaptive_scout_allocation(context=context,pair="BTC/EUR",ask=100.,stop=97.,
                 net_rr=1.5,evidence={},metadata={"ordermin":minimum,"costmin":1.})
         result=size(.08)
-        self.assertEqual(result["scout_eur"],8.)
+        self.assertEqual(result["scout_eur"],0.)
         self.assertLessEqual(result["stop_risk_eur"],result["reference_risk_eur"])
         self.assertLessEqual(1.006*result["scout_eur"],10.)
         self.assertEqual(size(.10)["scout_eur"],0.)
@@ -340,9 +342,9 @@ class FreeRuleTests(unittest.TestCase):
                            closed_volume_base=10.0)
         frames["5"]["closed_low_eur"]=98.7
         d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
-        self.assertEqual(d["decision"],"BUY_SCOUT")
-        self.assertIn("RULE_V3_FLEXIBLE_PAPER_SCOUT",d["reason_codes"])
-        self.assertEqual(d["stop_eur"],97.0)
+        self.assertNotEqual(d["decision"],"BUY_SCOUT")
+        self.assertFalse(d["economic_evidence"]["opportunity_quality"]["qualified"])
+        self.assertEqual(d["economic_evidence"]["structural_stop_eur"],97.0)
         frames["15"]["atr14_eur"]=2.0
         d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
         self.assertEqual(d["decision"],"BUY_SCOUT")
