@@ -100,17 +100,49 @@ class FreeRuleTests(unittest.TestCase):
         self.assertEqual(result["decision"],"BUY_SCOUT")
         self.assertEqual(result["stop_eur"],97.)
         self.assertEqual(result["economic_evidence"]["stop_basis"],"ORIGINAL_CLOSED_BREAKOUT_STRUCTURE")
-        self.assertEqual(result["expected_remaining_move_pct"],6.)
+        self.assertEqual(result["expected_remaining_move_pct"],8.)
         self.assertTrue(result["economic_evidence"]["witnessed_continuation"]["not_a_forecast"])
         for variant in ("unbroken_resistance","weak_trend","expensive_quote","negative_short_response"):
             with self.subTest(variant=variant):
                 changed=copy.deepcopy(args)
                 frame=changed[2]["candidate_entry_evidence"]["frames"]
                 if variant=="unbroken_resistance": frame["5"]["prior_5_closed_high_eur"]=101.
-                if variant=="weak_trend": frame["15"]["economic_horizons"]["60"]["return_pct"]=1.
+                if variant=="weak_trend": frame["15"]["economic_horizons"]["60"]["return_pct"]=-1.
                 if variant=="expensive_quote": changed[1]["spread_pct"]=.4
                 if variant=="negative_short_response": frame["1"]["closed_short_returns_pct"]["5"]=-1.
                 self.assertNotEqual(decide(changed)["decision"],"BUY_SCOUT")
+
+    def test_sustained_trend_does_not_need_a_fresh_breakout(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import witnessed_continuation
+        args=fixture(volume=2.,atr=1.)
+        evidence=args[2]["candidate_entry_evidence"]
+        frames=evidence["frames"]
+        frames["1"]["closed_short_returns_pct"]={"1":.1,"2":.4,"5":1.2}
+        frames["5"].update(closed_low_eur=97.,prior_5_closed_high_eur=101.)
+        frames["15"].update(closed_low_eur=97.,recent_8bar_low_eur=97.,economic_horizons={
+            "60":{"return_pct":1.,"efficiency":.3,"resistance_eur":98.},
+            "240":{"return_pct":8.,"efficiency":.8,"resistance_eur":99.}})
+        observed=witnessed_continuation(evidence,ask=100.,bid=99.9,costs=1.5)
+        self.assertEqual(observed["mode"],"SUSTAINED_ORIGINAL_STRUCTURE")
+        self.assertEqual(observed["invalidation_eur"],97.)
+        self.assertEqual(observed["scenario_pct"],8.)
+        frames["15"]["recent_8bar_low_eur"]=94.
+        self.assertIsNone(witnessed_continuation(evidence,ask=100.,bid=99.9,costs=1.5))
+
+    def test_admitted_size_uses_owner_range_only_with_verified_capacity(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import adaptive_scout_allocation
+        context={"economic_history":{"pair":"BTC/EUR","trade_ack_complete":True,
+                 "spendable_cash_eur":60.,"budget_eur":800.}}
+        def size(cap):
+            return adaptive_scout_allocation(context=context,pair="BTC/EUR",ask=100.,stop=97.,
+                 net_rr=1.,evidence={"opportunity_quality":{"qualified":True,"scenario_rank":1.},
+                 "entry_liquidity_capacity_eur":cap},metadata={"ordermin":.01,"costmin":1.})
+        result=size(50.)
+        self.assertEqual(result["scout_eur"],45.)
+        self.assertLessEqual(result["stop_risk_eur"],result["reference_risk_eur"])
+        self.assertEqual(size(39.)["scout_eur"],0.)
+        context["economic_history"]["spendable_cash_eur"]=39.
+        self.assertEqual(size(50.)["scout_eur"],0.)
 
     def test_intermediate_barriers_need_observed_continuation(self):
         from paper_evaluator.rule_based_paper_decision_v1 import _entry_economics

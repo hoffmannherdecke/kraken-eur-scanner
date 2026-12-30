@@ -410,19 +410,20 @@ def economic_research_context(context,now,trend,friction):
 
 
 def witnessed_continuation(evidence, *, ask, bid, costs):
-    """Independent closed breakout and sustained trend, not future high.
+    """Independent closed breakout or sustained trend, not future high.
 
     A repeated impulse is only a cost-adjusted research scenario. Its
-    magnitude is bounded by the weaker observed 1h/4h move; an unresolved
+    magnitude is bounded by the observed 4h move; an unresolved
     overhead level still bounds that scenario. The breakout low defines
-    a separate short-horizon invalidation, never a stop for an open trade.
+    a separate short-horizon invalidation; otherwise use original structure.
+    Neither changes a stop for an open trade.
     """
     try:
         f=evidence["frames"]
         horizons=f["15"]["economic_horizons"]
         returns=[_number(horizons[k]["return_pct"]) for k in ("60","240")]
         efficiencies=[_number(horizons[k]["efficiency"]) for k in ("60","240")]
-        if min(returns)<=costs or efficiencies[0]<.5 or efficiencies[1]<=0:
+        if min(returns)<=0 or returns[1]<=costs or efficiencies[0]<=0 or efficiencies[1]<=0:
             return None
         c1=_number(f["1"]["closed_close_eur"])
         short=f["1"]["closed_short_returns_pct"]
@@ -446,17 +447,31 @@ def witnessed_continuation(evidence, *, ask, bid, costs):
             if prior is not None and 0< _number(prior)<close and c1>=_number(prior) and bid>=_number(prior) and low<bid and _number(frame["volume_ratio_prior_5"])>1:
                 candidates.append((k,low,_number(prior),close))
                 break
+        # A sustained trend need not repeatedly break a fresh high to
+        # stay executable. For a held higher structure after a pullback use
+        # the original invalidation, not an invented nearby low.
+        old_low=_number(f["15"]["recent_8bar_low_eur"])
+        if candidates:
+            interval,low,prior,close=candidates[0]
+            if not 0.5<=(ask-low)/ask*100<=5.0:
+                candidates=[]
         if not candidates:
+            if not (efficiencies[0]>=.5 or efficiencies[1]>=.5) or c1<_number(f["5"]["closed_close_eur"])*.995 or bid<=old_low:
+                return None
+            interval,low,prior,close="15",old_low,None,_number(f["15"]["closed_close_eur"])
+        if low<=0 or low>=bid or not .5<=(ask-low)/ask*100<=5.:
             return None
-        interval,low,prior,close=candidates[0]
-        if low<=0 or not 0.5<=(ask-low)/ask*100<=5.0:
-            return None
-        impulse=min(returns)
+        # The 4h observation is the reference for a 4h thesis. A short
+        # 1h move is not a ceiling on a longer holding opportunity.
+        # Distinct unbroken barriers remain limiting, and both horizons
+        # must independently confirm direction.
+        impulse=returns[1]
         barriers=[100*(_number(v["resistance_eur"])/ask-1) for v in horizons.values()
                   if _number(v["resistance_eur"])>ask]
         return {"interval_min":int(interval),"invalidation_eur":low,"broken_high_eur":prior,
-                "breakout_close_eur":close,"observed_impulse_pct":impulse,
-                "scenario_pct":min([impulse]+barriers),"not_a_forecast":True}
+                "breakout_close_eur":close if candidates else None,"observed_impulse_pct":impulse,
+                "scenario_pct":min([impulse]+barriers),"not_a_forecast":True,
+                "mode":"CLOSED_BREAKOUT" if candidates else "SUSTAINED_ORIGINAL_STRUCTURE"}
     except (KeyError,ValueError,TypeError,OverflowError,ZeroDivisionError):
         return None
 
@@ -827,8 +842,13 @@ def adaptive_scout_allocation(*, context, pair, ask, stop, net_rr, evidence, met
         # Aggregate same-coin exposure: no repeated independent risk allowance.
         cap=min(PAPER_MAX_NOTIONAL_EUR,cash/(1+fee),max(0.,reference-group_risk)/risk,
                 max(0.,PAPER_MAX_NOTIONAL_EUR-open_cost/(1+fee)))
-        capacity=min(cap,max(0.,_number(evidence.get("closed_minute_turnover_eur",cap))))/(1+risk_load)
-        amount=math.floor(100*capacity*conviction)/100
+        capacity=min(cap,max(0.,_number(evidence.get("entry_liquidity_capacity_eur",evidence.get("closed_minute_turnover_eur",cap)))))/(1+risk_load)
+        # Admission already established the comparative economic quality.
+        # Size admitted positions *within* the owner's 40–240 range;
+        # never manufacture capacity for an inadmissible or cash-limited case.
+        amount=math.floor(100*(PAPER_MIN_NOTIONAL_EUR+(capacity-PAPER_MIN_NOTIONAL_EUR)*conviction
+                   if quality.get("qualified") is True and capacity>=PAPER_MIN_NOTIONAL_EUR
+                   else capacity*conviction))/100
         min_qty=float(metadata["ordermin"]); costmin=float(metadata["costmin"])
         min_cost=max(costmin,min_qty*ask)
         if not math.isfinite(min_cost) or min_qty<=0 or costmin<0:
@@ -937,7 +957,7 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
         structural_basis="ORIGINAL_CLOSED_15M_STRUCTURE"
         costs_pct = 2*FEE_PCT_PER_SIDE + spread + 2*SLIPPAGE_PCT_PER_SIDE
         continuation=witnessed_continuation(evidence,ask=ask,bid=bid,costs=costs_pct) if v3_paper_entry_profile else None
-        if risk_pct>5 and continuation:
+        if risk_pct>5 and continuation and continuation["mode"]=="CLOSED_BREAKOUT":
             low=continuation["invalidation_eur"]
             risk_pct=(ask-low)/ask*100
             structural_basis="ORIGINAL_CLOSED_BREAKOUT_STRUCTURE"
@@ -1139,6 +1159,22 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
             actual_liquid=(f1.get("volume_ratio_status")=="VALID" and
                 type(f1.get("closed_volume_base")) in (int,float) and
                 _number(f1["closed_volume_base"])*c1>=PAPER_MIN_NOTIONAL_EUR)
+            minute_turnover=max(0.,_number(f1.get("closed_volume_base",0.))*c1) if f1.get("volume_ratio_status")=="VALID" and type(f1.get("closed_volume_base")) in (float,int) else 0.
+            liquidity_capacity=minute_turnover
+            if continuation:
+                try:
+                    # An isolated quiet minute is not the full liquidity
+                    # window of a multi-hour trade. Conservative per-minute
+                    # averages from both already verified 5m and 15m candles,
+                    # not a sum of overlapping volumes or order-book depth.
+                    averages=[_number(frames[k]["closed_volume_base"])*_number(frames[k]["closed_low_eur"])/int(k)
+                              for k in ("5","15")]
+                    if all(frames[k].get("status")=="VALID" and _number(frames[k]["closed_low_eur"])>0 and _number(frames[k]["closed_volume_base"])>=0 for k in ("5","15")):
+                        liquidity_capacity=max(minute_turnover,min(averages))
+                except (KeyError,ValueError,TypeError,OverflowError):
+                    pass
+            if actual_liquid or (continuation and liquidity_capacity>=PAPER_MIN_NOTIONAL_EUR):
+                actual_liquid=True
             positive_minutes=sum(type(v) in (float,int) and v>0 for v in short.values())
             independent_source=bool(direct or hints)
             if "economic_history" not in context and "closed_volume_base" not in f1:
@@ -1150,8 +1186,9 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
             quality=opportunity_quality(context,economic_evidence,net_pct=net_pct,
                 downside_pct=economic_risk_pct+costs_pct,direction=direction)
             economic_evidence["opportunity_quality"]=quality
-            if actual_liquid and type(f1.get("closed_volume_base")) in (float,int):
-                economic_evidence["closed_minute_turnover_eur"]=_number(f1["closed_volume_base"])*c1
+            if actual_liquid and (type(f1.get("closed_volume_base")) in (float,int) or continuation):
+                economic_evidence["closed_minute_turnover_eur"]=minute_turnover
+                economic_evidence["entry_liquidity_capacity_eur"]=liquidity_capacity
             executable=(actual_liquid and (volume>=.7 or minute_volume>=1. or standard or early or bool(continuation))
                 and not weak_recovery and (ask>=c1*.995 or bool(continuation)) and low<bid and spread<=(MAX_SPREAD_PCT if early_momentum or direct or continuation else buy_spread_ceiling)
                 and (thesis.get("direct_direction")!="NEGATIVE" or economic_score>0))
