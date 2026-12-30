@@ -528,15 +528,19 @@ def dispatch_one_owned_paper_phase(*, phase: str,
 
 
 
-def _select_followup_candidate(eligible, due_purchases, checked, resume, resume_turn, streak):
-    """Bound priority to three purchased turns before another eligible case."""
+def _select_followup_candidate(eligible, due_purchases, checked, resume, resume_turn, streak, *, due_research=()):
+    """Bound trade/WAIT priority; prefer mature economic evidence on the other turn."""
     others = eligible - due_purchases
     selection = (due_purchases if due_purchases and (streak < 3 or not others)
                  else others or eligible)
     if resume_turn and resume in selection:
         cid, resume_turn = resume, False
     else:
-        cid, resume_turn = min(selection, key=lambda item: (checked.get(item, 0), item)), True
+        # Without this preference a stream of never-checked new candidates
+        # can win by ID forever, even on the intended economic research turn.
+        # Keep the existing saved-prefix continuation and checked-time rotation.
+        preferred = selection & others & set(due_research)
+        cid, resume_turn = min(preferred or selection, key=lambda item: (checked.get(item, 0), item)), True
     return cid, resume_turn, streak + 1 if cid in due_purchases else 0
 
 
@@ -4538,7 +4542,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         # rotation. A slow candidate cannot monopolize followup.
                         cid, followup_resume_turn, priority_followup_streak = _select_followup_candidate(
                             eligible_pending, due_purchases | due_live, checked, followup_resume,
-                            followup_resume_turn, priority_followup_streak)
+                            followup_resume_turn, priority_followup_streak, due_research=due_research)
                         try:
                             path = _scanner_candidate_capture(capture_dir, series_id, cid)
                             candidate = _bounded_release_json(path)
