@@ -540,6 +540,19 @@ def _select_followup_candidate(eligible, due_purchases, checked, resume, resume_
     return cid, resume_turn, streak + 1 if cid in due_purchases else 0
 
 
+def _reserve_followup_turn(missed_after_scanner, horizon_backlog, due_live_waits):
+    """Scheduling hint only: never an authorization or a candidate validity proof."""
+    horizons = horizon_backlog.get("horizons", {}) if isinstance(horizon_backlog, dict) else {}
+    overdue = horizons.get("overdue", 0) if isinstance(horizons, dict) else 0
+    return bool(missed_after_scanner and
+                (due_live_waits or (type(overdue) is int and overdue > 0)))
+
+
+def _followup_missed_after_scanner(reserved_turn, scanner_activity, window_blocked, dispatched):
+    """A reserved turn is followed by a normal scanner turn even if it failed."""
+    return bool(not reserved_turn and scanner_activity and window_blocked and not dispatched)
+
+
 def _reconcile_candidate_exception_inventory(read_inventory, acknowledge, exc):
     """Reuse an exact post-failure fold only if all originals are already ACKed."""
     original = read_inventory()
@@ -3319,6 +3332,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
     followup_retry = {}
     followup_resume = None
     followup_resume_turn = False
+    followup_missed_after_scanner = False
     priority_followup_streak = 0
     followup_queue = {}
     intake_retry = {}
@@ -4179,13 +4193,23 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         _originalhost_wall_clock_utc(), time.monotonic()) if unbounded and intake_ok else set())
                     # One serial writer. Each next candidate requires the same
                     # fresh protection, exact ACK and original locked capital check.
-                    while True:
+                    # If the scanner repeatedly consumes the protection window,
+                    # give a genuinely due followup the next fresh window. The
+                    # subsequent cycle returns to scanner-first even on failure.
+                    # No extra sweep, timer, source read or new writer is needed.
+                    optional_reserve = PUBLIC_READ_RESERVE_SECONDS
+                    followup_priority_turn = (unbounded and intake_ok and scanner_ready
+                        and not stop_requested() and sweep_quotes_fresh(sweep, optional_reserve)
+                        and _reserve_followup_turn(followup_missed_after_scanner,
+                            followup_queue.get("horizon_backlog"), due_live_waits))
+                    if followup_priority_turn:
+                        cycle_status = "DUE_FOLLOWUP_PRIORITY_TURN"
+                    while not followup_priority_turn:
                         prepared = None
                         scan = None
                         intake_started = time.monotonic()
                         # Admission reserve for a single public read, not a phase deadline.
                         # Preparation also checks each actual request (including the longer ticker).
-                        optional_reserve = PUBLIC_READ_RESERVE_SECONDS
                         def before_preparation_work(reserve=0):
                             nonlocal next_preparation_state_check
                             moment = time.monotonic()
@@ -4279,7 +4303,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             except Exception as exc:
                                 prepared = None
                                 if unbounded:
-                                    note_maintenance("SCANNER_CANDIDATE_DEFERRED", _writer_exception_identity(exc)[0])
+                                    note_candidate_failure("SCANNER_CANDIDATE_DEFERRED", exc)
                                     cycle_status = "SCANNER_CANDIDATE_DEFERRED"
                                     continue
                                 else:
@@ -4461,7 +4485,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             due_research.add(research_id)
                     live_waits=set()
                     due_live=set()
-                    if followup_admitted and unbounded and (scanner_queue_pending or not position_restricted):
+                    scanner_contended = scanner_queue_pending or followup_priority_turn
+                    if followup_admitted and unbounded and (scanner_contended or not position_restricted):
                         # One existing in-memory selection pass. Keep live
                         # WAIT/P1 and purchased followups ahead of bulk history.
                         from paper_evaluator.v3_extended_reentry_review_v1 import MAX_ORIGINAL_TO_LATER_REVIEW_SECONDS
@@ -4481,14 +4506,14 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                                         live_waits.add(pending_id)
                                 except (ValueError,TypeError,KeyError):
                                     pass  # Existing followup handles malformed originals.
-                            if scanner_queue_pending and (
+                            if scanner_contended and (
                                     any(r["phase"]=="PAPER_FILL" for r in rows) or watch_pending
                                     or any(r["phase"]=="MODEL_RESPONSE" and r["result"]=="PASS"
                                            and r["data"].get("raw_setup_lane")=="EXTENDED"
                                            and 0 <= (followup_now-utc(r["event_time_utc"])).total_seconds()
                                            <= MAX_ORIGINAL_TO_LATER_REVIEW_SECONDS for r in rows)):
                                 critical.add(pending_id)
-                        if scanner_queue_pending:
+                        if scanner_contended:
                             eligible_pending &= critical | due_research
                         if live_waits:
                             eligible_pending &= live_waits | due_purchases | due_research
@@ -4584,6 +4609,12 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             cycle_status = "FOLLOWUP_DEFERRED_MODEL_NOT_FINAL"
                         elif followup is not None and prepared is None and scanner_ready and not position_restricted:
                             cycle_status = "FOLLOWUP_CYCLE_COMPLETE"
+                    # Remember only actual contention, before a final hard
+                    # recheck can make an already missed window look fresh.
+                    followup_missed_after_scanner = _followup_missed_after_scanner(
+                        followup_priority_turn, scanner_demand or scanner_queue_pending or scanner_dispatches,
+                        optional_deferred or not sweep_quotes_fresh(sweep, optional_reserve),
+                        followup_dispatched)
                     # Only a phase that could have written after the last
                     # ACK warrants a second authorization/ACK round.
                     if ack_required_after_phase:
@@ -4625,7 +4656,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                     # Existing background checkpoints already yield on core
                     # demand. A continuously nonempty scanner queue must not
                     # prevent the existing low-priority worker from starting.
-                    bulk_allowed = core_safe and (not scanner_queue_pending or urgent_retention)
+                    bulk_allowed = core_safe and (not scanner_contended or urgent_retention)
                     # The verified historical inventory is operationally needed,
                     # unlike optional replay. Its existing warmup may unblock core
                     # accounting even when optional bulk work has to wait.
@@ -4660,6 +4691,8 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                             seconds=round(time.monotonic() - cycle_started, 3),
                             scanner_dispatches=scanner_dispatches, scanner_demand=scanner_demand,
                             scanner_queue_pending=scanner_queue_pending,
+                            followup_priority_turn=followup_priority_turn,
+                            followup_dispatched=followup_dispatched,
                             phase_seconds=dict(phase_seconds),
                             native_host_reads=cycle_originalhost.native_reads,
                             authenticated_host_reads=cycle_originalhost.authority_reads)
