@@ -15,6 +15,56 @@ from paper_evaluator.v3_experimental_paper_journal_v1 import (
 from paper_evaluator.v3_paper_minipc_one_candidate_v1 import REVISION
 from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import require_prospective_assembled_path, conflicts_in_horizon
 
+def research_replay(rows, bars):
+    """Conservative prospective research only; same-bar stop precedes target."""
+    try:
+        p4=next(r for r in rows if r["phase"]=="P4_VALIDATION" and r["result"] in ("WAIT","REJECT"))
+        eco=p4["data"]["market_phase_evidence"]
+        w=eco["comparison_input"]
+        if w["status"]!="CAPTURED" or w["entry_evidence"]["status"]!="COMPLETE":
+            return None
+        decision=clock(w["decision_at_utc"])
+        ask=float(w["fresh_ticker"]["ask"])
+        stop=float(eco["structural_stop_eur"])
+        gross=float(eco["gross_scenario_pct"])
+        if not (0<stop<ask and gross>0):
+            return None
+        eligible=[b for b in bars if clock(b["start_at_utc"])>=decision]
+        if not eligible:
+            return None
+        entry=max(ask,float(eligible[0]["open"]))*(1+.0008)
+        if entry<=stop or entry/ask>1.03:
+            return None
+        target=ask*(1+gross/100)
+        def outcome(use_target):
+            for b in eligible:
+                if float(b["low"])<=stop:
+                    exit_price=min(stop,float(b["open"]))
+                    break
+                if use_target and float(b["high"])>=target and target>entry:
+                    exit_price=target
+                    break
+            else:
+                b=eligible[-1]
+                exit_price=float(b["close"])
+            exit_bid=exit_price*(1-.0008)
+            return {"net_pct":round(100*(exit_bid*(1-.006)/(entry*(1+.006))-1),6),
+                    "exit_at_utc":(clock(b["start_at_utc"])+timedelta(minutes=1)).isoformat(),
+                    "exit_bid_eur":exit_bid}
+        stop_path,target_path=outcome(False),outcome(True)
+        return {"kind":"R7_RESEARCH_REPLAY_V1","simulated_only":True,
+                "opportunity_class":eco.get("r7_opportunity_class","LEGACY"),
+                "stop_first_net_pct":stop_path["net_pct"],"target_or_stop_net_pct":target_path["net_pct"],
+                "entry_at_utc":eligible[0]["start_at_utc"],"entry_ask_eur":entry,
+                "stop_first":stop_path,"target_or_stop":target_path,
+                "scenario_gross_pct":gross,"original_stop_eur":stop,
+                "all_in_cost_pct":1.36+float(w["fresh_ticker"].get("spread_pct",0.)),
+                "qualified_positive_sources":eco.get("qualified_positive_sources",[]),
+                "qualified_negative_sources":eco.get("qualified_negative_sources",[])}
+    except (StopIteration,KeyError,ValueError,TypeError,OverflowError,ZeroDivisionError):
+        return None
+
+
 def followup_no_buy(*,journal:Path,series_id:str,candidate_id:str,
                     captured_1m:dict[str,Any],hours:int)->dict:
     if hours not in (6,24,72):raise ValueError("unsupported horizon")
@@ -79,6 +129,9 @@ def _followup_no_buy_from_rows(*,journal:Path,series_id:str,candidate_id:str,
     if contiguous:
         # Only descriptive after-event behavior from first complete post-scan
         # close, not real entry Ask and not realized P&L or an alpha claim.
+        replay=research_replay(rows,bars[:hours*60])
+        if replay is not None:
+            data["r7_research_replay"]=replay
         reference=prices[0][2]
         data.update({
             "mfe_pct":round(100*(max(x[0] for x in prices)/reference-1),6),

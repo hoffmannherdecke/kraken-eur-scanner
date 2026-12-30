@@ -491,19 +491,37 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
         by_pair={}
         for _,pair,hint in eligible_hints.values():
             by_pair.setdefault(pair,[]).append(hint)
+        # Relative leaders can reach the same P4 without meeting the old
+        # absolute momentum threshold. Rank the market snapshot, not each
+        # pair in isolation, and preserve the original episode dedup.
+        relative_active=cache.setdefault("relative_leader_active",set())
+        leaders=[]
+        for pair,(returns,anchors,received,price,spread,turnover) in moves.items():
+            relative=[value-benchmark[k] for k,value in returns.items() for benchmark in (btc,eth) if k in benchmark]
+            if (len(returns)>=2 and sum(v>0 for v in returns.values())>=2 and relative
+                    and statistics.mean(relative)>0 and spread is not None and turnover is not None
+                    and spread<=.3 and turnover>0 and pair not in active):
+                leaders.append((statistics.mean(relative)+statistics.mean(returns.values()),pair))
+        relative_leaders={pair for _,pair in sorted(leaders,reverse=True)[:3]}
+        relative_active.intersection_update(relative_leaders)
         for pair, (returns, anchors, received, price, spread, turnover) in moves.items():
             reasons = [f"EARLY_{seconds//60}M" for seconds, threshold in EARLY_WINDOWS
                        if returns.get(f"ret{seconds//60}m", -math.inf) >= threshold]
             source_hints=by_pair.get(pair,[])
             if not reasons and source_hints:
                 reasons=["SOURCE_ASSISTED_EARLY_REVIEW"]
+            if not reasons and pair in relative_leaders and pair not in relative_active:
+                reasons=["RELATIVE_LEADER_EARLY_REVIEW"]
             if not reasons:
                 if returns:
                     active.discard(pair)
                 continue
             if pair in active and not any(h.get("economic_direction")=="POSITIVE" for h in source_hints):
                 continue
-            active.add(pair)
+            if reasons==["RELATIVE_LEADER_EARLY_REVIEW"]:
+                relative_active.add(pair)
+            else:
+                active.add(pair)
             strength = max((returns[k] / threshold for seconds, threshold in EARLY_WINDOWS
                            for k in [f"ret{seconds//60}m"] if k in returns), default=0.)
             relative = [value-benchmark[k] for k, value in returns.items()

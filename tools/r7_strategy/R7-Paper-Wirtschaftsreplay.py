@@ -850,6 +850,7 @@ def controlled_entry_comparison(native,grouped,acked,*,baseline=None,checkpoint=
     import copy
     from paper_evaluator.v3_full_entry_decision_candidate_v1 import validate_free_rule_based_entry
     counts=collections.Counter(); changes=collections.defaultdict(collections.Counter)
+    size_changes=collections.Counter()
     plans={}; cases=[]
     for cid,records in sorted(grouped.items()):
         checkpoint()
@@ -904,7 +905,10 @@ def controlled_entry_comparison(native,grouped,acked,*,baseline=None,checkpoint=
                 if name=="economic_history":
                     # Ablate learned/cohort outcomes, not spendable cash,
                     # total exposure or ACK authority required for execution.
-                    if name in modified: modified[name].pop("day_returns_pct",None)
+                    if name in modified:
+                        for field in ("day_returns_pct","recent_episode_returns_pct","recent_episode_ages_hours",
+                                      "followup_episode_returns","research_class_returns"):
+                            modified[name].pop(field,None)
                 else:
                     modified.pop(name,None)
                 modified.get("research_context",{}).get("sources",{}).pop(name,None)
@@ -920,6 +924,10 @@ def controlled_entry_comparison(native,grouped,acked,*,baseline=None,checkpoint=
                                             source=hints,use_original_source=False)
                 source_variants[name]=without
                 changes[name][without["decision"]+"->"+current["decision"]]+=1
+                if (without["decision"]==current["decision"]=="BUY_SCOUT"
+                        and without.get("economic_evidence",{}).get("adaptive_allocation",{}).get("scout_eur")
+                        !=current.get("economic_evidence",{}).get("adaptive_allocation",{}).get("scout_eur")):
+                    size_changes[name]+=1
             for key in witness["entry_evidence"]["frames"]["15"].get("economic_horizons",{}):
                 modified=copy.deepcopy(witness)
                 del modified["entry_evidence"]["frames"]["15"]["economic_horizons"][key]
@@ -934,7 +942,7 @@ def controlled_entry_comparison(native,grouped,acked,*,baseline=None,checkpoint=
                     "source_variants":source_variants}
     return {"scope":"IDENTICAL_CAPTURED_P4_INPUTS_NO_PRODUCTION_ACTION","counts":dict(counts),
             "reference_blobs":PR921_ENTRY_BLOBS if baseline else None,
-            "decision_changes":{k:dict(v) for k,v in changes.items()},"cases":cases,
+            "decision_changes":{k:dict(v) for k,v in changes.items()},"scout_size_changes":dict(size_changes),"cases":cases,
             "economic_effect":"NOT_INFERRED_FROM_DECISION_CHANGES","profitability_proven":False},plans
 
 
@@ -1235,6 +1243,70 @@ def controlled_portfolio_schedule(paths,budget,*,no_stage2_paths=None):
             "realized_only_drawdown_eur":drawdown if not issues else None,"realized_net_eur":realized if not issues else None,
             "net_including_horizon_marks_eur":math.fsum(p["net_eur"] for p in selected.values()) if not issues else None,
             "fees_eur":fees if not issues else None,"remaining_cost_eur":cost if not issues else None}
+
+
+def prospective_research_portfolios(grouped,acked,*,checkpoint=lambda:None):
+    """Fixed small research scouts on the same mature no-buy cohort.
+
+    Original quote/decision plus subsequent verified candles only; no fake
+    journal fills, no capital credit before the shared scheduler permits it.
+    Compare exit scenarios using identical cases and entry assumptions.
+    Coverage and selection bias are explicit; results are not strategy P&L.
+    """
+    horizons={}
+    for cid,records in grouped.items():
+        checkpoint()
+        p4=next((r for eid,r in records if eid in acked and r["phase"]=="P4_VALIDATION"),None)
+        if p4 is None or p4["result"] not in ("REJECT","WAIT"):
+            continue
+        witness=p4["data"].get("market_phase_evidence",{}).get("comparison_input",{})
+        try:
+            budget=float(witness["economic_context"]["economic_history"]["budget_eur"])
+            min_qty=float(witness["pair_metadata"]["ordermin"])
+            min_cost=float(witness["pair_metadata"]["costmin"])
+            if not all(math.isfinite(x) for x in (budget,min_qty,min_cost)) or budget<=0 or min_qty<=0 or min_cost<0:
+                continue
+        except (KeyError,ValueError,TypeError,OverflowError):
+            continue
+        for eid,row in records:
+            if eid not in acked or row["phase"] not in ("FOLLOWUP_6H","FOLLOWUP_24H","FOLLOWUP_72H"):
+                continue
+            h=horizons.setdefault(row["phase"],{"eligible":0,"missing":0,"groups":{}})
+            data=row.get("data",{});r=data.get("r7_research_replay",{})
+            if (row["result"]!="MATURE_COMPLETE" or data.get("path_contiguous_1m_verified") is not True
+                    or r.get("kind")!="R7_RESEARCH_REPLAY_V1" or r.get("simulated_only") is not True):
+                h["missing"]+=1;continue
+            try:
+                entry=float(r["entry_ask_eur"]);stop=float(r["original_stop_eur"])
+                scenario=float(r["scenario_gross_pct"])-float(r["all_in_cost_pct"])
+                qty=math.floor(10./entry*1e10)/1e10
+                if not 0<stop<entry or qty<min_qty or qty*entry<min_cost or scenario<=0:
+                    h["missing"]+=1;continue
+                group=h["groups"].setdefault(budget,{"STOP_FIRST":{},"TARGET_OR_STOP":{},"HIGHER_EDGE_TARGET_OR_STOP":{}})
+                results={}
+                for arm,name in (("STOP_FIRST","stop_first"),("TARGET_OR_STOP","target_or_stop")):
+                    path=r[name]
+                    exit_bid=float(path["exit_bid_eur"])
+                    if not math.isfinite(exit_bid) or exit_bid<=0 or path["exit_at_utc"]<=r["entry_at_utc"]:
+                        raise ValueError("invalid research path")
+                    actual_cost=qty*entry*1.006
+                    net=qty*exit_bid*.994-actual_cost
+                    results[arm]={"status":"COMPLETE_TERMINAL","net_eur":net,"events":[
+                        {"type":"SCOUT","at":r["entry_at_utc"],"cost_delta":actual_cost,"net":0.,"fee":qty*entry*.006},
+                        {"type":"PAPER_EXIT","at":path["exit_at_utc"],"cost_delta":-actual_cost,"net":net,"fee":qty*exit_bid*.006}]}
+                for arm,value in results.items():group[arm][cid]=value
+                downside=100*(1-stop/entry)+float(r["all_in_cost_pct"])
+                if scenario>=1.5 and downside>0 and scenario/downside>=1.25:
+                    group["HIGHER_EDGE_TARGET_OR_STOP"][cid]=results["TARGET_OR_STOP"]
+                h["eligible"]+=1
+            except (KeyError,ValueError,TypeError,OverflowError,ZeroDivisionError):
+                h["missing"]+=1
+    return {"scope":"SAMPLED_ACKED_NO_BUY_RESEARCH_ONLY_NOT_LIVE_PORTFOLIO",
+            "scout_notional_eur":10.,"profitability_proven":False,
+            "horizons":{name:{"eligible_matched_cases":h["eligible"],"incomplete_or_unusable":h["missing"],
+                "budgets":[{"budget_eur":budget,"arms":{arm:{"candidate_count":len(paths),
+                    **controlled_portfolio_schedule(paths,budget)} for arm,paths in group.items()}}
+                    for budget,group in sorted(h["groups"].items())]} for name,h in horizons.items()}}
 
 
 def controlled_lifecycle_comparison(native,baseline,api,plans,grouped,bars,tapes,conflicts,horizon,*,checkpoint=lambda:None):
