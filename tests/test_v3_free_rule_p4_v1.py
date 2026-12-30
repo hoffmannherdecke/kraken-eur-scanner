@@ -43,13 +43,16 @@ class V3FreeRuleP4Tests(unittest.TestCase):
                          "FULL_BUY_SCOUT_CONTRACT_VALIDATED_OFFLINE_NOT_RELEASE_EVIDENCE")
         # The same continuation with less gross potential must still respect
         # the all-in economics; the zero-cost assessor is not a cost-free trade.
-        weaker, _, weaker_context, _, _ = fixture(volume=2.0, atr=2.0)
+        weaker, _, weaker_context, _, _ = fixture(volume=2.0, atr=1.2)
         with patch("paper_evaluator.evaluate.http_json",
                    side_effect=AssertionError("model transport must remain unused")):
             weaker_result = validate_free_rule_based_entry(
                 eligibility, weaker, weaker_context["candidate_entry_evidence"],
                 ticker, metadata, decision_at_utc=iso(0))
-        self.assertEqual(weaker_result["decision"], "WAIT")
+        self.assertEqual(weaker_result["decision"], "REJECT")
+        quality = weaker_result["economic_evidence"]["opportunity_quality"]
+        self.assertLess(quality["scenario_reward_risk"], quality["required_scenario_ratio"])
+        self.assertFalse(quality["qualified"])
         self.assertEqual(weaker_result["model_http_requests"], 0)
 
 
