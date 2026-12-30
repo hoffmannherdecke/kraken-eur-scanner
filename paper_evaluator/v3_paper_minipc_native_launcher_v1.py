@@ -4428,6 +4428,13 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         and not stop_requested() and sweep_quotes_fresh(sweep, optional_reserve))
                     pending = set()
                     if not followup_admitted:
+                        # Keep a visible deferral when the scanner found no
+                        # candidate but used the remaining quote reserve.
+                        # Do not overwrite an earlier scanner or protection hold.
+                        if (protection_ok and scanner_ready and not position_restricted
+                                and not optional_deferred and not stop_requested()
+                                and inventory.get("research_pending")):
+                            cycle_status = "POSITION_PRIORITY_FOLLOWUP_DEFERRED"
                         followup_queue.update(status="PROTECTION_PRIORITY_DEFERRED",
                                               sampled_at_utc=_originalhost_wall_clock_utc().isoformat(),
                                               active_candidates=None, eligible_candidates=None)
