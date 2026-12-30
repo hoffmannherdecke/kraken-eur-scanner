@@ -532,14 +532,15 @@ def preserve_economic_6h_sample(rows, now):
             return False
         score=float(eco.get("combined_score",0) or 0)
         gross=float(eco.get("gross_scenario_pct",0) or 0)
-        costs=float(data.get("total_cost_pct",0) or 0)
+        # REJECT/WAIT have no execution cost field. Reconstruct the
+        # original all-in scenario from the witnessed quote, not zero.
+        spread=witness.get("fresh_ticker",{}).get("spread_pct")
+        costs=2*(FEE+SLIPPAGE)*100+float(spread) if spread is not None else float(data.get("total_cost_pct") or 0)
         relevant=math.isfinite(score) and math.isfinite(gross) and math.isfinite(costs) and score>0 and gross>costs>0
-        # Keep a sparse prospective sample throughout the six-hour window
-        # so the existing capture can witness minutes contemporaneously.
-        # At ordinary candidate rates this preserves the existing optional
-        # one-followup cycle budget; no quota may displace trading work.
+        # Sample half the plausible opportunities and an eighth of the
+        # remaining complete controls. Pair-coalesced captures are shared.
         digest=hashlib.sha256(p4["candidate_id"].encode()).digest()[0]
-        return digest < (16 if relevant else 4)
+        return digest < (128 if relevant else 32)
     except (StopIteration,ValueError,TypeError,KeyError,AttributeError,OverflowError):
         return False
 
@@ -1314,6 +1315,29 @@ def economic_followup_history(inv, pair, now):
             for name in ("REJECT","WAIT","BUY_SCOUT","POST_EXIT")}
 
 
+def research_class_returns(inv, now):
+    """ACKed simulated, never booked, six-hour returns by market episode."""
+    as_of=clock(now)
+    cohorts=defaultdict(list)
+    for cid,rows in inv.get("by",{}).items():
+        if cid in inv.get("conflicts",{}):
+            continue
+        for row in rows:
+            if row["phase"]!="FOLLOWUP_6H" or row["result"]!="MATURE_COMPLETE" or event_id(row) not in inv.get("acked",set()):
+                continue
+            replay=row["data"].get("r7_research_replay",{})
+            try:
+                known=clock(row["known_at_utc"])
+                value=float(replay["stop_first_net_pct"])
+                if (replay["kind"]=="R7_RESEARCH_REPLAY_V1" and math.isfinite(value)
+                    and 0<=(as_of-known).total_seconds()<=30*86400):
+                    cohorts[(replay["opportunity_class"],int(clock(row["event_time_utc"]).timestamp())//21600)].append(value)
+            except (KeyError,ValueError,TypeError,OverflowError):
+                continue
+    return {name:[math.fsum(cohorts[key])/len(cohorts[key]) for key in sorted(cohorts) if key[0]==name][-30:]
+            for name in sorted({key[0] for key in cohorts})}
+
+
 def economic_inventory_context(inv, pair, now):
     """Reuse the already authenticated journal fold; no second disk scan.
 
@@ -1355,6 +1379,7 @@ def economic_inventory_context(inv, pair, now):
         "recent_episode_returns_pct":[math.fsum(episodes[k])/len(episodes[k]) for k in sorted(episodes)[-4:]],
         "recent_episode_ages_hours":[(as_of-episode_latest[k]).total_seconds()/3600 for k in sorted(episodes)[-4:]],
         "followup_episode_returns":economic_followup_history(inv,pair,now),
+        "research_class_returns":research_class_returns(inv,now),
         "open_cost_eur":exposure,"pair_open_stop_risk_eur":group_risk,
         "pair_open_positions":len(group)}}
 
@@ -1939,7 +1964,7 @@ def _recent_capture_files(capture_dir: Path, since, *, until=None, pair=None, de
     catalog = original_capture_catalog(capture_dir)
     if catalog is not None:
         try:
-            yield from catalog.paths(since, until or clock("9999-12-31T00:00:00Z"), pair, maximum=MAX_CAPTURE_FILES)
+            yield from catalog.paths(since, until or clock("9999-12-31T00:00:00Z"), pair, maximum=MAX_CAPTURE_FILES, latest_only=True)
         except CaptureReadBudgetExceeded as exc:
             raise RecentCaptureCapacityExceeded(str(exc)) from exc
         return
@@ -2021,7 +2046,7 @@ def _research_capture(*, inv, series_id, capture_dir, capture, clock_now, budget
     limited = catalog is not None and catalog.recent_since is not None
     for cid in inv["research_pending"] | open_ids:
         rows = inv["by"][cid]
-        if limited and cid != comparison_candidate and cid not in open_ids and not any(r["phase"] == "PAPER_FILL" for r in rows):
+        if limited and cid != comparison_candidate and cid not in open_ids and not any(r["phase"] == "PAPER_FILL" for r in rows) and not preserve_economic_6h_sample(rows,clock(now)):
             continue  # optional no-buy observations do not compete for public reads
         origin = next((r for r in rows if r["phase"] in ORIGINS), None)
         if origin is None:

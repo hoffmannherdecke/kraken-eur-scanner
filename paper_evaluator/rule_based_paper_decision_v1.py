@@ -193,7 +193,7 @@ def economic_context_witness(context, pair):
             "market_breadth":fields(row.get("market_breadth"),"positive_pct fresh_pairs universe_pairs")}
     if "economic_history" in context:
         output["economic_history"]=fields(context["economic_history"],
-            "pair day_returns_pct recent_episode_returns_pct recent_episode_ages_hours followup_episode_returns open_cost_eur pair_open_stop_risk_eur pair_open_positions budget_eur portfolio_stop_risk_pct spendable_cash_eur portfolio_open_cost_eur trade_ack_complete")
+            "pair day_returns_pct recent_episode_returns_pct recent_episode_ages_hours followup_episode_returns research_class_returns open_cost_eur pair_open_stop_risk_eur pair_open_positions budget_eur portfolio_stop_risk_pct spendable_cash_eur portfolio_open_cost_eur trade_ack_complete")
     if "research_context" in context:
         sources=context["research_context"].get("sources",{})
         output["research_context"]={"sources":{name:{
@@ -744,6 +744,8 @@ def adaptive_scout_allocation(*, context, pair, ask, stop, net_rr, evidence, met
         # one. Scale marginal risk smoothly, never impose a duplicate ban.
         group_risk=max(0.,_number(row.get("pair_open_stop_risk_eur",0.)))
         capacity=cap*(1-concentration)/(1+risk_load+group_risk/reference)
+        if evidence.get("flexible_paper_scout") is True:
+            capacity=min(capacity,15.)
         amount=math.floor(100*capacity*conviction)/100
         # A market minimum can be executable within the independently
         # bounded capacity even if the conviction-scaled amount is smaller.
@@ -902,6 +904,33 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
             economic_evidence.update(structural_stop_eur=low,structural_risk_pct=risk_pct,atr15_eur=atr,
                                      stop_basis="ORIGINAL_CLOSED_15M_STRUCTURE",
                                      structural_stop_atr=(bid-low)/atr)
+        if v3_paper_entry_profile:
+            # Distinct witnessed setups, not a universal four-ATR forecast.
+            horizons = economic_evidence.get("horizons", {})
+            longer = max((v for k,v in horizons.items() if int(k)>=60), default=0.)
+            recent = max((horizons.get(k,0.) for k in ("15","30","60")), default=0.)
+            market = economic_evidence.get("market",0.)
+            direct = thesis.get("direct_direction")=="POSITIVE"
+            opportunity = ("CATALYST" if direct else "MOMENTUM" if early_momentum else
+                           "TREND" if longer>0 and recent>0 else
+                           "ROTATION" if market>0 and c1>=c15 else "RECOVERY")
+            reference = hypothetical_gross_pct
+            ceiling=economic_evidence.get("remaining_resistance_ceiling_pct")
+            nearest=economic_evidence.get("nearest_observed_resistance_pct")
+            # Multi-hour scenarios use witnessed structure, not the 15m
+            # volatility ceiling. Continuation credit scales with independent
+            # observed direction; never extrapolate beyond known resistance.
+            if (ceiling is not None and nearest is not None and longer>0
+                    and (recent>0 or direct or early_momentum)
+                    and f1.get("volume_ratio_status")=="VALID"
+                    and type(f1.get("closed_volume_base")) in (int,float)
+                    and _number(f1["closed_volume_base"])*c1>=_number(spec["entry"]["scout_notional_eur"])):
+                support=max(0.,min(1.,.5*longer+.25*max(0.,recent)+.25*max(0.,market)))
+                hypothetical_gross_pct=max(reference,min(ceiling,nearest+(ceiling-nearest)*support))
+            economic_evidence.update(r7_opportunity_class=opportunity,
+                reference_gross_scenario_pct=reference,
+                gross_scenario_pct=hypothetical_gross_pct,
+                all_in_cost_pct=costs_pct, research_experiment=True)
         net_pct = hypothetical_gross_pct-costs_pct
         # Price noise is part of economic downside even when a valid local
         # structure makes the actual executable stop unusually close.
@@ -1027,9 +1056,36 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
                         context_buy=True
                 if base_buy or experimental_buy or context_buy:
                     net_rr=net_pct/downside
-        if base_buy or experimental_buy or context_buy:
+        flexible_buy=False
+        if v3_paper_entry_profile and not (base_buy or experimental_buy or context_buy):
+            # Paper exploration is intentionally not subject to the old
+            # universal 1.5% / 1.25R profit gate. Positive net scenario,
+            # verified liquidity, genuine direction and the original stop
+            # remain mandatory. Sizing absorbs uncertainty rather than
+            # insisting every opportunity look like a high-momentum trade.
+            actual_liquid=(f1.get("volume_ratio_status")=="VALID" and
+                type(f1.get("closed_volume_base")) in (int,float) and
+                _number(f1["closed_volume_base"])*c1>=_number(spec["entry"]["scout_notional_eur"]))
+            positive_minutes=sum(type(v) in (float,int) and v>0 for v in short.values())
+            direction=(strong_price or early_momentum or
+                (longer>0 and recent>0 and c1>=c15) or
+                (market>0 and positive_minutes>=2) or
+                (direct and c1>=c15 and positive_minutes>=1))
+            learned=context.get("economic_history",{}).get("research_class_returns",{}).get(opportunity,[])
+            learned=[v for v in learned if type(v) in (float,int) and math.isfinite(v)]
+            empirical=(sum(learned)/len(learned)) if len(learned)>=12 else None
+            if empirical is not None:
+                economic_evidence["research_class_mean_net_pct"]=empirical
+            economic_evidence["research_class_episode_count"]=len(learned)
+            flexible_buy=(net_pct>=.25 and net_rr>0 and direction and actual_liquid
+                and (volume>=.7 or minute_volume>=1.) and not weak_recovery
+                and ask>=c1*.995 and low<bid and spread<=MAX_SPREAD_PCT
+                and (thesis.get("direct_direction")!="NEGATIVE" or economic_score>0)
+                and (empirical is None or empirical>0))
+            economic_evidence["flexible_paper_scout"]=flexible_buy
+        if base_buy or experimental_buy or context_buy or flexible_buy:
             trigger = max(ask*1.003, high5*1.001)
-            if v3_paper_entry_profile and trigger>ask*1.02 and economic_score>0:
+            if v3_paper_entry_profile and trigger>ask*1.02 and (economic_score>0 or flexible_buy):
                 # The distant previous high is not a reason to block a valid
                 # scout; Stage2 must still clear its actual current price,
                 # economic, signed risk and fresh-bid gates later.
@@ -1039,7 +1095,8 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
             return {
                 "decision": "BUY_SCOUT", "setup_lane": "CONTINUITY",
                 "summary": "Paper-only economic thesis supported by executable price, structural risk and cost coverage; opportunity is a scenario, not a forecast.",
-                "reason_codes": ["RULE_V3_SOURCE_CONTEXT_RESEARCH_PASS" if context_buy
+                "reason_codes": ["RULE_V3_FLEXIBLE_PAPER_SCOUT" if flexible_buy
+                                 else "RULE_V3_SOURCE_CONTEXT_RESEARCH_PASS" if context_buy
                                  else "RULE_V3_SHORT_MOMENTUM_RESEARCH_PASS" if experimental_buy
                                  else "RULE_EARLY_MOMENTUM_COST_AND_RISK_PASS" if early and not standard
                                  else "RULE_CLOSED_PRICE_VOLUME_AND_RISK_PASS"],

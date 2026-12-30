@@ -4557,7 +4557,7 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
                         inventory.get("original_history_available", True) is False)
                     closed_cases = frozenset(inventory.get("closed", ()))
                     run_economics = (unbounded and bool(sources) and not journal_pressure and bulk_allowed and not scanner_queue_pending
-                        and now_monotonic >= economics_due and (closed_cases != economics_last_closed or economics_status["status"] != "COMPLETE"))
+                        and now_monotonic >= economics_due)
                     dispatch_background(run_retention, run_economics, False,
                                         closed_cases=closed_cases if run_economics else None,
                                         retention_priority=journal_pressure)

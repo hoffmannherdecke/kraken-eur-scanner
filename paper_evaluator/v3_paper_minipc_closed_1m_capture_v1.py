@@ -187,7 +187,7 @@ class OriginalCaptureCatalog:
             with self.lock:
                 self.building = False
 
-    def paths(self, since, until, pair=None, *, maximum=None):
+    def paths(self, since, until, pair=None, *, maximum=None, latest_only=False):
         with self.lock:
             if self.failure is not None:
                 if not isinstance(self.failure, ValueError):
@@ -202,6 +202,8 @@ class OriginalCaptureCatalog:
             for entries in groups:
                 lo = bisect_left(entries, (since, ""))
                 hi = bisect_right(entries, (until, "z"))
+                if latest_only:
+                    lo=max(lo,hi-1)
                 if maximum is not None and len(selected)+hi-lo > maximum:
                     raise CaptureReadBudgetExceeded("recent capture index capacity exceeded")
                 selected.extend(entries[lo:hi])

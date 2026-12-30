@@ -111,15 +111,40 @@ class FreeRuleTests(unittest.TestCase):
         from paper_evaluator.v3_paper_position_protection_v1 import preserve_economic_6h_sample
         data={"rule_based_primary":True,"total_cost_pct":1.56,"market_phase_evidence":{
             "combined_score":.5,"gross_scenario_pct":6.,
-            "comparison_input":{"status":"CAPTURED","entry_evidence":{"status":"COMPLETE"}}}}
+            "comparison_input":{"status":"CAPTURED","fresh_ticker":{"spread_pct":.2},"entry_evidence":{"status":"COMPLETE"}}}}
         def row(i):
             return {"phase":"P4_VALIDATION","result":"REJECT","candidate_id":"case-"+str(i),
                     "event_time_utc":iso(-6*3600-1800),"data":data}
         chosen=[row(i) for i in range(400) if preserve_economic_6h_sample([row(i)],NOW)]
-        self.assertTrue(10<len(chosen)<40)
+        self.assertTrue(160<len(chosen)<240)
         self.assertTrue(preserve_economic_6h_sample([chosen[0]],NOW-timedelta(hours=4)))
         self.assertFalse(preserve_economic_6h_sample([chosen[0],{"phase":"FOLLOWUP_6H","result":"CENSORED"}],NOW))
         self.assertFalse(preserve_economic_6h_sample([chosen[0]],NOW+timedelta(hours=6)))
+
+    def test_prospective_research_stop_first_and_costs(self):
+        from paper_evaluator.v3_paper_missed_opportunity_followup_v1 import research_replay
+        rows=[{"phase":"P4_VALIDATION","result":"REJECT","data":{"market_phase_evidence":{
+            "r7_opportunity_class":"TREND","structural_stop_eur":97.,
+            "gross_scenario_pct":6.,"comparison_input":{"status":"CAPTURED",
+                "entry_evidence":{"status":"COMPLETE"},"decision_at_utc":iso(0),
+                "fresh_ticker":{"ask":100.}}}}}]
+        bars=[{"start_at_utc":iso(-60),"open":50.,"high":110.,"low":49.,"close":100.},
+              {"start_at_utc":iso(60),"open":100.,"high":110.,"low":96.,"close":109.}]
+        replay=research_replay(rows,bars)
+        self.assertTrue(replay["simulated_only"])
+        self.assertLess(replay["stop_first_net_pct"],-3.)
+        self.assertEqual(replay["stop_first_net_pct"],replay["target_or_stop_net_pct"])
+        self.assertIsNone(research_replay(rows,bars[:1]))
+
+    def test_latest_capture_navigation_does_not_change_full_history(self):
+        from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import OriginalCaptureCatalog
+        from pathlib import Path
+        catalog=OriginalCaptureCatalog(Path("example"))
+        catalog.by_pair={"BTC/EUR":[(NOW-timedelta(minutes=2),"a"),(NOW,"b")],
+                         "ETH/EUR":[(NOW,"c")]}
+        self.assertEqual(len(list(catalog.paths(NOW-timedelta(minutes=4),NOW))),3)
+        latest=list(catalog.paths(NOW-timedelta(minutes=4),NOW,latest_only=True))
+        self.assertEqual({p.name for p in latest},{"b.json","c.json"})
 
     def test_refresh_status_without_verified_event_is_not_invalid_signal(self):
         from paper_evaluator.v3_paper_context_bridge_v1 import fuse_existing_sources
@@ -278,7 +303,9 @@ class FreeRuleTests(unittest.TestCase):
                            closed_volume_base=10.0)
         frames["5"]["closed_low_eur"]=98.7
         d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
-        self.assertNotEqual(d["decision"],"BUY_SCOUT")
+        self.assertEqual(d["decision"],"BUY_SCOUT")
+        self.assertIn("RULE_V3_FLEXIBLE_PAPER_SCOUT",d["reason_codes"])
+        self.assertEqual(d["stop_eur"],97.0)
         frames["15"]["atr14_eur"]=2.0
         d=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
         self.assertEqual(d["decision"],"BUY_SCOUT")
