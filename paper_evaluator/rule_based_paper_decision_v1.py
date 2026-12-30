@@ -746,6 +746,9 @@ def adaptive_scout_allocation(*, context, pair, ask, stop, net_rr, evidence, met
         capacity=cap*(1-concentration)/(1+risk_load+group_risk/reference)
         if evidence.get("flexible_paper_scout") is True:
             capacity=min(capacity,15.)
+            empirical=evidence.get("research_class_mean_net_pct")
+            if type(empirical) in (float,int) and math.isfinite(empirical):
+                conviction*=max(.25,min(1.,1.+empirical/4.))
         amount=math.floor(100*capacity*conviction)/100
         # A market minimum can be executable within the independently
         # bounded capacity even if the conviction-scaled amount is smaller.
@@ -1080,8 +1083,7 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
             flexible_buy=(net_pct>=.25 and net_rr>0 and direction and actual_liquid
                 and (volume>=.7 or minute_volume>=1.) and not weak_recovery
                 and ask>=c1*.995 and low<bid and spread<=MAX_SPREAD_PCT
-                and (thesis.get("direct_direction")!="NEGATIVE" or economic_score>0)
-                and (empirical is None or empirical>0))
+                and (thesis.get("direct_direction")!="NEGATIVE" or economic_score>0))
             economic_evidence["flexible_paper_scout"]=flexible_buy
         if base_buy or experimental_buy or context_buy or flexible_buy:
             trigger = max(ask*1.003, high5*1.001)

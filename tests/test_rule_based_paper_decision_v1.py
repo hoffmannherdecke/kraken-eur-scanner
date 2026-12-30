@@ -136,6 +136,29 @@ class FreeRuleTests(unittest.TestCase):
         self.assertEqual(replay["stop_first_net_pct"],replay["target_or_stop_net_pct"])
         self.assertIsNone(research_replay(rows,bars[:1]))
 
+    def test_research_virtual_portfolios_respect_cash_and_never_book_paper(self):
+        import runpy
+        from pathlib import Path
+        api=runpy.run_path(str(Path(__file__).resolve().parents[1]/"tools/r7_strategy/R7-Paper-Wirtschaftsreplay.py"))
+        witness={"economic_context":{"economic_history":{"budget_eur":11}},
+                 "pair_metadata":{"ordermin":.001,"costmin":.5}}
+        p4={"phase":"P4_VALIDATION","result":"REJECT",
+            "data":{"market_phase_evidence":{"comparison_input":witness}}}
+        simulated={"kind":"R7_RESEARCH_REPLAY_V1","simulated_only":True,
+                   "entry_ask_eur":100.,"original_stop_eur":97.,"scenario_gross_pct":7.,
+                   "all_in_cost_pct":1.5,"entry_at_utc":iso(0),
+                   "stop_first":{"exit_at_utc":iso(3600),"exit_bid_eur":98.},
+                   "target_or_stop":{"exit_at_utc":iso(1800),"exit_bid_eur":107.}}
+        follow={"phase":"FOLLOWUP_6H","result":"MATURE_COMPLETE",
+                "data":{"path_contiguous_1m_verified":True,"r7_research_replay":simulated}}
+        grouped={"a":[("p1",p4),("f1",follow)],"b":[("p2",p4),("f2",follow)]}
+        report=api["prospective_research_portfolios"](grouped,{"p1","f1","p2","f2"})
+        arms=report["horizons"]["FOLLOWUP_6H"]["budgets"][0]["arms"]
+        self.assertEqual(arms["STOP_FIRST"]["scouts_skipped_for_cash"],1)
+        self.assertLess(arms["STOP_FIRST"]["realized_net_eur"],0.)
+        self.assertGreater(arms["TARGET_OR_STOP"]["realized_net_eur"],0.)
+        self.assertFalse(report["profitability_proven"])
+
     def test_latest_capture_navigation_does_not_change_full_history(self):
         from paper_evaluator.v3_paper_minipc_closed_1m_capture_v1 import OriginalCaptureCatalog
         from pathlib import Path

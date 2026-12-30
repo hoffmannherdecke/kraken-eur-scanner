@@ -1323,13 +1323,18 @@ def research_class_returns(inv, now):
         if cid in inv.get("conflicts",{}):
             continue
         for row in rows:
-            if row["phase"]!="FOLLOWUP_6H" or row["result"]!="MATURE_COMPLETE" or event_id(row) not in inv.get("acked",set()):
+            if (row["phase"]!="FOLLOWUP_6H" or row["result"]!="MATURE_COMPLETE"
+                    or row["data"].get("path_contiguous_1m_verified") is not True
+                    or not row["event_key"].startswith("NOBUY")
+                    or event_id(row) not in inv.get("acked",set())
+                    or not any(p4["phase"]=="P4_VALIDATION" and p4["result"] in ("WAIT","REJECT")
+                               and event_id(p4) in inv.get("acked",set()) for p4 in rows)):
                 continue
             replay=row["data"].get("r7_research_replay",{})
             try:
                 known=clock(row["known_at_utc"])
                 value=float(replay["stop_first_net_pct"])
-                if (replay["kind"]=="R7_RESEARCH_REPLAY_V1" and math.isfinite(value)
+                if (replay["kind"]=="R7_RESEARCH_REPLAY_V1" and replay.get("simulated_only") is True and math.isfinite(value)
                     and 0<=(as_of-known).total_seconds()<=30*86400):
                     cohorts[(replay["opportunity_class"],int(clock(row["event_time_utc"]).timestamp())//21600)].append(value)
             except (KeyError,ValueError,TypeError,OverflowError):

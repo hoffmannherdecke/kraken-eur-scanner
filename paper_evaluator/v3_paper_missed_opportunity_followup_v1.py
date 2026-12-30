@@ -45,11 +45,20 @@ def research_replay(rows, bars):
                     exit_price=target
                     break
             else:
-                exit_price=float(eligible[-1]["close"])
-            return round(100*(exit_price*(1-.0008)*(1-.006)/(entry*(1+.006))-1),6)
+                b=eligible[-1]
+                exit_price=float(b["close"])
+            exit_bid=exit_price*(1-.0008)
+            return {"net_pct":round(100*(exit_bid*(1-.006)/(entry*(1+.006))-1),6),
+                    "exit_at_utc":(clock(b["start_at_utc"])+timedelta(minutes=1)).isoformat(),
+                    "exit_bid_eur":exit_bid}
+        stop_path,target_path=outcome(False),outcome(True)
         return {"kind":"R7_RESEARCH_REPLAY_V1","simulated_only":True,
                 "opportunity_class":eco.get("r7_opportunity_class","LEGACY"),
-                "stop_first_net_pct":outcome(False),"target_or_stop_net_pct":outcome(True),
+                "stop_first_net_pct":stop_path["net_pct"],"target_or_stop_net_pct":target_path["net_pct"],
+                "entry_at_utc":eligible[0]["start_at_utc"],"entry_ask_eur":entry,
+                "stop_first":stop_path,"target_or_stop":target_path,
+                "scenario_gross_pct":gross,"original_stop_eur":stop,
+                "all_in_cost_pct":1.36+float(w["fresh_ticker"].get("spread_pct",0.)),
                 "qualified_positive_sources":eco.get("qualified_positive_sources",[]),
                 "qualified_negative_sources":eco.get("qualified_negative_sources",[])}
     except (StopIteration,KeyError,ValueError,TypeError,OverflowError,ZeroDivisionError):
