@@ -1282,7 +1282,7 @@ def prospective_research_portfolios(grouped,acked,*,checkpoint=lambda:None):
                 qty=math.floor(10./entry*1e10)/1e10
                 if not 0<stop<entry or qty<min_qty or qty*entry<min_cost or scenario<=0:
                     h["missing"]+=1;continue
-                group=h["groups"].setdefault(budget,{"STOP_FIRST":{},"TARGET_OR_STOP":{},"HIGHER_EDGE_TARGET_OR_STOP":{}})
+                group=h["groups"].setdefault(budget,{"STOP_FIRST":{},"TARGET_OR_STOP":{},"HIGHER_EDGE_TARGET_OR_STOP":{},"SIMPLE_TREND_STOP_FIRST":{}})
                 results={}
                 for arm,name in (("STOP_FIRST","stop_first"),("TARGET_OR_STOP","target_or_stop")):
                     path=r[name]
@@ -1295,6 +1295,8 @@ def prospective_research_portfolios(grouped,acked,*,checkpoint=lambda:None):
                         {"type":"SCOUT","at":r["entry_at_utc"],"cost_delta":actual_cost,"net":0.,"fee":qty*entry*.006},
                         {"type":"PAPER_EXIT","at":path["exit_at_utc"],"cost_delta":-actual_cost,"net":net,"fee":qty*exit_bid*.006}]}
                 for arm,value in results.items():group[arm][cid]=value
+                if r.get("simple_trend_baseline_eligible") is True:
+                    group["SIMPLE_TREND_STOP_FIRST"][cid]=results["STOP_FIRST"]
                 downside=100*(1-stop/entry)+float(r["all_in_cost_pct"])
                 if scenario>=1.5 and downside>0 and scenario/downside>=1.25:
                     group["HIGHER_EDGE_TARGET_OR_STOP"][cid]=results["TARGET_OR_STOP"]

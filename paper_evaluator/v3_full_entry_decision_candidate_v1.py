@@ -563,7 +563,10 @@ def validate_free_rule_based_entry(
             allocation=adaptive_scout_allocation(context=context,pair=candidate["pair"],
                 ask=result["execution_ask_eur"],stop=result["stop_eur"],
                 net_rr=result["risk_reward_after_costs"],evidence=result["economic_evidence"],metadata=pair_metadata)
-            if allocation is not None:
+            if allocation is None and history:
+                result.update(decision="REJECT",status="FAIL_CLOSED_NONEXECUTABLE_BUY_AS_REJECT",
+                              reason_codes=["RULE_CAPITAL_CONTEXT_UNVERIFIED"])
+            elif allocation is not None:
                 result["economic_evidence"]["adaptive_allocation"]=allocation
                 if allocation["scout_eur"]<=0:
                     result.update(decision="REJECT",status="FAIL_CLOSED_NONEXECUTABLE_BUY_AS_REJECT",

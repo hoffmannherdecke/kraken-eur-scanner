@@ -311,9 +311,17 @@ def existing_source_hints(*,source,clock,read_json,cache,pair=None):
             elif name=="polymarket_h11":
                 delta=row.get("observed_probability_delta"); liquidity=row.get("market_liquidity_usd")
                 if (owner!="EXISTING_H11_POLYMARKET_TARGETED_CAPTURE" or not row.get("market_id") or row.get("market_resolved") is not False
-                        or not finite(delta) or not .10<=abs(delta)<=1
+                        or not finite(delta) or not 0<abs(delta)<=1
                         or not finite(liquidity) or liquidity<10000):
                     continue
+                if abs(delta)<.10:
+                    try:
+                        ob,oa,nb,na=(float(row[k]) for k in ("previous_yes_bid","previous_yes_ask","yes_bid","yes_ask"))
+                        if not (0<ob<=oa<1 and 0<nb<=na<1 and max(nb-oa,ob-na)>=.01
+                                and math.isclose((nb+na-ob-oa)/2,delta,abs_tol=1e-8)):
+                            continue
+                    except (KeyError,ValueError,TypeError):
+                        continue
                 event_at=observed
                 # The current macro-odds feed has no direct coin polarity.
                 # Only a verified positive-outcome association establishes it.
@@ -339,6 +347,7 @@ def existing_source_hints(*,source,clock,read_json,cache,pair=None):
             hints.append(dict(name=name,scope=scope,pairs=pairs,source_id=sid,source_owner=owner,
                               observed_at_utc=observed.isoformat(),known_at_utc=known.isoformat(),
                               event_at_utc=event_at.isoformat(),hint_id=identity,
+                              **({"source_strength":min(1.,abs(delta)/.10)} if name=="polymarket_h11" else {}),
                               **({"economic_direction":direction,"impact_mechanism":mechanism} if direction else {})))
         except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
             continue
@@ -502,7 +511,26 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
                     and statistics.mean(relative)>0 and spread is not None and turnover is not None
                     and spread<=.3 and turnover>0 and pair not in active):
                 leaders.append((statistics.mean(relative)+statistics.mean(returns.values()),pair))
+        # Reserve one of the existing three relative-review slots for an
+        # advancing multi-hour leader, even without a 1/2/5-minute spike.
+        # The current ticker's 24h change is only discovery evidence; fresh
+        # P4 still validates candles, turnover, stop, all-in cost and sizing.
+        daily=cache.get("returns",{})
+        benchmarks=[daily[k] for k in ("BTC/EUR","ETH/EUR") if k in daily]
+        if "BTC/EUR" not in daily and "XBT/EUR" in daily:
+            benchmarks.append(daily["XBT/EUR"])
+        persistent=[]
+        for pair,(returns,anchors,received,price,spread,turnover) in moves.items():
+            own=daily.get(pair)
+            if (benchmarks and own is not None and spread is not None and turnover is not None
+                    and 0<=spread<=.35 and turnover>=40 and returns
+                    and any(v>0 for v in returns.values()) and statistics.mean(returns.values())>0
+                    and own>1.36+spread and own>max(benchmarks) and pair not in active):
+                persistent.append(((own-statistics.mean(benchmarks))/(1.36+spread),pair))
+        persistent_leader=max(persistent,default=(0.,None))[1]
         relative_leaders={pair for _,pair in sorted(leaders,reverse=True)[:3]}
+        if persistent_leader and persistent_leader not in relative_leaders:
+            relative_leaders={pair for _,pair in sorted(leaders,reverse=True)[:2]}|{persistent_leader}
         relative_active.intersection_update(relative_leaders)
         for pair, (returns, anchors, received, price, spread, turnover) in moves.items():
             reasons = [f"EARLY_{seconds//60}M" for seconds, threshold in EARLY_WINDOWS
@@ -511,14 +539,14 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
             if not reasons and source_hints:
                 reasons=["SOURCE_ASSISTED_EARLY_REVIEW"]
             if not reasons and pair in relative_leaders and pair not in relative_active:
-                reasons=["RELATIVE_LEADER_EARLY_REVIEW"]
+                reasons=["PERSISTENT_RELATIVE_LEADER_REVIEW" if pair==persistent_leader else "RELATIVE_LEADER_EARLY_REVIEW"]
             if not reasons:
                 if returns:
                     active.discard(pair)
                 continue
             if pair in active and not any(h.get("economic_direction")=="POSITIVE" for h in source_hints):
                 continue
-            if reasons==["RELATIVE_LEADER_EARLY_REVIEW"]:
+            if reasons in (["RELATIVE_LEADER_EARLY_REVIEW"],["PERSISTENT_RELATIVE_LEADER_REVIEW"]):
                 relative_active.add(pair)
             else:
                 active.add(pair)
@@ -530,7 +558,20 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
             # advances. All candidates still enter the same free technical P4.
             relative_strength = statistics.mean(relative) if relative else 0.0
             weight = 1-(breadth/100) if breadth is not None else .5
-            score = strength + weight*relative_strength + int(any(h.get("economic_direction")=="POSITIVE" for h in source_hints))
+            # Compare price opportunity to friction *across* the existing
+            # market snapshot. Do not rank merely by magnitude of one spike.
+            # Dispersion and reversal risk penalize inconsistent spikes; the
+            # qualified same-pair sources can corroborate or oppose the rank.
+            friction=1.36+(spread if spread is not None else .35)
+            observed_moves=list(returns.values())
+            persistence=statistics.mean(observed_moves) if observed_moves else 0.
+            adverse=max(0.,-min(observed_moves,default=0.))
+            scoped=entry_contexts.get(pair,{}).get("hints",[])
+            pos=any(h.get("economic_direction")=="POSITIVE" for h in scoped)
+            neg=any(h.get("economic_direction")=="NEGATIVE" for h in scoped)
+            score=(persistence+weight*relative_strength-adverse)/max(friction,.01)+int(pos)-int(neg)
+            if reasons==["PERSISTENT_RELATIVE_LEADER_REVIEW"]:
+                score+=math.log1p(max(0.,(daily[pair]-statistics.mean(benchmarks))/friction))
             if not math.isfinite(score):
                 continue
             for hint in source_hints: used[hint["hint_id"]]=now
@@ -542,6 +583,7 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
                 "spread_pct":spread,"turnover24h_eur":turnover,"returns":returns,"reasons":reasons,
                 "original_price_anchors":anchors,"optional_source_hints":source_hints,"market_priority":{"score":score,
                     "relative_short_pct_points":relative_strength,"breadth_24h_positive_pct":breadth,
+                    **({"own_24h_pct":daily[pair],"benchmark_24h_pct":benchmarks} if reasons==["PERSISTENT_RELATIVE_LEADER_REVIEW"] else {}),
                     "btc_short_returns_pct":btc,"eth_short_returns_pct":eth}}
         return pending
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
@@ -767,7 +809,7 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
         # Keep the original global-newest rule; for simultaneous early market
         # observations prefer the relative/absolute leader. Older originals
         # remain queued and retain their original admission rules.
-        early_pair = max(early, key=lambda pair: (early[pair]["observed_at_utc"],
+        early_pair = max(early, key=lambda pair: (utc(early[pair]["observed_at_utc"]).replace(second=0,microsecond=0),
                         early[pair]["market_priority"]["score"], pair), default=None)
         early_stamp = (utc(early[early_pair]["observed_at_utc"]).strftime("%Y%m%dT%H%M%S.%fZ")
                        if early_pair is not None else "")

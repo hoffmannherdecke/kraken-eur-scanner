@@ -128,10 +128,11 @@ def verified_spot_metadata(altname: str, pair: str, ticker: dict, *,
     ordermin = float(row["ordermin"])
     costmin = float(row.get("costmin") or 0)
     ask = float(ticker["ask"])
+    maximum=240. if native_reuse else 50.
     if (not all(math.isfinite(x) for x in (ordermin, costmin, ask))
             or min(ordermin, ask) <= 0 or costmin < 0
-            or 50.0 < costmin or 50.0 / ask < ordermin):
-        raise ValueError("KRAKEN_50_EUR_ORDER_MINIMUM_NOT_PASSED")
+            or maximum < costmin or maximum / ask < ordermin):
+        raise ValueError("KRAKEN_ORDER_MINIMUM_NOT_PASSED" if native_reuse else "KRAKEN_50_EUR_ORDER_MINIMUM_NOT_PASSED")
     if native_reuse:
         # Same existing 60-second native AssetPairs window; the minimum
         # quantity/cost check above is always performed with the fresh ask.

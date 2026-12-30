@@ -110,6 +110,13 @@ class FreeRuleNativeTests(unittest.TestCase):
                  "yes_economic_direction":direction,"question":question}
             old={**new,"known_at_utc":(NOW-timedelta(minutes=3)).isoformat(),"midpoint":.4}
             poly=probability_hint(old,new,NOW,scope="coin",pairs=["BTC/EUR"])
+            # Smaller moves count only with independently witnessed
+            # non-overlapping order-book intervals, not midpoint noise.
+            small_old={**old,"midpoint":.45,"yes_bid":.44,"yes_ask":.46,"book_at_utc":old["known_at_utc"]}
+            small_new={**new,"midpoint":.50,"yes_bid":.49,"yes_ask":.51,"book_at_utc":new["known_at_utc"]}
+            self.assertIsNotNone(probability_hint(small_old,small_new,NOW,scope="coin",pairs=["BTC/EUR"]))
+            noisy={**small_new,"midpoint":.46,"yes_bid":.45,"yes_ask":.47}
+            self.assertIsNone(probability_hint(small_old,noisy,NOW,scope="coin",pairs=["BTC/EUR"]))
             with tempfile.TemporaryDirectory() as tmp:
                 source=Path(tmp)/"State"/"events"
                 path=Path(tmp)/"Research"/"V3Paper"/"context"/"latest-verified-sources.json"
@@ -446,6 +453,32 @@ class FreeRuleNativeTests(unittest.TestCase):
             moment[0]+=timedelta(seconds=16)
             self.assertEqual(scanner.early_market_events(source=source,clock=lambda:moment[0],
                 read_json=lambda p:json.loads(p.read_text()),cache=cache,universe_size=5),{})
+
+    def test_sustained_relative_leader_reaches_same_bounded_review(self):
+        from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); source=root/"events"; source.mkdir()
+            start=datetime(2026,12,21,12,0,tzinfo=timezone.utc); cache={}
+            now=[start]
+            def snap(sec, price):
+                now[0]=start+timedelta(seconds=sec); stamp=now[0].isoformat()
+                values={"BTC/EUR":(100.,1.,.1),"ETH/EUR":(100.,2.,.1),
+                        "LEADER/EUR":(price,8.,.30),"WIDE/EUR":(price,20.,.4)}
+                (root/"kraken-eur-ticker-latest.json").write_text(json.dumps({
+                    "kind":"MINIPC_KRAKEN_EUR_TICKER_LATEST_V1","public_data_only":True,
+                    "written_at_utc":stamp,"pair_count":len(values),"pairs":{
+                        pair:{"symbol":pair,"last_eur":p,"received_at_utc":stamp,
+                              "change24_pct":daily,"spread_pct":spread,"turnover24_est_eur":100000}
+                        for pair,(p,daily,spread) in values.items()}}))
+                return scanner.early_market_events(source=source,clock=lambda:now[0],
+                    read_json=lambda p:json.loads(p.read_text()),cache=cache,universe_size=len(values))
+            self.assertEqual(snap(0,100.),{})
+            event=snap(60,100.2)["LEADER/EUR"]
+            self.assertEqual(event["reasons"],["PERSISTENT_RELATIVE_LEADER_REVIEW"])
+            self.assertEqual(event["market_priority"]["own_24h_pct"],8.)
+            self.assertFalse(event["real_money_actions_enabled"])
+            self.assertNotIn("WIDE/EUR",cache["early_pending"])
+            self.assertEqual(snap(90,100.3)["LEADER/EUR"],event)
 
     def test_early_market_candidate_uses_existing_free_preflight(self):
         from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
