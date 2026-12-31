@@ -29,6 +29,8 @@ FEEDS = (
     ("ECB_STATS", "https://www.ecb.europa.eu/rss/statpress.html"),
     ("KRAKEN_NEWS", "https://blog.kraken.com/feed/"),
     ("COINDESK", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
+    ("COINTELEGRAPH", "https://cointelegraph.com/rss"),
+    ("DECRYPT", "https://decrypt.co/feed"),
 )
 # Public API v1 (25 queries/day, no registration). Official schedule fallback:
 # https://www.bls.gov/schedule/news_release/cpi.htm
@@ -74,10 +76,11 @@ def get_bytes(url, headers=None, *, data=None):
     if original not in {"www.federalreserve.gov", "api.bls.gov", "apps.bea.gov", "www.sec.gov",
                         "gamma-api.polymarket.com", "clob.polymarket.com",
                         "futures.kraken.com", "community-api.coinmetrics.io",
-                        "www.ecb.europa.eu", "blog.kraken.com", "www.coindesk.com"}:
+                        "www.ecb.europa.eu", "blog.kraken.com", "www.coindesk.com",
+                        "cointelegraph.com", "decrypt.co", "api.hyperliquid.xyz", "api.llama.fi"}:
         raise ValueError("unexpected public source")
     if (original == "api.bls.gov" or data is not None) and not (
-            data is not None and url in (BLS_API,CLOB_BATCH)):
+            data is not None and url in (BLS_API,CLOB_BATCH,"https://api.hyperliquid.xyz/info")):
         raise ValueError("unexpected BLS request")
     req = urllib.request.Request(url, data=data, headers={"User-Agent": UA, **(headers or {})})
     try:
@@ -229,6 +232,7 @@ def refresh_bls(previous, state, now, clock, query):
                 "source_id":ident,"event_id":ident,"event_scope":"market","scope_verified":True,
                 "official_confirmation":True,"official_primary_url":BLS_API,"news_category":family,
                 "headline_digest":f"{family} {expected}: new official reference month",
+                "released_values":{sid:latest[sid]["value"] for sid in ids},"event_type":family,
                 "observed_at_utc":seen.isoformat(),"known_at_utc":seen.isoformat()}
     except Exception as error:
         state["status"] = type(error).__name__
@@ -275,12 +279,12 @@ def named_coin(text, universe=()):
     return next(iter(found)) if len(found)==1 else None
 
 
-def fresh_scoped_events(previous, updates, now):
+def fresh_scoped_events(previous, updates, now, *, max_age=1800, priority=()):
     rows={}
     for p,r in previous.items() if isinstance(previous,dict) else ():
         try:
             if (isinstance(r,dict) and r.get("pair")==p and r.get("source_verified") is True
-                    and 0<=(now-stamp(r["observed_at_utc"])).total_seconds()<=1800):
+                    and 0<=(now-stamp(r["observed_at_utc"])).total_seconds()<=max_age):
                 rows[p]=r
         except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
             continue
@@ -291,7 +295,7 @@ def fresh_scoped_events(previous, updates, now):
         if p and (p not in rows or (r.get("official_confirmation") is True,r["observed_at_utc"])>
                   (rows[p].get("official_confirmation") is True,rows[p]["observed_at_utc"])):
             rows[p]=r
-    return dict(sorted(rows.items(),key=lambda x:x[1]["observed_at_utc"],reverse=True)[:16])
+    return dict(sorted(rows.items(),key=lambda x:(x[0] in priority,x[1]["observed_at_utc"]),reverse=True)[:16])
 
 
 def regulatory_outcome(text, *, question=False):
@@ -335,13 +339,14 @@ def official_event(raw, family, now, *, all_scoped=False, universe=()):
             if pub.tzinfo is None:
                 continue
             pub = pub.astimezone(timezone.utc)
-            if not 0 <= (now-pub).total_seconds() <= 1800:
+            if not 0 <= (now-pub).total_seconds() <= 21600:
                 continue
             allowed = {"FED": {"www.federalreserve.gov"},
                        "BEA": {"www.bea.gov", "bea.gov", "apps.bea.gov"},
                        "SEC":{"www.sec.gov"},
                        "ECB":{"www.ecb.europa.eu"},"ECB_STATS":{"www.ecb.europa.eu"},
-                       "KRAKEN_NEWS":{"blog.kraken.com"},"COINDESK":{"www.coindesk.com"}}[family]
+                       "KRAKEN_NEWS":{"blog.kraken.com"},"COINDESK":{"www.coindesk.com"},
+                       "COINTELEGRAPH":{"cointelegraph.com"}, "DECRYPT":{"decrypt.co"}}[family]
             if host(url) not in allowed or not title:
                 continue
             # BEA includes regional/industry releases; only national GDP or PCE.
@@ -353,14 +358,14 @@ def official_event(raw, family, now, *, all_scoped=False, universe=()):
                     r"monetary policy|interest rates?|inflation|consumer prices|economic growth|gross domestic product|financial stability",title,re.I):
                 continue
             pair=None
-            if family in ("KRAKEN_NEWS","COINDESK"):
+            if family in ("KRAKEN_NEWS","COINDESK","COINTELEGRAPH","DECRYPT"):
                 # Publisher provenance is not primary confirmation. Keep only
                 # explicit event headlines; no price forecasts, price recaps,
                 # advertising, or unscoped unrelated reporting.
                 pair=named_coin(title,universe)
                 if not pair and not re.search(r"\b(?:crypto(?:currency)?|digital assets?|stablecoins?)\b",title,re.I):
                     continue
-                if not re.search(r"\b(?:approval|approves?|rejects?|denies|regulat\w*|hack\w*|exploit\w*|upgrade\w*|delist\w*|listing|available for trading|trading is live|live for trading|now trading|launch\w*|outage|suspend\w*|lawsuit|settlement|sanction\w*|rate cut|rate hike)\b",title,re.I):
+                if not re.search(r"\b(?:approval|approves?|rejects?|denies|regulat\w*|hack\w*|exploit\w*|upgrade\w*|delist\w*|listing|available for trading|trading is live|live for trading|now trading|launch\w*|outage|suspend\w*|lawsuit|settlement|sanction\w*|partnership|institutional|acquisition|investment|integration|funding round|rate cut|rate hike)\b",title,re.I):
                     continue
                 if re.search(r"\b(?:price prediction|price target|could|might|opinion|sponsored)\b",title,re.I):
                     continue
@@ -374,7 +379,7 @@ def official_event(raw, family, now, *, all_scoped=False, universe=()):
                    "scope_verified": True, "official_confirmation": True,
                    "official_primary_url": url, "news_category": family, "headline_digest": title[:180],
                    "observed_at_utc": pub.isoformat(), "known_at_utc": now.isoformat()}
-            if family in ("KRAKEN_NEWS","COINDESK"):
+            if family in ("KRAKEN_NEWS","COINDESK","COINTELEGRAPH","DECRYPT"):
                 row.update(source_owner="PUBLIC_PUBLISHER_EVENT_RSS",official_confirmation=False)
                 if pair:
                     row.update(event_scope="coin",pair=pair,affected_pairs=[pair])
@@ -421,7 +426,7 @@ def binary_market(m):
                 or len(ids)!=2 or ids[0]==ids[1] or not all(str(x).isascii() and str(x).isdecimal() for x in ids)):
             return None
         liquidity = float(m.get("liquidityNum",m.get("liquidity")))
-        if not math.isfinite(liquidity) or liquidity < 10000:
+        if not math.isfinite(liquidity) or liquidity <= 0:
             return None
         return {"market_id":mid,"yes_token_id":str(ids[outcomes.index("yes")]),
                 "no_token_id":str(ids[outcomes.index("no")]),"market_liquidity_usd":liquidity,
@@ -461,7 +466,7 @@ def coin_event_markets(events, *, limit=8, priority=(), universe=()):
                 continue
             question=str(market.get("question",""))
             pair=named_coin(question,universe)
-            if not pair or not re.search(r"\b(?:ETFs?|exchange.traded funds?|regulation|ban|upgrade|mainnet|hard fork|listing|delisting)\b",question,re.I):
+            if not pair or not re.search(r"\b(?:ETFs?|exchange.traded funds?|regulation|ban|upgrade|mainnet|hard fork|listing|delisting|partnership|approval)\b",question,re.I):
                 continue
             if not re.search(r"\b(?:will|approve\w*|launch\w*|reject\w*|denied)\b",question,re.I):
                 continue
@@ -570,7 +575,16 @@ def write_context(path, updates):
     rows.update(updates)
     raw=json.dumps(rows,sort_keys=True,allow_nan=False,separators=(",",":")).encode()
     if len(raw)>50000:
-        raise ValueError("existing source cache too large")
+        h10=rows.get("smart_money_h10",{})
+        refresh=h10.get("public_refresh",{}) if isinstance(h10,dict) else {}
+        local=refresh.get("latest_coin_events",{}) if isinstance(refresh,dict) else {}
+        # Local optional coverage must never displace the established owners.
+        if isinstance(local,dict):
+            while local and len(raw)>50000:
+                local.pop(next(reversed(local)))
+                raw=json.dumps(rows,sort_keys=True,allow_nan=False,separators=(",",":")).encode()
+        if len(raw)>50000:
+            raise ValueError("existing source cache too large")
     fd,tmp=tempfile.mkstemp(prefix=path.name+".",suffix=".tmp",dir=path.parent)
     try:
         with os.fdopen(fd,"wb") as stream:
@@ -623,7 +637,7 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
     if newest_macro and (not isinstance(latest_macro,dict) or newest_macro["observed_at_utc"]>latest_macro.get("observed_at_utc","")):
         latest_macro=newest_macro
     news_scoped=fresh_scoped_events(prior_refresh.get("latest_coin_events",{}),
-        [r for r in news if r.get("event_scope")=="coin"],clock())
+        [r for r in news if r.get("event_scope")=="coin"],clock(),max_age=21600,priority=cache.get("priority_pairs",()))
     previous_market=prior_refresh.get("latest_market_event")
     if newest and (not isinstance(previous_market,dict) or newest["observed_at_utc"]>previous_market.get("observed_at_utc","")):
         previous_market=newest
@@ -645,7 +659,7 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
         offset=cache.setdefault("poly_offsets",{}).get(tag,0)
         try:
             url=GAMMA+"?"+urllib.parse.urlencode({"tag_slug":tag,"active":"true","closed":"false",
-                    "limit":20,"offset":offset,"related_tags":"true","order":"liquidity","ascending":"false","liquidity_min":10000})
+                    "limit":20,"offset":offset,"related_tags":"true","order":"liquidity","ascending":"false","liquidity_min":1000})
             result=query(url)
             if not isinstance(result,list):
                 raise ValueError("unexpected Gamma response")
@@ -719,10 +733,29 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
         market_signal=max(macro_signals,key=lambda row:abs(row["observed_probability_delta"]))
         if poly_row.get("event_scope") not in ("coin","sector"):
             poly_row=market_signal.copy()
+    contextual=[]
+    for sample in samples.values():
+        pair=sample.get("pair")
+        contextual.append({"source_verified":True,"source_owner":"EXISTING_H11_POLYMARKET_TARGETED_CAPTURE",
+            "source_id":str(sample["market_id"]),"market_id":str(sample["market_id"]),
+            "event_scope":"coin" if pair else "market","scope_verified":True,"pair":pair,
+            "question":sample.get("question"),"yes_midpoint":sample["midpoint"],
+            "market_liquidity_usd":sample["market_liquidity_usd"],"market_resolved":False,
+            "observed_at_utc":sample["book_at_utc"],"known_at_utc":sample["known_at_utc"]})
+    # A neutral current observation must not overwrite a still-relevant
+    # directional observation for the same market.
+    prior_coins=fresh_scoped_events(prior_refresh.get("latest_coin_events",{}) if isinstance(prior_refresh,dict) else {},
+                                    coin_signals,clock(),max_age=7200,priority=cache.get("priority_pairs",()))
+    for row in contextual:
+        if row.get("pair") and (row["pair"] not in prior_coins or
+                "observed_probability_delta" not in prior_coins[row["pair"]]):
+            prior_coins[row["pair"]]=row
+        elif not row.get("pair") and (not isinstance(market_signal,dict) or "observed_probability_delta" not in market_signal or
+                (clock()-stamp(market_signal["observed_at_utc"])).total_seconds()>7200):
+            market_signal=row
     poly_row["public_refresh"]={"checked_at_utc":clock().isoformat(),"providers":poly_status,"selected_markets":len(selected),"samples":samples,"baselines":next_baselines,
                                "latest_market_event":market_signal,
-                               "latest_coin_events":fresh_scoped_events(
-                                   prior_refresh.get("latest_coin_events",{}) if isinstance(prior_refresh,dict) else {},coin_signals,clock())}
+                               "latest_coin_events":prior_coins}
     write_context(path,{"news_sentiment":news_row,"polymarket_h11":poly_row})
 
 
@@ -763,7 +796,7 @@ def _base(pair):
     return {"BTC":"XBT","XDG":"DOGE"}.get(pair[:-4],pair[:-4])
 
 
-def refresh_derivative_batch(pairs, cache, *, clock=utcnow, query=get_json):
+def refresh_derivative_batch(pairs, cache, *, clock=utcnow, query=get_json, hyper_query=None):
     """One same-venue snapshot for every matched live EUR pair. Two actual
     observations of the identical linear USD perpetual are required for OI.
     """
@@ -782,7 +815,7 @@ def refresh_derivative_batch(pairs, cache, *, clock=utcnow, query=get_json):
         known=clock()
         observed=stamp(payload["serverTime"])
         if payload["result"]!="success" or not 0<=(known-observed).total_seconds()<=120:
-            return {}
+            raise ValueError("unusable Kraken derivative snapshot")
         tickers={}
         for row in payload["tickers"]:
             try:
@@ -836,9 +869,109 @@ def refresh_derivative_batch(pairs, cache, *, clock=utcnow, query=get_json):
         cache["derivative_previous"]={p:v for p,v in previous.items() if p in set(pairs)}
     except (ValueError,TypeError,KeyError,OSError,OverflowError,AttributeError):
         pass
+    kraken_count=len(out)
+    # Explicit public source fallback; do not make real HTTP calls inside
+    # injected Kraken-only regression or replay fixtures.
+    hyper_count=0
+    if hyper_query is not None or query is get_json:
+        extra=refresh_hyperliquid_derivatives(pairs-set(out),cache,clock=clock,
+                                              query=hyper_query or hyperliquid_public)
+        hyper_count=len(extra)
+        out.update(extra)
     cache["derivative_status"]={"requested":len(set(pairs)),"eligible":len(tickers) if "tickers" in locals() else 0,
-                                "qualified":len(out),"checked_at_utc":now.isoformat()}
+                                "qualified":len(out),"kraken_qualified":kraken_count,
+                                "hyperliquid_qualified":hyper_count,"checked_at_utc":now.isoformat()}
     return out
+
+
+def refresh_hyperliquid_derivatives(pairs, cache, *, clock=utcnow, query=None):
+    """Public mark/oracle and OI from the identical exact-name perpetual.
+    No multiplier symbol guesses, no comparison of OI across venues."""
+    out={}
+    try:
+        meta,contexts=(query or hyperliquid_public)({"type":"metaAndAssetCtxs"})
+        observed=clock()
+        universe=meta["universe"]
+        if not isinstance(universe,list) or not isinstance(contexts,list) or len(universe)!=len(contexts):
+            return out
+        counts={}
+        for market,row in zip(universe,contexts):
+            name=market.get("name")
+            if isinstance(name,str):
+                counts[name]=counts.get(name,0)+1
+        previous=cache.setdefault("hyper_derivative_previous",{})
+        for market,row in zip(universe,contexts):
+            name=market.get("name")
+            if not isinstance(name,str) or not re.fullmatch(r"[A-Z0-9]{2,12}",name) or counts.get(name)!=1 or market.get("isDelisted") is True:
+                continue
+            aliases={"BTC":("BTC/EUR","XBT/EUR"),"DOGE":("DOGE/EUR","XDG/EUR")}
+            matches=set(aliases.get(name,(name+"/EUR",)))&set(pairs)
+            if len(matches)!=1:continue
+            pair=next(iter(matches))
+            try:
+                mark,index,oi,funding=(float(row[k]) for k in ("markPx","oraclePx","openInterest","funding"))
+                if not all(math.isfinite(x) for x in (mark,index,oi,funding)) or min(mark,index,oi)<=0:
+                    continue
+                old=previous.get(pair)
+                previous[pair]=(name,observed,oi)
+                if old and old[0]==name and 0<(observed-old[1]).total_seconds()<=3600:
+                    out[pair]={"derivatives_h2":{"pair":pair,"source_verified":True,
+                        "source_owner":"EXISTING_H2_HYPERLIQUID_PUBLIC_DERIVATIVES",
+                        "source_id":hashlib.sha256(f"{name}|{observed}|{oi}|{mark}|{index}".encode()).hexdigest(),
+                        "observed_at_utc":observed.isoformat(),"known_at_utc":observed.isoformat(),
+                        "basis_venue":"HYPERLIQUID_PERP_MARK_ORACLE",
+                        "funding_venue":"HYPERLIQUID_HOURLY_FUNDING",
+                        "funding_rate_pct":100*funding,"basis_pct":100*(mark/index-1),
+                        "open_interest_delta_pct":100*(oi/old[2]-1)}}
+            except (KeyError,ValueError,TypeError,OverflowError,AttributeError):continue
+        cache["hyper_derivative_previous"]={p:v for p,v in previous.items() if p in pairs}
+    except (ValueError,TypeError,KeyError,OSError,OverflowError,AttributeError):
+        pass
+    return out
+
+
+# A native chain is not a generic token/protocol. TVL is USD valuation,
+# not net exchange flow or evidence of token accumulation.
+_H8_CHAIN_TVL={"ETH/EUR":"Ethereum","SOL/EUR":"Solana","AVAX/EUR":"Avalanche",
+    "TRX/EUR":"Tron","SUI/EUR":"Sui","APT/EUR":"Aptos","NEAR/EUR":"Near",
+    "ADA/EUR":"Cardano","HBAR/EUR":"Hedera","ALGO/EUR":"Algorand",
+    "BNB/EUR":"BSC","INJ/EUR":"Injective","ATOM/EUR":"CosmosHub"}
+
+
+def refresh_chain_tvl(held,candidates,universe,cache,*,clock=utcnow,query=get_json):
+    """One bounded free native-chain observation on a separate due clock.
+    No deletion or substitution for original Coin Metrics exchange flows."""
+    now=clock()
+    attempts=cache.setdefault("chain_tvl_attempts",{})
+    pairs=source_pair_batch(set(held)&_H8_CHAIN_TVL.keys(),
+        (set(candidates)|set(universe))&_H8_CHAIN_TVL.keys(),attempts,now.timestamp(),
+        limit=1,open_interval=21600,candidate_interval=21600)
+    if not pairs:return {}
+    pair=pairs[0]
+    attempts[pair]=now.timestamp()
+    try:
+        chain=_H8_CHAIN_TVL[pair]
+        rows=query("https://api.llama.fi/v2/historicalChainTvl/"+urllib.parse.quote(chain,safe=""))
+        known=clock()
+        # Exclude incomplete UTC day and provider rows whose date is future.
+        values={}
+        for row in rows:
+            at=datetime.fromtimestamp(int(row["date"]),timezone.utc)+timedelta(days=1)
+            tvl=float(row["tvl"])
+            if 0<=(known-at).total_seconds()<=259200 and math.isfinite(tvl) and tvl>0:
+                values[at]=tvl
+        end=max(values)
+        prior=values[end-timedelta(days=1)]
+        if (known-end).total_seconds()>129600:raise ValueError("stale closed chain observation")
+        return {pair:{"onchain_tvl_context":{"pair":pair,"source_verified":True,
+            "source_owner":"EXISTING_H8_DEFILLAMA_PUBLIC_CHAIN_TVL",
+            "source_id":hashlib.sha256(f"{chain}|{end}|{values[end]}|{prior}".encode()).hexdigest(),
+            "observed_at_utc":end.isoformat(),"known_at_utc":known.isoformat(),
+            "chain":chain,"chain_tvl_change_pct":100*(values[end]/prior-1),
+            "observed_interval_minutes":1440}}}
+    except (KeyError,ValueError,TypeError,OSError,OverflowError,AttributeError):
+        attempts[pair]=now.timestamp()-21600+3600
+        return {}
 
 
 def refresh_onchain_batch(open_pairs, candidate_pairs, cache, *, universe=(), clock=utcnow, query=get_json):
@@ -852,8 +985,9 @@ def refresh_onchain_batch(open_pairs, candidate_pairs, cache, *, universe=(), cl
         background=set(universe)-opened-set(candidate_pairs)
         pairs+=source_pair_batch((),background&_H8_ASSETS.keys(),attempts,now.timestamp(),
             limit=H8_BATCH_SIZE-len(pairs),candidate_interval=21600)
+    tvl=refresh_chain_tvl(open_pairs,candidate_pairs,universe,cache,clock=clock) if query is get_json else {}
     if not pairs:
-        return {}
+        return tvl
     activity_retry=cache.setdefault("h8_activity_retry",set())
     # One request per pass: a failed/missing combined response is retried
     # with only the free activity/completion fields, not another same-pass
@@ -927,7 +1061,104 @@ def refresh_onchain_batch(open_pairs, candidate_pairs, cache, *, universe=(), cl
     # Bounded hourly retry for unresolved assets; transport failure retains 15m retry.
     for pair in set(pairs)-out.keys():
         attempts[pair]=min(attempts[pair],now.timestamp()-21600+3600)
+    for pair,row in tvl.items():
+        out.setdefault(pair,{}).update(row)
     return out
+
+
+# Frozen primary group from research/v3/h10-trader-cohort-v1.json.
+# Same public owner and selection; no secrets, new scheduler or copy-trading.
+H10_COHORT_ID = 'V3-H10-COHORT-001'
+H10_PRIMARY_COHORT = ('0x33a9bfecf63e33a4c3b7e84a8f7536bd51f04b6d', '0x53069d0367e125510745b6c6af03cd2d428f878a', '0xc68eed4ed5e3edd8781633b5080c21f1fcbf750c', '0x3bc9826c55531ed736b1a6ceeb39e2b6669e4fc2', '0x1413f58a2a83ad5aee4cdb3862ae432b291c6b66', '0x78c305976508a97adb6775044d962e56af617a7c', '0xf00eabc409c51cf884ec7861cb839524af6afe3d', '0x36c097864a03c7f0215c0d43165a734152a12e0b', '0xc324f6282a0190386505faa74de5d14cf2cd1b7f', '0x987163b6b482c30c2f5f3aa2760109668eb0091d', '0x57f2819c959abbcf22623d5ec1d3164b213e9711', '0xe912cac1a6641004a8803687ee7699227fdb0550', '0x86a8c6ad0e90d3a3c25fcadcbf20ab9e89013137', '0xf9faba57a81d1575d3e506dd3eafe7db6f2a3275', '0xfd6a531508649697c6e133adcb82efcd0c737737', '0x71038a3e5fd46ba4ca5edc81339a4d1e9e493104', '0x7eb9026d0183942458bd4660371c3cc0a2df3beb', '0xb0026ca48937bd18c5941c05decab68b0fcced8a', '0x8d134fe41651db874e73cc019a0f572294b0d55d', '0xb72591e6dffc4432f5d475a53511f8a83c4eb75f')
+HYPERLIQUID_INFO="https://api.hyperliquid.xyz/info"
+
+
+def hyperliquid_public(payload):
+    raw,_=get_bytes(HYPERLIQUID_INFO,{"Content-Type":"application/json"},
+                    data=json.dumps(payload,separators=(",",":")).encode())
+    return json.loads(raw)
+
+
+def refresh_h10_local(cache, *, clock=utcnow, query=hyperliquid_public):
+    """Bounded rolling public reads in the existing worker. Original fill
+    time determines eligibility; polling never refreshes an old fill.
+    No wallet identity in the decision context, no self-dealing assertion."""
+    now=clock()
+    capture=cache.setdefault("h10_local_capture",{})
+    attempts=cache.setdefault("h10_local_attempts",{})
+    due=[wallet for wallet in H10_PRIMARY_COHORT if
+         (now-attempts.get(wallet,datetime.min.replace(tzinfo=timezone.utc))).total_seconds()>=180]
+    from concurrent.futures import ThreadPoolExecutor
+    def read(wallet):
+        try:
+            rows=query({"type":"userFillsByTime","user":wallet,
+                "startTime":int((now-timedelta(minutes=30)).timestamp()*1000),
+                "endTime":int(now.timestamp()*1000)})
+            if not isinstance(rows,list) or len(rows)>=2000:
+                return None
+            return rows
+        except Exception:
+            return None
+    due=sorted(due,key=lambda wallet:attempts.get(wallet,datetime.min.replace(tzinfo=timezone.utc)))[:2]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for wallet,rows in zip(due,pool.map(read,due)):
+            attempts[wallet]=now
+            if rows is not None:
+                capture[wallet]=(clock(),rows)
+            else:
+                capture.pop(wallet,None)
+    observations={}
+    fresh=[(wallet,seen,rows) for wallet,(seen,rows) in capture.items()
+           if -10<=(now-seen).total_seconds()<=300]
+    # Require usable, fresh population coverage, not just fewer losing wallets.
+    qualified=len(fresh)>=math.ceil(len(H10_PRIMARY_COHORT)*.8)
+    if qualified:
+        universe=set(cache.get("source_universe",()))
+        for wallet,seen,rows in fresh:
+            unique=set()
+            for fill in rows:
+                try:
+                    coin=fill["coin"]
+                    # Only exact same named, vanilla asset, never multiplier/spot IDs.
+                    pair=("XBT" if coin=="BTC" and "XBT/EUR" in universe else coin)+"/EUR"
+                    if pair not in universe or not re.fullmatch(r"[A-Z0-9]{2,12}",coin):
+                        continue
+                    when=datetime.fromtimestamp(int(fill["time"])/1000,timezone.utc)
+                    if not 0<=(now-when).total_seconds()<=1800 or when>seen:
+                        continue
+                    ident=(fill["tid"],coin)
+                    if ident in unique:continue
+                    unique.add(ident)
+                    gross=float(fill["px"])*float(fill["sz"])
+                    sign={"Open Long":1,"Close Short":1,"Open Short":-1,"Close Long":-1}.get(fill["dir"])
+                    if sign is None or not math.isfinite(gross) or gross<=0:continue
+                    acc=observations.setdefault(pair,{})
+                    prev=acc.get(wallet,(0.,0.,when))
+                    acc[wallet]=(prev[0]+sign*gross,prev[1]+gross,max(when,prev[2]))
+                except (KeyError,ValueError,TypeError,OverflowError,OSError):continue
+    contexts={}
+    checked=clock()
+    for pair,wallets in observations.items():
+        net=math.fsum(x[0] for x in wallets.values())
+        gross=math.fsum(x[1] for x in wallets.values())
+        bulls=sum(x[0]>0 for x in wallets.values()); bears=sum(x[0]<0 for x in wallets.values())
+        observed=max(x[2] for x in wallets.values())
+        direction="LONG" if bulls>bears and net>0 else "SHORT" if bears>bulls and net<0 else "MIXED"
+        contexts[pair]={"pair":pair,"source_verified":True,
+            "source_owner":"EXISTING_H10_HYPERLIQUID_PUBLIC_COHORT",
+            "source_id":hashlib.sha256(f"{H10_COHORT_ID}|{pair}|{observed}|{net}|{gross}|{len(wallets)}".encode()).hexdigest(),
+            "observed_at_utc":observed.isoformat(),"known_at_utc":checked.isoformat(),
+            "cohort_id":H10_COHORT_ID,"independent_wallet_count":len(wallets),
+            "capture_wallet_count":len(H10_PRIMARY_COHORT),"capture_success_count":len(fresh),
+            "source_fill_seen_at_utc":observed.isoformat(),"consensus_direction":direction,
+            "approximate_net_exposure_change_quote":net,"approximate_gross_fill_notional_quote":gross,
+            "research_consensus_not_buy_authority":True}
+    # Bounded by source cache; prioritize active positions and candidates.
+    priority=cache.get("priority_pairs",())
+    pairs=sorted(contexts,key=lambda pair:(pair not in priority,-abs(contexts[pair]["approximate_net_exposure_change_quote"])))[:12]
+    return {"public_refresh":{"checked_at_utc":checked.isoformat(),"requested":len(H10_PRIMARY_COHORT),
+            "qualified_wallets":len(fresh),"qualified_pairs":len(contexts),
+            "latest_coin_events":{pair:contexts[pair] for pair in pairs}}}
 
 
 def run_refresh(path, stop, priority=lambda:None, pair_refresh=None):
@@ -938,11 +1169,21 @@ def run_refresh(path, stop, priority=lambda:None, pair_refresh=None):
         pass
     cache={}
     next_macro=0.
+    next_h10=0.
     while not stop.is_set():
         started=time.monotonic()
         if pair_refresh is not None and not stop.is_set():
             try:
                 pair_refresh(cache)
+            except Exception:
+                pass
+        now=time.monotonic()
+        if now>=next_h10 and not stop.is_set() and cache.get("source_universe"):
+            next_h10=now+10
+            try:
+                local=refresh_h10_local(cache)
+                # Reuse the same context file and reversible optional path.
+                write_context(path,{"smart_money_h10":local})
             except Exception:
                 pass
         now=time.monotonic()

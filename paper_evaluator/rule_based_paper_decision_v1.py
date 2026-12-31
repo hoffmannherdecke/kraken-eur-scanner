@@ -200,10 +200,17 @@ def economic_context_witness(context, pair):
             **fields(sources[name],"state source_owner source_id observed_at_utc known_at_utc"),
             "values":fields(sources[name].get("values"),names)}
             for name,names in (
-                ("macro_h5",""),("news_sentiment",""),("smart_money_h10",""),("polymarket_h11",""),
+                ("macro_h5","event_id event_type news_category official_confirmation event_scope"),
+                ("news_sentiment","event_id sentiment official_confirmation event_scope scope_verified direct_pair_beneficiary coin_relevance_verified impact_mechanism"),
+                ("smart_money_h10","consensus_direction independent_wallet_count approximate_net_exposure_change_quote approximate_gross_fill_notional_quote capture_wallet_count capture_success_count research_consensus_not_buy_authority"),
+                ("polymarket_h11","event_id event_scope scope_verified observed_probability_delta market_liquidity_usd market_resolved direct_positive_outcome_for_pair direct_negative_outcome_for_pair coin_relevance_verified impact_mechanism"),
                 ("market_phase_radar","confidence regime"),
                 ("derivatives_h2","funding_venue basis_venue funding_rate_pct basis_pct open_interest_delta_pct"),
-                ("onchain_h8","netflow_direction active_addresses_change_pct")) if name in sources}}
+                ("onchain_h8","netflow_direction active_addresses_change_pct"),
+                ("onchain_tvl_context","chain_tvl_change_pct")) if name in sources}}
+    if "source_macro_reaction" in context:
+        output["source_macro_reaction"]=fields(context["source_macro_reaction"],
+            "pair source_id event_at_utc known_at_utc reaction_at_utc direction")
     if "source_assisted_entry" in context:
         row=context["source_assisted_entry"]
         hints=[]
@@ -368,7 +375,7 @@ def economic_research_context(context,now,trend,friction):
     weighted={}
     if not isinstance(sources,dict):
         return 0.,weighted
-    for name in ("market_phase_radar","derivatives_h2","onchain_h8"):
+    for name in ("market_phase_radar","derivatives_h2","onchain_h8","smart_money_h10","news_sentiment","polymarket_h11","onchain_tvl_context","macro_h5"):
         try:
             row=sources[name]
             obs,known=(_utc(row[k]) for k in ("observed_at_utc","known_at_utc"))
@@ -391,6 +398,62 @@ def economic_research_context(context,now,trend,friction):
                 # OI alone is not bullish: it can corroborate an independent
                 # positive trend only when carry is not already crowded.
                 weighted[name]=(.10*max(0.,trend)*(1-crowding)-.15*crowding)*participation*(1-age/3600)
+            elif name=="macro_h5" and 1800<age<=21600:
+                # No assumed directional surprise. A previously witnessed
+                # market-wide, post-publication reaction is retained only
+                # while the independently observed longer trend confirms it.
+                r=context.get("source_macro_reaction",{})
+                reaction,event,k=(_utc(r[key]) for key in ("reaction_at_utc","event_at_utc","known_at_utc"))
+                direction=r["direction"]
+                if (r.get("source_id")!=row["source_id"] or v.get("official_confirmation") is not True
+                        or direction not in (-1,1) or not obs<=max(event,k)<=reaction<=now
+                        or direction*trend<=0 or (reaction-max(event,k)).total_seconds()<60):
+                    continue
+                weighted[name]=.12*direction*min(1.,abs(trend))*(1-age/21600)
+            elif name=="smart_money_h10" and age<=1800:
+                # The public cohort reports derivatives exposure, not spot
+                # acquisition. Use participation as risk/conviction context,
+                # never as a confirmed spot-buy catalyst.
+                if row["source_owner"] not in ("EXISTING_H10_HYPERLIQUID_PROSPECTIVE_CAPTURE",
+                        "EXISTING_H10_HYPERLIQUID_PUBLIC_COHORT") or v.get("research_consensus_not_buy_authority") is not True:
+                    continue
+                count=_number(v["independent_wallet_count"])
+                net,gross=(_number(v[k]) for k in ("approximate_net_exposure_change_quote","approximate_gross_fill_notional_quote"))
+                direction={"LONG":1,"SHORT":-1}.get(v.get("consensus_direction"),0)
+                if count<2 or gross<=0 or abs(net)>gross*(1+1e-8) or direction*net<=0:
+                    continue
+                coverage=1.
+                if row["source_owner"]=="EXISTING_H10_HYPERLIQUID_PUBLIC_COHORT":
+                    coverage=_number(v["capture_success_count"])/_number(v["capture_wallet_count"])
+                    if not .8<=coverage<=1:continue
+                weighted[name]=.12*direction*abs(net/gross)*min(1.,count/8)*coverage*(1-age/1800)
+            elif name=="news_sentiment" and 1800<age<=21600:
+                # The immediate thesis already consumes qualified fresh
+                # catalysts; persistent official outcomes contribute once.
+                if (row["source_owner"] not in ("OFFICIAL_PUBLIC_SEC_RSS","OFFICIAL_PUBLIC_KRAKEN_EVENT_RSS")
+                        or v.get("official_confirmation") is not True or v.get("coin_relevance_verified") is not True
+                        or not v.get("impact_mechanism")):continue
+                direction={"POSITIVE":1,"NEGATIVE":-1}.get(v.get("sentiment"),0)
+                if direction==1 and v.get("direct_pair_beneficiary") is not True:continue
+                weighted[name]=.15*direction*(1-age/21600)
+            elif name=="polymarket_h11" and 900<age<=7200:
+                if (row["source_owner"]!="EXISTING_H11_POLYMARKET_TARGETED_CAPTURE"
+                        or v.get("market_resolved") is not False or v.get("coin_relevance_verified") is not True
+                        or not v.get("impact_mechanism")):continue
+                positive=v.get("direct_positive_outcome_for_pair") is True
+                negative=v.get("direct_negative_outcome_for_pair") is True
+                if positive==negative:continue
+                delta=_number(v["observed_probability_delta"])
+                liquidity=_number(v["market_liquidity_usd"])
+                if not 0<abs(delta)<=1 or liquidity<10000:continue
+                weighted[name]=.12*(1 if positive else -1)*math.tanh(delta/.10)*(1-age/7200)
+            elif name=="onchain_tvl_context" and age<=129600:
+                # Chain TVL is a mark-to-market amount, not capital inflow.
+                # Negative TVL can corroborate an independently negative
+                # trend, not create a positive standalone token signal.
+                if row["source_owner"]!="EXISTING_H8_DEFILLAMA_PUBLIC_CHAIN_TVL":continue
+                change=_number(v["chain_tvl_change_pct"])
+                weighted[name]=-.05*math.tanh(max(0.,-change)/10)*max(0.,-trend)*(1-age/129600)
             elif name=="onchain_h8" and age<=129600:
                 # Only explicitly exchange-attributed flows; generic network
                 # transfers have no assumed economic direction.
@@ -406,6 +469,14 @@ def economic_research_context(context,now,trend,friction):
                 weighted[name]=strength*(1-age/129600)
         except (KeyError,ValueError,TypeError,OverflowError,AttributeError):
             continue
+    if weighted.get("onchain_h8",0)<0 and weighted.get("onchain_tvl_context",0)<0:
+        weighted["onchain_tvl_context"]=0.
+    if "news_sentiment" in weighted and "polymarket_h11" in weighted:
+        news,poly=weighted["news_sentiment"],weighted["polymarket_h11"]
+        if news*poly>0:
+            # One economic development may appear as both an article and
+            # prediction-market move. Conservative shared-event cap.
+            weighted[min(("news_sentiment","polymarket_h11"),key=lambda k:abs(weighted[k]))]=0.
     return max(-.25,min(.25,math.fsum(weighted.values()))),weighted
 
 

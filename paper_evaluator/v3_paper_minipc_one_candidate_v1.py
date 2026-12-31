@@ -494,7 +494,7 @@ def one_candidate(*,candidate:dict[str,Any],series_id:str,
         context["sources"].update({name:row for name,row in qualified["sources"].items()
             if name in context["sources"] and isinstance(row,dict)
             and name in ("macro_h5","news_sentiment","smart_money_h10","polymarket_h11",
-                         "derivatives_h2","onchain_h8","market_phase_radar")})
+                         "derivatives_h2","onchain_h8","onchain_tvl_context","market_phase_radar")})
     decision_candidate=candidate
     if reentry:
         # The OLD scanner candidate is an identity for the P1 research
