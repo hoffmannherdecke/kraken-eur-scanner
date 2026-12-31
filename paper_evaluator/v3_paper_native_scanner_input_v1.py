@@ -262,7 +262,7 @@ def existing_source_hints(*,source,clock,read_json,cache,pair=None):
             pairs=[]
             if scope=="coin":
                 pairs=[row.get("pair")]
-                if row.get("source_owner") in ("OFFICIAL_PUBLIC_SEC_RSS","PUBLIC_PUBLISHER_EVENT_RSS","EXISTING_H11_POLYMARKET_TARGETED_CAPTURE") and row.get("pair") in ("BTC/EUR","XBT/EUR"):
+                if row.get("source_owner") in ("OFFICIAL_PUBLIC_SEC_RSS","OFFICIAL_PUBLIC_KRAKEN_EVENT_RSS","PUBLIC_PUBLISHER_EVENT_RSS","EXISTING_H11_POLYMARKET_TARGETED_CAPTURE") and row.get("pair") in ("BTC/EUR","XBT/EUR"):
                     pairs=[pair] if pair in ("BTC/EUR","XBT/EUR") else ["BTC/EUR","XBT/EUR"]
             elif scope=="sector" and row.get("scope_verified") is True:
                 pairs=row.get("affected_pairs",[])
@@ -290,9 +290,11 @@ def existing_source_hints(*,source,clock,read_json,cache,pair=None):
                 url=urlparse(row.get("official_primary_url", ""))
                 official=(row.get("official_confirmation") is True
                           and ((url.hostname or "").endswith(".gov") or url.hostname=="www.ecb.europa.eu"))
+                exchange=(owner=="OFFICIAL_PUBLIC_KRAKEN_EVENT_RSS" and row.get("official_confirmation") is True
+                          and url.hostname=="blog.kraken.com" and row.get("impact_mechanism")=="KRAKEN_SPOT_AVAILABILITY_EVENT")
                 publisher=(owner=="PUBLIC_PUBLISHER_EVENT_RSS" and row.get("official_confirmation") is False
                            and url.hostname in ("blog.kraken.com","www.coindesk.com"))
-                if url.scheme!="https" or url.username or url.password or not (official or publisher):
+                if url.scheme!="https" or url.username or url.password or not (official or exchange or publisher):
                     continue
                 event_at=observed
                 # A primary macro release is a macro source, not a second
@@ -303,7 +305,7 @@ def existing_source_hints(*,source,clock,read_json,cache,pair=None):
                     name="macro_h5"
                 # A verified primary coin-specific interpretation, not a
                 # sentiment label applied to generic macro news.
-                if (official and scope=="coin" and row.get("coin_relevance_verified") is True
+                if ((official or exchange) and scope=="coin" and row.get("coin_relevance_verified") is True
                         and isinstance(row.get("impact_mechanism"),str) and row["impact_mechanism"]
                         and row.get("sentiment") in ("POSITIVE","NEGATIVE")
                         and (row.get("direct_pair_beneficiary") is True or row["sentiment"]=="NEGATIVE")):
@@ -481,8 +483,10 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
                           and any(v>0 and k in causal
                                   and (hint["scope"]!="market" or k in short_market_up)
                                   for k,v in returns.items()))
-                if (hint["hint_id"] not in used and (direct or pair not in active)
-                        and (direct or reaction and hint.get("economic_direction")!="NEGATIVE")):
+                event_review=(hint["scope"] in ("coin","sector") and hint["name"]=="news_sentiment"
+                              and hint.get("economic_direction")!="NEGATIVE")
+                if (hint["hint_id"] not in used and (direct or event_review or pair not in active)
+                        and (direct or event_review or reaction and hint.get("economic_direction")!="NEGATIVE")):
                     # Direct catalyst can initiate a review before the
                     # standalone price threshold. The same canonical P4 still
                     # verifies liquidity, economics and the protected scout.

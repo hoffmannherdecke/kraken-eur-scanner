@@ -25,9 +25,10 @@ def research_replay(rows, bars):
             return None
         decision=clock(w["decision_at_utc"])
         ask=float(w["fresh_ticker"]["ask"])
-        stop=float(eco["structural_stop_eur"])
-        gross=float(eco["gross_scenario_pct"])
-        if not (0<stop<ask and gross>0):
+        stop=float(eco.get("structural_stop_eur") or w["entry_evidence"]["frames"]["15"]["recent_8bar_low_eur"])
+        gross=float(eco.get("gross_scenario_pct",0.))
+        spread=float(w["fresh_ticker"].get("spread_pct",0.))
+        if not (0<stop<ask and .5-1e-8<=100*(1-stop/ask)<=5+1e-8 and math.isfinite(gross) and 0<=spread<=.5):
             return None
         eligible=[b for b in bars if clock(b["start_at_utc"])>=decision]
         if not eligible:
@@ -35,6 +36,7 @@ def research_replay(rows, bars):
         entry=max(ask,float(eligible[0]["open"]))*(1+.0008)
         if entry<=stop or entry/ask>1.03:
             return None
+        gross=max(0.,gross)
         target=ask*(1+gross/100)
         def outcome(use_target):
             for b in eligible:
@@ -47,7 +49,7 @@ def research_replay(rows, bars):
             else:
                 b=eligible[-1]
                 exit_price=float(b["close"])
-            exit_bid=exit_price*(1-.0008)
+            exit_bid=exit_price*(1-.0008)*(1-spread/100)
             return {"net_pct":round(100*(exit_bid*(1-.006)/(entry*(1+.006))-1),6),
                     "exit_at_utc":(clock(b["start_at_utc"])+timedelta(minutes=1)).isoformat(),
                     "exit_bid_eur":exit_bid}

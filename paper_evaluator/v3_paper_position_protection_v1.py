@@ -535,6 +535,12 @@ def preserve_economic_6h_sample(rows, now):
         witness=eco.get("comparison_input") or {}
         if witness.get("status")!="CAPTURED" or witness.get("entry_evidence",{}).get("status")!="COMPLETE":
             return False
+        # Do not reserve scarce capture for a hypothetical trade that cannot
+        # be replayed from its original executable quote and structural stop.
+        ask=float(witness["fresh_ticker"]["ask"])
+        stop=float(eco.get("structural_stop_eur") or witness["entry_evidence"]["frames"]["15"]["recent_8bar_low_eur"])
+        if not (0<stop<ask and .5-1e-8<=100*(1-stop/ask)<=5+1e-8):
+            return False
         score=float(eco.get("combined_score",0) or 0)
         gross=float(eco.get("gross_scenario_pct",0) or 0)
         # REJECT/WAIT have no execution cost field. Reconstruct the
@@ -545,7 +551,7 @@ def preserve_economic_6h_sample(rows, now):
         # Preserve all plausible opportunities and a deterministic quarter of
         # complete controls for all three horizons; pair captures are shared.
         digest=hashlib.sha256(p4["candidate_id"].encode()).digest()[0]
-        return relevant or digest < 64
+        return relevant or digest < (128 if not any(r["phase"]=="FOLLOWUP_6H" and r["result"] in ("MATURE_COMPLETE","CENSORED") for r in rows) else 64)
     except (StopIteration,ValueError,TypeError,KeyError,AttributeError,OverflowError):
         return False
 
@@ -701,10 +707,15 @@ def active_followup_candidates(inventory, series_id, model_reservations, now):
                                if any(r["phase"] == "MODEL_RESPONSE" and r["result"] == "PASS"
                                       and r["data"].get("raw_setup_lane") == "EXTENDED" for r in rows)
                                else 3600)
-                if (now-origin_at > timedelta(seconds=live_window)
-                        and not preserve_economic_6h_sample(rows,now)
-                        and not any(f"FOLLOWUP_{hrs}H" not in finals and now >= base+timedelta(hours=hrs)
-                                    for hrs in (6, 24, 72))):
+                sampled=preserve_economic_6h_sample(rows,now)
+                horizon_due=any(f"FOLLOWUP_{hrs}H" not in finals and now >= base+timedelta(hours=hrs)
+                                for hrs in (6,24,72))
+                # Sample retention is not a request to run every candidate
+                # every cycle. The existing per-pair capture sweep tracks
+                # samples independently; only mature decisions need assembly.
+                # This leaves the finite live WAIT/P1 review untouched.
+                if (not horizon_due and (now-origin_at > timedelta(seconds=live_window)
+                        or (sampled and no_buy_final and live_window==3600))):
                     dormant_optional.add(cid)
         except (ValueError, KeyError, TypeError, OverflowError):
             pass  # uncertain cases stay on the existing validation path
@@ -1320,32 +1331,51 @@ def economic_followup_history(inv, pair, now):
             for name in ("REJECT","WAIT","BUY_SCOUT","POST_EXIT")}
 
 
-def research_class_returns(inv, now):
+def research_class_returns(inv, now, *, include_selected=False):
     """ACKed simulated, never booked, six-hour returns by market episode."""
     as_of=clock(now)
     cohorts=defaultdict(list)
+    selected=defaultdict(list)
+    acked=inv.get("acked",set())
     for cid,rows in inv.get("by",{}).items():
         if cid in inv.get("conflicts",{}):
+            continue
+        p4s=[r for r in rows if r["phase"]=="P4_VALIDATION" and event_id(r) in acked]
+        if not p4s:
             continue
         for row in rows:
             if (row["phase"]!="FOLLOWUP_6H" or row["result"]!="MATURE_COMPLETE"
                     or row["data"].get("path_contiguous_1m_verified") is not True
-                    or not row["event_key"].startswith("NOBUY")
-                    or event_id(row) not in inv.get("acked",set())
-                    or not any(p4["phase"]=="P4_VALIDATION" and p4["result"] in ("WAIT","REJECT")
-                               and event_id(p4) in inv.get("acked",set()) for p4 in rows)):
+                    or event_id(row) not in acked):
                 continue
             replay=row["data"].get("r7_research_replay",{})
             try:
                 known=clock(row["known_at_utc"])
-                value=float(replay["stop_first_net_pct"])
-                if (replay["kind"]=="R7_RESEARCH_REPLAY_V1" and replay.get("simulated_only") is True and math.isfinite(value)
-                    and 0<=(as_of-known).total_seconds()<=30*86400):
-                    cohorts[(replay["opportunity_class"],int(clock(row["event_time_utc"]).timestamp())//21600)].append(value)
+                if not 0<=(as_of-known).total_seconds()<=30*86400:
+                    continue
+                bucket=int(clock(row["event_time_utc"]).timestamp())//21600
+                if row["event_key"].startswith("NOBUY") and any(p["result"] in ("WAIT","REJECT") and clock(p["known_at_utc"])<=known for p in p4s):
+                    value=float(replay["stop_first_net_pct"])
+                    if replay["kind"]=="R7_RESEARCH_REPLAY_V1" and replay.get("simulated_only") is True and math.isfinite(value):
+                        cohorts[(replay["opportunity_class"],bucket)].append(value)
+                elif include_selected and row["event_key"]=="FINAL6H":
+                    d=row["data"]
+                    fill=next((r for r in rows if r["phase"]=="PAPER_FILL" and r["result"]=="PAPER_FILLED" and event_id(r) in acked and clock(r["known_at_utc"])<=known),None)
+                    p4=next((p for p in p4s if fill and p["result"]=="BUY_SCOUT" and p["event_key"]==fill["event_key"] and clock(p["known_at_utc"])<=clock(fill["known_at_utc"])),None)
+                    if (d.get("followup_source")=="KRAKEN_CLOSED_1M_PATH_CAPTURE_V1"
+                            and d.get("economic_estimate_kind")=="ADAPTIVE_SCOUT_ONLY_NOT_ACTUAL_POSITION_PNL"
+                            and d.get("estimate_stage2_eur")==0
+                            and p4 is not None):
+                        value=float(d["position_net_return_pct"])
+                        name=p4["data"]["market_phase_evidence"]["r7_opportunity_class"]
+                        if math.isfinite(value):
+                            selected[(name,bucket)].append(value)
             except (KeyError,ValueError,TypeError,OverflowError):
                 continue
-    return {name:[math.fsum(cohorts[key])/len(cohorts[key]) for key in sorted(cohorts) if key[0]==name][-30:]
-            for name in sorted({key[0] for key in cohorts})}
+    def aggregate(group):
+        return {name:[math.fsum(group[key])/len(group[key]) for key in sorted(group) if key[0]==name][-30:]
+                for name in sorted({key[0] for key in group})}
+    return (aggregate(cohorts),aggregate(selected)) if include_selected else aggregate(cohorts)
 
 
 def economic_inventory_context(inv, pair, now):
@@ -1420,12 +1450,13 @@ def economic_inventory_context(inv, pair, now):
                 "positive_source_ids":evidence.get("qualified_positive_source_ids",[])}
         except (KeyError,TypeError,ValueError,OverflowError):
             continue
+    control_returns,selected_returns=research_class_returns(inv,now,include_selected=True)
     return {"economic_history":{"pair":pair,
         "day_returns_pct":[math.fsum(days[k])/len(days[k]) for k in sorted(days)[-30:]],
         "recent_episode_returns_pct":[math.fsum(episodes[k])/len(episodes[k]) for k in sorted(episodes)[-4:]],
         "recent_episode_ages_hours":[(as_of-episode_latest[k]).total_seconds()/3600 for k in sorted(episodes)[-4:]],
         "followup_episode_returns":economic_followup_history(inv,pair,now),
-        "research_class_returns":research_class_returns(inv,now),
+        "research_class_returns":control_returns,"selected_class_returns":selected_returns,
         "open_cost_eur":exposure,"pair_open_stop_risk_eur":group_risk,
         "pair_open_positions":len(group),"prior_pair_entries":prior_entries}}
 

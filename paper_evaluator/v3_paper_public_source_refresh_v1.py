@@ -248,13 +248,30 @@ _COIN_NAMES={"bitcoin":"BTC/EUR","ethereum":"ETH/EUR","solana":"SOL/EUR",
              "internet computer":"ICP/EUR","hyperliquid":"HYPE/EUR",
              "aevo":"AEVO/EUR","ondo finance":"ONDO/EUR","starknet":"STRK/EUR"}
 
-def named_coin(text):
+def named_coin(text, universe=()):
+    """Use explicit cashtags/parenthesized tickers from the live EUR universe.
+    Ordinary words and ambiguous bare ticker mentions never identify assets.
+    Existing exact project-name aliases are retained, not used as a whitelist.
+    """
+    live={pair.split("/")[0]:pair for pair in universe
+          if isinstance(pair,str) and re.fullmatch(r"[A-Z0-9]{2,20}/EUR",pair)}
     found=set()
     for name,pair in sorted(_COIN_NAMES.items(),key=lambda item:-len(item[0])):
         pattern=r"\b"+re.escape(name)+r"\b"
         if re.search(pattern,text,re.I):
             found.add(pair)
             text=re.sub(pattern," ",text,flags=re.I)
+    for match in re.finditer(r"(?<![A-Za-z0-9])\$([A-Z0-9]{2,20})\b|\(([A-Z0-9]{2,20})\)|\b([A-Z0-9]{2,20})/EUR\b",text):
+        ticker=next(v for v in match.groups() if v is not None)
+        if ticker in live:
+            found.add(live[ticker])
+        elif live:
+            return None
+    if live:
+        found={"XBT/EUR" if p=="BTC/EUR" and p not in live.values() and "XBT" in live else p
+               for p in found}
+        if any(p not in live.values() for p in found):
+            return None
     return next(iter(found)) if len(found)==1 else None
 
 
@@ -296,7 +313,7 @@ def regulatory_outcome(text, *, question=False):
     return ("POSITIVE" if pos else "NEGATIVE") if pos!=neg else None
 
 
-def official_event(raw, family, now, *, all_scoped=False):
+def official_event(raw, family, now, *, all_scoped=False, universe=()):
     if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
         raise ValueError("unexpected XML declarations")
     root=ET.fromstring(raw)
@@ -340,17 +357,17 @@ def official_event(raw, family, now, *, all_scoped=False):
                 # Publisher provenance is not primary confirmation. Keep only
                 # explicit event headlines; no price forecasts, price recaps,
                 # advertising, or unscoped unrelated reporting.
-                pair=named_coin(title)
+                pair=named_coin(title,universe)
                 if not pair and not re.search(r"\b(?:crypto(?:currency)?|digital assets?|stablecoins?)\b",title,re.I):
                     continue
-                if not re.search(r"\b(?:approval|approves?|rejects?|denies|regulat\w*|hack\w*|exploit\w*|upgrade\w*|delist\w*|listing|launch\w*|outage|suspend\w*|lawsuit|settlement|sanction\w*|rate cut|rate hike)\b",title,re.I):
+                if not re.search(r"\b(?:approval|approves?|rejects?|denies|regulat\w*|hack\w*|exploit\w*|upgrade\w*|delist\w*|listing|available for trading|trading is live|live for trading|now trading|launch\w*|outage|suspend\w*|lawsuit|settlement|sanction\w*|rate cut|rate hike)\b",title,re.I):
                     continue
                 if re.search(r"\b(?:price prediction|price target|could|might|opinion|sponsored)\b",title,re.I):
                     continue
             if family=="SEC":
-                if not named_coin(title) and not re.search(r"crypto|digital assets?",title,re.I):
+                if not named_coin(title,universe) and not re.search(r"crypto|digital assets?",title,re.I):
                     continue
-                pair=named_coin(title)
+                pair=named_coin(title,universe)
             ident = hashlib.sha256(f"{family}|{url}|{pub.isoformat()}".encode()).hexdigest()[:32]
             row = {"source_verified": True, "source_owner": "OFFICIAL_PUBLIC_MACRO_RSS",
                    "source_id": ident, "event_id": ident, "event_scope": "market",
@@ -361,6 +378,18 @@ def official_event(raw, family, now, *, all_scoped=False):
                 row.update(source_owner="PUBLIC_PUBLISHER_EVENT_RSS",official_confirmation=False)
                 if pair:
                     row.update(event_scope="coin",pair=pair,affected_pairs=[pair])
+                    # Only exchange-authored, completed availability/suspension
+                    # announcements, never an opinion, forecast or rumour.
+                    if family=="KRAKEN_NEWS":
+                        negative=bool(re.search(r"\b(?:delist(?:s|ed|ing)?|trading (?:is )?suspended|suspends trading)\b",title,re.I))
+                        positive=bool(re.search(r"\b(?:now available for trading|trading is live|now live for trading|now trading)\b",title,re.I))
+                        ambiguous=bool(re.search(r"\b(?:not|will|may|soon|later|if|when|planned|futures|margin|perpetuals?)\b",title,re.I))
+                        if positive!=negative and not ambiguous:
+                            row.update(source_owner="OFFICIAL_PUBLIC_KRAKEN_EVENT_RSS",
+                                official_confirmation=True,coin_relevance_verified=True,
+                                direct_pair_beneficiary=positive,
+                                sentiment="POSITIVE" if positive else "NEGATIVE",
+                                impact_mechanism="KRAKEN_SPOT_AVAILABILITY_EVENT")
             if family=="SEC":
                 row["source_owner"]="OFFICIAL_PUBLIC_SEC_RSS"
                 if pair:
@@ -420,7 +449,7 @@ def economic_markets(events, *, limit=8):
     return sorted(selected.values(),key=lambda x:(-x["market_liquidity_usd"],x["market_id"]))[:limit]
 
 
-def coin_event_markets(events, *, limit=8, priority=()):
+def coin_event_markets(events, *, limit=8, priority=(), universe=()):
     # Only explicit named-coin regulatory/ETF events: no price-target wagers,
     # no assumed positive direction, no arbitrary popular market association.
     selected={}
@@ -431,7 +460,7 @@ def coin_event_markets(events, *, limit=8, priority=()):
             if not isinstance(market,dict):
                 continue
             question=str(market.get("question",""))
-            pair=named_coin(question)
+            pair=named_coin(question,universe)
             if not pair or not re.search(r"\b(?:ETFs?|exchange.traded funds?|regulation|ban|upgrade|mainnet|hard fork|listing|delisting)\b",question,re.I):
                 continue
             if not re.search(r"\b(?:will|approve\w*|launch\w*|reject\w*|denied)\b",question,re.I):
@@ -573,7 +602,7 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
     def read_feed(family,url,headers):
         try:
             raw,response_headers=fetch(url,headers)
-            rows=official_event(raw,family,clock(),all_scoped=True) if raw is not None else []
+            rows=official_event(raw,family,clock(),all_scoped=True,universe=cache.get("source_universe",())) if raw is not None else []
             return rows,response_headers,"OK" if raw is not None else "NOT_MODIFIED"
         except Exception as error:
             return [],{},type(error).__name__
@@ -637,7 +666,7 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
     next_baselines={}
     signals=[]
     macro=economic_markets(events,limit=120)
-    coins=coin_event_markets(events,limit=120,priority=cache.get("priority_pairs",()))
+    coins=coin_event_markets(events,limit=120,priority=cache.get("priority_pairs",()),universe=cache.get("source_universe",()))
     def rotating(rows, key, fixed):
         head=rows[:fixed]; tail=rows[fixed:]
         count=cache.get(key,0)
@@ -738,6 +767,10 @@ def refresh_derivative_batch(pairs, cache, *, clock=utcnow, query=get_json):
     """One same-venue snapshot for every matched live EUR pair. Two actual
     observations of the identical linear USD perpetual are required for OI.
     """
+    pairs=set(pairs)
+    # The existing writer supplies all live/held/candidate EUR pairs here;
+    # pass this same bounded universe to the news/odds discovery, no HTTP.
+    cache["source_universe"]=tuple(sorted(pairs))
     now=clock()
     if cache.get("derivative_attempt") is not None and (now-cache["derivative_attempt"]).total_seconds()<DERIVATIVE_POLL_SECONDS:
         return {}
