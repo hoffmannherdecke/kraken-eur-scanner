@@ -532,7 +532,7 @@ def validate_free_rule_based_entry(
         },
     }
     if isinstance(economic_context,dict):
-        context.update({k:economic_context[k] for k in ("global_market_crosscheck","economic_history","research_context","source_event_hints") if k in economic_context})
+        context.update({k:economic_context[k] for k in ("global_market_crosscheck","economic_history","research_context","source_event_hints","source_macro_reaction","source_persistent_reactions") if k in economic_context})
     if isinstance(source_assisted_entry, dict):
         context["source_assisted_entry"] = source_assisted_entry
     rules_candidate = dict(candidate, action="REVIEW_ONLY_NOT_ORDER")

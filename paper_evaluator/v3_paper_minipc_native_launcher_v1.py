@@ -3671,62 +3671,75 @@ def _run_repeated_paper(*, args, spec, params, packet, token) -> None:
             clock=_originalhost_wall_clock_utc,read_json=_bounded_release_json,
             cache=scanner_progress.setdefault("market_context_cache",{}),universe_size=len(universe))
 
-    def refresh_requested_source_pairs(worker_cache):
+    def refresh_requested_source_pairs(worker_cache, lane):
         from paper_evaluator.v3_paper_public_source_refresh_v1 import (
             refresh_derivative_batch, refresh_onchain_batch, source_pair_batch)
         now=time.monotonic()
-        held=source_open_pairs
-        candidates={p for p,at in source_interest.copy().items() if now-at<=1800}
-        shared=scanner_progress.setdefault("market_context_cache",{})
-        # Already observed scanner candidates are queued before P4. All
-        # current Kraken EUR pairs share the same derivatives snapshot.
-        candidates.update(shared.get("early_pending",{}).copy())
-        universe={row["symbol"] for row in asset_pairs_cache.get("universe",())
-                  if isinstance(row,dict) and isinstance(row.get("symbol"),str)}
-        universe.update(shared.get("quotes",{}).copy())
-        pairs=held|candidates|universe
-        worker_cache["priority_pairs"]=held|candidates
-        if not pairs:
-            return
-        def publish_updates(updates):
-            rows=dict(shared.get("pair_research",{}))
-            for pair,values in updates.items():
-                rows[pair]={**rows.get(pair,{}),**values}
-            shared["pair_research"]={p:r for p,r in rows.items() if p in pairs}
-
-        # One public derivatives request covers every currently relevant pair.
-        publish_updates(refresh_derivative_batch(pairs,worker_cache))
-        # Daily source: one bounded multi-asset request per worker pass.
-        publish_updates(refresh_onchain_batch(held,candidates,worker_cache,universe=universe))
-        shared["pair_provider_status"]={name:worker_cache[key] for name,key in
-            (("derivatives_h2","derivative_status"),("onchain_h8","onchain_status")) if key in worker_cache}
-        # The existing authenticated endpoint only supports one exact pair.
-        # Prioritize held positions, reserve candidate capacity, no duplicate
-        # service or new authority. Failed/missing observations are not signals.
-        attempts=worker_cache.setdefault("h10_attempts",{})
-        statuses=dict(shared.get("h10_read_status",{}))
-        for pair in source_pair_batch(held,candidates,attempts,now):
-            attempts[pair]=time.monotonic()
-            try:
-                from paper_evaluator.v3_paper_h10_context_read_v1 import fetch_h10
-                result=fetch_h10(pair=pair,token=token)
-                row=result.get("sources",{}).get("smart_money_h10")
-                if isinstance(row,dict):
-                    publish_updates({pair:{"smart_money_h10":row}})
-                    outcome="VERIFIED_SOURCE_RETURNED"
-                else:
-                    outcome="ACK_NO_QUALIFIED_SOURCE"
-                    # Remove a superseded optional snapshot on an actual
-                    # negative ACK rather than silently reusing it.
-                    rows=dict(shared.get("pair_research",{}))
+        if lane=="prepare":
+            held=source_open_pairs
+            candidates={p for p,at in source_interest.copy().items() if now-at<=1800}
+            shared=scanner_progress.setdefault("market_context_cache",{})
+            candidates.update(shared.get("early_pending",{}).copy())
+            universe={row["symbol"] for row in asset_pairs_cache.get("universe",())
+                      if isinstance(row,dict) and isinstance(row.get("symbol"),str)}
+            universe.update(shared.get("quotes",{}).copy())
+            current=held|candidates|universe
+            for key in ("pair_research","h10_read_status"):
+                rows=shared.get(key,{})
+                if any(p not in current for p in rows):
+                    shared[key]={p:r for p,r in rows.items() if p in current}
+            return {"held":frozenset(held),"candidates":frozenset(candidates),
+                    "source_universe":tuple(sorted(current)),
+                    "priority_pairs":frozenset(held|candidates)}
+        held=worker_cache["held"]; candidates=worker_cache["candidates"]
+        pairs=set(worker_cache["source_universe"])
+        updates={}; statuses={}; clear=set()
+        if lane=="derivatives":
+            updates=refresh_derivative_batch(pairs,worker_cache)
+            status=worker_cache.get("derivative_status")
+        elif lane=="onchain":
+            updates=refresh_onchain_batch(held,candidates,worker_cache,universe=pairs)
+            status=worker_cache.get("onchain_status")
+        elif lane=="h10_cloud":
+            status=None
+            attempts=worker_cache.setdefault("h10_attempts",{})
+            for pair in source_pair_batch(held,candidates,attempts,now,
+                    open_interval=300,candidate_interval=900):
+                attempts[pair]=time.monotonic()
+                try:
+                    from paper_evaluator.v3_paper_h10_context_read_v1 import fetch_h10
+                    result=fetch_h10(pair=pair,token=token)
+                    row=result.get("sources",{}).get("smart_money_h10")
+                    if isinstance(row,dict):
+                        updates[pair]={"smart_money_h10":row}
+                        outcome="VERIFIED_SOURCE_RETURNED"
+                    else:
+                        clear.add(pair);outcome="ACK_NO_QUALIFIED_SOURCE"
+                except Exception:
+                    outcome="OPTIONAL_SOURCE_READ_FAILED"
+                statuses[pair]={"checked_at_utc":_originalhost_wall_clock_utc().isoformat(),"status":outcome}
+            worker_cache["h10_attempts"]={p:at for p,at in attempts.items() if p in pairs}
+        else: raise ValueError("invalid optional source lane")
+        # Provider threads return immutable effects, never update writer/shared
+        # dictionaries. One background coordinator serializes publication, so
+        # independent results cannot overwrite each other's coin observations.
+        def publish():
+            shared=scanner_progress.setdefault("market_context_cache",{})
+            if updates or clear:
+                rows=dict(shared.get("pair_research",{}))
+                for pair,values in updates.items():
+                    rows[pair]={**rows.get(pair,{}),**values}
+                for pair in clear:
                     if pair in rows:
                         rows[pair]={k:v for k,v in rows[pair].items() if k!="smart_money_h10"}
-                        shared["pair_research"]=rows
-            except Exception:
-                outcome="OPTIONAL_SOURCE_READ_FAILED"
-            statuses[pair]={"checked_at_utc":_originalhost_wall_clock_utc().isoformat(),"status":outcome}
-        shared["h10_read_status"]={p:v for p,v in statuses.items() if p in pairs}
-        worker_cache["h10_attempts"]={p:at for p,at in attempts.items() if p in pairs}
+                shared["pair_research"]=rows
+            if status is not None:
+                key="derivatives_h2" if lane=="derivatives" else "onchain_h8"
+                shared["pair_provider_status"]={**shared.get("pair_provider_status",{}),key:status}
+            if statuses:
+                old={**shared.get("h10_read_status",{}),**statuses}
+                shared["h10_read_status"]=old
+        return publish
 
 
     def run_phase(phase, candidate=None, preflight=None, readback=authorize, *, position_sweep=False,

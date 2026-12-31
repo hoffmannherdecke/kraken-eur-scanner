@@ -22,6 +22,202 @@ from paper_evaluator.v3_experimental_paper_journal_v1 import make_receipt, store
 
 
 class FreeRuleNativeTests(unittest.TestCase):
+    def test_macro_reaction_reaches_real_p4_allocation_and_position_review(self):
+        from tests.test_rule_based_paper_decision_v1 import source_fixture,iso,NOW
+        from tests.test_v3_full_entry_decision_candidate_v1 import fixture as p4fixture
+        from paper_evaluator.v3_full_entry_decision_candidate_v1 import validate_free_rule_based_entry
+        from paper_evaluator.v3_paper_context_bridge_v1 import fuse_existing_sources
+        from paper_evaluator.v3_paper_position_protection_v1 import position_source_review
+        candidate,quote,ctx,*_=source_fixture()
+        ev=ctx["candidate_entry_evidence"]
+        horizons={str(k):{"return_pct":7.,"efficiency":.95,"range_pct":8.,
+                  "support_eur":97.,"resistance_eur":110.} for k in (15,30,60,240)}
+        ev["frames"]["15"]["economic_horizons"]=horizons
+        pair=candidate["pair"]
+        meta=dict(p4fixture()[4],pair=pair,observed_at_utc=iso(-1),ordermin=.01,costmin=.5)
+        quote.update(pair=pair,observed_at_utc=iso(-1),spread_pct=(100-99.9)/99.95*100)
+        eligibility=dict(p4fixture()[0],source_candidate_id=candidate["candidate_id"],pair=pair,
+                         new_snapshot_known_at_utc=ev["known_at_utc"])
+        ctx["economic_history"]={"pair":pair,"trade_ack_complete":True,"spendable_cash_eur":800.,"budget_eur":800.}
+        row=dict(source_verified=True,source_owner="OFFICIAL_PUBLIC_MACRO_RSS",source_id="macro",
+                 observed_at_utc=iso(-3600),known_at_utc=iso(-3590),official_confirmation=True)
+        ctx["research_context"]=fuse_existing_sources({"macro_h5":row},decision_at_utc=iso(0),pair=pair)
+        def decide():
+            return validate_free_rule_based_entry(eligibility,candidate,ev,quote,meta,
+                decision_at_utc=iso(0),source_assisted_entry=ctx["source_assisted_entry"],economic_context=ctx)
+        first=decide()
+        ctx["source_macro_reaction"]=dict(pair=pair,source_id="macro",event_at_utc=iso(-3600),
+            known_at_utc=iso(-3590),reaction_at_utc=iso(-3400),direction=1)
+        second=decide()
+        self.assertEqual(first["decision"],"BUY_SCOUT")
+        self.assertEqual(second["decision"],"BUY_SCOUT")
+        self.assertGreater(second["scout_eur"],first["scout_eur"])
+        self.assertEqual(second["stop_eur"],first["stop_eur"])
+        ctx["native_closed_15m_horizons"]={"pair":pair,"last_closed_at_utc":
+            datetime.fromtimestamp(int(NOW.timestamp())//900*900,timezone.utc).isoformat(),
+            "observed_at_utc":iso(0),"known_at_utc":iso(0),"horizons":horizons}
+        p={"fill":{"pair":pair,"known_at_utc":iso(-7200),"data":{}}}
+        q={"bid":99.9,"ask":100.,"spread_pct":quote["spread_pct"]}
+        position=position_source_review(p,q,iso(0),ctx)
+        self.assertGreater(position["research_contributions"]["macro_h5"],0)
+        ctx["source_macro_reaction"]["pair"]="OTHER/EUR"
+        self.assertEqual(decide()["scout_eur"],first["scout_eur"])
+        self.assertNotIn("macro_h5",position_source_review(p,q,iso(0),ctx)["research_contributions"])
+
+    def test_h10_incremental_cursor_deduplicates_and_unchanged_cache(self):
+        from paper_evaluator import v3_paper_public_source_refresh_v1 as refresh
+        now=[datetime(2026,12,31,15,tzinfo=timezone.utc)]
+        start=now[0]
+        cache={"source_universe":("UNI/EUR",),"priority_pairs":("UNI/EUR",)}
+        calls=[]
+        def query(payload):
+            calls.append(payload)
+            return [{"coin":"UNI","tid":1,"px":"4","sz":"1000","dir":"Open Long",
+                     "time":int((start-timedelta(seconds=1)).timestamp()*1000)}]
+        for _ in range(10):row=refresh.refresh_h10_local(cache,clock=lambda:now[0],query=query)
+        original=row["public_refresh"]["latest_coin_events"]["UNI/EUR"]
+        revisions={w:s["revision"] for w,s in cache["h10_local_states"].items()}
+        now[0]+=timedelta(seconds=180)
+        updated=refresh.refresh_h10_local(cache,clock=lambda:now[0],query=query)
+        self.assertEqual(len(calls),22)
+        self.assertGreater(calls[-1]["startTime"],int((now[0]-timedelta(minutes=30)).timestamp()*1000))
+        self.assertEqual(original,updated["public_refresh"]["latest_coin_events"]["UNI/EUR"])
+        self.assertEqual(revisions,{w:s["revision"] for w,s in cache["h10_local_states"].items()})
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"latest.json"
+            self.assertTrue(refresh.write_context(path,{"smart_money_h10":updated}))
+            self.assertFalse(refresh.write_context(path,{"smart_money_h10":updated}))
+
+    def test_slow_provider_does_not_block_independent_lanes_or_decision(self):
+        import threading
+        from paper_evaluator import v3_paper_public_source_refresh_v1 as refresh
+        from tests.test_rule_based_paper_decision_v1 import source_fixture,iso
+        from paper_evaluator.rule_based_paper_decision_v1 import assess
+        stop=threading.Event(); release=threading.Event(); entered=threading.Event()
+        progressed={lane:threading.Event() for lane in ("derivatives","onchain","h10_cloud","polymarket","h10")}
+        def news_or_poly(path,cache,*,lane,publish):
+            if lane=="news":
+                entered.set(); release.wait(5); raise OSError("provider unavailable")
+            progressed[lane].set();return {}
+        def h10(cache):
+            progressed["h10"].set();return {}
+        def pair(cache,lane):
+            if lane=="prepare":return {"source_universe":("UNI/EUR",),"priority_pairs":("UNI/EUR",)}
+            return lambda:progressed[lane].set()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(refresh,"refresh_once",side_effect=news_or_poly), patch.object(refresh,"refresh_h10_local",side_effect=h10):
+            worker=threading.Thread(target=refresh.run_refresh,args=(Path(tmp)/"cache.json",stop),kwargs={"pair_refresh":pair})
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                for lane,event in progressed.items():self.assertTrue(event.wait(3),lane)
+                self.assertFalse(release.is_set())
+                self.assertEqual(assess(*source_fixture(),decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"BUY_SCOUT")
+                stop.set();worker.join(2)
+                self.assertFalse(worker.is_alive())
+            finally:
+                stop.set();release.set();worker.join(5)
+
+    def test_current_scoped_sources_replace_unrelated_top_and_route_macro(self):
+        from paper_evaluator.v3_paper_context_bridge_v1 import fuse_existing_sources
+        now=datetime(2026,12,31,15,tzinfo=timezone.utc)
+        common={"source_verified":True,"source_owner":"OFFICIAL_PUBLIC_SEC_RSS","source_id":"old",
+            "observed_at_utc":(now-timedelta(hours=2)).isoformat(),
+            "known_at_utc":(now-timedelta(hours=2)).isoformat(),"official_confirmation":True}
+        scoped={**common,"pair":"UNI/EUR","source_id":"uni","event_scope":"coin","scope_verified":True,
+            "sentiment":"POSITIVE","coin_relevance_verified":True,"direct_pair_beneficiary":True,
+            "impact_mechanism":"OFFICIAL_COIN_ETF_REGULATORY_OUTCOME"}
+        macro={**common,"source_owner":"OFFICIAL_PUBLIC_MACRO_RSS","source_id":"macro",
+            "event_scope":"market","scope_verified":True,"news_category":"FED"}
+        rows={"news_sentiment":{**common,"pair":"OTHER/EUR","public_refresh":{
+            "latest_coin_events":{"UNI/EUR":scoped},"latest_macro_event":macro}}}
+        result=fuse_existing_sources(rows,decision_at_utc=now.isoformat(),pair="UNI/EUR")["sources"]
+        self.assertEqual(result["news_sentiment"]["source_id"],"uni")
+        self.assertEqual(result["macro_h5"]["source_id"],"macro")
+        unrelated=fuse_existing_sources(rows,decision_at_utc=now.isoformat(),pair="ETH/EUR")["sources"]
+        self.assertNotEqual(unrelated["news_sentiment"]["state"],"AVAILABLE_PIT_CONTEXT_ONLY")
+        from paper_evaluator.rule_based_paper_decision_v1 import economic_research_context,economic_context_witness
+        ctx={"research_context":{"sources":result},"source_macro_reaction":{
+            "pair":"UNI/EUR","source_id":"macro","event_at_utc":macro["observed_at_utc"],
+            "known_at_utc":macro["known_at_utc"],"reaction_at_utc":(now-timedelta(minutes=110)).isoformat(),"direction":1}}
+        score,weights=economic_research_context(ctx,now,.8,1.5)
+        self.assertGreater(weights["news_sentiment"],0)
+        self.assertGreater(weights["macro_h5"],0)
+        self.assertEqual(economic_research_context(economic_context_witness(ctx,"UNI/EUR"),now,.8,1.5),(score,weights))
+        # No macro direction from the publication alone.
+        ctx.pop("source_macro_reaction")
+        self.assertNotIn("macro_h5",economic_research_context(ctx,now,.8,1.5)[1])
+
+    def test_source_age_not_refreshed_by_poll_and_neutral_odds_not_trade_signal(self):
+        from paper_evaluator.v3_paper_context_bridge_v1 import fuse_existing_sources
+        now=datetime(2026,12,31,15,tzinfo=timezone.utc)
+        row={"source_verified":True,"source_owner":"EXISTING_H11_POLYMARKET_TARGETED_CAPTURE",
+            "source_id":"m","market_id":"m","pair":"UNI/EUR","scope_verified":True,"event_scope":"coin",
+            "observed_at_utc":(now-timedelta(hours=3)).isoformat(),"known_at_utc":now.isoformat(),
+            "market_liquidity_usd":2000,"yes_midpoint":.5,"market_resolved":False}
+        states=lambda x:fuse_existing_sources({"polymarket_h11":x},decision_at_utc=now.isoformat(),pair="UNI/EUR")["sources"]
+        self.assertEqual(states(row)["polymarket_h11"]["state"],"STALE_OPTIONAL")
+        row["observed_at_utc"]=(now-timedelta(seconds=30)).isoformat()
+        result=states({"public_refresh":{"latest_coin_events":{"UNI/EUR":row}}})
+        self.assertEqual(result["polymarket_h11"]["state"],"AVAILABLE_PIT_CONTEXT_ONLY")
+        from paper_evaluator.rule_based_paper_decision_v1 import economic_research_context
+        self.assertEqual(economic_research_context({"research_context":{"sources":result}},now,.9,1.5),(0.,{}))
+
+    def test_local_h10_original_cohort_coverage_and_no_trade_authority(self):
+        from paper_evaluator import v3_paper_public_source_refresh_v1 as refresh
+        from paper_evaluator.v3_paper_context_bridge_v1 import fuse_existing_sources
+        from paper_evaluator.rule_based_paper_decision_v1 import economic_research_context
+        manifest=json.loads((Path(__file__).resolve().parents[1]/"research/v3/h10-trader-cohort-v1.json").read_text())
+        self.assertEqual(set(refresh.H10_PRIMARY_COHORT),{t["address"].lower() for t in manifest["traders"] if t["role"].upper()=="PRIMARY"})
+        now=datetime(2026,12,31,15,tzinfo=timezone.utc)
+        cache={"source_universe":("UNI/EUR",)}
+        calls=[]
+        def query(payload):
+            calls.append(payload["user"])
+            return [{"coin":"UNI","tid":1,"px":"4","sz":"1000","dir":"Open Long",
+                "time":int((now-timedelta(minutes=2)).timestamp()*1000)}]
+        for i in range(10):
+            row=refresh.refresh_h10_local(cache,clock=lambda:now,query=query)
+            if i<7:self.assertEqual(row["public_refresh"]["qualified_pairs"],0)
+        self.assertEqual(len(set(calls)),20)
+        source=row["public_refresh"]["latest_coin_events"]["UNI/EUR"]
+        self.assertTrue(source["research_consensus_not_buy_authority"])
+        self.assertNotIn("onchain_fills_confirmed",source)
+        self.assertEqual(source["independent_wallet_count"],20)
+        ctx={"research_context":fuse_existing_sources({"smart_money_h10":row},decision_at_utc=now.isoformat(),pair="UNI/EUR")}
+        self.assertGreater(economic_research_context(ctx,now,.2,1.5)[0],0)
+        # No synthetic new fill at the current read time; expired coverage removed.
+        later=now+timedelta(minutes=40)
+        empty=refresh.refresh_h10_local(cache,clock=lambda:later,query=lambda _:[])
+        self.assertEqual(empty["public_refresh"]["qualified_pairs"],0)
+
+    def test_second_derivative_venue_requires_identical_contract_history(self):
+        from paper_evaluator.v3_paper_public_source_refresh_v1 import refresh_hyperliquid_derivatives
+        t=[datetime(2026,12,31,15,tzinfo=timezone.utc)]
+        cache={}
+        oi=[100.]
+        def query(payload):
+            self.assertEqual(payload["type"],"metaAndAssetCtxs")
+            return [{"universe":[{"name":"UNI"},{"name":"kUNI"}]},
+                    [{"markPx":"4.01","oraclePx":"4","funding":".0001","openInterest":str(oi[0])},
+                     {"markPx":"4","oraclePx":"4","funding":".0001","openInterest":"20"}]]
+        pairs={"UNI/EUR","KUNI/EUR"}
+        self.assertEqual(refresh_hyperliquid_derivatives(pairs,cache,clock=lambda:t[0],query=query),{})
+        t[0]+=timedelta(minutes=1);oi[0]=110.
+        rows=refresh_hyperliquid_derivatives(pairs,cache,clock=lambda:t[0],query=query)
+        self.assertEqual(set(rows),{"UNI/EUR"})
+        self.assertAlmostEqual(rows["UNI/EUR"]["derivatives_h2"]["open_interest_delta_pct"],10.)
+        self.assertEqual(rows["UNI/EUR"]["derivatives_h2"]["funding_venue"],"HYPERLIQUID_HOURLY_FUNDING")
+
+    def test_chain_tvl_is_not_exchange_flow(self):
+        from paper_evaluator.v3_paper_public_source_refresh_v1 import refresh_chain_tvl
+        now=datetime(2026,12,31,15,tzinfo=timezone.utc)
+        data=[{"date":int(datetime(2026,12,d,tzinfo=timezone.utc).timestamp()),"tvl":v}
+            for d,v in ((29,100.),(30,90.),(31,1000.))]
+        result=refresh_chain_tvl({"ETH/EUR"},set(),{"ETH/EUR"},{},clock=lambda:now,query=lambda _:data)
+        row=result["ETH/EUR"]["onchain_tvl_context"]
+        self.assertAlmostEqual(row["chain_tvl_change_pct"],-10.)
+        self.assertNotIn("netflow_direction",row)
+
     def test_existing_pair_research_sources_reach_pit_economic_scoring(self):
         from paper_evaluator.v3_paper_public_source_refresh_v1 import (
             refresh_derivative_batch, refresh_onchain_batch, source_pair_batch)

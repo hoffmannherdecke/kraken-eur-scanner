@@ -293,7 +293,7 @@ def existing_source_hints(*,source,clock,read_json,cache,pair=None):
                 exchange=(owner=="OFFICIAL_PUBLIC_KRAKEN_EVENT_RSS" and row.get("official_confirmation") is True
                           and url.hostname=="blog.kraken.com" and row.get("impact_mechanism")=="KRAKEN_SPOT_AVAILABILITY_EVENT")
                 publisher=(owner=="PUBLIC_PUBLISHER_EVENT_RSS" and row.get("official_confirmation") is False
-                           and url.hostname in ("blog.kraken.com","www.coindesk.com"))
+                           and url.hostname in ("blog.kraken.com","www.coindesk.com","cointelegraph.com","decrypt.co"))
                 if url.scheme!="https" or url.username or url.password or not (official or exchange or publisher):
                     continue
                 event_at=observed
@@ -311,6 +311,7 @@ def existing_source_hints(*,source,clock,read_json,cache,pair=None):
                         and (row.get("direct_pair_beneficiary") is True or row["sentiment"]=="NEGATIVE")):
                     direction=row["sentiment"]; mechanism=row["impact_mechanism"][:180]
             elif name=="polymarket_h11":
+                if row.get("persistent_context_only") is True:continue
                 delta=row.get("observed_probability_delta"); liquidity=row.get("market_liquidity_usd")
                 if (owner!="EXISTING_H11_POLYMARKET_TARGETED_CAPTURE" or not row.get("market_id") or row.get("market_resolved") is not False
                         or not finite(delta) or not 0<abs(delta)<=1
@@ -448,6 +449,13 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
         # The existing one-shot discovery dedup remains separate.
         entry_contexts = {}
         cache["source_entry_contexts"] = entry_contexts
+        macro_reactions=cache.setdefault("source_macro_reactions",{})
+        persistent=cache.setdefault("source_persistent_reactions",{})
+        for key,record in list(persistent.items()):
+            if (now-utc(record["reaction_at_utc"])).total_seconds()>21600:persistent.pop(key,None)
+        for pair,record in list(macro_reactions.items()):
+            if (now-utc(record["reaction_at_utc"])).total_seconds()>21600:
+                macro_reactions.pop(pair,None)
         for pair,(returns,anchors,received,price,spread,turnover) in moves.items():
             strength=max((returns[k]/threshold for seconds,threshold in EARLY_WINDOWS
                          for k in [f"ret{seconds//60}m"] if k in returns),default=0.)
@@ -496,6 +504,29 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
                         eligible_hints[hint["hint_id"]]=(candidate_rank,pair,hint)
                     continue
             if matching:
+                # Retain exactly one original post-publication reaction per
+                # pair/source. No observation is a second independent vote.
+                for hint in matching:
+                    name=hint.get("name")
+                    if name not in ("macro_h5","news_sentiment","polymarket_h11"):continue
+                    causal=set(hint.get("causal_return_windows",()))
+                    if hint.get("scope")=="market":
+                        up=any(returns.get(k,0)>0 for k in causal&short_market_up)
+                        down=any(returns.get(k,0)<0 for k in causal&short_market_down)
+                    elif name!="macro_h5" and hint.get("scope") in ("coin","sector"):
+                        up=any(returns.get(k,0)>0 for k in causal)
+                        down=any(returns.get(k,0)<0 for k in causal)
+                    else:continue
+                    if up==down or (received-max(utc(hint["known_at_utc"]),utc(hint["event_at_utc"]))).total_seconds()<60:continue
+                    if hint.get("economic_direction") in ("POSITIVE","NEGATIVE") and hint["economic_direction"]!=("POSITIVE" if up else "NEGATIVE"):continue
+                    key=(pair,name);prior=persistent.get(key,{})
+                    if prior.get("hint_id")!=hint["hint_id"]:
+                        record={"pair":pair,"source_id":hint["source_id"],"hint_id":hint["hint_id"],
+                            "scope":hint["scope"],"event_at_utc":hint["event_at_utc"],
+                            "known_at_utc":hint["known_at_utc"],"reaction_at_utc":received.isoformat(),
+                            "direction":1 if up else -1}
+                        persistent[key]=record
+                        if name=="macro_h5":macro_reactions[pair]=record
                 entry_contexts[pair]={"pair":pair,"reaction_at_utc":received.isoformat(),
                     "short_returns_pct":returns,"market_up_windows":sorted(short_market_up),
                     "market_down_windows":sorted(short_market_down),
@@ -637,17 +668,31 @@ def economic_pair_context(*,source,pair,clock,read_json,cache,universe_size):
     reaction=cache.get("source_entry_contexts",{}).get(pair)
     if reaction:
         context["source_assisted_entry"]=reaction
+    macro_reaction=cache.get("source_macro_reactions",{}).get(pair)
+    if macro_reaction:
+        context["source_macro_reaction"]=macro_reaction
+    persistent=cache.get("source_persistent_reactions",{})
+    retained={name:persistent[(pair,name)] for name in ("news_sentiment","polymarket_h11") if (pair,name) in persistent}
+    if retained:context["source_persistent_reactions"]=retained
     # Reuse the native verified-source file and cache; no new endpoint.
     hints=existing_source_hints(source=source,clock=clock,read_json=read_json,cache=cache,pair=pair)
     context["source_event_hints"]=[{**h,"pairs":[pair] if h["scope"]!="market" else []}
         for h in hints if h["scope"]=="market" or pair in h["pairs"]]
     # The existing bridge validates scope, source clock and payload for all
     # locally available research snapshots. No new query or source owner.
-    from paper_evaluator.v3_paper_context_bridge_v1 import fuse_existing_sources
+    from paper_evaluator.v3_paper_context_bridge_v1 import fuse_existing_sources, scoped_source_snapshot
     raw={**cache.get("source_hint_rows",{}),**context}
-    if isinstance(cache.get("h10_hint"),dict):
+    local_h10=scoped_source_snapshot("smart_money_h10",raw.get("smart_money_h10"),pair,clock())
+    if isinstance(cache.get("h10_hint"),dict) and cache["h10_hint"].get("pair")==pair:
         raw["smart_money_h10"]=cache["h10_hint"]
     raw.update(cache.get("pair_research",{}).get(pair,{}))
+    try:
+        if local_h10.get("pair")==pair and local_h10.get("source_verified") is True:
+            cloud=raw.get("smart_money_h10") or {}
+            if cloud.get("pair")!=pair or utc(local_h10["observed_at_utc"])>utc(cloud["observed_at_utc"]):
+                raw["smart_money_h10"]=local_h10
+    except (ValueError,TypeError,AttributeError,KeyError):
+        pass
     context["research_context"]=fuse_existing_sources(raw,decision_at_utc=clock().isoformat(),pair=pair)
     # Existing public refresh diagnostics, not trading evidence. Retain
     # compact outcome counts rather than headlines, URLs or provider payloads.
@@ -666,12 +711,17 @@ def economic_pair_context(*,source,pair,clock,read_json,cache,universe_size):
             statuses=list(providers.values())
             acquisition[name]={"checked_at_utc":checked.isoformat(),
                 "ok":sum(value in ("OK","NOT_MODIFIED") for value in statuses),
-                "other":sum(value not in ("OK","NOT_MODIFIED") for value in statuses)}
+                "other":sum(value not in ("OK","NOT_MODIFIED") for value in statuses),
+                "outcomes":{str(value)[:50]:statuses.count(value) for value in set(statuses) if isinstance(value,str)}}
     for name in ("derivatives_h2","onchain_h8"):
         status=cache.get("pair_provider_status",{}).get(name)
         if isinstance(status,dict):
             acquisition[name]=status
+    local_refresh=cache.get("source_hint_rows",{}).get("smart_money_h10",{}).get("public_refresh",{})
     h10_status=cache.get("h10_read_status",{}).get(pair)
+    if isinstance(local_refresh,dict) and "checked_at_utc" in local_refresh:
+        h10_status={**(h10_status or {}),"local_capture":{k:local_refresh[k] for k in
+            ("checked_at_utc","requested","qualified_wallets","qualified_pairs") if k in local_refresh}}
     if isinstance(h10_status,dict):
         acquisition["smart_money_h10"]=h10_status
     if acquisition:
