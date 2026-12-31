@@ -266,6 +266,9 @@ class FreeRuleTests(unittest.TestCase):
         self.assertLess(replay["stop_first_net_pct"],-3.)
         self.assertEqual(replay["stop_first_net_pct"],replay["target_or_stop_net_pct"])
         self.assertIsNone(research_replay(rows,bars[:1]))
+        rows[0]["data"]["market_phase_evidence"]["gross_scenario_pct"]=0.
+        control=research_replay(rows,bars)
+        self.assertEqual(control["stop_first_net_pct"],control["target_or_stop_net_pct"])
 
     def test_research_virtual_portfolios_respect_cash_and_never_book_paper(self):
         import runpy
@@ -305,6 +308,32 @@ class FreeRuleTests(unittest.TestCase):
         result=fuse_existing_sources({"polymarket_h11":{"public_refresh":{"providers":{"crypto":"OK"}}}},
             decision_at_utc=iso(0),pair="BTC/EUR")
         self.assertEqual(result["sources"]["polymarket_h11"]["state"],"NOT_AVAILABLE")
+
+    def test_empirical_admission_and_adverse_controls_with_selected(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import opportunity_quality
+        ev={"r7_opportunity_class":"CATALYST","combined_score":0.}
+        def q(control,selected,net=1.):
+            return opportunity_quality({"economic_history":{"research_class_returns":{"CATALYST":control},
+                "selected_class_returns":{"CATALYST":selected}}},ev,net_pct=net,downside_pct=3.,direction=True)
+        self.assertFalse(q([],[])["qualified"])
+        self.assertEqual(q([12.]*3,[])["economic_basis"],"UNCALIBRATED_PAPER_HYPOTHESIS")
+        self.assertTrue(q([12.]*8,[])["qualified"])
+        self.assertFalse(q([12.]*8,[],net=-.1)["qualified"])
+        self.assertFalse(q([-4.]*8,[-3.]*8,net=6.)["qualified"])
+        self.assertTrue(q([-4.]*8,[],net=6.)["qualified"])
+
+    def test_direct_news_no_relative_volume_confirmation(self):
+        args=fixture(volume=.3,c1=99.5,c5=100.1,c15=99.7,atr=2.5)
+        f=args[2]["candidate_entry_evidence"]["frames"]["1"]
+        f.update(volume_ratio_status="VALID",closed_volume_base=10.,volume_ratio_prior_5=.2,
+            closed_short_returns_pct={"1":0.,"2":0.,"5":0.})
+        args[2]["source_event_hints"]=[dict(name="news_sentiment",scope="coin",pairs=["BTC/EUR"],
+            source_owner="OFFICIAL_PUBLIC_KRAKEN_EVENT_RSS",source_id="fixture",hint_id="fixture",
+            economic_direction="POSITIVE",impact_mechanism="KRAKEN_SPOT_AVAILABILITY_EVENT",
+            observed_at_utc=iso(-10),known_at_utc=iso(-9),event_at_utc=iso(-10))]
+        self.assertEqual(assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"BUY_SCOUT")
+        f["closed_volume_base"]=.01
+        self.assertNotEqual(assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"BUY_SCOUT")
 
     def test_direct_economic_impulse_before_technical_momentum(self):
         args=fixture(volume=.8,c1=99.5,c5=100.1,c15=99.7,atr=2.5)

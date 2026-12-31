@@ -193,7 +193,7 @@ def economic_context_witness(context, pair):
             "market_breadth":fields(row.get("market_breadth"),"positive_pct fresh_pairs universe_pairs")}
     if "economic_history" in context:
         output["economic_history"]=fields(context["economic_history"],
-            "pair day_returns_pct recent_episode_returns_pct recent_episode_ages_hours followup_episode_returns research_class_returns open_cost_eur pair_open_stop_risk_eur pair_open_positions prior_pair_entries budget_eur portfolio_stop_risk_pct spendable_cash_eur portfolio_open_cost_eur trade_ack_complete")
+            "pair day_returns_pct recent_episode_returns_pct recent_episode_ages_hours followup_episode_returns research_class_returns selected_class_returns open_cost_eur pair_open_stop_risk_eur pair_open_positions prior_pair_entries budget_eur portfolio_stop_risk_pct spendable_cash_eur portfolio_open_cost_eur trade_ack_complete")
     if "research_context" in context:
         sources=context["research_context"].get("sources",{})
         output["research_context"]={"sources":{name:{
@@ -726,6 +726,8 @@ def qualitative_thesis(context, pair, now, frame, *, trend=0., market=0., fricti
                 continue
             # This context originates exclusively in the native qualified source
             # owner; never interpret an arbitrary market headline/odds mapping.
+            if name=="news_sentiment" and hint["source_owner"] not in ("OFFICIAL_PUBLIC_SEC_RSS","OFFICIAL_PUBLIC_KRAKEN_EVENT_RSS"):
+                continue
             if name=="smart_money_h10" and hint["source_owner"]!="EXISTING_H10_HYPERLIQUID_PROSPECTIVE_CAPTURE":
                 continue
             if name=="polymarket_h11" and hint["source_owner"]!="EXISTING_H11_POLYMARKET_TARGETED_CAPTURE":
@@ -795,12 +797,36 @@ def opportunity_quality(context, evidence, *, net_pct, downside_pct, direction):
     # compensate nearer reward; weakness requires more reward, not smaller buys.
     required_ratio=math.exp(-support*math.log(2.)+max(0.,-score))
     rr=net_pct/downside_pct
+    # Separate actual-entry scout estimates from the uniform no-buy replay:
+    # these policies differ, so never pool their returns as one distribution.
+    selected=hist.get("selected_class_returns",{}).get(evidence.get("r7_opportunity_class"),[])
+    selected=[float(v) for v in selected if type(v) in (float,int) and math.isfinite(v)][-30:]
+    calibrated=len(returns)>=8
+    expected=math.fsum(returns)/len(returns) if calibrated else None
+    wins=[v for v in returns if v>0]
+    losses=[-v for v in returns if v<=0]
+    p=(len(wins)+2)/(len(returns)+4) if calibrated else None
+    gain=math.fsum(wins)/len(wins) if wins else 0.
+    loss=math.fsum(losses)/len(losses) if losses else downside_pct
+    conservative_loss=max(loss,downside_pct)
+    break_even=conservative_loss/(gain+conservative_loss) if calibrated else None
+    empirical_pass=calibrated and expected>0 and p>break_even
+    # Keep a positive current scenario, original structural stop and costs.
+    # Sufficient adverse evidence cannot be overridden by a high ATR target.
+    selected_adverse=len(selected)>=8 and math.fsum(selected)/len(selected)<=0
+    adverse=calibrated and expected<=0 and selected_adverse
+    qualified=bool(direction and net_pct>0 and not adverse and (empirical_pass or rr>=required_ratio))
+    rank=(max(0.,p*gain-(1-p)*conservative_loss)/downside_pct if empirical_pass else rr/required_ratio)
     return {"scenario_net_pct":net_pct,"scenario_downside_pct":downside_pct,
             "scenario_reward_risk":rr,"required_scenario_ratio":required_ratio,
-            "scenario_rank":rr/required_ratio,"research_episode_count":len(returns),
+            "scenario_rank":rank,"research_episode_count":len(returns),
             "research_shrunk_net_pct":empirical,
-            "independent_direction":bool(direction),
-            "qualified":bool(direction and net_pct>0 and rr>=required_ratio),
+            "economic_basis":"OBSERVED_SIX_HOUR_STOP_FIRST_EPISODES" if calibrated else "UNCALIBRATED_PAPER_HYPOTHESIS",
+            "empirical_admission":bool(empirical_pass),"empirical_adverse_both_cohorts":bool(adverse),
+            "observed_average_net_pct":expected,"observed_shrunk_positive_episode_fraction":p,
+            "observed_break_even_fraction":break_even,"selected_episode_count":len(selected),
+            "selected_scout_estimate_mean_net_pct":math.fsum(selected)/len(selected) if selected else None,
+            "independent_direction":bool(direction),"qualified":qualified,
             "not_a_forecast":True}
 
 
@@ -1089,6 +1115,8 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
             reference = hypothetical_gross_pct
             ceiling=economic_evidence.get("remaining_resistance_ceiling_pct")
             nearest=economic_evidence.get("nearest_observed_resistance_pct")
+            if direct and type(nearest) in (int,float) and nearest>0:
+                hypothetical_gross_pct=max(hypothetical_gross_pct,min(nearest,4*atr/ask*100))
             # Multi-hour scenarios use witnessed structure, not the 15m
             # volatility ceiling. Continuation credit scales with independent
             # observed direction; never extrapolate beyond known resistance.
@@ -1102,6 +1130,18 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
         economic_risk_pct=max(risk_pct,100*atr/ask) if v3_paper_entry_profile else risk_pct
         if v3_paper_entry_profile:
             economic_evidence["economic_downside_pct"]=economic_risk_pct+costs_pct
+            # A calibrated net observation is a different economic basis
+            # from an assumed resistance/ATR target. Use its conservative
+            # shrunk after-cost value as the P4 economic scenario if stronger.
+            empirical_basis=opportunity_quality(context,economic_evidence,
+                net_pct=net_pct,downside_pct=economic_risk_pct+costs_pct,direction=True)
+            historical_net=empirical_basis["research_shrunk_net_pct"]
+            if empirical_basis["empirical_admission"] and historical_net>max(0.,net_pct):
+                economic_evidence["technical_gross_scenario_pct"]=hypothetical_gross_pct
+                hypothetical_gross_pct=costs_pct+historical_net
+                net_pct=historical_net
+                economic_evidence.update(gross_scenario_pct=hypothetical_gross_pct,
+                    observed_net_scenario_basis="SHRUNK_ACKED_STOP_FIRST_RESEARCH_EPISODES")
         # All-in downside includes costs, consistent with P4 revalidation.
         net_rr = net_pct/(economic_risk_pct+costs_pct) if v3_paper_entry_profile else net_pct/risk_pct
         strong_price = (c1 >= c5 >= c15 and ask >= c1*0.995)
@@ -1201,7 +1241,7 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
                     # Existing real volume/price and spread guards, independent
                     # evidence of a continuation rather than a source-only BUY.
                     aligned = c1>=c15 and ask>=c1*.995 and (strong_price or early_momentum)
-                    actual_liquid=(f1.get("volume_ratio_status")=="VALID" and
+                    actual_liquid=((f1.get("volume_ratio_status")=="VALID" or (direct and f1.get("status")=="VALID")) and
                         type(f1.get("closed_volume_base")) in (int,float) and
                         _number(f1["closed_volume_base"])*c1>=_number(spec["entry"]["scout_notional_eur"]))
                     if aligned and actual_liquid and volume>=.7 and spread<=buy_spread_ceiling and low<bid and not weak_recovery:
@@ -1228,10 +1268,10 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
                     net_rr=net_pct/downside
         flexible_buy=False
         if v3_paper_entry_profile:
-            actual_liquid=(f1.get("volume_ratio_status")=="VALID" and
+            actual_liquid=((f1.get("volume_ratio_status")=="VALID" or (direct and f1.get("status")=="VALID")) and
                 type(f1.get("closed_volume_base")) in (int,float) and
                 _number(f1["closed_volume_base"])*c1>=PAPER_MIN_NOTIONAL_EUR)
-            minute_turnover=max(0.,_number(f1.get("closed_volume_base",0.))*c1) if f1.get("volume_ratio_status")=="VALID" and type(f1.get("closed_volume_base")) in (float,int) else 0.
+            minute_turnover=max(0.,_number(f1.get("closed_volume_base",0.))*c1) if (f1.get("volume_ratio_status")=="VALID" or (direct and f1.get("status")=="VALID")) and type(f1.get("closed_volume_base")) in (float,int) else 0.
             liquidity_capacity=minute_turnover
             if continuation:
                 try:
@@ -1261,8 +1301,8 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
             if actual_liquid and (type(f1.get("closed_volume_base")) in (float,int) or continuation):
                 economic_evidence["closed_minute_turnover_eur"]=minute_turnover
                 economic_evidence["entry_liquidity_capacity_eur"]=liquidity_capacity
-            executable=(actual_liquid and (volume>=.7 or minute_volume>=1. or standard or early or bool(continuation))
-                and not weak_recovery and (ask>=c1*.995 or bool(continuation)) and low<bid and spread<=(MAX_SPREAD_PCT if early_momentum or direct or continuation else buy_spread_ceiling)
+            executable=(actual_liquid and (volume>=.7 or minute_volume>=1. or standard or early or bool(continuation) or direct or quality["empirical_admission"])
+                and (not weak_recovery or direct) and (ask>=c1*.995 or bool(continuation) or direct) and low<bid and spread<=(MAX_SPREAD_PCT if early_momentum or direct or continuation else buy_spread_ceiling)
                 and (thesis.get("direct_direction")!="NEGATIVE" or economic_score>0))
             # All paths, including old strong signals, face the same economic
             # comparison. Hypotheses below the required payoff go to research.

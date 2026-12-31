@@ -128,6 +128,22 @@ class FreeRuleNativeTests(unittest.TestCase):
                 thesis=qualitative_thesis({"source_event_hints":hints},"BTC/EUR",NOW,{})
                 self.assertEqual(thesis["direct_direction"],expected)
 
+    def test_dynamic_coin_attribution_and_confirmed_spot_notice(self):
+        NOW=datetime(2026,12,31,12,tzinfo=timezone.utc)
+        from email.utils import format_datetime
+        from paper_evaluator import v3_paper_public_source_refresh_v1 as refresh
+        universe={f"{x}/EUR" for x in ("ACU","NIGHT","CC","FHE","DASH","CTC")}
+        for pair in universe:
+            ticker=pair.split("/")[0]
+            self.assertEqual(refresh.named_coin(f"Listing ({ticker})",universe),pair)
+        self.assertIsNone(refresh.named_coin("NIGHT falls",universe))
+        self.assertIsNone(refresh.named_coin("Listing ($ACU) and $NIGHT",universe))
+        def notice(title):
+            xml=f"<rss><channel><item><title>{title}</title><link>https://blog.kraken.com/post</link><pubDate>{format_datetime(NOW-timedelta(minutes=1))}</pubDate></item></channel></rss>"
+            return refresh.official_event(xml.encode(),"KRAKEN_NEWS",NOW,all_scoped=True,universe=universe)
+        self.assertTrue(any(r.get("sentiment")=="POSITIVE" for r in notice("ACU (ACU) now live for trading")))
+        self.assertFalse(any(r.get("sentiment")=="POSITIVE" for r in notice("ACU (ACU) will soon be available for trading")))
+
     def test_broader_public_sources_batched_and_no_unconfirmed_direction(self):
         from paper_evaluator import v3_paper_public_source_refresh_v1 as refresh
         from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
