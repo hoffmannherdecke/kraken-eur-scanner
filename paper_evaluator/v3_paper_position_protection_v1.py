@@ -1362,9 +1362,11 @@ def economic_inventory_context(inv, pair, now):
     episodes=defaultdict(list)
     episode_latest={}
     exposure=0.0
-    for row in inv["accounting"].values():
+    pair_accounts=[]
+    for cid,row in inv["accounting"].items():
         if row.get("pair")!=pair:
             continue
+        pair_accounts.append((cid,row))
         if row.get("position_status")=="OPEN":
             exposure+=row["remaining_cost_eur"]
         elif row.get("position_status")=="CLOSED" and row.get("trade_cloud_acked"):
@@ -1384,6 +1386,40 @@ def economic_inventory_context(inv, pair, now):
     group=[p for p in inv.get("positions",{}).values() if p["fill"]["pair"]==pair]
     group_risk=math.fsum(max(0.,p["cost"]-p["qty"]*p["stop"]*(1-SLIPPAGE)*(1-FEE))
                          for p in group)
+    # Reuse the same authenticated inventory and immutable original fills.
+    # A new candidate ID does not imply a new economic opportunity.
+    prior_entries={}
+    for cid,row in pair_accounts:
+        try:
+            status=row["position_status"]
+            if status not in ("OPEN","CLOSED"):
+                continue
+            fill=(inv.get("positions",{}).get(cid,{}).get("fill") if status=="OPEN"
+                  else _one(inv.get("by",{}).get(cid,[]),"PAPER_FILL"))
+            if not fill:
+                continue
+            stage=(inv.get("positions",{}).get(cid,{}).get("stage2") if status=="OPEN"
+                   else _one(inv.get("by",{}).get(cid,[]),"PAPER_STAGE2"))
+            action=stage or fill
+            at=clock(action["known_at_utc"])
+            if at>as_of or (status in prior_entries and at<=clock(prior_entries[status]["entry_at_utc"])):
+                continue
+            d=fill["data"]; evidence=d.get("market_phase_evidence",{})
+            quality=evidence.get("opportunity_quality",{})
+            snapshot=evidence.get("entry_horizon_snapshot",{})
+            prior_entries[status]={"entry_at_utc":action["known_at_utc"],
+                "closed_at_utc":row["last_transition_at_utc"] if status=="CLOSED" else None,
+                "ask_eur":stage["data"]["paper_stage2_fill_eur"] if stage else d["paper_entry_ask_eur"],
+                "stop_eur":d["validated_stop_eur"],
+                "last_closed_at_utc":snapshot.get("last_closed_at_utc"),
+                "scenario_gross_pct":evidence.get("gross_scenario_pct"),
+                "scenario_net_pct":quality.get("scenario_net_pct"),
+                "scenario_downside_pct":quality.get("scenario_downside_pct"),
+                "scenario_reward_risk":quality.get("scenario_reward_risk"),
+                "scenario_rank":quality.get("scenario_rank"),
+                "positive_source_ids":evidence.get("qualified_positive_source_ids",[])}
+        except (KeyError,TypeError,ValueError,OverflowError):
+            continue
     return {"economic_history":{"pair":pair,
         "day_returns_pct":[math.fsum(days[k])/len(days[k]) for k in sorted(days)[-30:]],
         "recent_episode_returns_pct":[math.fsum(episodes[k])/len(episodes[k]) for k in sorted(episodes)[-4:]],
@@ -1391,7 +1427,7 @@ def economic_inventory_context(inv, pair, now):
         "followup_episode_returns":economic_followup_history(inv,pair,now),
         "research_class_returns":research_class_returns(inv,now),
         "open_cost_eur":exposure,"pair_open_stop_risk_eur":group_risk,
-        "pair_open_positions":len(group)}}
+        "pair_open_positions":len(group),"prior_pair_entries":prior_entries}}
 
 
 def scout_budget_status(journal, series_id, ack_file, budget, *, pair=None, now=None, economic_context=None):
