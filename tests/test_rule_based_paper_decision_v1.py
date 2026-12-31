@@ -269,6 +269,8 @@ class FreeRuleTests(unittest.TestCase):
         rows[0]["data"]["market_phase_evidence"]["gross_scenario_pct"]=0.
         control=research_replay(rows,bars)
         self.assertEqual(control["stop_first_net_pct"],control["target_or_stop_net_pct"])
+        rows[0]["data"]["market_phase_evidence"]["structural_stop_eur"]=95.
+        self.assertIsNotNone(research_replay(rows,bars))  # inclusive 5% boundary
 
     def test_research_virtual_portfolios_respect_cash_and_never_book_paper(self):
         import runpy
@@ -334,6 +336,27 @@ class FreeRuleTests(unittest.TestCase):
         self.assertEqual(assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"BUY_SCOUT")
         f["closed_volume_base"]=.01
         self.assertNotEqual(assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"BUY_SCOUT")
+
+    def test_observed_entry_scenario_replaces_weak_theoretical_target(self):
+        args=fixture(volume=.3,c1=99.5,c5=100.1,c15=99.7,atr=2.5)
+        f=args[2]["candidate_entry_evidence"]["frames"]["1"]
+        f.update(volume_ratio_status="VALID",closed_volume_base=10.,volume_ratio_prior_5=.2,
+            closed_short_returns_pct={"1":0.,"2":0.,"5":0.})
+        args[2]["source_event_hints"]=[dict(name="news_sentiment",scope="coin",pairs=["BTC/EUR"],
+            source_owner="OFFICIAL_PUBLIC_KRAKEN_EVENT_RSS",source_id="fixture",hint_id="fixture",
+            economic_direction="POSITIVE",impact_mechanism="KRAKEN_SPOT_AVAILABILITY_EVENT",
+            observed_at_utc=iso(-10),known_at_utc=iso(-9),event_at_utc=iso(-10))]
+        with patch("paper_evaluator.rule_based_paper_decision_v1._entry_economics",
+                   return_value=(.4,0.,{"trend":0.,"market":0.,"horizons":{},"combined_score":0.})):
+            args[2]["economic_history"]={"research_class_returns":{"CATALYST":[]}}
+            self.assertNotEqual(assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"BUY_SCOUT")
+            args[2]["economic_history"]["research_class_returns"]["CATALYST"]=[12.]*8
+            result=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+            self.assertEqual(result["decision"],"BUY_SCOUT")
+            self.assertEqual(result["economic_evidence"]["observed_net_scenario_basis"],"SHRUNK_ACKED_STOP_FIRST_RESEARCH_EPISODES")
+            self.assertEqual(result["stop_eur"],97.)
+            f["closed_volume_base"]=0.01
+            self.assertNotEqual(assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)["decision"],"BUY_SCOUT")
 
     def test_direct_economic_impulse_before_technical_momentum(self):
         args=fixture(volume=.8,c1=99.5,c5=100.1,c15=99.7,atr=2.5)

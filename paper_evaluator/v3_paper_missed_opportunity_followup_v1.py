@@ -28,7 +28,7 @@ def research_replay(rows, bars):
         stop=float(eco.get("structural_stop_eur") or w["entry_evidence"]["frames"]["15"]["recent_8bar_low_eur"])
         gross=float(eco.get("gross_scenario_pct",0.))
         spread=float(w["fresh_ticker"].get("spread_pct",0.))
-        if not (0<stop<ask and .5<=100*(1-stop/ask)<=5 and math.isfinite(gross) and 0<=spread<=.5):
+        if not (0<stop<ask and .5-1e-8<=100*(1-stop/ask)<=5+1e-8 and math.isfinite(gross) and 0<=spread<=.5):
             return None
         eligible=[b for b in bars if clock(b["start_at_utc"])>=decision]
         if not eligible:

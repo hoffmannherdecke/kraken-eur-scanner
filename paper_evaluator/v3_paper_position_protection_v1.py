@@ -539,7 +539,7 @@ def preserve_economic_6h_sample(rows, now):
         # be replayed from its original executable quote and structural stop.
         ask=float(witness["fresh_ticker"]["ask"])
         stop=float(eco.get("structural_stop_eur") or witness["entry_evidence"]["frames"]["15"]["recent_8bar_low_eur"])
-        if not (0<stop<ask and .5<=100*(1-stop/ask)<=5):
+        if not (0<stop<ask and .5-1e-8<=100*(1-stop/ask)<=5+1e-8):
             return False
         score=float(eco.get("combined_score",0) or 0)
         gross=float(eco.get("gross_scenario_pct",0) or 0)
