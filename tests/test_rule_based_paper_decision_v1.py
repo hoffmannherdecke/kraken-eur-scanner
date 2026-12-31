@@ -112,6 +112,64 @@ class FreeRuleTests(unittest.TestCase):
                 if variant=="negative_short_response": frame["1"]["closed_short_returns_pct"]["5"]=-1.
                 self.assertNotEqual(decide(changed)["decision"],"BUY_SCOUT")
 
+    def test_repeat_entry_requires_new_evidence_and_economic_improvement(self):
+        from paper_evaluator.rule_based_paper_decision_v1 import renewed_pair_opportunity
+        from paper_evaluator.v3_paper_position_protection_v1 import economic_inventory_context
+        eco={"gross_scenario_pct":4.6272,"opportunity_quality":{"scenario_net_pct":3.144,
+             "scenario_downside_pct":3.889,"scenario_reward_risk":.8084,"scenario_rank":1.2449},
+             "entry_horizon_snapshot":{"last_closed_at_utc":iso(-600)}}
+        fill={"pair":"UNI/EUR","known_at_utc":iso(-240),"data":{
+             "paper_entry_ask_eur":4.7134,"validated_stop_eur":4.6,"market_phase_evidence":eco}}
+        inv={"accounting":{"first":{"pair":"UNI/EUR","position_status":"OPEN","remaining_cost_eur":137.0675}},
+             "positions":{"first":{"fill":fill,"cost":137.0675,"qty":28.9069461535,"stop":4.6}},"by":{}}
+        context=economic_inventory_context(inv,"UNI/EUR",iso(0))
+        frames={"15":{"last_closed_bar_end_utc":iso(-600)},"5":{"last_closed_bar_end_utc":iso(-120)}}
+        same={"gross_scenario_pct":4.6272,"opportunity_quality":{"scenario_net_pct":3.0697,
+              "scenario_downside_pct":3.9737,"scenario_reward_risk":.7725,"scenario_rank":1.0899}}
+        def check(e,ask=4.7139,stop=4.6):
+            return renewed_pair_opportunity(context,e,frames,ask=ask,stop=stop,spread=.1975,now=NOW)
+        self.assertFalse(check(same)["eligible"])
+        better=copy.deepcopy(same)
+        better["opportunity_quality"].update(scenario_net_pct=3.6,scenario_downside_pct=3.5,
+            scenario_reward_risk=3.6/3.5,scenario_rank=1.5)
+        self.assertFalse(check(better)["eligible"])  # no new fact
+        self.assertTrue(check(better,ask=4.69)["eligible"])  # renewed closed pullback
+        self.assertFalse(check(same,ask=4.69)["eligible"])  # cheap alone isn't sufficient
+        frames["15"]["last_closed_bar_end_utc"]=iso(-60)
+        self.assertTrue(check(better,stop=4.64)["eligible"])  # new higher original structure
+        less_upside=copy.deepcopy(better)
+        less_upside["opportunity_quality"].update(scenario_net_pct=2.9,scenario_downside_pct=2.5,
+            scenario_reward_risk=2.9/2.5)
+        self.assertTrue(check(less_upside,stop=4.64)["eligible"])  # reduced risk outweighs lower upside
+        frames["15"]["last_closed_bar_end_utc"]=iso(-600)
+        inv["accounting"]["first"].update(position_status="CLOSED",remaining_cost_eur=0.,
+            trade_cloud_acked=True,last_transition_at_utc=iso(-60),buy_cost_eur=137.0675,realized_net_pnl_eur=-1.)
+        inv["positions"]={}; inv["by"]={"first":[{**fill,"phase":"PAPER_FILL"}]}
+        context=economic_inventory_context(inv,"UNI/EUR",iso(0))
+        self.assertFalse(check(same)["eligible"])  # closed and same original signal
+        frames["15"]["last_closed_bar_end_utc"]=iso(0)
+        self.assertTrue(check(better,stop=4.64)["eligible"])
+
+    def test_admitted_same_pair_repeat_is_rejected_by_p4_not_just_by_sizing(self):
+        args=fixture(volume=2.,atr=1.)
+        frames=args[2]["candidate_entry_evidence"]["frames"]
+        frames["1"]["closed_short_returns_pct"]={"1":.1,"2":.4,"5":1.2}
+        frames["5"].update(closed_low_eur=97.,prior_5_closed_high_eur=99.)
+        frames["15"].update(recent_8bar_low_eur=92.,economic_horizons={
+            "60":{"return_pct":6.,"efficiency":.8,"range_pct":8.,"support_eur":92.,"resistance_eur":98.},
+            "240":{"return_pct":8.,"efficiency":.7,"range_pct":10.,"support_eur":90.,"resistance_eur":99.}})
+        result=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        self.assertEqual(result["decision"],"BUY_SCOUT")
+        q=result["economic_evidence"]["opportunity_quality"]
+        args[2]["economic_history"]={"pair":"BTC/EUR","pair_open_positions":1,"prior_pair_entries":{"OPEN":{
+           "entry_at_utc":iso(-120),"ask_eur":100.,"stop_eur":97.,
+           "scenario_gross_pct":8.,"scenario_net_pct":q["scenario_net_pct"],
+           "scenario_downside_pct":q["scenario_downside_pct"],"scenario_reward_risk":q["scenario_reward_risk"],
+           "scenario_rank":q["scenario_rank"],"positive_source_ids":[]}}}
+        repeat=assess(*args,decision_at_utc=iso(0),v3_paper_entry_profile=True)
+        self.assertEqual(repeat["decision"],"REJECT")
+        self.assertIn("RULE_PAIR_ENTRY_NOT_NEW_OR_IMPROVED",repeat["reason_codes"])
+
     def test_sustained_trend_does_not_need_a_fresh_breakout(self):
         from paper_evaluator.rule_based_paper_decision_v1 import witnessed_continuation
         args=fixture(volume=2.,atr=1.)

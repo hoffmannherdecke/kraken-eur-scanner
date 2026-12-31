@@ -193,7 +193,7 @@ def economic_context_witness(context, pair):
             "market_breadth":fields(row.get("market_breadth"),"positive_pct fresh_pairs universe_pairs")}
     if "economic_history" in context:
         output["economic_history"]=fields(context["economic_history"],
-            "pair day_returns_pct recent_episode_returns_pct recent_episode_ages_hours followup_episode_returns research_class_returns open_cost_eur pair_open_stop_risk_eur pair_open_positions budget_eur portfolio_stop_risk_pct spendable_cash_eur portfolio_open_cost_eur trade_ack_complete")
+            "pair day_returns_pct recent_episode_returns_pct recent_episode_ages_hours followup_episode_returns research_class_returns open_cost_eur pair_open_stop_risk_eur pair_open_positions prior_pair_entries budget_eur portfolio_stop_risk_pct spendable_cash_eur portfolio_open_cost_eur trade_ack_complete")
     if "research_context" in context:
         sources=context["research_context"].get("sources",{})
         output["research_context"]={"sources":{name:{
@@ -804,6 +804,73 @@ def opportunity_quality(context, evidence, *, net_pct, downside_pct, direction):
             "not_a_forecast":True}
 
 
+def renewed_pair_opportunity(context, evidence, frames, *, ask, stop, spread, now):
+    """Distinguish a new thesis from a second evaluation of the same signal.
+
+    Existing signed Stage2 management is separate. Only a new scout is
+    compared with an authenticated previous entry, not a future outcome.
+    """
+    history=context.get("economic_history",{})
+    prior_entries=history.get("prior_pair_entries")
+    if prior_entries is None:
+        # Legacy offline fixtures have no original inventory witness.
+        return {"eligible":True,"reason":"NO_ORIGINAL_ENTRY_COMPARISON"}
+    prior=prior_entries.get("OPEN") or prior_entries.get("CLOSED")
+    is_open=history.get("pair_open_positions",0)>0
+    if not prior or (is_open and not prior_entries.get("OPEN")):
+        return {"eligible":not is_open,"reason":"OPEN_ENTRY_EVIDENCE_UNAVAILABLE" if is_open else "FIRST_ENTRY"}
+    try:
+        at=_utc(prior["entry_at_utc"]); end15=_utc(frames["15"]["last_closed_bar_end_utc"])
+        end5=_utc(frames["5"]["last_closed_bar_end_utc"])
+        original_ask=_number(prior["ask_eur"]); original_stop=_number(prior["stop_eur"])
+        if at>now or min(original_ask,original_stop)<=0: raise ValueError("invalid prior entry")
+        closed=prior.get("closed_at_utc")
+        old_gross=prior.get("scenario_gross_pct")
+        gross=_number(evidence["gross_scenario_pct"])
+        same_structure=math.isclose(stop,original_stop,rel_tol=1e-8)
+        # A recently closed position cannot immediately be opened from the
+        # same still-active structure. A later genuinely distinct structure
+        # may be assessed normally, without a time-based exclusion.
+        if not is_open and closed and end15>_utc(closed) and not same_structure and abs(stop/original_stop-1)*100>max(spread,.01):
+            return {"eligible":True,"reason":"NEW_STRUCTURE_AFTER_EXIT"}
+        prior_end=_utc(prior["last_closed_at_utc"]) if prior.get("last_closed_at_utc") else at
+        continuation=evidence.get("witnessed_continuation") or {}
+        new_bar=end15>max(at,prior_end)
+        new_breakout=False
+        if continuation.get("mode")=="CLOSED_BREAKOUT":
+            interval=str(continuation["interval_min"])
+            close_at=_utc(frames[interval]["last_closed_bar_end_utc"])
+            new_breakout=close_at>at and _number(continuation["breakout_close_eur"])>original_ask*(1+spread/100)
+        improved_price=end5>at and ask<original_ask*(1-spread/100)
+        higher_structure=new_bar and stop>original_stop*(1+spread/100)
+        new_source=any(_utc(row["event_at_utc"])>at and row["hint_id"] not in prior.get("positive_source_ids",[])
+            for row in evidence.get("qualified_positive_source_events",[]))
+        new_fact=new_breakout or higher_structure or improved_price or new_source
+        if not is_open and closed and end15>_utc(closed) and new_fact and old_gross is not None and abs(gross-_number(old_gross))>max(spread,.01):
+            return {"eligible":True,"reason":"NEW_CLOSED_SCENARIO_AFTER_EXIT"}
+        quality=evidence["opportunity_quality"]
+        net=_number(quality["scenario_net_pct"]); risk=_number(quality["scenario_downside_pct"])
+        rr=_number(quality["scenario_reward_risk"])
+        try:
+            old_net=_number(prior["scenario_net_pct"]); old_risk=_number(prior["scenario_downside_pct"])
+            old_rr=_number(prior["scenario_reward_risk"])
+            # An improvement must exceed quote friction rather than merely
+            # changing a timestamp, or reusing the same hypothetical upside.
+            required=_number(quality.get("required_scenario_ratio",1.))
+            surplus_improvement=(net-old_net)+required*(old_risk-risk)
+            improvement=(net>0 and rr>old_rr and surplus_improvement>=max(spread,.01))
+            if new_source and net>=old_net and rr>=old_rr:
+                improvement=improvement or _number(quality["scenario_rank"])>_number(prior["scenario_rank"])
+        except (ValueError,TypeError,KeyError):
+            improvement=False  # no comparable legacy entry; Stage2 remains available
+        return {"eligible":bool(new_fact and improvement),"reason":"NEW_ECONOMIC_OPPORTUNITY" if new_fact and improvement else "REPEATED_OR_NOT_IMPROVED_ENTRY",
+                "previous_entry_at_utc":prior["entry_at_utc"],"new_breakout":new_breakout,
+                "new_structure":higher_structure,"improved_price":improved_price,"new_source":new_source,
+                "economic_improvement":improvement}
+    except (ValueError,TypeError,KeyError,OverflowError):
+        return {"eligible":False,"reason":"PRIOR_ENTRY_COMPARISON_UNVERIFIED"}
+
+
 def adaptive_scout_allocation(*, context, pair, ask, stop, net_rr, evidence, metadata):
     """Only EUR 40–240 new Paper buys, or no fill. No market-minimum scouts.
 
@@ -1114,6 +1181,11 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
             economic_score += thesis.get("source_impulse",source_score)
             economic_evidence["source_score"]=round(source_score,6)
             economic_evidence["qualified_positive_sources"]=hints
+            qualified_events=[{"hint_id":h["hint_id"],"event_at_utc":h["event_at_utc"]}
+                for h in _qualified_context_hints(context,candidate["pair"],now,f1,return_rows=True)
+                if h.get("economic_direction")=="POSITIVE" and h.get("scope")=="coin"]
+            economic_evidence["qualified_positive_source_ids"]=[h["hint_id"] for h in qualified_events]
+            economic_evidence["qualified_positive_source_events"]=qualified_events
             economic_evidence["qualified_negative_sources"]=negative_hints
             economic_evidence["combined_score"]=round(economic_score,6)
             if economic_evidence.get("horizons") or economic_score:
@@ -1201,6 +1273,14 @@ def assess(candidate, ticker, context, spec, control, *, decision_at_utc=None, v
             flexible_buy=admitted and not (base_buy or experimental_buy or context_buy)
             economic_evidence["virtual_research_only"]=not admitted
             economic_evidence["flexible_paper_scout"]=False
+        if v3_paper_entry_profile and (base_buy or experimental_buy or context_buy or flexible_buy):
+            comparison=renewed_pair_opportunity(context,economic_evidence,frames,ask=ask,stop=low,spread=spread,now=now)
+            economic_evidence["pair_entry_comparison"]=comparison
+            if not comparison["eligible"]:
+                economic_evidence["virtual_research_only"]=True
+                return {**_reject("RULE_PAIR_ENTRY_NOT_NEW_OR_IMPROVED",
+                    "Same-pair entry requires independently renewed economic opportunity; existing positions retained."),
+                    "economic_evidence":economic_evidence}
         if base_buy or experimental_buy or context_buy or flexible_buy:
             trigger = max(ask*1.003, high5*1.001)
             if v3_paper_entry_profile and trigger>ask*1.02 and (economic_score>0 or flexible_buy):

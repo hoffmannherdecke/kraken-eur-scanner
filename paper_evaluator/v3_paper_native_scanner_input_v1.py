@@ -527,11 +527,34 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
                     and any(v>0 for v in returns.values()) and statistics.mean(returns.values())>0
                     and own>1.36+spread and own>max(benchmarks) and pair not in active):
                 persistent.append(((own-statistics.mean(benchmarks))/(1.36+spread),pair))
-        persistent_leader=max(persistent,default=(0.,None))[1]
-        relative_leaders={pair for _,pair in sorted(leaders,reverse=True)[:3]}
+        # Leaving the top three is not a new signal. Keep the episode
+        # active while the pair still meets discovery conditions, and use
+        # the available slots for other eligible pairs.
+        eligible_relative={pair for _,pair in leaders+persistent}
+        relative_active.difference_update(set(moves)-eligible_relative)
+        relative_active.intersection_update(history)
+        # Re-arm a still-leading episode only on a material fresh move
+        # beyond its prior discovery price, not on rank rotation alone.
+        episode_prices=cache.setdefault("relative_episode_prices",{})
+        for pair in list(episode_prices):
+            if pair not in relative_active:
+                episode_prices.pop(pair)
+        for pair in list(relative_active & set(moves)):
+            _,_,_,price,spread,_=moves[pair]
+            previous=episode_prices.get(pair)
+            if previous and spread is not None and abs(price/previous-1)*100>=1.36+spread:
+                relative_active.discard(pair)
+                episode_prices.pop(pair,None)
+        reviewed=cache.get("reviewed_pairs",{})
+        def leader_priority(item):
+            score,pair=item
+            return (pair not in reviewed,score,pair)
+        persistent_pool=[item for item in persistent if item[1] not in relative_active and item[1] not in pending]
+        relative_pool=[item for item in leaders if item[1] not in relative_active and item[1] not in pending]
+        persistent_leader=max(persistent_pool,key=leader_priority,default=(0.,None))[1]
+        relative_leaders={pair for _,pair in sorted(relative_pool,key=leader_priority,reverse=True)[:3]}
         if persistent_leader and persistent_leader not in relative_leaders:
-            relative_leaders={pair for _,pair in sorted(leaders,reverse=True)[:2]}|{persistent_leader}
-        relative_active.intersection_update(relative_leaders)
+            relative_leaders={pair for _,pair in sorted(relative_pool,key=leader_priority,reverse=True)[:2]}|{persistent_leader}
         for pair, (returns, anchors, received, price, spread, turnover) in moves.items():
             reasons = [f"EARLY_{seconds//60}M" for seconds, threshold in EARLY_WINDOWS
                        if returns.get(f"ret{seconds//60}m", -math.inf) >= threshold]
@@ -548,6 +571,7 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
                 continue
             if reasons in (["RELATIVE_LEADER_EARLY_REVIEW"],["PERSISTENT_RELATIVE_LEADER_REVIEW"]):
                 relative_active.add(pair)
+                episode_prices[pair]=price
             else:
                 active.add(pair)
             strength = max((returns[k] / threshold for seconds, threshold in EARLY_WINDOWS
@@ -714,6 +738,21 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
     def checked_clock():
         return checkpoint(clock)
 
+    # Use the existing process-local scan cache. Only an actually seen
+    # original rotates review priority; a deferred dispatch retains its
+    # retry priority. The horizon is the existing 600s candidate lifetime.
+    market_cache=scan_progress.setdefault("market_context_cache",{})
+    reviewed=market_cache.setdefault("reviewed_pairs",{})
+    prepared_pairs=scan_progress.setdefault("prepared_pairs",{})
+    for cid,(pair,at) in list(prepared_pairs.items()):
+        if cid in seen:
+            reviewed[pair]=max(at,reviewed.get(pair,at))
+            prepared_pairs.pop(cid)
+        elif (observed-at).total_seconds()>600:
+            prepared_pairs.pop(cid)
+    for pair,at in list(reviewed.items()):
+        if not 0<=(observed-at).total_seconds()<=600:
+            reviewed.pop(pair)
     early_originals = {}
     if (source.parent / "kraken-eur-ticker-latest.json").is_file():
         checkpoint(before_work)
@@ -797,7 +836,13 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
 
     def consume(cid=None):
         if early_pair is None:
-            heapq.heappop(pending)
+            if pending_index==0:
+                heapq.heappop(pending)
+            else:
+                last=pending.pop()
+                if pending_index<len(pending):
+                    pending[pending_index]=last
+                    heapq.heapify(pending)
         else:
             early.pop(early_pair, None)
         if cid is not None:
@@ -809,24 +854,43 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
         # Keep the original global-newest rule; for simultaneous early market
         # observations prefer the relative/absolute leader. Older originals
         # remain queued and retain their original admission rules.
-        early_pair = max(early, key=lambda pair: (utc(early[pair]["observed_at_utc"]).replace(second=0,microsecond=0),
+        early_pair = max(early, key=lambda pair: (pair not in reviewed, utc(early[pair]["observed_at_utc"]).replace(second=0,microsecond=0),
                         early[pair]["market_priority"]["score"], pair), default=None)
         early_stamp = (utc(early[early_pair]["observed_at_utc"]).strftime("%Y%m%dT%H%M%S.%fZ")
                        if early_pair is not None else "")
-        if pending and pending[0][1][:23] >= early_stamp:
-            early_pair = None
+        # Legacy file candidates also rotate when their newest pair has
+        # already been reviewed and an equally fresh alternative exists.
+        # Read names only, retain the original heap and guard the walk.
+        pending_index=0
+        def file_pair(name):
+            return name[24:-5].replace("-","/")
+        if pending and file_pair(pending[0][1]) in reviewed:
+            alternative=None
+            for index,item in enumerate(pending):
+                if index%64==0: checkpoint(before_work)
+                if earliest<=item[1][:23]<=latest and file_pair(item[1]) not in reviewed:
+                    if alternative is None or item<alternative[0]:
+                        alternative=(item,index)
+            if alternative is not None:
+                pending_index=alternative[1]
+        if pending:
+            legacy_name=pending[pending_index][1]
+            legacy_key=(file_pair(legacy_name) not in reviewed,legacy_name[:23])
+            early_key=(early_pair not in reviewed,early_stamp) if early_pair is not None else (False,"")
+            if early_pair is None or legacy_key>=early_key:
+                early_pair=None
         if early_pair is not None:
             name = early_stamp+"-"+early_pair.replace("/","-")+".json"
         else:
-            _, name = pending[0]
+            _, name = pending[pending_index]
         if name[:23] < earliest:
-            # The heap is newest first; the entire remaining tail has expired.
-            pending.clear()
-            if early_pair is not None:
-                early.pop(early_pair, None)
-            if early:
-                continue
-            break
+            # Priority rotation may select an older original; expire just
+            # that entry, not an entire still-fresh tail.
+            if early_pair is None and pending_index==0:
+                pending.clear()  # newest legacy item is stale
+            else:
+                consume()
+            continue
         if name[:23] > latest:
             due = scan_progress["future_due"]
             scan_progress["future_due"] = name[:23] if due is None else min(due, name[:23])
@@ -923,6 +987,7 @@ def prepare_next_scanner_input(*, source: Path, series_id: str, series_started: 
                     context["source_assisted_entry"]=entry_context
                 checkpoint(before_work)
                 consume(cid)
+                prepared_pairs[cid]=(pair,checked_clock())
                 return candidate, NativeScannerPreflight(preflight, candidate, series_id, evidence,
                     asset_pairs={"result": matching_raw},
                     metadata_observed_at=asset_pairs_cache["observed"].isoformat(),

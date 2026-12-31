@@ -480,6 +480,32 @@ class FreeRuleNativeTests(unittest.TestCase):
             self.assertNotIn("WIDE/EUR",cache["early_pending"])
             self.assertEqual(snap(90,100.3)["LEADER/EUR"],event)
 
+    def test_relative_review_slots_rotate_without_rank_retrigger(self):
+        from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); source=root/"events"; source.mkdir()
+            start=datetime(2026,12,21,12,0,tzinfo=timezone.utc); cache={}
+            now=[start]
+            def snap(sec, price):
+                now[0]=start+timedelta(seconds=sec); stamp=now[0].isoformat()
+                values={"BTC/EUR":(100.,1.),"ETH/EUR":(100.,2.),"LEADER/EUR":(price,9.),
+                        "SECOND/EUR":(price,8.)}
+                (root/"kraken-eur-ticker-latest.json").write_text(json.dumps({
+                    "kind":"MINIPC_KRAKEN_EUR_TICKER_LATEST_V1","public_data_only":True,
+                    "written_at_utc":stamp,"pair_count":len(values),"pairs":{
+                        pair:{"symbol":pair,"last_eur":p,"received_at_utc":stamp,
+                              "change24_pct":daily,"spread_pct":.2,"turnover24_est_eur":100000}
+                        for pair,(p,daily) in values.items()}}))
+                return scanner.early_market_events(source=source,clock=lambda:now[0],
+                    read_json=lambda p:json.loads(p.read_text()),cache=cache,universe_size=len(values))
+            self.assertEqual(snap(0,100.),{})
+            self.assertIn("LEADER/EUR",snap(60,100.2))
+            cache["early_pending"].pop("LEADER/EUR")
+            self.assertIn("SECOND/EUR",snap(90,100.3))
+            self.assertNotIn("LEADER/EUR",cache["early_pending"])
+            cache["early_pending"].pop("SECOND/EUR")
+            self.assertNotIn("LEADER/EUR",snap(120,100.4))
+
     def test_early_market_candidate_uses_existing_free_preflight(self):
         from paper_evaluator import v3_paper_native_scanner_input_v1 as scanner
         with tempfile.TemporaryDirectory() as tmp:
@@ -521,8 +547,16 @@ class FreeRuleNativeTests(unittest.TestCase):
                 retry,_=scanner.prepare_next_scanner_input(**args)
                 self.assertEqual(retry,candidate)
                 seen.add(candidate["candidate_id"])
+                cache=progress["market_context_cache"]
+                repeat=dict(candidate["scanner_market_context"]["source_event"])
+                repeat["last_eur"]+=.01   # different valid handoff ID, same pair and high score
+                cache["early_pending"]["FAST/EUR"]=repeat
                 other,_=scanner.prepare_next_scanner_input(**args)
                 self.assertEqual(other["pair"],"SLOW/EUR")
+                self.assertIn("FAST/EUR",cache["reviewed_pairs"])
+                seen.add(other["candidate_id"])
+                again,_=scanner.prepare_next_scanner_input(**args)
+                self.assertEqual(again["pair"],"FAST/EUR")
                 self.assertEqual(list(source.iterdir()),[])
                 # The same path operates even when the legacy directory and
                 # its conventional scanner producer are entirely absent.
