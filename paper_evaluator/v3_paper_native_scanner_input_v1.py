@@ -311,6 +311,7 @@ def existing_source_hints(*,source,clock,read_json,cache,pair=None):
                         and (row.get("direct_pair_beneficiary") is True or row["sentiment"]=="NEGATIVE")):
                     direction=row["sentiment"]; mechanism=row["impact_mechanism"][:180]
             elif name=="polymarket_h11":
+                if row.get("persistent_context_only") is True:continue
                 delta=row.get("observed_probability_delta"); liquidity=row.get("market_liquidity_usd")
                 if (owner!="EXISTING_H11_POLYMARKET_TARGETED_CAPTURE" or not row.get("market_id") or row.get("market_resolved") is not False
                         or not finite(delta) or not 0<abs(delta)<=1
@@ -449,6 +450,9 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
         entry_contexts = {}
         cache["source_entry_contexts"] = entry_contexts
         macro_reactions=cache.setdefault("source_macro_reactions",{})
+        persistent=cache.setdefault("source_persistent_reactions",{})
+        for key,record in list(persistent.items()):
+            if (now-utc(record["reaction_at_utc"])).total_seconds()>21600:persistent.pop(key,None)
         for pair,record in list(macro_reactions.items()):
             if (now-utc(record["reaction_at_utc"])).total_seconds()>21600:
                 macro_reactions.pop(pair,None)
@@ -500,19 +504,29 @@ def early_market_events(*, source, clock, read_json, cache, universe_size):
                         eligible_hints[hint["hint_id"]]=(candidate_rank,pair,hint)
                     continue
             if matching:
-                # Preserve one actual broad macro reaction per pair, independent
-                # of the short-lived entry hint. No synthetic pre-event returns.
+                # Retain exactly one original post-publication reaction per
+                # pair/source. No observation is a second independent vote.
                 for hint in matching:
-                    if hint.get("name")!="macro_h5" or hint.get("scope")!="market":continue
+                    name=hint.get("name")
+                    if name not in ("macro_h5","news_sentiment","polymarket_h11"):continue
                     causal=set(hint.get("causal_return_windows",()))
-                    up=any(returns.get(k,0)>0 for k in causal&short_market_up)
-                    down=any(returns.get(k,0)<0 for k in causal&short_market_down)
-                    if up==down:continue
-                    prior=macro_reactions.get(pair,{})
-                    if prior.get("source_id")!=hint["source_id"]:
-                        macro_reactions[pair]={"pair":pair,"source_id":hint["source_id"],
-                            "event_at_utc":hint["event_at_utc"],"known_at_utc":hint["known_at_utc"],
-                            "reaction_at_utc":received.isoformat(),"direction":1 if up else -1}
+                    if hint.get("scope")=="market":
+                        up=any(returns.get(k,0)>0 for k in causal&short_market_up)
+                        down=any(returns.get(k,0)<0 for k in causal&short_market_down)
+                    elif name!="macro_h5" and hint.get("scope") in ("coin","sector"):
+                        up=any(returns.get(k,0)>0 for k in causal)
+                        down=any(returns.get(k,0)<0 for k in causal)
+                    else:continue
+                    if up==down or (received-max(utc(hint["known_at_utc"]),utc(hint["event_at_utc"]))).total_seconds()<60:continue
+                    if hint.get("economic_direction") in ("POSITIVE","NEGATIVE") and hint["economic_direction"]!=("POSITIVE" if up else "NEGATIVE"):continue
+                    key=(pair,name);prior=persistent.get(key,{})
+                    if prior.get("hint_id")!=hint["hint_id"]:
+                        record={"pair":pair,"source_id":hint["source_id"],"hint_id":hint["hint_id"],
+                            "scope":hint["scope"],"event_at_utc":hint["event_at_utc"],
+                            "known_at_utc":hint["known_at_utc"],"reaction_at_utc":received.isoformat(),
+                            "direction":1 if up else -1}
+                        persistent[key]=record
+                        if name=="macro_h5":macro_reactions[pair]=record
                 entry_contexts[pair]={"pair":pair,"reaction_at_utc":received.isoformat(),
                     "short_returns_pct":returns,"market_up_windows":sorted(short_market_up),
                     "market_down_windows":sorted(short_market_down),
@@ -657,6 +671,9 @@ def economic_pair_context(*,source,pair,clock,read_json,cache,universe_size):
     macro_reaction=cache.get("source_macro_reactions",{}).get(pair)
     if macro_reaction:
         context["source_macro_reaction"]=macro_reaction
+    persistent=cache.get("source_persistent_reactions",{})
+    retained={name:persistent[(pair,name)] for name in ("news_sentiment","polymarket_h11") if (pair,name) in persistent}
+    if retained:context["source_persistent_reactions"]=retained
     # Reuse the native verified-source file and cache; no new endpoint.
     hints=existing_source_hints(source=source,clock=clock,read_json=read_json,cache=cache,pair=pair)
     context["source_event_hints"]=[{**h,"pairs":[pair] if h["scope"]!="market" else []}

@@ -203,7 +203,7 @@ def economic_context_witness(context, pair):
                 ("macro_h5","event_id event_type news_category official_confirmation event_scope"),
                 ("news_sentiment","event_id sentiment official_confirmation event_scope scope_verified direct_pair_beneficiary coin_relevance_verified impact_mechanism"),
                 ("smart_money_h10","consensus_direction independent_wallet_count approximate_net_exposure_change_quote approximate_gross_fill_notional_quote capture_wallet_count capture_success_count research_consensus_not_buy_authority"),
-                ("polymarket_h11","event_id event_scope scope_verified observed_probability_delta market_liquidity_usd market_resolved direct_positive_outcome_for_pair direct_negative_outcome_for_pair coin_relevance_verified impact_mechanism"),
+                ("polymarket_h11","event_id event_scope scope_verified persistent_context_only observed_probability_delta market_liquidity_usd market_resolved direct_positive_outcome_for_pair direct_negative_outcome_for_pair coin_relevance_verified impact_mechanism"),
                 ("market_phase_radar","confidence regime"),
                 ("derivatives_h2","funding_venue basis_venue funding_rate_pct basis_pct open_interest_delta_pct"),
                 ("onchain_h8","netflow_direction active_addresses_change_pct"),
@@ -211,6 +211,11 @@ def economic_context_witness(context, pair):
     if "source_macro_reaction" in context:
         output["source_macro_reaction"]=fields(context["source_macro_reaction"],
             "pair source_id event_at_utc known_at_utc reaction_at_utc direction")
+    if "source_persistent_reactions" in context:
+        output["source_persistent_reactions"]={name:fields(row,
+            "pair source_id hint_id scope event_at_utc known_at_utc reaction_at_utc direction")
+            for name,row in context["source_persistent_reactions"].items()
+            if isinstance(row,dict) and row.get("pair")==pair and name in ("news_sentiment","polymarket_h11")}
     if "source_assisted_entry" in context:
         row=context["source_assisted_entry"]
         hints=[]
@@ -363,6 +368,22 @@ def economic_followup_feedback(context,pair,trend,friction,*,position=False):
     return max(-.125,min(.125,math.fsum(signals))),evidence
 
 
+def persistent_reaction_strength(context,row,name,now,trend,*,horizon):
+    try:
+        r=context.get("source_persistent_reactions",{}).get(name,{})
+        observed,known=(_utc(row[k]) for k in ("observed_at_utc","known_at_utc"))
+        event,k,reaction=(_utc(r[key]) for key in ("event_at_utc","known_at_utc","reaction_at_utc"))
+        pair=context.get("economic_history",{}).get("pair") or context.get("global_market_crosscheck",{}).get("pair")
+        direction=r["direction"]
+        if (row["source_id"]!=r["source_id"] or event!=observed or k!=known or direction not in (-1,1)
+                or (pair and r["pair"]!=pair) or not observed<=known<=reaction<=now
+                or (reaction-known).total_seconds()<60 or direction*trend<=0):
+            return 0.
+        return direction*min(1.,abs(trend))*max(0.,1-(now-observed).total_seconds()/horizon)
+    except (KeyError,ValueError,TypeError,AttributeError,OverflowError):
+        return 0.
+
+
 def economic_research_context(context,now,trend,friction):
     """PIT research source risk/confirmation, no automatic promotion.
 
@@ -405,7 +426,9 @@ def economic_research_context(context,now,trend,friction):
                 r=context.get("source_macro_reaction",{})
                 reaction,event,k=(_utc(r[key]) for key in ("reaction_at_utc","event_at_utc","known_at_utc"))
                 direction=r["direction"]
-                if (r.get("source_id")!=row["source_id"] or v.get("official_confirmation") is not True
+                expected_pair=context.get("economic_history",{}).get("pair") or context.get("global_market_crosscheck",{}).get("pair")
+                if (r.get("source_id")!=row["source_id"] or (expected_pair and r.get("pair")!=expected_pair)
+                        or v.get("official_confirmation") is not True
                         or direction not in (-1,1) or not obs<=max(event,k)<=reaction<=now
                         or direction*trend<=0 or (reaction-max(event,k)).total_seconds()<60):
                     continue
@@ -432,14 +455,20 @@ def economic_research_context(context,now,trend,friction):
                 # catalysts; persistent official outcomes contribute once.
                 if (row["source_owner"] not in ("OFFICIAL_PUBLIC_SEC_RSS","OFFICIAL_PUBLIC_KRAKEN_EVENT_RSS")
                         or v.get("official_confirmation") is not True or v.get("coin_relevance_verified") is not True
-                        or not v.get("impact_mechanism")):continue
+                        or not v.get("impact_mechanism")):
+                    if row["source_owner"] in ("PUBLIC_PUBLISHER_EVENT_RSS","OFFICIAL_PUBLIC_SEC_RSS","OFFICIAL_PUBLIC_KRAKEN_EVENT_RSS"):
+                        weighted[name]=.10*persistent_reaction_strength(context,row,name,now,trend,horizon=21600)
+                    continue
                 direction={"POSITIVE":1,"NEGATIVE":-1}.get(v.get("sentiment"),0)
                 if direction==1 and v.get("direct_pair_beneficiary") is not True:continue
                 weighted[name]=.15*direction*(1-age/21600)
-            elif name=="polymarket_h11" and 900<age<=7200:
+            elif name=="polymarket_h11" and (900<age<=7200 or v.get("persistent_context_only") is True and age<=7200):
                 if (row["source_owner"]!="EXISTING_H11_POLYMARKET_TARGETED_CAPTURE"
                         or v.get("market_resolved") is not False or v.get("coin_relevance_verified") is not True
-                        or not v.get("impact_mechanism")):continue
+                        or not v.get("impact_mechanism")):
+                    if row["source_owner"]=="EXISTING_H11_POLYMARKET_TARGETED_CAPTURE":
+                        weighted[name]=.08*persistent_reaction_strength(context,row,name,now,trend,horizon=7200)
+                    continue
                 positive=v.get("direct_positive_outcome_for_pair") is True
                 negative=v.get("direct_negative_outcome_for_pair") is True
                 if positive==negative:continue

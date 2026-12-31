@@ -497,7 +497,7 @@ def book_sample(m, book, now):
         return None
 
 
-def probability_hint(old, new, now, *, scope="market", pairs=()):
+def probability_hint(old, new, now, *, scope="market", pairs=(), long_context=False):
     """Shared H11 qualification, two distinct captures of the same original market."""
     try:
         if scope not in ("market","sector","coin") or (scope=="market" and pairs) or (scope=="coin" and len(pairs)!=1) or (scope=="sector" and not pairs):
@@ -507,7 +507,7 @@ def probability_hint(old, new, now, *, scope="market", pairs=()):
         if any(old[k]!=new[k] or not new[k] for k in ("market_id","yes_token_id","no_token_id")):
             return None
         t0,t1 = (stamp(x["known_at_utc"]) for x in (old,new))
-        if not 0 < (t1-t0).total_seconds() <= 1800 or not 0 <= (now-t1).total_seconds() <= 900:
+        if not 0 < (t1-t0).total_seconds() <= (7200 if long_context else 1800) or not 0 <= (now-t1).total_seconds() <= 900:
             return None
         v0,v1,liquidity = (old["midpoint"],new["midpoint"],new["market_liquidity_usd"])
         if not all(type(v) in (float,int) and math.isfinite(v) for v in (v0,v1,liquidity)):
@@ -525,7 +525,7 @@ def probability_hint(old, new, now, *, scope="market", pairs=()):
                     book_fields={"previous_yes_bid":ob,"previous_yes_ask":oa,"yes_bid":nb,"yes_ask":na}
         except (KeyError,ValueError,TypeError):
             pass
-        if abs(v1-v0)<.10 and not book_fields:
+        if (long_context and not book_fields) or (abs(v1-v0)<.10 and not book_fields):
             return None
         direction=new.get("yes_economic_direction")
         if (scope=="coin" and direction in ("POSITIVE","NEGATIVE")
@@ -538,7 +538,7 @@ def probability_hint(old, new, now, *, scope="market", pairs=()):
                          "coin_relevance_verified":True,"impact_mechanism":"COIN_ETF_REGULATORY_EVENT_PROBABILITY"}
         else:
             association={}
-        return {**association,**book_fields,"source_verified":True,"source_owner":"EXISTING_H11_POLYMARKET_TARGETED_CAPTURE",
+        return {**association,**book_fields,**({"persistent_context_only":True} if long_context else {}),"source_verified":True,"source_owner":"EXISTING_H11_POLYMARKET_TARGETED_CAPTURE",
                 "source_id":str(new["market_id"]),"market_id":str(new["market_id"]),
                 "event_id":hashlib.sha256(f'{new["market_id"]}|{t1.isoformat()}'.encode()).hexdigest()[:32],
                 "question":new.get("question"),"event_scope":scope,"scope_verified":True,
@@ -572,6 +572,8 @@ def write_context(path, updates):
     safe_path(path)
     path.parent.mkdir(parents=True,exist_ok=True)
     rows=read_context(path)
+    if all(rows.get(k)==v for k,v in updates.items()):
+        return False
     rows.update(updates)
     raw=json.dumps(rows,sort_keys=True,allow_nan=False,separators=(",",":")).encode()
     if len(raw)>50000:
@@ -592,11 +594,26 @@ def write_context(path, updates):
         os.replace(tmp,path)
     finally:
         Path(tmp).unlink(missing_ok=True)
+    return True
 
 
-def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, bls_fetch=bls_query, books_fetch=get_books):
+def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, bls_fetch=bls_query, books_fetch=get_books, lane=None, publish=True):
     """Each provider is isolated. Older observations cannot become fresh again."""
     previous=read_context(path)
+    if lane=="news":
+        updates=refresh_news(previous,cache,clock=clock,fetch=fetch,bls_fetch=bls_fetch)
+    elif lane=="polymarket":
+        updates=refresh_polymarket(previous,cache,clock=clock,query=query,books_fetch=books_fetch)
+    elif lane is None:
+        updates={**refresh_news(previous,cache,clock=clock,fetch=fetch,bls_fetch=bls_fetch),
+                 **refresh_polymarket(previous,cache,clock=clock,query=query,books_fetch=books_fetch)}
+    else: raise ValueError("unknown source lane")
+    if publish:
+        write_context(path,updates)
+    return updates
+
+
+def refresh_news(previous,cache,*,clock=utcnow,fetch=get_bytes,bls_fetch=bls_query):
     statuses={}
     news=[]
     old=previous.get("news_sentiment",{})
@@ -650,6 +667,10 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
     news_row=dict(old) if isinstance(old,dict) else {}
     news_row["public_refresh"]={"checked_at_utc":clock().isoformat(),"providers":statuses,"bls":bls,
                                "latest_market_event":previous_market,"latest_macro_event":latest_macro,"latest_coin_events":news_scoped}
+    return {"news_sentiment":news_row}
+
+
+def refresh_polymarket(previous,cache,*,clock=utcnow,query=get_json,books_fetch=get_books):
     # Targeted discovery: two narrow tags, no global market crawl.
     events=[]
     poly_status={}
@@ -679,6 +700,9 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
     samples={}
     next_baselines={}
     signals=[]
+    long_baselines=cache.setdefault("poly_long_baselines",{})
+    for mid,base in list(long_baselines.items()):
+        if (clock()-stamp(base["known_at_utc"])).total_seconds()>7200:long_baselines.pop(mid,None)
     macro=economic_markets(events,limit=120)
     coins=coin_event_markets(events,limit=120,priority=cache.get("priority_pairs",()),universe=cache.get("source_universe",()))
     def rotating(rows, key, fixed):
@@ -720,6 +744,15 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
             candidates=[probability_hint(p,sample,clock(),scope="coin" if pair else "market",pairs=(pair,) if pair else ()) for p in (prior,base)
                         if isinstance(p,dict) and p.get("book_at_utc")!=sample["book_at_utc"]]
             hints=[h for h in candidates if h]
+            persistent=long_baselines.get(mid)
+            if persistent and not hints and stamp(sample["known_at_utc"])-stamp(persistent["known_at_utc"])>timedelta(minutes=30):
+                contextual_hint=probability_hint(persistent,sample,clock(),scope="coin" if pair else "market",
+                    pairs=(pair,) if pair else (),long_context=True)
+                if contextual_hint:hints.append(contextual_hint)
+            if not persistent or hints:
+                long_baselines[mid]=sample
+            if len(long_baselines)>128:
+                long_baselines.pop(min(long_baselines,key=lambda key:long_baselines[key]["known_at_utc"]),None)
             if hints:
                 signals.append(max(hints,key=lambda h:abs(h["observed_probability_delta"])))
                 next_baselines[mid]=sample
@@ -756,7 +789,7 @@ def refresh_once(path, cache, *, clock=utcnow, fetch=get_bytes, query=get_json, 
     poly_row["public_refresh"]={"checked_at_utc":clock().isoformat(),"providers":poly_status,"selected_markets":len(selected),"samples":samples,"baselines":next_baselines,
                                "latest_market_event":market_signal,
                                "latest_coin_events":prior_coins}
-    write_context(path,{"news_sentiment":news_row,"polymarket_h11":poly_row})
+    return {"polymarket_h11":poly_row}
 
 
 # Explicit canonical Coin Metrics identities. Exchange listings alone do not
@@ -769,7 +802,7 @@ _H8_ASSETS = {a+"/EUR": a.lower() for a in (
     "ICP","KSM","VET","FLOW","EGLD","RUNE","IMX","LDO","ENS","DYDX","CHZ",
     "STX","KAVA","LRC","YFI","1INCH","FET","WIF","BONK","PEPE","SHIB",
 )}
-_H8_ASSETS.update({"XBT/EUR":"btc","XDG/EUR":"doge"})
+_H8_ASSETS.update({"XBT/EUR":"btc","XDG/EUR":"doge","POL/EUR":"pol","TIA/EUR":"tia","SEI/EUR":"sei","TON/EUR":"ton","JUP/EUR":"jup","ONDO/EUR":"ondo","HYPE/EUR":"hype"})
 _KRAKEN_TICKERS = "https://futures.kraken.com/derivatives/api/v3/tickers?contractType=flexible_futures"
 
 
@@ -874,10 +907,13 @@ def refresh_derivative_batch(pairs, cache, *, clock=utcnow, query=get_json, hype
     # injected Kraken-only regression or replay fixtures.
     hyper_count=0
     if hyper_query is not None or query is get_json:
-        extra=refresh_hyperliquid_derivatives(pairs-set(out),cache,clock=clock,
+        extra=refresh_hyperliquid_derivatives(pairs,cache,clock=clock,
                                               query=hyper_query or hyperliquid_public)
         hyper_count=len(extra)
-        out.update(extra)
+        out={**extra,**out}
+        for pair, row in extra.items():
+            if "funding_rate_pct" not in out[pair]["derivatives_h2"]:
+                out[pair]=row
     cache["derivative_status"]={"requested":len(set(pairs)),"eligible":len(tickers) if "tickers" in locals() else 0,
                                 "qualified":len(out),"kraken_qualified":kraken_count,
                                 "hyperliquid_qualified":hyper_count,"checked_at_utc":now.isoformat()}
@@ -1080,118 +1116,194 @@ def hyperliquid_public(payload):
 
 
 def refresh_h10_local(cache, *, clock=utcnow, query=hyperliquid_public):
-    """Bounded rolling public reads in the existing worker. Original fill
-    time determines eligibility; polling never refreshes an old fill.
-    No wallet identity in the decision context, no self-dealing assertion."""
-    now=clock()
-    capture=cache.setdefault("h10_local_capture",{})
-    attempts=cache.setdefault("h10_local_attempts",{})
-    due=[wallet for wallet in H10_PRIMARY_COHORT if
-         (now-attempts.get(wallet,datetime.min.replace(tzinfo=timezone.utc))).total_seconds()>=180]
+    """Incremental bounded public H10 reads. A successful empty delta extends
+    capture coverage, not the age of an observed trade. Reuse typed fills and
+    aggregate only wallet changes/expiry; publish a changed snapshot only."""
     from concurrent.futures import ThreadPoolExecutor
+    now=clock()
+    cutoff=now-timedelta(minutes=30)
+    states=cache.setdefault("h10_local_states",{})
+    priority=cache.get("priority_pairs",())
+    universe=frozenset(cache.get("source_universe",()))
+    attempts=cache.setdefault("h10_local_attempts",{})
+    next_due=cache.setdefault("h10_local_due",{})
+    due=sorted((w for w in H10_PRIMARY_COHORT if now>=next_due.get(w,datetime.min.replace(tzinfo=timezone.utc))),
+               key=lambda w:attempts.get(w,datetime.min.replace(tzinfo=timezone.utc)))[:2]
     def read(wallet):
         try:
+            state=states.get(wallet,{})
+            cursor=state.get("through",cutoff)
+            # Millisecond overlap catches equal timestamps; stable tid dedup.
+            begin=max(cutoff,cursor-timedelta(seconds=2))
             rows=query({"type":"userFillsByTime","user":wallet,
-                "startTime":int((now-timedelta(minutes=30)).timestamp()*1000),
-                "endTime":int(now.timestamp()*1000)})
+                "startTime":int(begin.timestamp()*1000),"endTime":int(now.timestamp()*1000)})
             if not isinstance(rows,list) or len(rows)>=2000:
-                return None
-            return rows
+                return None,False
+            return rows,False
+        except urllib.error.HTTPError as error:
+            return None,error.code in (429,418)
         except Exception:
-            return None
-    due=sorted(due,key=lambda wallet:attempts.get(wallet,datetime.min.replace(tzinfo=timezone.utc)))[:2]
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        for wallet,rows in zip(due,pool.map(read,due)):
+            return None,False
+    if due:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            received=list(pool.map(read,due))
+        for wallet,(rows,limited) in zip(due,received):
             attempts[wallet]=now
-            if rows is not None:
-                capture[wallet]=(clock(),rows)
-            else:
-                capture.pop(wallet,None)
-    observations={}
-    fresh=[(wallet,seen,rows) for wallet,(seen,rows) in capture.items()
-           if -10<=(now-seen).total_seconds()<=300]
-    # Require usable, fresh population coverage, not just fewer losing wallets.
-    qualified=len(fresh)>=math.ceil(len(H10_PRIMARY_COHORT)*.8)
-    if qualified:
-        universe=set(cache.get("source_universe",()))
-        for wallet,seen,rows in fresh:
-            unique=set()
-            for fill in rows:
+            state=states.setdefault(wallet,{"fills":{},"aggregates":{},"revision":0,"errors":0})
+            if rows is None:
+                state["errors"]=min(5,state["errors"]+1)
+                # Retain known fills until their real expiry but never
+                # claim coverage for a failed or overfull delta.
+                state["healthy"]=False
+                delay=min(900,(120 if limited else 30)*2**(state["errors"]-1))
+                next_due[wallet]=now+timedelta(seconds=delay)
+                continue
+            state["healthy"]=True
+            state["errors"]=0
+            next_due[wallet]=now+timedelta(seconds=180 if priority else 240)
+            state["through"]=now
+            state["seen"]=clock()
+            fills=state["fills"]
+            changed=False
+            for row in rows:
                 try:
-                    coin=fill["coin"]
-                    # Only exact same named, vanilla asset, never multiplier/spot IDs.
-                    pair=("XBT" if coin=="BTC" and "XBT/EUR" in universe else coin)+"/EUR"
-                    if pair not in universe or not re.fullmatch(r"[A-Z0-9]{2,12}",coin):
-                        continue
-                    when=datetime.fromtimestamp(int(fill["time"])/1000,timezone.utc)
-                    if not 0<=(now-when).total_seconds()<=1800 or when>seen:
-                        continue
-                    ident=(fill["tid"],coin)
-                    if ident in unique:continue
-                    unique.add(ident)
-                    gross=float(fill["px"])*float(fill["sz"])
-                    sign={"Open Long":1,"Close Short":1,"Open Short":-1,"Close Long":-1}.get(fill["dir"])
-                    if sign is None or not math.isfinite(gross) or gross<=0:continue
-                    acc=observations.setdefault(pair,{})
-                    prev=acc.get(wallet,(0.,0.,when))
-                    acc[wallet]=(prev[0]+sign*gross,prev[1]+gross,max(when,prev[2]))
+                    coin=row["coin"]; ident=(coin,row["tid"])
+                    if ident in fills:continue
+                    if not re.fullmatch(r"[A-Z0-9]{2,12}",coin):continue
+                    when=datetime.fromtimestamp(int(row["time"])/1000,timezone.utc)
+                    gross=float(row["px"])*float(row["sz"])
+                    sign={"Open Long":1,"Close Short":1,"Open Short":-1,"Close Long":-1}.get(row["dir"])
+                    if not cutoff<=when<=now or sign is None or not math.isfinite(gross) or gross<=0:continue
+                    fills[ident]=(coin,when,sign*gross,gross)
+                    changed=True
                 except (KeyError,ValueError,TypeError,OverflowError,OSError):continue
-    contexts={}
+            if len(fills)>12000:
+                fills.clear()
+                state["healthy"]=False
+                state.pop("through",None)
+                next_due[wallet]=now+timedelta(seconds=300)
+                changed=True
+            state["dirty"]=state.get("dirty",False) or changed
+    for state in states.values():
+        fills=state["fills"]
+        # Fast path: no reparsing or re-aggregation on an unchanged wallet.
+        expiry=state.get("expiry")
+        if expiry is not None and expiry<now:
+            for ident,value in list(fills.items()):
+                if value[1]<cutoff:
+                    del fills[ident];state["dirty"]=True
+        if state.get("dirty") or state.get("universe")!=universe:
+            agg={}
+            for coin,when,net,gross in fills.values():
+                pair=("XBT" if coin=="BTC" and "XBT/EUR" in universe else coin)+"/EUR"
+                if pair not in universe:continue
+                old=agg.get(pair,(0.,0.,when))
+                agg[pair]=(old[0]+net,old[1]+gross,max(when,old[2]))
+            state["aggregates"]=agg;state["universe"]=universe
+            state["expiry"]=min((x[1]+timedelta(minutes=30) for x in fills.values()),default=None)
+            state["dirty"]=False;state["revision"]+=1
     checked=clock()
+    fresh={w:s for w,s in states.items() if s.get("healthy") and
+           s.get("seen") and 0<=(checked-s["seen"]).total_seconds()<=300}
+    fingerprint=(tuple(sorted((w,s["revision"]) for w,s in fresh.items())),tuple(sorted(priority)))
+    previous=cache.get("h10_local_result",{})
+    old_refresh=previous.get("public_refresh",{})
+    if cache.get("h10_local_fingerprint")==fingerprint:
+        # Keep original known_at and avoid repeated writes. A successful
+        # coverage heartbeat is useful, but at most once per minute.
+        if not due or old_refresh and (checked-stamp(old_refresh["checked_at_utc"])).total_seconds()<60:
+            return previous
+        result={"public_refresh":{**old_refresh,"checked_at_utc":checked.isoformat()}}
+        cache["h10_local_result"]=result
+        return result
+    cache["h10_local_fingerprint"]=fingerprint
+    observations={}
+    if len(fresh)>=math.ceil(len(H10_PRIMARY_COHORT)*.8):
+        for wallet,state in fresh.items():
+            for pair,value in state["aggregates"].items():
+                observations.setdefault(pair,{})[wallet]=value
+    contexts={}
     for pair,wallets in observations.items():
-        net=math.fsum(x[0] for x in wallets.values())
-        gross=math.fsum(x[1] for x in wallets.values())
-        bulls=sum(x[0]>0 for x in wallets.values()); bears=sum(x[0]<0 for x in wallets.values())
+        net=math.fsum(x[0] for x in wallets.values());gross=math.fsum(x[1] for x in wallets.values())
+        bulls=sum(x[0]>0 for x in wallets.values());bears=sum(x[0]<0 for x in wallets.values())
         observed=max(x[2] for x in wallets.values())
         direction="LONG" if bulls>bears and net>0 else "SHORT" if bears>bulls and net<0 else "MIXED"
-        contexts[pair]={"pair":pair,"source_verified":True,
-            "source_owner":"EXISTING_H10_HYPERLIQUID_PUBLIC_COHORT",
-            "source_id":hashlib.sha256(f"{H10_COHORT_ID}|{pair}|{observed}|{net}|{gross}|{len(wallets)}".encode()).hexdigest(),
-            "observed_at_utc":observed.isoformat(),"known_at_utc":checked.isoformat(),
+        ident=hashlib.sha256(f"{H10_COHORT_ID}|{pair}|{observed}|{net}|{gross}|{len(wallets)}".encode()).hexdigest()
+        prior=old_refresh.get("latest_coin_events",{}).get(pair,{})
+        known=prior.get("known_at_utc") if prior.get("source_id")==ident and prior.get("capture_success_count")==len(fresh) else checked.isoformat()
+        contexts[pair]={"pair":pair,"source_verified":True,"source_owner":"EXISTING_H10_HYPERLIQUID_PUBLIC_COHORT",
+            "source_id":ident,"observed_at_utc":observed.isoformat(),"known_at_utc":known,
             "cohort_id":H10_COHORT_ID,"independent_wallet_count":len(wallets),
             "capture_wallet_count":len(H10_PRIMARY_COHORT),"capture_success_count":len(fresh),
             "source_fill_seen_at_utc":observed.isoformat(),"consensus_direction":direction,
             "approximate_net_exposure_change_quote":net,"approximate_gross_fill_notional_quote":gross,
             "research_consensus_not_buy_authority":True}
-    # Bounded by source cache; prioritize active positions and candidates.
-    priority=cache.get("priority_pairs",())
     pairs=sorted(contexts,key=lambda pair:(pair not in priority,-abs(contexts[pair]["approximate_net_exposure_change_quote"])))[:12]
-    return {"public_refresh":{"checked_at_utc":checked.isoformat(),"requested":len(H10_PRIMARY_COHORT),
+    result={"public_refresh":{"checked_at_utc":checked.isoformat(),"requested":len(H10_PRIMARY_COHORT),
             "qualified_wallets":len(fresh),"qualified_pairs":len(contexts),
             "latest_coin_events":{pair:contexts[pair] for pair in pairs}}}
+    cache["h10_local_result"]=result
+    return result
 
 
 def run_refresh(path, stop, priority=lambda:None, pair_refresh=None):
-    """Same low-priority worker; separate due clocks for macro and pairs."""
+    """Existing optional worker coordinates bounded, isolated provider lanes.
+    A slow source occupies only its own single in-flight slot. No market,
+    protection or writer caller awaits a provider or its future."""
+    from concurrent.futures import ThreadPoolExecutor
+    def low():
+        try:priority()
+        except Exception:pass
+    low()
+    lanes=("news","polymarket","h10","derivatives","onchain","h10_cloud") if pair_refresh else ("news","polymarket")
+    caches={lane:{} for lane in lanes};due={lane:0. for lane in lanes}
+    failures={lane:0 for lane in lanes};active={}
+    pool=ThreadPoolExecutor(max_workers=len(lanes),initializer=low,thread_name_prefix="r7-source")
+    interests={}
+    def work(lane,cache):
+        if lane in ("news","polymarket"):
+            return refresh_once(path,cache,lane=lane,publish=False)
+        if lane=="h10":
+            return {"smart_money_h10":refresh_h10_local(cache)}
+        return pair_refresh(cache,lane)
+    def interval(lane):
+        demand=bool(interests.get("priority_pairs"))
+        return {"news":120 if demand else 300,"polymarket":90 if demand else 240,
+                "h10":10 if demand else 15,"derivatives":60 if demand else 120,
+                "onchain":10 if demand else 30,"h10_cloud":30 if demand else 60}[lane]
     try:
-        priority()
-    except Exception:
-        pass
-    cache={}
-    next_macro=0.
-    next_h10=0.
-    while not stop.is_set():
-        started=time.monotonic()
-        if pair_refresh is not None and not stop.is_set():
-            try:
-                pair_refresh(cache)
-            except Exception:
-                pass
-        now=time.monotonic()
-        if now>=next_h10 and not stop.is_set() and cache.get("source_universe"):
-            next_h10=now+10
-            try:
-                local=refresh_h10_local(cache)
-                # Reuse the same context file and reversible optional path.
-                write_context(path,{"smart_money_h10":local})
-            except Exception:
-                pass
-        now=time.monotonic()
-        if now>=next_macro and not stop.is_set():
-            next_macro=now+POLL_SECONDS
-            try:
-                refresh_once(path,cache)
-            except Exception:
-                pass  # Existing time checks expire old hints. No trading failure.
-        stop.wait(max(0.,PAIR_POLL_SECONDS-(time.monotonic()-started))
-                  if pair_refresh is not None else POLL_SECONDS)
+        while not stop.is_set():
+            now=time.monotonic()
+            if pair_refresh:
+                try:interests=pair_refresh({},"prepare") or {}
+                except Exception:pass
+            for lane,future in list(active.items()):
+                if not future.done():continue
+                del active[lane]
+                try:
+                    result=future.result()
+                    if stop.is_set():break
+                    provider_failed=False
+                    if callable(result):result()
+                    elif isinstance(result,dict):
+                        if result:write_context(path,result)
+                        for row in result.values():
+                            refresh=row.get("public_refresh",{}) if isinstance(row,dict) else {}
+                            statuses=refresh.get("providers",{})
+                            if statuses and not any(v in ("OK","NOT_MODIFIED","BOOK_UNQUALIFIED","EMPTY_RESULT") for v in statuses.values()):
+                                provider_failed=True
+                    failures[lane]=min(4,failures[lane]+1) if provider_failed else 0
+                except Exception:failures[lane]=min(4,failures[lane]+1)
+                # Due clock from completion: never queue a catch-up storm.
+                due[lane]=now+max(interval(lane),min(900,interval(lane)*2**failures[lane]))
+            for lane in lanes:
+                if stop.is_set():break
+                if lane in active or now<due[lane]:continue
+                if lane not in ("news","polymarket") and not interests.get("source_universe"):continue
+                caches[lane].update(interests)
+                active[lane]=pool.submit(work,lane,caches[lane])
+            stop.wait(1.)
+    finally:
+        # Never wait on provider completion from the Paper writer. Existing
+        # HTTP timeouts remain bounded; no future can publish after STOP.
+        pool.shutdown(wait=False,cancel_futures=True)

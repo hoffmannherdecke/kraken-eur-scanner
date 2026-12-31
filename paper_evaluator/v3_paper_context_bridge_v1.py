@@ -19,7 +19,7 @@ STREAMS={
  "economic_learning":(86400,("current_experiment","mature_6h_count","mature_24h_count","economic_verdict")),
  "minipc_reliability":(600,("scanner_delay_seconds","cloud_lag_seconds","data_capture_health","local_recheck_health")),
  "smart_money_h10":(3600,("pair","event_id","cohort_id","consensus_direction","independent_wallet_count","source_fill_seen_at_utc","confirmed_net_buy_usd","approximate_net_exposure_change_quote","approximate_gross_fill_notional_quote","capture_wallet_count","capture_success_count","research_consensus_not_buy_authority","onchain_fills_confirmed","not_self_dealing_checked","coin_relevance_verified","impact_mechanism")),
- "polymarket_h11":(7200,("pair","event_id","market_id","question","yes_midpoint","observed_probability_delta","market_liquidity_usd","market_resolved","scope_verified","event_scope","direct_positive_outcome_for_pair","direct_negative_outcome_for_pair","coin_relevance_verified","impact_mechanism")),
+ "polymarket_h11":(7200,("pair","event_id","market_id","question","yes_midpoint","observed_probability_delta","market_liquidity_usd","market_resolved","scope_verified","event_scope","persistent_context_only","direct_positive_outcome_for_pair","direct_negative_outcome_for_pair","coin_relevance_verified","impact_mechanism")),
  # Reuse the existing research owners as optional P-I-T facts, not extra votes.
  "global_market_crosscheck":(3600,("btc_state","eth_state","market_breadth","cross_market_dispersion","candidate_relative_strength")),
  "derivatives_h2":(3600,("pair","funding_rate_pct","open_interest_delta_pct","basis_pct","funding_venue","basis_venue")),
