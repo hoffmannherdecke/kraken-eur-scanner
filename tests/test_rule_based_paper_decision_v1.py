@@ -226,8 +226,8 @@ class FreeRuleTests(unittest.TestCase):
     def test_optional_followup_sampling_is_bounded_and_preserves_final(self):
         from paper_evaluator.v3_paper_position_protection_v1 import preserve_economic_6h_sample
         data={"rule_based_primary":True,"total_cost_pct":1.56,"market_phase_evidence":{
-            "combined_score":.5,"gross_scenario_pct":6.,
-            "comparison_input":{"status":"CAPTURED","fresh_ticker":{"spread_pct":.2},"entry_evidence":{"status":"COMPLETE"}}}}
+            "combined_score":.5,"gross_scenario_pct":6.,"structural_stop_eur":97.,
+            "comparison_input":{"status":"CAPTURED","fresh_ticker":{"ask":100.,"spread_pct":.2},"entry_evidence":{"status":"COMPLETE"}}}}
         def row(i):
             return {"phase":"P4_VALIDATION","result":"REJECT","candidate_id":"case-"+str(i),
                     "event_time_utc":iso(-6*3600-1800),"data":data}
